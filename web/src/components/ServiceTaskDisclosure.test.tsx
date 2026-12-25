@@ -4,7 +4,7 @@ import ScheduledTasksWorkspace from './ScheduledTasksWorkspace';
 import SettingsWorkspace from './SettingsWorkspace';
 import PluginAsyncTargetsSettings from './PluginAsyncTargetsSettings';
 import JobWorkspacePanel, { selectJobTimeline } from './JobWorkspacePanel';
-import { issueStateLabel } from './SymphonyWorkspace';
+import { awaitingStationReview, issueStateLabel } from './SymphonyWorkspace';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -49,11 +49,27 @@ describe('list-first services and tasks', () => {
     expect(html).toContain('<h2>模型与执行</h2>');
     expect(html).not.toContain('MCP 服务列表');
   });
+  it('uses the actual site target label without guessing the scientific operation from its name', () => {
+    const html = renderToString(() => <JobWorkspacePanel
+      workspace={{job_ref:{broker:'tcode-site', job_id:'exec-123'}, tool:'boltz', status:'completed', workdir:'/workspace'}}
+      questionContext={{id:'exec-123', title:'离线核对'}} />);
+    expect(html).toContain('离线核对');
+    expect(html).not.toContain('蛋白结构预测');
+  });
   it('places task result controls ahead of timestamps and technical policies', () => {
     const html = renderToString(() => <JobWorkspacePanel workspace={{ workdir: '/workspace/test', tool: 'test', status: 'completed', submitted_at:'2026-12-14T00:00:00Z' } as any} />);
     expect(html).toContain('查看结果文件');
     expect(html.indexOf('查看结果文件')).toBeLessThan(html.indexOf('提交时间'));
     expect(html).not.toContain('取消时间');
+  });
+  it('groups unknown station jobs as awaiting review without altering local or terminal tasks', () => {
+    const workspace = { job_ref: { broker: 'tcode-site', job_id: 'j1' }, recovery: { state: 'retry_wait' } };
+    const pending = { state: 'running', workspace } as any;
+    expect(awaitingStationReview(pending)).toBe(true);
+    expect(issueStateLabel('running', pending)).toBe('待核实');
+    expect(awaitingStationReview({ ...pending, state: 'failed' })).toBe(false);
+    expect(awaitingStationReview({ ...pending, workspace: { ...workspace, job_ref: undefined } })).toBe(false);
+    expect(awaitingStationReview({ ...pending, workspace: { ...workspace, cancellation: { state: 'pending' } } })).toBe(false);
   });
   it('shows the recovery hint only while awaiting retry', () => {
     for (const workspace of [{ recovery: { state: 'retry_wait', error: '访问被拒绝' } }, { transfer_state: 'retry_wait' }]) {

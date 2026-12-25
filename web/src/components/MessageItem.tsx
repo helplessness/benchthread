@@ -1515,6 +1515,7 @@ function MessageItem(props: MessageItemProps) {
   const verificationStatus = createMemo(() =>
     String(props.message.verification?.verification_status || '').toUpperCase()
   );
+  const advisoryScope = '仅反映当前答复与任务要求的符合程度。计算指标和科研结论需单独核实。';
   const verificationScoreText = createMemo(() => {
     const value = props.message.verification;
     const score = Math.round((value?.confidence || 0) * 100);
@@ -1752,6 +1753,7 @@ function MessageItem(props: MessageItemProps) {
                 type="button"
                 data-ripple
                 data-verification-score-toggle
+                title={advisory() ? advisoryScope : undefined}
                 aria-expanded={verificationExpanded()}
                 aria-controls={`verification-details-${props.message.id}` + (advisory() && canConfirmOutcome() ? ` verification-actions-${props.message.id}` : '')}
                 onClick={() => setVerificationExpanded((value) => !value)}
@@ -1760,7 +1762,7 @@ function MessageItem(props: MessageItemProps) {
                 <span aria-hidden="true" class="verification-marker h-2 w-2 flex-shrink-0 rounded-full"/>
                 <span class="verification-summary min-w-0 flex-1">
                   <span class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                    <span class="text-[11px] font-semibold text-[#dce5ea]">{advisory() ? '参考置信度' : '综合评分'}</span>
+                    <span class="text-[11px] font-semibold text-[#dce5ea]">{advisory() ? '答复参考置信度' : '综合评分'}</span>
                     <Show when={advisory()}>
                       <span class="verification-value font-semibold tabular-nums">{verificationScoreText()}</span>
                     </Show>
@@ -1886,7 +1888,7 @@ function MessageItem(props: MessageItemProps) {
                   </div>}</For>
                   <Show when={verificationProblems().length > 3}><div class="text-[#9eabb3]">另有{verificationProblems().length - 3}项内容需要核对。</div></Show>
                   <Show when={!verificationProblems().length}><div>目前未发现明确的问题，仍建议核对重要结论。</div></Show>
-                  <Show when={advisory()}><div class="mt-1 text-[#89969e]">置信度仅供参考，不代表事实正确率。</div></Show>
+                  <Show when={advisory()}><div class="mt-1 text-[#89969e]">{advisoryScope}</div></Show>
                   <Show when={!advisory()}>
                   <Show when={verificationNarrative()}>
                     <div class="mb-2 rounded-lg border border-[#2b3941] bg-[#111a1f] px-2.5 py-2 leading-relaxed text-[#cbd5db]">

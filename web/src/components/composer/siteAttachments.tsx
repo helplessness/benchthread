@@ -56,7 +56,7 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
     if (files.some(f => !!f.webkitRelativePath)) {
       try {
         const folder = folderSelection(files);
-        setReview({ files, personal: files, project: [], folder });
+        setReview({ files: folder.files, personal: folder.files, project: [], folder });
       } catch (e) { setMessage((e as Error).message); }
       return;
     }

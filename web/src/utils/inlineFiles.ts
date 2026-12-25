@@ -9,6 +9,8 @@ export const isLocalFileRef = (value: string) => {
   const text = String(value || '').trim();
   if (!text) return false;
   if (/^(?:https?:|data:|blob:|mailto:|#)/i.test(text)) return false;
+  // A format hint in a reply (e.g. .yaml or *.sdf) is not a file to open.
+  if (/^\*?\.[a-z0-9]+$/i.test(text) || /^[^?#]*\*/.test(text)) return false;
   return (
     text.startsWith('/')
     || text.startsWith('./')

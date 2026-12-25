@@ -3,6 +3,7 @@ import {
   autoEmbedStandaloneImagePaths,
   getInlineFileUrl,
   isImageFileRef,
+  isLocalFileRef,
   normalizeInlineFilePath,
   publishedFileAliases,
   toInlineImageMarkdown,
@@ -10,6 +11,15 @@ import {
 } from './inlineFiles';
 
 describe('inline workspace images', () => {
+  it('leaves extension hints and wildcard examples inert while actual files stay clickable', () => {
+    for (const hint of ['.yaml', '.YML', '.sdf', '*.cif', 'reports/*.json']) {
+      expect(isLocalFileRef(hint)).toBe(false);
+    }
+    for (const file of ['sample.yml', 'item001/structure.cif', 'ester.sdf', './.yaml', '.data.yaml']) {
+      expect(isLocalFileRef(file)).toBe(true);
+    }
+  });
+
   it('resolves only unique, successful publishes in the supplied turn', () => {
     const first = 'native-' + '1'.repeat(32);
     const second = 'native-' + '2'.repeat(32);

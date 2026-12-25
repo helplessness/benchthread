@@ -98,6 +98,8 @@ describe('P7-B execution identity, routing and delivery', () => {
     const [first,pending,unknown] = mergeTasks(snapshots, [], new Map(), where, open, origin);
     expect(first.issue.state).toBe('completed'); expect(first.delivery).toBe('仅云端');
     expect(pending.status).toBe('取消待确认'); expect(unknown.status).toBe('待核实');
+    expect(unknown.issue.workspace?.recovery?.state).toBe('retry_wait');
+    expect(pending.issue.workspace?.cancellation?.state).toBe('pending');
     expect(deliveryLabel(done,new Set([0,0,3]))).toBe('已部分保存 1/2');
     expect(deliveryLabel(done,new Set([0,1]))).toBe('已保存到本机');
     expect(deliveryLabel({...done,detached:true})).toMatch(/移除/);

@@ -2023,6 +2023,8 @@ class DockerGvisorRuntime:
                 metadata={
                     **dict(terminated.metadata or {}),
                     "timed_out": True,
+                    # A timer firing is not evidence that a container stopped.
+                    "timeout_stop_confirmed": terminated.status == "terminated" and not terminated.error,
                 },
             )
         if mapped in {"completed", "failed"} and isinstance(job, SandboxJob):

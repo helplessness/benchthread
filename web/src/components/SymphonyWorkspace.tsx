@@ -21,11 +21,21 @@ import HumanReviewPanel from './HumanReviewPanel';
 import JobWorkspacePanel from './JobWorkspacePanel';
 import WorkflowWorkspacePanel from './WorkflowWorkspacePanel';
 
+// A previous acceptance proves identity only. A site awaiting reconciliation
+// cannot say it is still running, even while it retains the original job ID.
+export function awaitingStationReview(issue?: SymphonyLocalIssue) {
+  const workspace = issue?.workspace;
+  return workspace?.transfer_state === 'publication_held' ||
+    (workspace?.job_ref?.broker === 'tcode-site' && workspace.recovery?.state === 'retry_wait' &&
+      workspace.cancellation?.state !== 'pending' &&
+      !['done', 'completed', 'closed', 'failed', 'cancelled', 'canceled'].includes(String(issue?.state).toLowerCase()));
+}
+
 export const issueStateLabel = (state?: string, issue?: SymphonyLocalIssue) => {
   if (issue?.workspace?.recovery?.state === 'remote_outcome_unknown') return '连接中断 · 远端结果未知';
   if (issue?.workspace?.recovery?.state === 'submission_unknown') return '提交状态待核对';
   if (issue?.workspace?.transfer_state === 'publishing') return '结果保存中';
-  if (issue?.workspace?.transfer_state === 'publication_held') return '结果待核实';
+  if (awaitingStationReview(issue)) return issue?.workspace?.transfer_state === 'publication_held' ? '结果待核实' : '待核实';
   if (issue?.workspace?.transfer_state === 'retry_wait') return '状态待核对';
   if (issue?.workspace?.transfer_state === 'downloading') return '计算完成 · 正在保存';
   if (issue?.workspace?.cancellation?.state === 'pending') {
@@ -397,7 +407,7 @@ export default function SymphonyWorkspace(props: {
   const issueKanbanStatus = (issue: SymphonyLocalIssue): IssueKanbanStatus => {
     const state = String(issue.state || '').trim().toLowerCase();
     const trackerStatus = String(issue.tracker_status || '').trim().toLowerCase();
-    if (issue.workspace?.transfer_state === 'publication_held') return 'todo';
+    if (awaitingStationReview(issue)) return 'todo';
     if (
       state === 'done'
       || state === 'completed'
@@ -1048,7 +1058,7 @@ export default function SymphonyWorkspace(props: {
 
                         <Show when={!progress()}>
                           <div class="mt-2 text-[10px] text-[#7f8b93]">
-                            {isUnresolvedSubmission(issue) ? '尚未确认远端是否接单，请勿重复提交。打开原任务核对。' : issueKanbanStatus(issue) === 'todo' ? '等待执行器领取任务' : '任务正在后台执行'}
+                            {awaitingStationReview(issue) ? '请核对本站任务状态，无需重复提交。' : isUnresolvedSubmission(issue) ? '尚未确认远端是否接单，请勿重复提交。打开原任务核对。' : issueKanbanStatus(issue) === 'todo' ? '等待执行器领取任务' : '任务正在后台执行'}
                           </div>
                         </Show>
                       </button>

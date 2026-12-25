@@ -697,7 +697,9 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
         </div>
 
         <div class="space-y-3 p-4 text-[11px] text-[#c9d1d9]">
-          <div>操作: {toolDisplayLabel(effectiveWorkspace().tool || effectiveWorkspace().task_type)}</div>
+          <div>操作: {effectiveWorkspace().job_ref?.broker === 'tcode-site'
+            ? props.questionContext?.title || effectiveWorkspace().tool || '本站计算'
+            : toolDisplayLabel(effectiveWorkspace().tool || effectiveWorkspace().task_type)}</div>
           <div>状态: {describeLifecycleStatus(effectiveWorkspace())}</div>
           <Show when={!props.hideQuestion && !loadingWorkspace()}>
             <ExecutionQuestionButton question={taskQuestion({

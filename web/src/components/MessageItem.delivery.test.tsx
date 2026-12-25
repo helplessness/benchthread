@@ -159,7 +159,8 @@ it('folds optional actions and explanations into the advisory details', () => {
   const html = renderToString(() => <MessageItem latestAssistantMessageId="result"
     message={{id:'result',role:'assistant',content:'已有结果',verification}}/>);
   expect(html).toContain('aria-expanded="false"');
-  expect(html).toContain('参考置信度');
+  expect(html).toContain('答复参考置信度');
+  expect(html).toContain('计算指标和科研结论需单独核实');
   expect(html).toMatch(/<div[^>]*id="verification-actions-result"[^>]*\shidden[\s>]/);
   expect(html).toContain('1项需要修改');
   expect(html).toContain('接受当前结果并完成');

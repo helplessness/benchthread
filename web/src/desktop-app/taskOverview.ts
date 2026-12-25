@@ -104,6 +104,8 @@ export function mergeTasks(snapshots: Snapshot[], links: LocalRef[], copies: Map
     const issue: SymphonyLocalIssue = { id, identifier: id, title: job.target_label, state,
       created_at: iso(job.accepted_ms), updated_at: iso(job.updated_ms),
       workspace: { handoff, transfer_state: saving ? (needsCheck(job) ? 'publication_held' : 'publishing') : undefined,
+        recovery: needsCheck(job) && active(job) && !job.stopping ? { state: 'retry_wait' } : undefined,
+        cancellation: active(job) && job.stopping ? { state: 'pending' } : undefined,
         workspace_id: job.session?.workspace_id, job_ref: {broker: 'tcode-site', job_id: id} } };
     rows.set(key, { key, issue, source: location(site), route, status, later: origin?.later,
       unresolved: active(job) && !job.stopping && (!handoff || needsCheck(job) ||

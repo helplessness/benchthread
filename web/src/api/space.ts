@@ -32,6 +32,17 @@ const userError: Record<string, string> = {
   storage_unavailable: '本站个人文件暂不可用',
 };
 
+// Directory order from a native picker varies by filesystem and browser.
+// Use Unicode scalar order across the review, upload, and worker. Arrays of
+// individually selected files keep the order specified by the user.
+function pathOrder(left: string, right: string) {
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    const diff = left.codePointAt(i)! - right.codePointAt(i)!;
+    if (diff) return diff;
+  }
+  return left.length - right.length;
+}
+
 // Only a directory explicitly selected in the file picker can become a
 // bundle. Reject mixed roots or hidden members before the first request.
 export function folderSelection(files: File[]) {
@@ -50,7 +61,8 @@ export function folderSelection(files: File[]) {
       throw Error('请移除隐藏文件、重名或路径异常的文件，再选择该文件夹。');
     unique.add(normalized);
   });
-  return {root, total, paths: paths.map(p => p.slice(root.length + 1))};
+  const ordered = [...files].sort((a,b) => pathOrder(a.webkitRelativePath,b.webkitRelativePath));
+  return {root, total, files: ordered, paths: ordered.map(f => f.webkitRelativePath.slice(root.length + 1))};
 }
 
 export class FileNameConflict extends Error {
@@ -171,7 +183,7 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
 
   async function upload(source: File | File[], label: string, progress: (n: number) => void, reuseIdentical = false) {
     const folder = Array.isArray(source) ? folderSelection(source) : undefined;
-    const files = Array.isArray(source) ? source : [source];
+    const files = Array.isArray(source) ? folder!.files : [source];
     const members: Member[] = [];
     for (const [i, file] of files.entries()) {
       signal.throwIfAborted();
@@ -212,8 +224,11 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
       if (!fileEntry) throw error;
       const {ref} = fileEntry;
       const info = await site<Receipt>('stat', {ref});
-      if (!ref.version || info.ref.version !== ref.version || info.name !== label ||
-          !matches(info.manifest.files)) throw error;
+      // Old directory receipts may be in native picker order. Compare full
+      // records by path only for reuse. In-flight offsets remain index-bound.
+      const prior = folder ? [...info.manifest.files].sort((a,b) => pathOrder(a.relative_path,b.relative_path))
+        : info.manifest.files;
+      if (!ref.version || info.ref.version !== ref.version || info.name !== label || !matches(prior)) throw error;
       verify((await site<{ valid:boolean }>('verify', {ref})).valid === true);
       signal.throwIfAborted();
       return ref;

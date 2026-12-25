@@ -47,7 +47,7 @@ it('uploads one ordered folder, resumes the right member on lost ACK and preview
     throw Error('Unexpected member read or write ' + op);
   }));
   await client.open();
-  await expect(client.upload([file('lab/a.txt'),file('lab/inner/a.txt')],'lab',vi.fn())).resolves.toEqual(ref);
+  await expect(client.upload([file('lab/inner/a.txt'),file('lab/a.txt')],'lab',vi.fn())).resolves.toEqual(ref);
   expect(parts).toEqual(['one.'+id+'.0.0', 'one.'+id+'.1.0']);
   const listing = await readSitePreview({ref},{session_id:'s',workspace_id:'project',generation:1},'lab',new AbortController().signal);
   expect(listing?.members).toEqual(['a.txt','inner/a.txt']);
@@ -62,4 +62,46 @@ it('handles list hints and a generic file or directory declaration', () => {
   expect(acceptsGenericFile([item])).toBe(false);
   item.input_schema.properties!.sample = {type:'object'};
   expect(acceptsGenericFile([item])).toBe(true);
+});
+
+
+it('keeps each picker file paired with its path across native directory orders', () => {
+  const original = [file('lab/B.yml'),file('lab/😀.yaml'),file('lab/A.yaml'),file('lab/Ａ.yml')];
+  const picked = folderSelection(original);
+  expect(picked.paths).toEqual(['A.yaml','B.yml','Ａ.yml','😀.yaml']);
+  expect(picked.files).toEqual([original[2], original[0], original[3], original[1]]);
+  expect(picked.files[0]).toBe(original[2]);
+  expect(folderSelection([...original].reverse()).paths).toEqual(picked.paths);
+});
+
+
+it.each(['unchanged','swapped','moved'])('checks directory conflict by path and bytes (%s)', async mode => {
+  const client = fileSession('project', {} as Station, false);
+  const calls:string[] = [];
+  const entry = {name:'lab',size:8,count:2,ref};
+  let manifest:any;
+  vi.stubGlobal('fetch',vi.fn(async (url:string, init:RequestInit) => {
+    const op = url.split('/').pop()!;
+    calls.push(op);
+    if (op === 'open') return Response.json({binding:'one'});
+    if (op === 'reserve') {
+      manifest = JSON.parse(init.body as string).manifest;
+      manifest.files.reverse();
+      if (mode === 'swapped') [manifest.files[0].sha256,manifest.files[1].sha256] =
+        [manifest.files[1].sha256,manifest.files[0].sha256];
+      if (mode === 'moved') manifest.files[0].relative_path = 'wrong/x.txt';
+      return Response.json({detail:'name_conflict'}, {status:409});
+    }
+    if (op === 'list') return Response.json({entries:[entry],next:null});
+    if (op === 'stat') return Response.json({...entry,manifest});
+    if (op === 'verify') return Response.json({valid:true});
+    throw Error('unexpected ' + op);
+  }));
+  await client.open();
+  const other = Object.defineProperty(new File(['more'],'x.txt'),'webkitRelativePath',{value:'lab/b/x.txt'});
+  const task = client.upload([other,file('lab/a/x.txt')],'lab',vi.fn(),true);
+  if (mode === 'unchanged') await expect(task).resolves.toEqual(ref);
+  else await expect(task).rejects.toThrow('同名文件');
+  expect(calls).toEqual(['open','reserve','list','stat',...(mode==='unchanged'?['verify']:[])]);
+  client.close();
 });

@@ -9,6 +9,7 @@ import re
 import shutil
 import threading
 import uuid
+from weakref import WeakValueDictionary
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -266,6 +267,35 @@ async def _site_runtime_ready(config) -> bool:
         return False
 
 
+class _JobObservations:
+    """A status read can finalize the workspace or stop an expired job."""
+
+    def __init__(self, runtime, registry):
+        self.runtime = runtime
+        self.registry = registry
+        self.locks = WeakValueDictionary()
+
+    async def __call__(self, job: SandboxJob, *, stop: bool = False):
+        key = job.sandbox_job_id
+        lock = self.locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            # The reaper and the authenticated HTTP endpoints may have seen
+            # the same running record. Always reread after acquiring the lock.
+            current = self.registry.get(key)
+            if (current is None or current.container_id != job.container_id
+                    or any(current.metadata.get(k) != job.metadata.get(k)
+                           for k in ("execution_id", "tenant_id", "user_id", "workspace_id"))):
+                raise HTTPException(404, "Sandbox job not found")
+            if stop and not current.metadata.get("workspace_finalized"):
+                status = await self.runtime.terminate_job(current)
+            else:
+                status = await self.runtime.job_status(current)
+            if (status.sandbox_job_id != key or status.container_id != current.container_id):
+                raise HTTPException(409, "Sandbox job changed")
+            self.registry.update_from_status(key, status)
+            return status
+
+
 def create_runner_app() -> FastAPI:
     config = load_sandbox_config()
     if strict_isolation_enabled() and (config.docker_runtime != "runsc" or not config.workspace_snapshots):
@@ -308,6 +338,7 @@ def create_runner_app() -> FastAPI:
     blocked_workspaces: set[tuple[str, str, str]] = set()
     start_job_locks: dict[str, asyncio.Lock] = {}
     start_job_failures: dict[str, str] = {}
+    observe_job = _JobObservations(runtime, registry)
 
     def require_auth(authorization: str = Header(default="")) -> None:
         if not require_token:
@@ -392,8 +423,7 @@ def create_runner_app() -> FastAPI:
             try:
                 for job in registry.active_jobs():
                     try:
-                        status = await runtime.job_status(job)
-                        registry.update_from_status(job.sandbox_job_id, status)
+                        await observe_job(job)
                     except Exception:
                         continue
             except asyncio.CancelledError:
@@ -658,8 +688,7 @@ def create_runner_app() -> FastAPI:
 
     @runner.get("/v1/jobs/{job_id}", dependencies=[Depends(require_auth)])
     async def job_status(job_id: str, request: Request, x_tcode_execution_id: str = Header(default="")):
-        status = await runtime.job_status(known_job(job_id, x_tcode_execution_id, request))
-        registry.update_from_status(job_id, status)
+        status = await observe_job(known_job(job_id, x_tcode_execution_id, request))
         return asdict(status)
 
     @runner.get("/v1/jobs/{job_id}/output", dependencies=[Depends(require_auth)])
@@ -668,8 +697,7 @@ def create_runner_app() -> FastAPI:
 
     @runner.delete("/v1/jobs/{job_id}", dependencies=[Depends(require_auth)])
     async def terminate_job(job_id: str, request: Request, x_tcode_execution_id: str = Header(default="")):
-        status = await runtime.terminate_job(known_job(job_id, x_tcode_execution_id, request))
-        registry.update_from_status(job_id, status)
+        status = await observe_job(known_job(job_id, x_tcode_execution_id, request), stop=True)
         return asdict(status)
 
     @runner.get("/v1/runtimes", dependencies=[Depends(require_auth)])
@@ -741,8 +769,7 @@ def create_runner_app() -> FastAPI:
         termination_warnings: dict[str, str] = {}
         for job in registry.active_jobs_for_owner(**owner):
             try:
-                status = await runtime.terminate_job(job)
-                registry.update_from_status(job.sandbox_job_id, status)
+                await observe_job(job, stop=True)
                 terminated_job_ids.append(job.sandbox_job_id)
             except Exception as exc:
                 termination_warnings[job.sandbox_job_id] = str(exc)
