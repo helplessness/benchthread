@@ -7,7 +7,7 @@ import {
 import { sanitizeMessageContentBlocks, type McpAppContentBlock } from '../utils/contentBlocks';
 import { sessionStore } from '../stores/session';
 import { jobResultRequest } from '../api/jobApp';
-import { namedSite } from '../siteSession';
+import { installedOwner, namedSite } from '../siteSession';
 
 type McpAppHostProps = { block: McpAppContentBlock };
 
@@ -120,6 +120,7 @@ export default function McpAppHost(props: McpAppHostProps) {
   let bridge: AppBridge | undefined;
   let transport: PostMessageTransport | undefined;
   let connectedFrame: HTMLIFrameElement | undefined;
+  let bootstrapped: HTMLIFrameElement | undefined;
   let connectedToken = '';
   const [height, setHeight] = createSignal(360);
   const [bridgeError, setBridgeError] = createSignal('');
@@ -414,8 +415,18 @@ export default function McpAppHost(props: McpAppHostProps) {
             sandbox="allow-scripts"
             allow={buildAllowAttribute(hosted().resourceMeta.permissions as any) || undefined}
             referrerPolicy="no-referrer"
-            srcdoc={hosted().document}
-            onLoad={(event) => { void connectBridge(event.currentTarget); }}
+            {...(installedOwner ? {src: '/mcp-viewer.html'} : {srcdoc: hosted().document})}
+            onLoad={async (event) => {
+              const frame = event.currentTarget;
+              if (bootstrapped === frame) return;
+              bootstrapped = frame;
+              await connectBridge(frame);
+              if (installedOwner && frame.isConnected && frame === connectedFrame) {
+                // The sandbox has an opaque origin. Only its own WindowProxy
+                // receives the static document, never credentials or file bytes.
+                frame.contentWindow?.postMessage({ type: 'tcode-result-document', html: hosted().document }, '*');
+              }
+            }}
             style={{ position: 'absolute', inset: '0 auto auto 0', width: `${100 / scale()}%`, height: `${height()}px`, border: '0', transform: `scale(${scale()})`, 'transform-origin': 'top left' }}
           />
           </div></div>

@@ -1,4 +1,6 @@
 import SiteFiles from './SiteFiles';
+import { isStructurePath, readStructure } from '../structure/files';
+import StructurePreview from './StructurePreview';
 import { stations, type Station } from '../api/space';
 import { StudioGlyph } from './StudioGlyph';
 import { dismissDetailsOnOutsideClick } from '../utils/dismissDetails';
@@ -72,6 +74,12 @@ export default function FileBrowser(props: FileBrowserProps) {
   let browserContentRef: HTMLDivElement | undefined;
   let latestFileRequest = 0;
   let latestPreviewRequest = 0;
+  let structureRead: AbortController | undefined;
+  const stopPreview = () => {
+    structureRead?.abort();
+    structureRead = undefined;
+    latestPreviewRequest++;
+  };
   let uploadInput!: HTMLInputElement;
   const [folderPlan, setFolderPlan] = createSignal<ReturnType<typeof previewFolderImport<File>>['plan']>();
   let uploadController: AbortController | undefined;
@@ -116,10 +124,10 @@ export default function FileBrowser(props: FileBrowserProps) {
     }
   };
 
-  /** 返回当前图片或 PDF 的同源内联地址。 */
+  /** 返回当前文件的同源内联地址。 */
   const currentPreviewUrl = () => {
     const path = selectedFile();
-    if (!path || (!isImageFile(path) && !isPdfFile(path) && !isHtmlFile(path) && !isOfficeFile(path))) return '';
+    if (!path || (!isStructurePath(path) && !isImageFile(path) && !isPdfFile(path) && !isHtmlFile(path) && !isOfficeFile(path))) return '';
     if (isArtifactMode() && props.jobId && props.artifactRoot) {
       return getJobArtifactDownloadUrl(props.jobId, {
         path,
@@ -193,7 +201,8 @@ export default function FileBrowser(props: FileBrowserProps) {
   };
 
   const loadFileContent = async (path: string) => {
-    const requestId = ++latestPreviewRequest;
+    stopPreview();
+    const requestId = latestPreviewRequest;
     if (!hasFileScope()) return;
     setPreviewLoading(true);
     setPreviewError('');
@@ -203,6 +212,14 @@ export default function FileBrowser(props: FileBrowserProps) {
     setPreviewSha('');
     try {
       if (isZipFile(path) || isImageFile(path) || isPdfFile(path) || isHtmlFile(path) || isOfficeFile(path)) {
+        return;
+      }
+      if (isStructurePath(path)) {
+        structureRead = new AbortController();
+        const data = await readStructure(currentPreviewUrl(), structureRead.signal);
+        if (requestId !== latestPreviewRequest) return;
+        setFileContent(data.text);
+        setPreviewSha(data.sha256);
         return;
       }
       if (isArtifactMode() && props.jobId && props.artifactRoot) {
@@ -386,7 +403,7 @@ export default function FileBrowser(props: FileBrowserProps) {
     dragDepth = 0;
     setFolderPlan(undefined);
     setDragOver(false);
-    latestPreviewRequest += 1;
+    stopPreview();
     setLoading(false);
     setListError('');
     setFiles([]);
@@ -460,7 +477,7 @@ export default function FileBrowser(props: FileBrowserProps) {
     uploadVersion += 1;
     uploadController?.abort();
     latestFileRequest += 1;
-    latestPreviewRequest += 1;
+    stopPreview();
   });
 
   // 父组件触发刷新时只更新当前目录，不改变已经选中的文件。
@@ -560,7 +577,7 @@ export default function FileBrowser(props: FileBrowserProps) {
             disabled={!hasFileScope() || loading()} aria-busy={loading()} aria-label="刷新目录" data-hint="">
             <StudioGlyph name="refresh" size={16}/>
           </button>
-          <Show when={!props.jobId || (selectedFile() && /\.(pdb|cif|mmcif|sdf|mol2)$/i.test(selectedFile()!))}>
+          <Show when={!props.jobId || (selectedFile() && isStructurePath(selectedFile()!))}>
             <details class="file-browser-more" ref={menu => onCleanup(dismissDetailsOnOutsideClick(() => menu))}
               onKeyDown={event => {
                 if (event.key !== 'Escape' || !event.currentTarget.open) return;
@@ -588,7 +605,7 @@ export default function FileBrowser(props: FileBrowserProps) {
                       setUploadErrors(errors);
                     }}/>}
                 </Show>
-                <Show when={selectedFile() && /\.(pdb|cif|mmcif|sdf|mol2)$/i.test(selectedFile()!)}>
+                <Show when={selectedFile() && isStructurePath(selectedFile()!)}>
                   <button class="btn btn-sm" onClick={()=>window.dispatchEvent(new CustomEvent('tcode-open-structure',{detail:{path:selectedFile(),workspaceId:props.workspaceId,workdir:props.workdir,jobId:props.jobId,artifactRoot:props.artifactRoot}}))}>三维查看</button>
                 </Show>
                 <Show when={FileLocationActions && props.workspaceId && !isArtifactMode() && !selectedFile()?.startsWith('@project/') && selectedFile()} keyed>
@@ -704,7 +721,7 @@ export default function FileBrowser(props: FileBrowserProps) {
           <Show when={selectedFile() && !props.onPreview}>
             <button type="button" class="file-preview-back" onClick={() => {
               const selected = browserContentRef?.querySelector<HTMLElement>('.file-browser-list [aria-current="true"]');
-              latestPreviewRequest++;
+              stopPreview();
               setPreviewLoading(false);
               setSelectedFile(null);
               setFileContent('');
@@ -743,6 +760,11 @@ export default function FileBrowser(props: FileBrowserProps) {
                       />
                     ) : isZipFile(selectedFile()) ? (
                       <p class="text-sm">ZIP 压缩包可下载后查看。</p>
+                    ) : selectedFile() && isStructurePath(selectedFile()!) ? (
+                      <div class="h-[clamp(300px,55vh,760px)]">
+                        <StructurePreview path={selectedFile()!} text={fileContent()} sha256={previewSha()}
+                          workspaceId={isArtifactMode() ? undefined : props.workspaceId}/>
+                      </div>
                     ) : (
                       <TextFilePreview path={selectedFile() || ''} content={fileContent()} truncated={previewTruncated()}
                         sha256={previewSha()} workspaceId={props.workspaceId} />

@@ -10,8 +10,9 @@ import type { ViewerWindow, ViewerApi, ViewState, Residue, StructureSelector, Vi
 declare const molstar: { Viewer: typeof Viewer; lib: typeof lib };
 
 async function initialize(): Promise<ViewerApi> {
+  const compact = window.location.hash === '#preview';
   const viewer = await molstar.Viewer.create('viewer', {
-    layoutIsExpanded: false, layoutShowControls: true, layoutShowSequence: true,
+    layoutIsExpanded: false, layoutShowControls: !compact, layoutShowSequence: !compact,
     layoutShowLeftPanel: true, collapseLeftPanel: true, collapseRightPanel: true,
     layoutShowLog: false, layoutShowRemoteState: false, viewportShowExpand: false,
     viewportShowToggleFullscreen: false, viewportShowSelectionMode: true,
@@ -107,6 +108,12 @@ async function initialize(): Promise<ViewerApi> {
     if (selector.radius !== undefined) loci = E.Loci.extendToWholeResidues(E.Loci.extendToRadius(loci, selector.radius));
     return loci;
   }
+  const fitPreview = (structure: Structure) => {
+    const sphere = structure.boundary.sphere;
+    plugin.managers.camera.focusSphere(sphere, {
+      minRadius: 1.5, extraRadius: Math.max(0.85, 0.15 * sphere.radius), durationMs: 0,
+    });
+  };
   const remember = () => { previous.push(plugin.canvas3d!.camera.getSnapshot()); previous = previous.slice(-10); };
   function measurementAtom(atom: MeasurementAtom) {
     const { structure } = current();
@@ -179,7 +186,11 @@ async function initialize(): Promise<ViewerApi> {
     else if (command.action === 'undo') {
       const snapshot = previous.pop(); if (!snapshot) throw new Error('没有可恢复的视角');
       plugin.managers.camera.setSnapshot(snapshot, 0);
-    } else if (command.action === 'reset') { remember(); plugin.managers.camera.reset(undefined, 0); }
+    } else if (command.action === 'reset') {
+      remember();
+      if (compact) fitPreview(current().structure);
+      else plugin.managers.camera.reset(undefined, 0);
+    }
     else if (command.action === 'rotate' || command.action === 'zoom') {
       remember(); const snapshot = camera.getSnapshot();
       const offset = Vec3.sub(Vec3(), snapshot.position, snapshot.target);
@@ -208,6 +219,10 @@ async function initialize(): Promise<ViewerApi> {
       if (structures.length !== 1 || !structure?.elementCount) throw new Error('没有可解析的结构原子');
       path = nextPath; sha256 = digest; sourceData = structure.models[0].sourceData;
       viewer.handleResize();
+      if (compact) {
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+        fitPreview(structure);
+      }
     },
     state, run,
     removeResidue(target) {

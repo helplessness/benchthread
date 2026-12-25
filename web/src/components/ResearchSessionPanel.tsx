@@ -5,7 +5,7 @@ import { ResearchExperimentRecords, ExperimentDifferences } from './ResearchExpe
 import ResearchRecordDetails from './ResearchRecordDetails';
 import FindingReviews from './FindingReviews';
 import { proteinRunArtifactUrl } from '../api/proteinRuns';
-import { isStructurePath } from './StructureWorkspace';
+import { isStructurePath } from '../structure/files';
 import { readResearchSections } from '../utils/researchReads';
 import { latestScopedRead } from '../utils/latestScopedRead';
 import { confirmAction } from './FeedbackDialog';

@@ -8,6 +8,9 @@ import { displayWorkspacePath, isHtmlFile, isImageFile, isOfficeFile, isPdfFile,
 import { ZoomableImage } from './ImageLightbox';
 import OfficeFilePreview from './OfficeFilePreview';
 import TextFilePreview from './TextFilePreview';
+import StructurePreview from './StructurePreview';
+import { isStructurePath, readStructure } from '../structure/files';
+import { normalizeInlineFilePath } from '../utils/inlineFiles';
 import type { SessionReading } from '../stores/sessionPlaces';
 
 interface FilePreviewPanelProps {
@@ -36,8 +39,10 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
     catch { if (personal() === item) setSaveError('文件未保存，请核对站点连接和文件权限后重试。'); }
     finally { if (personal() === item) setSaving(false); }
   }
-  const path = () => String(props.path || '').trim();
   const desktop = useClientPlatform().surface === 'desktop';
+  // An attachment name is a lookup key. Only workspace files use sandbox path aliases.
+  const path = () => props.siteFile ? String(props.path || '').trim()
+    : normalizeInlineFilePath(props.path || '', desktop);
   const displayPath = () => personal() || (props.siteFile && (loading() || error()))
     ? '本站文件 · ' + path() : displayWorkspacePath(path(), desktop);
   const isRichPreview = () => isImageFile(path()) || isHtmlFile(path()) || isPdfFile(path()) || isOfficeFile(path());
@@ -76,6 +81,11 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
           selected, controller.signal);
         if (controller.signal.aborted) return;
         if (item) { setPersonal(item); setVersion(item.version); return; }
+      }
+      if (isStructurePath(selected)) {
+        const structure = await readStructure(getInlineFileUrl(selected, workdir, workspaceId), controller.signal);
+        if (!controller.signal.aborted) { setContent(structure.text); setVersion(structure.sha256); }
+        return;
       }
       if (isRichPreview() || isZipFile(selected)) return;
       const params = new URLSearchParams({ path: selected });
@@ -128,10 +138,13 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
         <Show when={error()}><button type="button" class="ml-2 underline" onClick={() => refresh(n=>n+1)}>重试</button></Show>
       </div></Show>
       <Show when={!path()}><div class="p-3 text-sm">从聊天或文件列表中选择一个文件。</div></Show>
+      <Show when={!loading() && !error() && isStructurePath(path()) && version() && (!personal() || personal()?.text !== undefined)}>
+        <StructurePreview path={path()} text={personal()?.text ?? content()} sha256={version()} />
+      </Show>
       <Show when={personal()}>{item => <>
         <Show when={item().note}><p class="p-3 text-sm">{item().note}</p></Show>
         <Show when={item().image}>{url => <ZoomableImage src={url()} alt={path()} downloadName={path()} class="mx-auto max-h-[calc(100vh-10rem)] max-w-full rounded" />}</Show>
-        <Show when={item().text !== undefined}><TextFilePreview path={path()} content={item().text || ''} /></Show>
+        <Show when={item().text !== undefined && !isStructurePath(path())}><TextFilePreview path={path()} content={item().text || ''} /></Show>
       </>}</Show>
       <Show when={!loading() && !personal() && !error() && path()}>
         <Show when={isImageFile(path())}>
@@ -144,7 +157,7 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
           <OfficeFilePreview src={previewUrl()} fileName={path()} onError={setError} />
         </Show>
         <Show when={isZipFile(path())}><p class="text-sm">ZIP 压缩包可下载后查看。</p></Show>
-        <Show when={!isRichPreview() && !isZipFile(path())}>
+        <Show when={!isRichPreview() && !isZipFile(path()) && !isStructurePath(path())}>
           <TextFilePreview path={path()} content={content()} truncated={truncated()} sha256={version()} workspaceId={workspace()} />
         </Show>
       </Show>

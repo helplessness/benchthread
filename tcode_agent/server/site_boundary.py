@@ -346,9 +346,11 @@ class SiteGate:
                     headers["referrer-policy"] = "no-referrer"
                     if path.startswith(("/api/files/", "/api/media/")):
                         headers["content-security-policy"] = "default-src 'none'; sandbox; frame-ancestors 'self'"
+                    elif path == "/molstar.html":
+                        headers["content-security-policy"] = "base-uri 'self'; object-src 'none'; frame-ancestors 'self'"
                     else:
                         headers["content-security-policy"] = "base-uri 'self'; object-src 'none'; frame-ancestors 'none'"
-                    headers["x-frame-options"] = "DENY"
+                    headers["x-frame-options"] = "SAMEORIGIN" if path == "/molstar.html" else "DENY"
                     if not path.startswith(("/assets/", "/vendor/")):
                         headers["cache-control"] = "private, no-store"
                 elif msg["type"] == "http.response.body" and protected and msg.get("body") and not value.valid():

@@ -34,6 +34,8 @@ describe('inline workspace images', () => {
         expect(normalizeInlineFilePath(rel, desktop)).toBe(rel);
       }
       expect(normalizeInlineFilePath('/workspace/docs/report.txt', desktop)).toBe('docs/report.txt');
+      expect(normalizeInlineFilePath('/workspace/upload/guest.sdf', desktop)).toBe('upload/guest.sdf');
+      expect(normalizeInlineFilePath('@roots/primary/guest.sdf', desktop)).toBe('@roots/primary/guest.sdf');
     }
   });
   it('recognizes workspace artifacts regardless of extension', () => {

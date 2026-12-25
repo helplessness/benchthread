@@ -84,6 +84,30 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
       out.writeHead(200, { ...documentHeaders, 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': policy });
       return out.end(source.replace('<head>', '<head>' + meta));
     }
+    if (!socket && method === 'GET' && route === '/molstar.html') {
+      const data = await asset(base, 'molstar.html');
+      out.writeHead(200, { ...documentHeaders, 'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': "frame-ancestors 'self' " + owner + "; object-src 'none'; base-uri 'self'" });
+      return out.end(data);
+    }
+    if (!socket && method === 'GET' && route === '/mcp-viewer.html') {
+      // srcdoc would inherit the Studio's script policy. Only this opaque,
+      // non-networked child can run a self-contained, user-opened result.
+      const policy = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; " +
+        "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; " +
+        "base-uri 'none'; form-action 'none'; connect-src 'none'; frame-ancestors 'self' " + owner;
+      out.writeHead(200, { ...documentHeaders, 'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': policy });
+      return out.end(`<!doctype html><meta charset="utf-8"><script>
+        function receive(event) {
+          if (event.source !== parent || event.origin !== ${JSON.stringify(origin)} ||
+              event.data?.type !== 'tcode-result-document' || typeof event.data.html !== 'string') return;
+          removeEventListener('message', receive);
+          document.open(); document.write(event.data.html); document.close();
+        }
+        addEventListener('message', receive);
+      </script>`);
+    }
     if (!socket && method === 'GET' && /^\/(?:assets|vendor)\/[\w@./+-]+$/.test(route) &&
         !route.includes('..') && Object.hasOwn(mime, path.extname(route))) {
       const data = await asset(base, route.slice(1));
@@ -209,11 +233,25 @@ function pageRequest(details, pages, main) {
   const frame = details.frame;
   const child = frame && frame.parent === main;
   const page = pages.get(target);
-  const fromStudio = frame && [...pages.values()].some(p => frame.url.startsWith(p.origin + '/'));
-  if (!page) return fromStudio ? { cancel: true } : undefined;
-  if (!main || !child || main.url.split(/[?#]/)[0] !== page.owner + '/desktop.html' ||
-      (frame.url.split('#')[0] !== page.origin + '/' && !(details.resourceType === 'subFrame' && details.url === page.origin + '/' &&
-      (!frame.url || frame.url === 'about:blank')))) return { cancel: true };
+  const studio = [...pages.values()].find(p => frame?.url?.startsWith(p.origin + '/') ||
+    frame?.parent?.url?.startsWith(p.origin + '/'));
+  if (!page) return studio ? { cancel: true } : undefined;
+  if (!main || !frame || main.url.split(/[?#]/)[0] !== page.owner + '/desktop.html') return { cancel: true };
+  const childUrl = frame.url.split('#')[0];
+  const studioUrl = page.origin + '/';
+  const topPage = child && (childUrl === studioUrl || (details.resourceType === 'subFrame' &&
+    details.url === studioUrl && (!childUrl || childUrl === 'about:blank')));
+  // A nested viewer never receives a credential for the site API or another
+  // page. Only the packaged molecule viewer can load local JS, CSS and fonts.
+  const route = details.url.slice(page.origin.length).split('#')[0];
+  const nested = frame.parent?.parent === main && frame.parent.url.split('#')[0] === studioUrl &&
+    details.method === 'GET' && (
+      (details.resourceType === 'subFrame' && ['/molstar.html','/mcp-viewer.html'].includes(route)
+        && (!childUrl || childUrl === 'about:blank' || childUrl === page.origin + route)) ||
+      (childUrl === studioUrl + 'molstar.html' && /^(?:script|stylesheet|font|image|other)$/.test(details.resourceType)
+        && /^\/(?:assets|vendor)\/[\w@./+-]+$/.test(route) && !route.includes('..'))
+    );
+  if (!topPage && !nested) return { cancel: true };
   for (const name of Object.keys(headers)) {
     if (['cookie','authorization','x-tcode-desktop-window','x-tcode-desktop-native'].includes(name.toLowerCase())) delete headers[name];
   }

@@ -1,4 +1,5 @@
 import { installedOwner, tellShell } from '../siteSession';
+import { isStructurePath, maxStructureBytes } from '../structure/files';
 import { fileSession, stations, type Entry } from './space';
 
 export type SiteFileSource = {message_id: string} | {ref: Entry['ref']};
@@ -56,7 +57,8 @@ export async function readSitePreview(source: SiteFileSource, context: Context, 
         version:entry.ref.version, member:target.member,url});
     });
   }};
-  if (item.size > 8 * 1024 ** 2) return {...result,note:'文件较大，请下载后查看。'};
+  if (item.size > (isStructurePath(name) ? maxStructureBytes : 8 * 1024 ** 2))
+    return {...result,note:'文件较大，请下载后查看。'};
   if (/\.(zip|gz|tar|pdf|docx?|pptx?|xlsx?)$/i.test(name)) return {...result,note:'该格式可下载后查看。'};
   const blob = await client.readBlob(entry, target.member, () => {});
   signal.throwIfAborted();

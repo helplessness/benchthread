@@ -29,6 +29,18 @@ def context(d, headers):
                       "X-TCode-CSRF": attrs["csrf_token"]}
 
 
+def test_only_the_packaged_structure_viewer_is_embeddable_by_the_same_site(lab):
+    client = signed_in(lab, lab.owner()).client
+    res = client.get('/molstar.html')
+    assert res.status_code == 200
+    assert res.headers['x-frame-options'] == 'SAMEORIGIN'
+    assert "frame-ancestors 'self'" in res.headers['content-security-policy']
+    for path in ('/', '/api/health'):
+        res = client.get(path)
+        assert res.headers['x-frame-options'] == 'DENY'
+        assert "frame-ancestors 'none'" in res.headers['content-security-policy']
+
+
 def test_live_page_uses_site_login_lifetime_and_rechecks_revocation(lab, monkeypatch):
     owner = lab.owner()
     before = devices.now()

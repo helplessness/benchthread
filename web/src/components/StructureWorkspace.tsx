@@ -1,4 +1,6 @@
 import { workspaceStorage } from '../siteSession';
+import { useClientPlatform } from '../clientPlatform';
+import { normalizeInlineFilePath } from '../utils/inlineFiles';
 import { For, Show, createEffect, createSignal, on, onCleanup, onMount, untrack } from 'solid-js';
 import { getInlineFileUrl, getJobArtifactDownloadUrl, searchWorkspaceFiles } from '../api/client';
 import { proteinRunArtifactUrl } from '../api/proteinRuns';
@@ -8,8 +10,9 @@ import type { StructureRef } from '../stores/composer';
 import type { ViewerApi, ViewerWindow, ViewState, ViewCommand } from '../structure/types';
 import { preferenceKeys, readBooleanPreference, readPreference } from '../utils/userPreferences';
 
+import { isStructurePath, readStructure } from '../structure/files';
+
 export type StructureRequest = {path:string;workspaceId?:string;workdir?:string;jobId?:string;artifactRoot?:string;sessionId?:string;proteinRunId?:string};
-export const isStructurePath = (path: string) => /\.(pdb|cif|mmcif|sdf|mol2)$/i.test(path);
 export default function StructureWorkspace(props: { workspaceId: string; workdir?: string; request?: StructureRequest; active: boolean; onReveal: () => void; onAsk: (text: string) => void; onPin: (ref: StructureRef) => void }) {
   const session = sessionStore.currentSessionId() || '', workspace = props.workspaceId;
   const viewerId = crypto.randomUUID();
@@ -19,6 +22,7 @@ export default function StructureWorkspace(props: { workspaceId: string; workdir
   const [resizing, setResizing] = createSignal(false);
   let drag: { y: number; height: number; pointerId: number } | undefined;
   const saveHeight = () => { try { workspaceStorage().setItem(heightKey, String(viewerHeight())); } catch { /* Storage is optional. */ } };
+  const desktop = useClientPlatform().surface === 'desktop';
   const bridgeUrl = `/api/structure-view/${encodeURIComponent(session)}?${new URLSearchParams({ workspace_id: workspace })}`;
   let frame!: HTMLIFrameElement, shell!: HTMLDivElement, api: ViewerApi | undefined;
   let closed = false, ready: Promise<ViewerApi> | undefined, resolveFrame: (() => void) | undefined;
@@ -85,23 +89,18 @@ export default function StructureWorkspace(props: { workspaceId: string; workdir
     if (!workspace || !session) throw new Error('请先选择工作区与会话');
     if ((input.workspaceId && input.workspaceId !== workspace) || (input.sessionId && input.sessionId !== session)) throw new Error('结构不属于当前会话或工作区');
     const format = input.path.split('.').pop()?.toLowerCase();
-    if (!format || !['pdb', 'cif', 'mmcif', 'sdf', 'mol2'].includes(format)) throw new Error('支持 PDB、mmCIF、SDF 和 MOL2');
+    if (!format || !isStructurePath(input.path)) throw new Error('支持 PDB、mmCIF、SDF 和 MOL2');
     setLoading(true); setError(''); setNotice('');
     fileController = new AbortController();
     try {
       const url = input.proteinRunId
         ? proteinRunArtifactUrl(`/api/protein-runs/${encodeURIComponent(input.proteinRunId)}/artifacts/${input.path.split('/').map(encodeURIComponent).join('/')}`, workspace)
-        : input.jobId ? getJobArtifactDownloadUrl(input.jobId, { path: input.path, root: input.artifactRoot, inline: true }) : getInlineFileUrl(input.path, props.workdir, workspace);
-      const response = await fetch(url, { signal: fileController.signal });
-      if (!response.ok) throw new Error(`读取结构失败 (${response.status})`);
-      if (Number(response.headers.get('Content-Length')) > 50 * 1024 * 1024) throw new Error('交互查看支持 50 MB 以内的结构文件');
-      const bytes = await response.arrayBuffer();
-      if (bytes.byteLength > 50 * 1024 * 1024) throw new Error('交互查看支持 50 MB 以内的结构文件');
-      const hash = await crypto.subtle.digest('SHA-256', bytes);
+        : input.jobId ? getJobArtifactDownloadUrl(input.jobId, { path: input.path, root: input.artifactRoot, inline: true })
+          : getInlineFileUrl(normalizeInlineFilePath(input.path, desktop), props.workdir, workspace);
+      const {text, sha256} = await readStructure(url, fileController.signal);
       const viewer = await ensureViewer();
       if (closed) throw new Error('会话已切换');
-      const sha256 = [...new Uint8Array(hash)].map(n => n.toString(16).padStart(2, '0')).join('');
-      await viewer.load(new TextDecoder().decode(bytes), format, input.path, sha256);
+      await viewer.load(text, format, input.path, sha256);
       const savedScene = rememberScene() ? workspaceStorage().getItem(`tcode-molstar-scene:${composerIdentity()}:${workspace}:${session}:${sha256}`) : null;
       if (savedScene) {
         try { viewer.restore(JSON.parse(savedScene)); }

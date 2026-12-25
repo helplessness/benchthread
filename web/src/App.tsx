@@ -5,6 +5,7 @@ import { getWorkdirs, type WorkdirItem } from './api/workdirs';
 import {hypothesisMapLink,type HypothesisFocus} from './api/hypothesisMap';
 import { AppLoading, LazyPanelFallback, PanelBoundary, WorkspaceInitError } from './components/WorkspaceLoading';
 import { displayWorkspacePath } from './utils/filePreview';
+import { normalizeInlineFilePath } from './utils/inlineFiles';
 import { generateId } from './utils/id';
 import { confirmAction, showFeedback } from './components/FeedbackDialog';
 import { researchChangesLink, type ResearchChangeFocus } from './api/researchChanges';
@@ -815,7 +816,12 @@ export default function App(props: AppProps) {
     () => sessionStore.filePreviewRequest()?.key,
     () => {
       const req = sessionStore.filePreviewRequest();
-      if (req?.path) { openCompanion(previewView(req.path, req.siteFile)); setMainSection('console'); }
+      if (req?.path) {
+        // Reuse the same file tab for the upload chip and its workspace listing.
+        const path = req.siteFile ? req.path : normalizeInlineFilePath(req.path, isDesktop);
+        openCompanion(previewView(path, req.siteFile));
+        setMainSection('console');
+      }
     },
   ));
   onMount(() => {

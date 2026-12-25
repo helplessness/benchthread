@@ -30,11 +30,35 @@ test('only a directly owned app frame can make same-page requests, never carryin
   assert.deepEqual(send('https://example.test/'), {cancel:true});
 });
 
+test('viewer subframes can only receive their own document and packaged molecule assets', () => {
+  const owner = 'http://127.0.0.1:9345', origin = 'http://127.0.0.1:8345';
+  const main = {url: owner + '/desktop.html'}, frame = {parent:main, url:origin + '/#/console'};
+  const pages = new Map([[origin,{origin,owner,gate:'frame-only'}]]);
+  const send = (url, source, resourceType='script', method='GET') => pageRequest({
+    frame:source, url, resourceType, method, requestHeaders:{ Cookie:'blocked', Authorization:'remove' },
+  }, pages, main);
+  const blank = {parent:frame,url:'about:blank'};
+  const molecule = {parent:frame,url:origin + '/molstar.html#preview'};
+  const result = {parent:frame,url:origin + '/mcp-viewer.html'};
+  for (const page of ['molstar.html','molstar.html#preview','mcp-viewer.html'])
+    assert.ok(send(origin + '/' + page,blank,'subFrame').requestHeaders);
+  assert.deepEqual(send(origin + '/vendor/molstar-5.11.0/molstar.js',molecule),
+    {requestHeaders:{'x-tcode-installed-page':'frame-only'}});
+  for (const child of [molecule, result, blank]) {
+    assert.deepEqual(send(origin + '/api/sessions',child,'xhr'),{cancel:true});
+    assert.deepEqual(send(origin + '/api/mcp-apps/v1/job-result',child,'xhr','POST'),{cancel:true});
+    assert.deepEqual(send('https://example.test/',child,'subFrame'),{cancel:true});
+  }
+  assert.deepEqual(send(origin + '/assets/bundle.js',result),{cancel:true});
+  assert.deepEqual(send(origin + '/assets/bundle.js',{...molecule,parent:{url:'https://other.test/',parent:main}}),{cancel:true});
+});
+
 test('a local port alone grants no access, only packaged assets are delivered and release is final', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(),'studio-local-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const owner = 'http://127.0.0.1:9345';
   await fs.writeFile(path.join(root,'index.html'),'<html><head></head></html>');
+  await fs.writeFile(path.join(root,'molstar.html'),'<html>installed viewer</html>');
   await fs.mkdir(path.join(root,'assets'));
   await fs.writeFile(path.join(root,'assets','main.js'),'installed');
   let live = true;
@@ -48,6 +72,15 @@ test('a local port alone grants no access, only packaged assets are delivered an
   assert.equal(result.status,200);
   assert.match(await result.text(),/name="tcode-site"/);
   assert.ok(result.headers.get('Content-Security-Policy').includes('frame-ancestors ' + owner));
+  assert.doesNotMatch(result.headers.get('Content-Security-Policy'), /script-src[^;]*'unsafe-inline'/);
+  assert.match(await (await fetch(url+'molstar.html',{headers})).text(), /installed viewer/);
+  const sandbox = await fetch(url+'mcp-viewer.html',{headers});
+  const csp = sandbox.headers.get('Content-Security-Policy');
+  assert.match(csp, /sandbox allow-scripts;/);
+  assert.doesNotMatch(csp, /allow-same-origin/);
+  assert.match(csp, /connect-src 'none'/);
+  const bootstrap = await sandbox.text();
+  assert.ok(bootstrap.includes(page.origin) && !bootstrap.includes(page.gate));
   assert.equal(await (await fetch(url+'assets/main.js',{headers})).text(),'installed');
   assert.equal((await fetch(url+'api/desktop/space',{headers})).status,403);
   assert.equal((await fetch(url,{headers:{...headers,Cookie:'foreign'}})).status,403);
