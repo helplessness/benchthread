@@ -1603,7 +1603,11 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       accepted = true;
       if (submittedIdentity !== composerIdentity() || composerDrafts.get(submittedKey).sendRevision !== sentRevision) return;
       composerDrafts.update(submittedKey, {text: '', files: [], structureRefs: [], selectedSkills: [], roundRef: undefined});
-      if (submittedKey === draftKey()) { setShowUpload(false); void siteDraft.refresh(); }
+      if (submittedKey === draftKey()) {
+        setCommandFeedback('');
+        setShowUpload(false);
+        void siteDraft.refresh();
+      }
     }
     if (!namedSite) {
       resetComposer(Boolean(ticket));
@@ -1865,7 +1869,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
             </Show>
           </div>
         </Show>
-        <Show when={commandFeedback()}><div role="status" class="mb-2 flex items-center justify-between gap-2 text-xs text-[#aab6bf]">
+        <Show when={commandFeedback()}><div role="status" class="mb-2 flex items-center justify-between gap-2 text-xs text-[var(--tcode-text-muted)]">
           <span>{commandFeedback()}</span><button type="button" aria-label="关闭命令提示" onClick={() => setCommandFeedback('')}>×</button>
         </div></Show>
         <Show when={roundRef()}><div class="composer-skill-chip">已关联所选实验运行 <button type="button" aria-label="移除运行引用" onClick={() => composerDrafts.update(draftKey(), {roundRef:undefined})}>×</button></div></Show>
