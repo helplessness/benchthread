@@ -1,5 +1,8 @@
 """Completed site jobs may host their original result App, never the general MCP API."""
 import asyncio
+import json
+from copy import deepcopy
+from pathlib import Path
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -9,7 +12,9 @@ from test_compute_dispatch import rig
 from test_station_completion import bind
 from test_workspace_page import context, page, signed_in
 from tcode_agent.server.compute import completions
-from tcode_agent.server.compute.catalog import Rejected
+from tcode_agent.protocol.compute import Submission
+from tcode_agent.server.compute.catalog import Catalog, Rejected, _entry
+from tcode_agent.server.compute.dispatch import Dispatcher
 from tcode_agent.server.compute.gateway import Gateway
 from tcode_agent.server.mcp_apps_api import JobAppBody
 
@@ -53,6 +58,67 @@ def test_result_route_requires_owner_web_or_workspace_and_never_dispatches(rig, 
         monkeypatch.setenv('TCODE_MCP_APPS_ENABLED', '0')
         owner.call(PATH, status=404, **request)
         assert len(seen) == 2 and len(rig.jobs()) == 1
+
+
+def test_narrowing_optional_uploads_preserves_only_sealed_app_reads(monkeypatch):
+    path = Path(__file__).parents[2] / "examples/third_party_mcp/async-plugin/async-targets.json"
+    declaration = json.loads(path.read_text())
+    entry = dict(id="report", revision="epoch1", instance="reports", plugin_target="compute",
+                 tool="predict", url="http://127.0.0.1:16162/mcp", members={"lab": ["one"]})
+    tool = declaration["targets"][0]["tools"][0]
+    schema = tool["inputSchema"]
+    schema.pop("anyOf")
+    schema["required"] = ["input_file"]
+    prior = _entry(entry, declaration=deepcopy(declaration), bearer="in-memory")
+    tool["files"].pop()
+    schema["properties"].pop("input_directory")
+    current = _entry(entry, declaration=declaration, bearer="in-memory")
+    catalog = object.__new__(Catalog)
+    catalog.invalid, catalog.entries = set(), {"report": current}
+    dispatcher = SimpleNamespace(clock=lambda: 2)
+    monkeypatch.setattr("tcode_agent.server.compute.dispatch.authority", lambda scope: "epoch")
+    args = {k: prior.info[k] for k in ("target_id", "target_version", "contract_digest")}
+    request = Submission(**args, digest_profile="jcs-v1", output_contract="artifact-bundle-v1",
+                         request_id="request", parameters={}, origin_ref="original",
+                         inputs=[dict(pointer="/input_file", ref={"kind": "artifact", "artifact_id": "sample"},
+                                      size=1, sha256="sha256:" + "1" * 64)])
+    row = dict(**args, instance_id="site", tenant_id="lab", user_id="one", authority_ref="epoch",
+               accepted_ms=1, updated_ms=2, protected=True, queue_state="done", execution_state="succeeded",
+               publication_state="published", check_state="known",
+               request_digest=request.checksum(("site", "lab", "one")))
+    spec = dict(device=False, mapping=prior.mapping, request=request.model_dump(exclude_none=True))
+
+    def verify(**opts):
+        return Dispatcher.check(dispatcher, row, spec, catalog=catalog, **opts)
+
+    assert verify(read_publication=True) is current
+    with pytest.raises(Rejected):
+        verify()
+    with pytest.raises(Rejected):
+        verify(read_publication=True, before_send=True)
+    for field, change in (("user_id", "peer"), ("publication_state", "pending"), ("check_state", "unknown"),
+                          ("queue_state", "tracking"), ("execution_state", "failed"), ("protected", False),
+                          ("authority_ref", "old"), ("request_digest", "changed"), ("target_version", "changed"),
+                          ("contract_digest", "changed")):
+        with monkeypatch.context() as patch:
+            patch.setitem(row, field, change)
+            with pytest.raises(Rejected):
+                verify(read_publication=True)
+    for key, value in (("version", "new-token"), ("url", "http://127.0.0.1:9999/mcp"),
+                       ("instance", "another"), ("execution", {}), ("rules", {"header": "changed"})):
+        with monkeypatch.context() as patch:
+            patch.setitem(current.mapping, key, value)
+            with pytest.raises(Rejected):
+                verify(read_publication=True)
+    for key, value in (("name", "other"), ("output", {"contract": "json"}), ("files", [])):
+        with monkeypatch.context() as patch:
+            patch.setitem(current.mapping["tool"], key, value)
+            with pytest.raises(Rejected):
+                verify(read_publication=True)
+    spec["request"]["inputs"][0]["pointer"] = "/input_directory"
+    row["request_digest"] = Submission.model_validate(spec["request"]).checksum(("site", "lab", "one"))
+    with pytest.raises(Rejected):
+        verify(read_publication=True)
 
 
 def test_recheck_after_slow_app_read_drops_revoked_result(monkeypatch):

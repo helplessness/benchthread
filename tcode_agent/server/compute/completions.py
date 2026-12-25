@@ -175,7 +175,7 @@ def _view_binding(session, actor, key):
     row, spec, receipt, origin = completed_job(session, actor, key)
     require(spec["request"]["output_contract"] == "artifact-bundle-v1" and row["downstream_ref"], 409)
     service = current().compute
-    target = service.check(row, spec)
+    target = service.check(row, spec, read_publication=True)
     gateway = service.gateway
     ref = gateway.reference(row, spec)
     require(ref == json.loads(row["downstream_ref"]), 409)

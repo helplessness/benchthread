@@ -34,6 +34,10 @@
   text-align: left;
 }
 .site-files .sf-name { flex: 1; min-width: 0 }
+.site-files .sf-report {
+  margin: 0; padding: 12px 0; font: 13px/1.65 ui-monospace, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere; user-select: text
+}
 .site-files .sf-structure { height: clamp(300px, 54vh, 760px) }
 .site-files .sf-name small { display: block; font-variant-numeric: tabular-nums }
 .site-files .sf-note { padding: 28px 0; text-align: center }

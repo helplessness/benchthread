@@ -3,7 +3,9 @@ import { fileSession, type Entry, type Page, type Receipt, type Selection,
   type Space, type Station, type Ticket } from '../api/space';
 import { installedOwner, tellShell } from '../siteSession';
 import { StudioGlyph } from './StudioGlyph';
-import { isStructurePath, maxStructureBytes } from '../structure/files';
+import { isStructurePath } from '../structure/files';
+import { decodeSiteText, memberPreviewLabel } from '../api/sitePreview';
+import { sameSiteObject, siteFileLabel } from '../api/computeFiles';
 import StructurePreview from './StructurePreview';
 import './SiteFiles.css';
 
@@ -146,16 +148,17 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
     setReview(changed);
   }
   // Use the selected station version and member, never a workspace path or a filename search.
-  const canPreview = (name: string, bytes: number) =>
-    !props.desktop && allowed('read') && isStructurePath(name) && bytes <= maxStructureBytes;
-  async function showStructure(entry: Entry, index = 0) {
+  const previewLabel = (name: string, bytes: number) =>
+    !props.desktop && allowed('read') ? memberPreviewLabel(name, bytes) : '';
+  async function showPreview(entry: Entry, index = 0) {
     const expected = bundle()?.manifest.files[index]?.relative_path ?? entry.name;
     const info = await client.info(entry.ref);
     const item = info.manifest.files[index];
-    if (!item || item.relative_path !== expected || info.ref.version !== entry.ref.version ||
-        !canPreview(item.relative_path, item.size)) throw new Error('文件已变化，请刷新后重新选择。');
+    if (!item || item.relative_path !== expected || !sameSiteObject(info.ref, entry.ref) ||
+        !previewLabel(item.relative_path, item.size)) throw new Error('文件已变化，请刷新后重新选择。');
     const bytes = await client.readBlob(info, index, () => {});
-    const text = await bytes.text();
+    const text = await decodeSiteText(bytes);
+    if (text === undefined) throw new Error('文件不是 UTF-8 文本，请下载后查看。');
     client.signal.throwIfAborted();
     setPreview({path: expected, text, sha256: item.sha256});
     panel.scrollTop = 0;
@@ -235,7 +238,9 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
             <button class="bench-action" onClick={() => setPreview()}>返回清单</button>
             <strong>{file.path}</strong>
           </div>
-          <div class="sf-structure"><StructurePreview {...file}/></div>
+          <Show when={isStructurePath(file.path)} fallback={<pre class="sf-report" tabIndex={0}>{file.text}</pre>}>
+            <div class="sf-structure"><StructurePreview {...file}/></div>
+          </Show>
         </>}</Show>
         <Show when={!preview() && busy() && !review()}><span role="status" class="sf-note">正在读取…</span></Show>
         <Show when={!preview()}>
@@ -263,11 +268,11 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
                 <Show when={page() && !page()!.entries.length}><p class="sf-note">暂无个人文件</p></Show>
                 <For each={page()?.entries}>{entry =>
                   <div class="sf-row">
-                    <div class="sf-name">{entry.name}
+                    <div class="sf-name"><bdi title={entry.name}>{siteFileLabel(entry.name, entry.ref.kind)}</bdi>
                       <small>{size(entry.size)}{entry.ref.kind === 'artifact_bundle' ? ' · ' + entry.count + ' 项' : ''}</small>
                     </div>
-                    <Show when={entry.ref.kind === 'artifact' && canPreview(entry.name, entry.size)}>
-                      <button class="bench-action" disabled={busy()} onClick={() => start(() => showStructure(entry))}>三维查看</button>
+                    <Show when={entry.ref.kind === 'artifact' && previewLabel(entry.name, entry.size)}>
+                      <button class="bench-action" disabled={busy()} onClick={() => start(() => showPreview(entry))}>{previewLabel(entry.name, entry.size)}</button>
                     </Show>
                     <Show when={entry.ref.kind === 'artifact_bundle' || canSave()} fallback={<small>仅清单</small>}>
                       <button class="bench-action" disabled={busy()} onClick={() => start(() => pick(entry))}>
@@ -289,7 +294,7 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
               </>
             }>{info => <>
               <div class="sf-line sf-tools"><button class="bench-action" disabled={busy()} onClick={() => setBundle()}>返回</button>
-                <strong>{info().name}</strong><small>{info().count} 项</small>
+                <strong title={info().name}>{siteFileLabel(info().name, info().ref.kind)}</strong><small>{info().count} 项</small>
               </div>
               <For each={info().manifest.files}>{(file, index) =>
                 <div class="sf-row">
@@ -297,8 +302,8 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
                     <small>{size(file.size)}{info().copies?.[index()] === 'delivered' ? ' · 已保存过'
                       : info().copies?.[index()] === 'interrupted' ? ' · 上次未完成' : ''}</small>
                   </div>
-                  <Show when={canPreview(file.relative_path, file.size)}>
-                    <button class="bench-action" disabled={busy()} onClick={() => start(() => showStructure(info(), index()))}>三维查看</button>
+                  <Show when={previewLabel(file.relative_path, file.size)}>
+                    <button class="bench-action" disabled={busy()} onClick={() => start(() => showPreview(info(), index()))}>{previewLabel(file.relative_path, file.size)}</button>
                   </Show>
                   <Show when={canSave()} fallback={<small>仅清单</small>}>
                     <button class="bench-action" disabled={busy()} onClick={() => start(() => pick(info(), index()))}>{saveLabel}</button>

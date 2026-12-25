@@ -91,8 +91,9 @@ export function mergeTasks(snapshots: Snapshot[], links: LocalRef[], copies: Map
     const ref = job.source === 'desktop' && job.receipt ? refs.get(byReceipt(site, job.receipt)) : undefined;
     const origin = ref && (!ref.execution_id || ref.execution_id === id) ? ref : undefined;
     if (origin) matched.add(origin);
-    const status = job.stopping && active(job) ? '取消待确认' : needsCheck(job) ? '待核实' : undefined;
-    const state = job.execution_state === 'succeeded' ? 'completed'
+    const saving = job.execution_state === 'succeeded' && job.publication_state === 'pending';
+    const status = saving ? undefined : job.stopping && active(job) ? '取消待确认' : needsCheck(job) ? '待核实' : undefined;
+    const state = saving ? (needsCheck(job) ? 'pending' : 'running') : job.execution_state === 'succeeded' ? 'completed'
       : job.execution_state === 'dispatching' ? 'queued' : job.execution_state;
     const route = (job.source === 'desktop' ? '本机 → ' : job.source === 'integration' ? '外部调用 → ' : '') + label(site);
     const proof = job.handoff;
@@ -102,11 +103,12 @@ export function mergeTasks(snapshots: Snapshot[], links: LocalRef[], copies: Map
           stop_origin: job.stopping ? 'pending' : undefined } : undefined;
     const issue: SymphonyLocalIssue = { id, identifier: id, title: job.target_label, state,
       created_at: iso(job.accepted_ms), updated_at: iso(job.updated_ms),
-      workspace: { handoff, workspace_id: job.session?.workspace_id, job_ref: {broker: 'tcode-site', job_id: id} } };
+      workspace: { handoff, transfer_state: saving ? (needsCheck(job) ? 'publication_held' : 'publishing') : undefined,
+        workspace_id: job.session?.workspace_id, job_ref: {broker: 'tcode-site', job_id: id} } };
     rows.set(key, { key, issue, source: location(site), route, status, later: origin?.later,
       unresolved: active(job) && !job.stopping && (!handoff || needsCheck(job) ||
         (job.source === 'desktop' && origin?.later === undefined)),
-      delivery: deliveryLabel(job, job.delivery && copies.get(savedKey(site, id, job.delivery.version))),
+      delivery: saving ? (job.detached ? "原项目或会话已移除" : "") : deliveryLabel(job, job.delivery && copies.get(savedKey(site, id, job.delivery.version))),
       open: () => launch(site, job), origin: origin ? () => local(origin) : undefined });
   }
   for (const link of links) {

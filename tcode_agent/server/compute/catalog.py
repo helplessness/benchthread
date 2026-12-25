@@ -180,6 +180,38 @@ class Target:
     def storage_required(self):
         return bool(self.files) or self.info["output"]["contract"] == "artifact-bundle-v1"
 
+    def preserves_publication(self, row, spec):
+        """Allow historical App reads after *only* dropping unused optional file fields.
+
+        Restrict to discovered routes, whose revision includes the credential epoch.
+        Reconstruct both old hashes. No input lease or submit may use this check.
+        """
+        if not (self._bearer and not self.mapping["rules"] and row["protected"]
+                and row["queue_state"] == "done" and row["execution_state"] == "succeeded"
+                and row["publication_state"] == "published" and row["check_state"] == "known"):
+            return False
+        original = spec["mapping"]
+        current = self.mapping["tool"]
+        previous = original["tool"]
+        old = previous["inputSchema"].get("properties", {})
+        new = current["inputSchema"].get("properties", {})
+        removed = old.keys() - new.keys()
+        if (not removed or removed.intersection(previous["inputSchema"].get("required", ()))
+                or removed.intersection(spec["request"]["parameters"])):
+            return False
+        pointers = {"/" + name for name in removed}
+        if (not pointers <= {f["pointer"] for f in previous["files"]}
+                or any(item["pointer"].split("/", 2)[1] in removed for item in spec["request"]["inputs"])):
+            return False
+        files = [f for f in previous["files"] if f["pointer"] not in pointers]
+        schema = dict(previous["inputSchema"], properties={k: v for k, v in old.items() if k not in removed})
+        projected = dict(original, tool=dict(previous, files=files, inputSchema=schema))
+        version = "v1-" + digest(original)[7:]
+        contract = digest(dict(profile=PROFILE, target_id=row["target_id"], target_version=version,
+                               input_schema=previous["inputSchema"], files=previous["files"], output=previous["output"]))
+        return (digest(projected) == digest(self.mapping) and version == row["target_version"]
+                and contract == row["contract_digest"])
+
     def limits(self, explicit):
         limits = self.info["time_limits"]
         for k, v in (explicit or {}).items():

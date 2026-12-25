@@ -3,6 +3,20 @@ import { installedOwner, tellShell } from '../siteSession';
 import { isStructurePath, maxStructureBytes } from '../structure/files';
 import { fileSession, stations, type Entry } from './space';
 
+export const textPreviewBytes = 8 * 1024 ** 2;
+export function memberPreviewLabel(name: string, size: number) {
+  if (isStructurePath(name)) return size <= maxStructureBytes ? '三维查看' : '';
+  return size <= textPreviewBytes && /\.(txt|tsv|csv|md|json|xml|ya?ml|log)$/i.test(name) ? '预览' : '';
+}
+
+export async function decodeSiteText(blob: Blob) {
+  const bytes = await blob.arrayBuffer();
+  if (!new Uint8Array(bytes).includes(0)) {
+    try { return new TextDecoder('utf-8', {fatal:true}).decode(bytes); }
+    catch { /* non-UTF-8 data */ }
+  }
+}
+
 export type SiteFileSource = {message_id: string} | {ref: Entry['ref']};
 type Target = {ref: Entry['ref']; member: number; execution?: string};
 export type BundleMember = {version: string; index: number; path: string};
@@ -72,7 +86,7 @@ export async function readSitePreview(source: SiteFileSource, context: Context, 
         version:entry.ref.version, member:index,url});
     });
   }};
-  if (item.size > (isStructurePath(filename) ? maxStructureBytes : 8 * 1024 ** 2))
+  if (item.size > (isStructurePath(filename) ? maxStructureBytes : textPreviewBytes))
     return {...result,note:'文件较大，请下载后查看。'};
   if (/\.(zip|gz|tar|pdf|docx?|pptx?|xlsx?)$/i.test(filename)) return {...result,note:'该格式可下载后查看。'};
   const blob = await client.readBlob(entry, index, () => {});
@@ -85,10 +99,8 @@ export async function readSitePreview(source: SiteFileSource, context: Context, 
     return {...result,image};
   }
   // A personal attachment is data. Never execute its HTML or scripts.
-  const bytes = await blob.arrayBuffer();
-  if (!new Uint8Array(bytes).includes(0)) {
-    try { return {...result, text:new TextDecoder('utf-8',{fatal:true}).decode(bytes)}; }
-    catch { /* non-UTF-8 data */ }
-  }
+  const text = await decodeSiteText(blob);
+  signal.throwIfAborted();
+  if (text !== undefined) return {...result, text};
   return {...result,note:'暂不支持在线预览，请下载后查看。'};
 }

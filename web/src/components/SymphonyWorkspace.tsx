@@ -24,6 +24,8 @@ import WorkflowWorkspacePanel from './WorkflowWorkspacePanel';
 export const issueStateLabel = (state?: string, issue?: SymphonyLocalIssue) => {
   if (issue?.workspace?.recovery?.state === 'remote_outcome_unknown') return '连接中断 · 远端结果未知';
   if (issue?.workspace?.recovery?.state === 'submission_unknown') return '提交状态待核对';
+  if (issue?.workspace?.transfer_state === 'publishing') return '结果保存中';
+  if (issue?.workspace?.transfer_state === 'publication_held') return '结果待核实';
   if (issue?.workspace?.transfer_state === 'retry_wait') return '状态待核对';
   if (issue?.workspace?.transfer_state === 'downloading') return '计算完成 · 正在保存';
   if (issue?.workspace?.cancellation?.state === 'pending') {
@@ -153,7 +155,7 @@ export default function SymphonyWorkspace(props: {
   const origin = (issue: SymphonyLocalIssue) => remote().get(issue)?.source || (external(issue) ? 'external' : 'local');
   const delivery = (issue: SymphonyLocalIssue) => remote().get(issue)?.delivery ?? ({
     '': '',
-    ready: '已保存到本机', catalog: '按需下载', downloading: '正在保存', retry_wait: '取回待重试', pending: '等待取回',
+    publishing: '', publication_held: '', ready: '已保存到本机', catalog: '按需下载', downloading: '正在保存', retry_wait: '取回待重试', pending: '等待取回',
   }[issue.workspace?.transfer_state || ''] || '');
   const status = (issue: SymphonyLocalIssue) => remote().get(issue)?.status || issueStateLabel(issue.state, issue);
   const issues = createMemo(() => {

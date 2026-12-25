@@ -17,7 +17,7 @@ from .station import file_access, invoke, ownership
 from .storage import find
 
 
-def _active(execution):
+def _active(execution, *, lookup=False):
     service = getattr(current(), "compute", None)
     require(service and service.enabled and not service.paused, 503)
     with service.store.open() as db:
@@ -26,7 +26,7 @@ def _active(execution):
         service.store.verify(db, execution)
     require(row["review_cycle"] == service.owner.state["cycle"], 503)
     spec = json.loads(row["approved_spec_ref"])
-    target = service.check(row, spec)
+    target = service.check(row, spec, read_publication=lookup)
     require(
         spec["grant"]
         and row["publication_state"] in ("pending", "published")
@@ -87,7 +87,7 @@ async def renew(request, signature):
             and abs(int(time.time()) - params["stamp"]) <= 30,
             403,
         )
-        row, grant, credential, job = _active(key)
+        row, grant, credential, job = _active(key, lookup=lookup)
         require(
             credential
             and job["job_id"] == params["gateway"]

@@ -243,13 +243,14 @@ class Dispatcher(Station):
             self.store.verify(db, lease["execution_id"])
             return self.held(db, lease)
 
-    def check(self, row, spec, *, before_send=False, catalog=None):
+    def check(self, row, spec, *, before_send=False, catalog=None, read_publication=False):
         scope = ownership(row)
         require(self.clock() >= max(row["accepted_ms"], row["updated_ms"]), 503, "untrusted_clock")
         require(authority(scope) == row["authority_ref"], 403, "authorization_changed")
         target = (catalog or Catalog()).get(row["target_id"], scope, spec["device"] if before_send else False)
         require(
-            target.mapping == spec["mapping"] and target.info["contract_digest"] == row["contract_digest"],
+            (target.mapping == spec["mapping"] and target.info["contract_digest"] == row["contract_digest"])
+            or (read_publication and not before_send and target.preserves_publication(row, spec)),
             409,
             "contract_changed",
         )

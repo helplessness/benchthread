@@ -88,7 +88,7 @@ export type JobWorkspace = {
   output_abs_path?: string;
   cancellation?: { state?: string; requested_at?: string; error?: string; remote_status?: string };
   recovery?: { state?: string; error?: string; next_retry_at?: number };
-  transfer_state?: 'pending' | 'downloading' | 'retry_wait' | 'ready' | 'catalog';
+  transfer_state?: 'publishing' | 'publication_held' | 'pending' | 'downloading' | 'retry_wait' | 'ready' | 'catalog';
   artifact_catalog?: { source?: string; total_files?: number; ref?: import('./space').Entry['ref'] };
   handoff?: import('./compute').Handoff;
   last_observed_at?: string;

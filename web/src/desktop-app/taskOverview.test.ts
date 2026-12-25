@@ -80,6 +80,17 @@ describe('P7-B execution identity, routing and delivery', () => {
     expect(offline.open).toBeUndefined();
     expect(offline.key).not.toContain(job.execution_id);
   });
+  it('does not present computed but unsealed files as completed on either board', () => {
+    for (const check_state of ['known', 'unknown'] as const) {
+      const record: TaskSummary = {...job, check_state, execution_state:'succeeded', publication_state:'pending'};
+      const [row] = mergeTasks([{site:a, jobs:[record]}], [], new Map(), where, open, origin);
+      expect(row.issue.state).toBe(check_state === 'known' ? 'running' : 'pending');
+      expect(row.issue.workspace?.transfer_state).toBe(check_state === 'known' ? 'publishing' : 'publication_held');
+      expect(row.issue.workspace?.handoff).toBeUndefined();
+      expect(row.delivery).toBe('');
+    }
+  });
+
   it('distinguishes terminal, cancel pending, unknown, cloud only and partially delivered on one board', () => {
     const done: TaskSummary = {...job, execution_state:'succeeded', publication_state:'published', delivery:{count:2,version:'v1'}};
     const snapshots = [{site:a, jobs:[done, {...siteJob,stopping:true},

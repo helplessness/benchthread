@@ -92,18 +92,27 @@ def verify_inputs(access, req):
     return objects
 
 
-def register_files(db, req, access, execution, *, budget=None):
-    from tcode_artifacts.space import MAX_MEMBERS, Problem
+def output_budget(req, count, budget=None):
+    """Size one publication from verified *members*, including directory inputs."""
+    from tcode_artifacts.space import MAX_BYTES, MAX_MEMBERS
 
-    count = verify_inputs(access, req)
-    # Keep the original example budget when the operator has not specified one.
-    size = budget["bytes"] if budget else sum(x.size for x in req.inputs) + 256 * 1024
-    members = budget["members"] if budget else count + 1
+    if req.output_contract != "artifact-bundle-v1":
+        return 0, 0
+    if budget is not None:
+        # Explicit operator caps always win. One additional slot holds the bundle.
+        return budget["bytes"], budget["members"] + 1
+    # Preserve the original zero/single-file allowance. Batch jobs can produce
+    # both a human-readable report and a structured result for each member.
+    overhead = max(1, count) * 256 * 1024
+    size = min(MAX_BYTES, sum(x.size for x in req.inputs) + overhead)
+    members = min(MAX_MEMBERS, max(1, 2 * count))
+    return size, members + 1
+
+
+def register_files(db, req, access, execution, *, size, slots):
+    from tcode_artifacts.space import Problem
+
     publishes = req.output_contract == "artifact-bundle-v1"
-    if not publishes:
-        size = 0
-    slots = members + 1 if publishes else 0
-    require(not publishes or members <= MAX_MEMBERS, 422, "unsupported_capability")
     try:
         key = access.reserve_job(
             db,
@@ -433,11 +442,11 @@ class Station:
             reserved = db.execute("""SELECT coalesce(sum(json_extract(approved_spec_ref,'$.grant.reserved_bytes')),0)
                     FROM station_request JOIN dispatch_attempt USING(execution_id)
                     WHERE publication_state='pending' """).fetchone()[0]
-            required = 4 * 1024 * 1024 + reserved
+            size = slots = 0
             if access:
-                budget = target.mapping.get("output_budget")
-                if req.output_contract == "artifact-bundle-v1":
-                    required += budget["bytes"] if budget else sum(item.size for item in req.inputs) + 256 * 1024
+                count = verify_inputs(access, req)
+                size, slots = output_budget(req, count, target.mapping.get("output_budget"))
+            required = 4 * 1024 * 1024 + reserved + size
             require(
                 shutil.disk_usage(self.owner.root).free >= required
                 and shutil.disk_usage(self.owner.directory).free >= 4 * 1024 * 1024,
@@ -445,7 +454,7 @@ class Station:
                 "insufficient_storage",
             )
             if access:
-                worker = register_files(db, req, access, key, budget=budget)
+                worker = register_files(db, req, access, key, size=size, slots=slots)
                 self.before("reserved", key)
             actor.check()
             require(authority(scope) == granted, 403, "forbidden")

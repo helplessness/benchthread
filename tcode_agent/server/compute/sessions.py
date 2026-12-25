@@ -54,6 +54,10 @@ def _issue(job, link):
         job["execution_state"], job["execution_state"]
     )
     pending = bool(job["stop_origin"]) and status not in TASK_RUNTIME_TERMINAL_STATUSES
+    saving = status == "completed" and job["publication_state"] == "pending"
+    if saving:
+        # A sealed result, not the worker exit, finishes a file-producing task.
+        status = "running" if job["check_state"] == "known" else "pending"
     workspace = dict(
         workspace_id=link["workspace_id"] if link else "", session_id=link["session_id"] if link else "",
         tool=job["target_server"], task_type=job["target_tool"], job_id=key,
@@ -70,7 +74,11 @@ def _issue(job, link):
     if job["started_ms"] is not None:
         workspace["started_at"] = _stamp(job["started_ms"])
     summary = ""
-    if status in TASK_RUNTIME_TERMINAL_STATUSES:
+    if saving:
+        workspace["transfer_state"] = "publishing" if status == "running" else "publication_held"
+        summary = ("计算已完成，正在保存结果。" if status == "running"
+                   else "计算已完成，结果尚未发布。请联系站点管理员核对，无需重复提交。")
+    elif status in TASK_RUNTIME_TERMINAL_STATUSES:
         workspace["completed_at"] = _stamp(job["updated_ms"])
         artifact = job.get("artifact")
         if status == "completed" and (artifact or job.get("result") is not None):
@@ -80,8 +88,7 @@ def _issue(job, link):
             workspace["artifact_catalog"] = dict(source="site", total_files=artifact["count"], ref=artifact["ref"])
             summary = f"已生成 {artifact['count']} 个文件，可按需下载。"
         elif job["file_required"] and status == "completed":
-            summary = ("计算已完成，正在保存结果。" if job["publication_state"] == "pending"
-                       else "计算已完成，暂时无法读取结果文件。")
+            summary = "计算已完成，暂时无法读取结果文件。"
         elif job.get("result") is not None:
             summary = json.dumps(job["result"], ensure_ascii=False)[:2000]
     else:

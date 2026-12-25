@@ -1,10 +1,22 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { readSitePreview } from './sitePreview';
+import { readSitePreview, decodeSiteText, memberPreviewLabel, textPreviewBytes } from './sitePreview';
 
 vi.mock('../siteSession', () => ({siteOrigin: ()=>'https://one.test',siteName:()=> 's1',
   installedOwner:false,tellShell:vi.fn(),capabilities:()=>({files:true}),
   siteUser:()=>({tenant_id:'lab',email:'example@test'})}));
 afterEach(()=>vi.unstubAllGlobals());
+
+it('previews reports as text only and keeps structures on their own viewer', async () => {
+  for (const name of ['report.txt','a/report.xml','scores.JSON','a.yaml'])
+    expect(memberPreviewLabel(name, 12)).toBe('预览');
+  for (const name of ['model.cif','file.sdf']) expect(memberPreviewLabel(name,12)).toBe('三维查看');
+  for (const name of ['bad.html','program.js','image.svg']) expect(memberPreviewLabel(name,12)).toBe('');
+  expect(memberPreviewLabel('large.txt',textPreviewBytes + 1)).toBe('');
+  const xml = '<script>no</script>';
+  expect(await decodeSiteText(new Blob([xml]))).toBe(xml);
+  expect(await decodeSiteText(new Blob([new Uint8Array([255, 225])]))).toBeUndefined();
+  expect(await decodeSiteText(new Blob(['\0']))).toBeUndefined();
+});
 
 const context = {session_id:'chat',workspace_id:'project',generation:3};
 const ref = {kind:'artifact',version:'version',artifact_id:'object'};
