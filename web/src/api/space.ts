@@ -17,7 +17,7 @@ export type Selection = {
   action: 'save' | 'delete' | 'upload'; label: string; root?: string; member?: number;
   file?: string; ref?: Entry['ref'];
 };
-export type Ticket = { ticket: string; label: string; size: number };
+export type Ticket = { ticket: string; label: string; size: number; reuse?: boolean };
 
 const segment = 512 * 1024;
 const userError: Record<string, string> = {
@@ -313,7 +313,7 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
     info: (ref: Entry['ref']) => call<Receipt>('stat', { ref }),
     remove: (ref: Entry['ref']) => site('delete', { ref }),
     choose: ({ action, ...source }: Selection) => local<Ticket>(action, source),
-    confirm: (ticket: string) => local<{ ref: Entry['ref']; state: string }>('confirm', { ticket }),
+    confirm: (ticket: string) => local<{ ref: Entry['ref']; state: string; reused?: boolean }>('confirm', { ticket }),
     progress: (ticket: string) => local<{ transferred: number }>('progress', { ticket }),
     cancel: (ticket: string) => local('cancel', { ticket }),
     upload, download, readBlob, signal, close: () => control.abort(),

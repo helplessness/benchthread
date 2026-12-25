@@ -1,5 +1,23 @@
 import { expect, it } from 'vitest';
-import { copyName, inputTypes } from './computeFiles';
+import { copyName, inputTypes, noteResultSaved, onResultSaved } from './computeFiles';
+
+it('只把本站已交付的原版本成员通知本机看板，不转发文件路径或账号资料', () => {
+  const station = {site:'site1', binding:'one', origin:'https://s1.test', tenant:'lab', label:'S1', account:'a'};
+  const ref = {kind:'artifact_bundle', bundle_id:'out', service_id:'svc', space_id:'space', version:'sealed'};
+  const item = {object_id:'out', ref, name:'exec-' + '1'.repeat(32), size:40, count:2};
+  const saved: unknown[] = [];
+  const stop = onResultSaved(e => saved.push(e));
+  const response = {ref, state:'delivered'};
+  noteResultSaved(station, item, 0, {...response, state:'interrupted'});
+  noteResultSaved(station, item, 0, {...response, ref:{...ref, version:'other'}});
+  noteResultSaved(station, item, 2, response);
+  noteResultSaved(station, {...item, name:'regular folder'}, 0, response);
+  noteResultSaved(station, item, 1, response);
+  stop();
+  noteResultSaved(station, item, 0, response);
+  expect(saved).toEqual([{site:'site1', binding:'one', origin:'https://s1.test',
+    job:item.name, version:'sealed', member:1}]);
+});
 
 it('另存时保留复合扩展名并避开已选名称', () => {
   expect(copyName('input.csv.gz',['Input-2.csv.gz'])).toBe('input-3.csv.gz');

@@ -105,6 +105,46 @@ def test_review_cancel_recheck_and_no_replace(local):
         call('open')
 
 
+def test_repeat_save_requires_same_delivered_member_destination_and_unchanged_bytes(local):
+    call = local.call
+    src = local.base / 'data.txt'
+    src.write_bytes(b'original')
+    ref = call('confirm', ticket=call('upload', file=src.name)['ticket'])['ref']
+    existing = local.base / 'upload' / src.name
+    existing.parent.mkdir(exist_ok=True)
+    existing.write_bytes(src.read_bytes())
+    with pytest.raises(HTTPException, match="另存"):
+        call('save', ref=ref)  # a same-name local file has no receipt
+    target = existing.with_name('fresh.txt')
+    first = call('save', ref=ref, label=target.name)
+    assert first['reuse'] is False
+    assert call('confirm', ticket=first['ticket'])['state'] == 'delivered'
+    identity = target.stat()
+    before = local.received
+    repeat = call('save', ref=ref, label=target.name)
+    assert repeat['reuse'] is True
+    confirmed = call('confirm', ticket=repeat['ticket'])
+    assert confirmed['reused'] and confirmed['ref'] == ref
+    assert local.received == before == len(src.read_bytes())
+    assert (target.stat().st_ino, target.stat().st_mtime_ns) == (identity.st_ino, identity.st_mtime_ns)
+    stale = call('save', ref=ref, label=target.name)
+    target.write_bytes(b'modified')
+    with pytest.raises(HTTPException, match="重新核对"):
+        call('confirm', ticket=stale['ticket'])
+    with pytest.raises(HTTPException, match="另存"):
+        call('save', ref=ref, label=target.name)
+    assert local.received == before and target.read_bytes() == b'modified'
+    target.write_bytes(src.read_bytes())
+    stale = call('save', ref=ref, label=target.name)
+    call('confirm', ticket=call('delete', ref=ref)['ticket'])
+    with pytest.raises(HTTPException):
+        call('confirm', ticket=stale['ticket'])
+    replacement = call('confirm', ticket=call('upload', file=src.name)['ticket'])['ref']
+    with pytest.raises(HTTPException, match="另存"):
+        call('save', ref=replacement, label=target.name)
+    assert local.received == before and target.read_bytes() == b'original'
+
+
 def test_interrupted_transfer_reuses_original_id(local):
     source = local.base/'probe.bin'
     source.write_bytes(b'a' * (local.segment*2 + 1024))

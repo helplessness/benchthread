@@ -1,4 +1,5 @@
 import type { Target } from './compute';
+import type { Entry, Station } from './space';
 export const MAX_STATION_ATTACHMENTS = 64;
 export type Property = { items?: Property; 'x-file-extensions'?: string[]; title?: string; type?: string };
 
@@ -40,6 +41,28 @@ export function siteFileLabel(name: string, kind?: string) {
 export function sameSiteObject(a?: Record<string,string>, b?: Record<string,string>) {
   return !!a && !!b && a.kind === b.kind && a.service_id === b.service_id && a.space_id === b.space_id &&
     a.artifact_id === b.artifact_id && a.bundle_id === b.bundle_id && !!a.version && a.version === b.version;
+}
+
+// Personal Files saves run in the trusted desktop renderer, outside the site's
+// browser-download path. Share the verified receipt only inside that renderer.
+type SavedMember = Pick<Station, 'site' | 'binding' | 'origin'> & {
+  job: string; version: string; member: number;
+};
+const saveListeners = new Set<(member: SavedMember) => void>();
+
+export function onResultSaved(listener: (member: SavedMember) => void) {
+  saveListeners.add(listener);
+  return () => saveListeners.delete(listener);
+}
+
+export function noteResultSaved(station: Station, item: Entry, member: number,
+  result: {ref: Entry['ref']; state: string}) {
+  if (result.state !== 'delivered' || item.ref.kind !== 'artifact_bundle' ||
+      !sameSiteObject(item.ref, result.ref) || !/^exec-[a-f0-9]{32}$/.test(item.name) ||
+      !Number.isSafeInteger(member) || member < 0 || member >= item.count) return;
+  const {site, binding, origin} = station;
+  for (const listener of saveListeners)
+    listener({site, binding, origin, job: item.name, member, version: item.ref.version});
 }
 
 // Preserve compound extensions and never offer another selected file's name.

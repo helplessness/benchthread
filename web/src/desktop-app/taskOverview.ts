@@ -1,5 +1,6 @@
 import { batch, createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import type { Handoff } from '../api/compute';
+import { onResultSaved } from '../api/computeFiles';
 import type { SymphonyLocalIssue } from '../api/symphony';
 import { desktop } from './bridge';
 import { completionBanner, LOCAL_BATCH } from './notifications';
@@ -256,9 +257,11 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
       if (!current(ix)) return;
       if (restored.size) setCopies(old => {
         let map = old;
-        for (const [key, set] of restored) if (!old.has(key)) {
+        for (const [key, set] of restored) {
+          const live = old.get(key);
+          if (live && [...set].every(member => live.has(member))) continue;
           if (map === old) map = new Map(old);
-          map.set(key, set);
+          map.set(key, new Set([...live || [], ...set]));
         }
         return map;
       });
@@ -365,17 +368,26 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
         void read(item.index, item.ids.length === 1 ? item.ids[0] : undefined);
       }
     });
+    const delivered = (site: Site, job: string, version: string, member: number) => {
+      const index = sources.get(site.id);
+      if (!index || index.site.binding !== site.binding || !current(index)) return;
+      const key = savedKey(site, job, version);
+      setCopies(old => new Map(old).set(key, new Set(old.get(key)).add(member)));
+      void Promise.all([index.scope, marker(key)]).then(([account, delivery]) => {
+        if (current(index)) history.record(account, delivery, member);
+      });
+    };
+    const localSave = onResultSaved(event => {
+      const site = sources.get(event.site)?.site;
+      if (site && site.binding === event.binding && site.origin === event.origin)
+        delivered(site, event.job, event.version, event.member);
+    });
     const finished = desktop?.onDownloadResult?.(({ url, state }) => {
       const item = downloads.get(url);
       downloads.delete(url);
       if (state !== 'completed' || !item || !valid(item.event.site)) return;
       const {site, job, member, version} = item.event;
-      const key = savedKey(site, job, version);
-      setCopies(old => new Map(old).set(key, new Set(old.get(key)).add(member)));
-      const index = sources.get(site.id);
-      if (index) void Promise.all([index.scope, marker(key)]).then(([account, delivery]) => {
-        if (current(index)) history.record(account, delivery, member);
-      });
+      delivered(site, job, version, member);
     });
     const localBatch = () => { setFocusSource({value: 'local'}); show(true); tick(true); };
     window.addEventListener(LOCAL_BATCH, localBatch);
@@ -388,7 +400,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     }, 5000);
     onCleanup(() => {
       stopped = true;
-      reset(); unsubscribe?.(); finished?.(); clearInterval(timer);
+      reset(); unsubscribe?.(); finished?.(); localSave(); clearInterval(timer);
       document.removeEventListener('visibilitychange', resume);
       window.removeEventListener('online', resume);
       window.removeEventListener(LOCAL_BATCH, localBatch);

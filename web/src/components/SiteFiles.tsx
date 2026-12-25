@@ -5,7 +5,7 @@ import { installedOwner, tellShell } from '../siteSession';
 import { StudioGlyph } from './StudioGlyph';
 import { isStructurePath } from '../structure/files';
 import { decodeSiteText, memberPreviewLabel } from '../api/sitePreview';
-import { sameSiteObject, siteFileLabel } from '../api/computeFiles';
+import { noteResultSaved, sameSiteObject, siteFileLabel } from '../api/computeFiles';
 import StructurePreview from './StructurePreview';
 import './SiteFiles.css';
 
@@ -177,6 +177,7 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
     }
   }
   async function confirm(choice: Review) {
+    let reused = false;
     if (props.desktop) {
       const token = ticket()?.ticket;
       if (!token) return prepare(choice);
@@ -185,7 +186,12 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
         if (ticket()?.ticket === token) setSent(result.transferred);
       }).catch(() => {}), 700);
       try {
-        await client.confirm(token);
+        const result = await client.confirm(token);
+        client.signal.throwIfAborted();
+        if (choice.action === 'save' && choice.item && choice.member != null) {
+          reused = !!result.reused;
+          noteResultSaved(station, choice.item, choice.member, result);
+        }
       } finally {
         clearInterval(timer);
         setTicket();
@@ -205,7 +211,7 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
     back();
     setFolder();
     const status = choice.action === 'upload' ? '已上传' : choice.action === 'delete' ? '已从本站删除'
-      : props.desktop ? '已保存到本机' : installedOwner ? '已打开保存窗口' : '已交给浏览器下载';
+      : reused ? '已核对本机副本，无需下载' : props.desktop ? '已保存到本机' : installedOwner ? '已打开保存窗口' : '已交给浏览器下载';
     setNotice(status + ' · ' + choice.label);
     if (choice.action === 'save' && bundle() && props.desktop) {
       setBundle(await client.info(choice.ref!));
@@ -336,7 +342,7 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
               choice().action === 'delete' ? '从本站删除此项？' : props.desktop ? '保存到本机项目' : '下载到此设备'}</strong>
             <p>{choice().source}</p>
             <small>{choice().size.toLocaleString()} 字节 · {choice().action === 'delete'
-              ? '本机副本会保留' : '预计传输 ' + size(choice().size) + (choice().action === 'upload' ? '，用于个人存储' : '')}</small>
+              ? '本机副本会保留' : ticket()?.reuse ? '本机已有相同版本，无需下载' : '预计传输 ' + size(choice().size) + (choice().action === 'upload' ? '，用于个人存储' : '')}</small>
             <Show when={props.desktop && choice().action === 'save'}>
               <label>保存位置
                 <select disabled={busy()} value={choice().root} onChange={e => change({ root: e.currentTarget.value })}>
@@ -357,7 +363,7 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
               </button>
               <button class="bench-action" classList={{ 'bench-primary': choice().action !== 'delete', 'sf-danger': choice().action === 'delete' }}
                 disabled={busy() || exceedsLimit(choice()) || !choice().label.trim()} onClick={() => start(() => confirm(choice()))}>
-                {busy() ? '处理中…' : props.desktop && !ticket() ? '核对文件' : '确认' + confirmText(choice())}
+                {busy() ? '处理中…' : props.desktop && !ticket() ? '核对文件' : ticket()?.reuse ? '使用本机副本' : '确认' + confirmText(choice())}
               </button>
             </div>
           </div>

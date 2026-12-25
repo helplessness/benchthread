@@ -278,11 +278,32 @@ async def _prepare(project, action, channel):
     _assert(action.root in {r["id"] for r in project.targets()}, "请选择可写的本机目录")
     decision = Decision(project, action, channel, label, info)
     _assert(member["size"] <= 64 * 1024**2, "超过本机单文件限制")
-    _available(decision)
+    decision.version = await asyncio.to_thread(_available, decision, reuse=True) or ()
     return decision, member["size"]
 
 
-def _available(decision):
+def _verified_copy(decision):
+    """A matching name or digest alone does not identify a previously authorized save."""
+    a = decision.request
+    with project_roots.database(str(current().root)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='desktop_file_copies'").fetchone():
+            return None
+        saved = db.execute("""SELECT 1 FROM desktop_file_copies c
+            JOIN desktop_file_delivery d ON c.signature=d.signature
+            WHERE c.scope=? AND c.member=? AND c.destination=? AND d.state='delivered' LIMIT 1""",
+            (_copy_scope(decision.project, a.ref), a.member, decision.destination())).fetchone()
+    if saved:
+        member = _member(decision.plan, a.member)
+        try:
+            version, checksum, _ = _describe(decision.project, decision.destination(), member["size"])
+        except (OSError, HTTPException, ValueError):
+            return None
+        if version[2] == member["size"] and checksum == member["sha256"]:
+            return version
+    return None
+
+
+def _available(decision, *, reuse=False):
     grant, rel = decision.project.local(decision.destination(), write=True)
     with project_files.opened(grant, "", directory=True) as fd:
         if "/" in rel:
@@ -293,6 +314,10 @@ def _available(decision):
             import stat
             _assert(stat.S_ISDIR(parent.st_mode))
         if os.path.lexists(Path(grant["path"]) / rel):
+            if reuse:
+                version = _verified_copy(decision)
+                if version:
+                    return version
             raise HTTPException(409, "本机有同名文件，请换一个名字另存")
 
 
@@ -445,6 +470,15 @@ async def _execute(decision, request):
     _assert(await _open(a) == decision.channel)
     decision.check()
     _assert(not await request.is_disconnected())
+    if a.action == "save" and decision.version:
+        # Never fall back to a download or invalidate the original receipt on a race.
+        valid = await _remote(a.target, "verify", {"binding": a.channel, "ref": a.ref})
+        _assert(valid["valid"] is True)
+        decision.check()
+        _assert(await asyncio.to_thread(_verified_copy, decision) == decision.version,
+                "本机文件已变化，请重新核对或另存")
+        decision.check()
+        return {"ref": a.ref, "label": decision.label, "state": "delivered", "reused": True}
     operation = _record(decision, "selected")
     try:
         ref = a.ref
@@ -517,7 +551,8 @@ async def _action(request, a, owner):
     ticket = secrets.token_hex(32)
     pending.expires = time.monotonic() + 300
     tickets[ticket] = pending
-    return {"ticket": ticket, "size": size, "label": pending.label}
+    return {"ticket": ticket, "size": size, "label": pending.label,
+            "reuse": a.action == "save" and bool(pending.version)}
 
 
 @router.post("/space")
