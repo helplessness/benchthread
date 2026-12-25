@@ -416,7 +416,7 @@ class Station:
         )
         # Capability discovery must not enqueue anything. Recheck all mutable state afterwards.
         try:
-            await self.gateway.invoke(target, context, min(catalog.network["query"], 3500), "describe", {})
+            await self.gateway.invoke(target, context, catalog.network["query"], "describe", {})
         except Exception as exc:
             if isinstance(exc, Rejected) and exc.code != "target_unavailable":
                 raise

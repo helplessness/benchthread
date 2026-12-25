@@ -1211,6 +1211,49 @@ def test_deletion_cannot_strand_a_job_in_admission(rig, monkeypatch):
         assert len(rig.rows()) == 1 and rig.rows()[0]["execution_state"] == "succeeded"
 
 
+def test_reopened_desktop_and_web_agree_when_timeout_is_not_proof_of_stop(rig):
+    from test_site_workflows import prepare
+    from test_workspace_page import signed_in
+    from tcode_agent.protocol.compute import ROOT
+
+    rig.setup(cancel=False, run_origin="started")
+    with rig.server() as server:
+        web = server.owner()
+        prepare(server, web)
+        body = data(web, time_limits=dict(queue_ms=30000, run_ms=20000, total_ms=40000))
+        receipt = web.client.post(ROOT + "/jobs", json=body, headers={**web.headers, "x-tcode-session": "one"})
+        assert receipt.status_code == 201
+        key = receipt.json()["execution_id"]
+        rig.run("prepared", step=25000)
+    with rig.server():
+        rig.t = 29000
+        rig.run()
+        rig.t, rig.begin = 34000, 32000
+        rig.run()
+        assert rig.rows()[0]["handoff_state"] == "independent"
+        rig.t = 40000
+        rig.run()
+        assert rig.rows()[0]["reason_code"] == "deadline_unconfirmed"
+    with rig.server() as server:
+        web = server.owner()
+        desktop = signed_in(server, web)
+        before = [records_digest(p) for p in (rig.station, rig.gateway)]
+        for _ in range(2):
+            [issue] = web.get("symphony/local-issues?q=" + key)["issues"]
+            proof = issue["workspace"]["handoff"]
+            page = desktop.client.post("/api/v1/workbench", headers=desktop.auth,
+                                       json=dict(action="jobs", limit=10, after=0))
+            [job] = page.json()["result"]["jobs"]
+            assert proof["check_state"] == job["check_state"] == "unknown"
+            for item in (proof, job["handoff"]):
+                assert item["execution_id"] == key and item["handoff_state"] == "unknown"
+                assert item["run_deadline_ms"] == 52000
+                assert item["time_limits"]["total_deadline_ms"] == 40000
+                assert item["time_limits"]["queue_deadline_ms"] == 30000
+        assert before == [records_digest(p) for p in (rig.station, rig.gateway)]
+        assert rig.count("submitTool") == rig.held() == 1 and not rig.count("cancelTool")
+
+
 def test_board_read_guard_detects_late_worker_progress(rig, monkeypatch):
     """A deliberately contaminated GET must fail the same invariant as production reads."""
     from test_site_workflows import prepare
@@ -1989,8 +2032,15 @@ def test_local_continuation_uses_receipt_not_request(monkeypatch, task_status, r
     assert task == details["task"] == before
 
 
-def test_preflight_timeout_refuses_this_attempt_only(rig, monkeypatch):
-    async def offline(*a, **kw):
+@pytest.mark.parametrize("timeout_ms", [1900, 9200])
+def test_preflight_timeout_refuses_this_attempt_only(rig, monkeypatch, timeout_ms):
+    config = json.loads(rig.path.read_bytes())
+    config["network_ms"] = {"query": timeout_ms}
+    rig.path.write_text(json.dumps(config))
+    attempts = []
+
+    async def offline(_gateway, _target, _context, timeout, action, _args):
+        attempts.append((action, timeout))
         raise TimeoutError()
 
     with rig.server() as s:
@@ -1999,6 +2049,7 @@ def test_preflight_timeout_refuses_this_attempt_only(rig, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(Gateway, "invoke", offline)
             refusal = call(user, "jobs", body, 503)
+        assert attempts == [("describe", timeout_ms)]
         assert refusal["acceptance"] == "rejected" and refusal["request_id"] == body["request_id"]
         assert refusal["retryable"] is False
         assert not rig.rows() and not rig.held() and not rig.jobs()

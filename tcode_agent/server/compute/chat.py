@@ -224,6 +224,13 @@ class Turn:
             log.warning("Site Job Protocol %s unavailable (%s)", method, type(error).__name__)
             if method != "submit_job":
                 return ToolResult(title="异步任务", output="", error="当前会话无法访问该工具或任务。")
+            # Only the read-only preflight can reject this exact attempt with proof
+            # that it never reserved a slot. A timeout during admission is ambiguous.
+            if (dispatching and isinstance(error, Rejected) and error.status == 503
+                    and error.code == "target_unavailable"
+                    and getattr(error, "request_id", None) == request.request_id):
+                return stop("暂时无法连接本站计算服务，本次请求未提交。请稍后再试。",
+                            submission_state="submission_not_sent")
             if not dispatching:
                 return stop("请核对当前会话的工具、参数和附件，尚未提交。", submission_state="submission_not_sent")
             return stop("本站受理结果待核实，请打开“远程计算”查看。请勿重复提交。")

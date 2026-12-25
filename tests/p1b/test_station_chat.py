@@ -215,6 +215,39 @@ def test_exact_version_and_scope_only(monkeypatch):
             chat.selected_files("actor", invalid)
 
 
+@pytest.mark.parametrize("case", ["preflight", "different_request", "no_proof", "late_timeout"])
+def test_only_verified_preflight_rejection_can_report_not_sent(target, monkeypatch, case):
+    monkeypatch.setattr(chat, "subject", lambda actor: ("site", "tenant", "subject"))
+    actor = SimpleNamespace(check=lambda: True)
+    origin = dict(session_id="s", request_id="r")
+
+    async def fail(_actor, request, *, session):
+        if case == "late_timeout":
+            raise TimeoutError()
+        error = chat.Rejected(503, "target_unavailable")
+        if case != "no_proof":
+            error.request_id = request.request_id if case == "preflight" else "other"
+        raise error
+
+    service = SimpleNamespace(targets=lambda _: {"targets": [target]}, submit=AsyncMock(side_effect=fail))
+    turn = chat.Turn(actor, origin, {"A.idx": item("A.idx", "id-i"), "B.csv": item("B.csv", "id-s")}, service)
+    desc = turn.definitions()["mcp_job-protocol-mcp_submit_job"]
+    tool = MCPTool(desc["server"], desc["tool"], desc["description"], desc["inputSchema"], desc["_meta"])
+    args = dict(target_server="pair", target_tool="compare", target_args=dict(index="A.idx", source="B.csv"))
+    stamp, token = active_origin.set(origin), turn_catalog.set(turn)
+    try:
+        answer = asyncio.run(turn.call(tool, args, ToolContext("s", "m", "build", None)))
+    finally:
+        turn_catalog.reset(token)
+        active_origin.reset(stamp)
+    service.submit.assert_awaited_once()
+    assert answer.metadata["should_end_turn"] and not answer.metadata.get("accepted_async")
+    if case == "preflight":
+        assert answer.metadata["submission_state"] == "submission_not_sent" and "未提交" in answer.output
+    else:
+        assert "submission_state" not in answer.metadata and "请勿重复提交" in answer.output
+
+
 def test_site_catalog_only_while_current_and_no_cross_session_or_implicit_grants(target, monkeypatch):
     monkeypatch.setattr(chat, "subject", lambda actor: ("site", "tenant", "subject"))
     monkeypatch.setattr(MCPManager, "_initialized", True)
