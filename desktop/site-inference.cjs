@@ -40,10 +40,12 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
         binding(latest) === binding(row)) return row;
     if (latest?.live && binding(latest) === binding(row) && latest.offline)
       throw new SiteError('暂时无法连接站点，请检查网络后重试', 503);
-    if (!latest?.live || binding(latest) !== binding(row) || summary(latest).status !== 'online') {
-      throw new SiteError('站点账号已变化，请重新选择模型', 401);
+    if (latest?.live && binding(latest) === binding(row)) {
+      const state = summary(latest).status;
+      if (state === 'authorizing') throw new SiteError('正在核对站点账号，请稍后重试', 503);
+      if (state === 'online') return latest;
     }
-    return latest;
+    throw new SiteError('站点账号已变化，请重新选择模型', 401);
   }
 
   const eligible = row => row?.subject && !row.review && (row.live || renewing(row));

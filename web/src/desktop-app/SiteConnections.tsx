@@ -116,7 +116,7 @@ export default function SiteConnections(props: { origin?: string; onClose: () =>
       const changed = JSON.stringify(data()?.sites) !== JSON.stringify(result.sites);
       setData(result);
       if ((payload.action === 'list' && changed) ||
-          ['login', 'logout', 'remove', 'check', 'alias', 'save'].includes(payload.action)) {
+          ['logout', 'remove', 'check', 'alias', 'save'].includes(payload.action)) {
         window.dispatchEvent(new Event('tcode:site-connections'));
       }
       if (payload.action === 'cancel' || payload.action === 'login' || result.candidate) clearLogin();
@@ -134,7 +134,12 @@ export default function SiteConnections(props: { origin?: string; onClose: () =>
         const next = await desktop?.siteAccount?.({ action: 'list' }).catch(() => undefined);
         if (next?.sites && number === request) setData(next);
       }
-    } finally { if (request === number) setBusy(false); }
+    } finally {
+      // A failed or cancelled replacement also ends the authorizing state.
+      // Refresh the shell even if its login dialog has already closed.
+      if (payload.action === 'login') window.dispatchEvent(new Event('tcode:site-connections'));
+      if (request === number) setBusy(false);
+    }
   }
   function close() {
     if (target()) {

@@ -92,6 +92,8 @@ function scenario(t, options = {}) {
   t.after(() => { current.close(); fs.rmSync(root, { recursive: true, force: true }); });
   return {
     act, calls, add, urls, server, secure,
+    pages: () => current.pages.size,
+    access: (id, binding) => current.inference.pageAccess(id, binding, new AbortController().signal),
     run: cmd => current.inference.run(cmd, null, new AbortController().signal),
     async login(origin, remember = true) {
       const id = await add(origin);
@@ -185,6 +187,39 @@ test('P1-B-5,7 parallel native logins, no secrets in summary/disk/URL, remember 
   assert.equal(f.server(A).count, 0);
   assert.equal(f.server(B).count, 0);
 });
+
+for (const switchUser of [false, true]) {
+  test('P7-A-6 pending login pauses the original page until confirmation, replace=' + switchUser, async t => {
+    const decision = wait(), shown = wait();
+    const f = scenario(t, {
+      studio: () => ({ owner: 'http://127.0.0.1:9301', assets: __dirname }),
+      confirm: async () => { shown.resolve(); return decision.promise; },
+    });
+    const id = await f.login(A);
+    const { binding } = (await f.act('list')).sites[0];
+    const original = await f.access(id, binding);
+    const page = (await f.act('mount', id, { binding })).page;
+    f.server(A).user = 'beta';
+    const attempt = f.act('login', id);
+    await shown.promise;
+    assert.equal((await f.act('list')).sites[0].status, 'authorizing');
+    assert.equal(f.pages(), 1);
+    await assert.rejects(f.access(id, binding), { status: 503 });
+    await assert.rejects(f.act('mount', id, { binding }));
+    decision.resolve(switchUser);
+    if (switchUser) {
+      const { sites: [next] } = await attempt;
+      assert.notEqual(next.binding, binding);
+      assert.equal(f.pages(), 0);
+      await assert.rejects(f.access(id, binding), { status: 401 });
+    } else {
+      await assert.rejects(attempt, /取消/);
+      assert.equal((await f.act('list')).sites[0].status, 'online');
+      assert.equal((await f.act('mount', id, { binding })).page, page);
+      assert.equal(await f.access(id, binding), original);
+    }
+  });
+}
 
 test('P1-B-2 three waiters rotate once, lost reply does not replay after restart', async t => {
   const f = scenario(t);

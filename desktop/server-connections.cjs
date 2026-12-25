@@ -378,10 +378,12 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
     const id = row.id;
     const valid = () => {
       const next = rows.get(id);
-      return !closed && next && !pending.has(id) && (next.live || renewing.has(next)) &&
+      // A login attempt is not a change of identity. Keep the verified
+      // frame mounted until replacement commits. pageAccess pauses traffic.
+      return !closed && next && (next.live || renewing.has(next)) &&
         inference.binding(next) === expected;
     };
-    expect(studio && valid(), invalid);
+    expect(studio && !pending.has(id) && valid(), invalid);
     const previous = [...pages.values()].find(p => p.id === id && p.binding === expected);
     if (previous) return previous.origin;
     if (openingPages.has(expected)) return openingPages.get(expected);
