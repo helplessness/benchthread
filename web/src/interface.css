@@ -28,7 +28,7 @@
 .studio-theme .studio-sessions .session-row-meta { font-size:12px; line-height:1.5; gap:6px; }
 .studio-theme .session-list-tools :is(input,select) { min-height:34px; border-radius:var(--tcode-radius-control); font-size:12px; }
 .studio-theme .session-row-actions { width:28px; height:28px; border-radius:6px; }
-.studio-theme .studio-sessions .session-list-tools.session-list-tools--workspaces { grid-template-columns:minmax(0,1fr) 72px 34px;align-items:center; }
+.studio-theme .studio-sessions .session-list-tools.session-list-tools--workspaces { grid-template-columns:minmax(0,1fr) 72px;align-items:center; }
 /* Inline answer sheet: one question in the transcript, controls outside the scrolling body. */
 .question-sheet { display:flex;flex-direction:column;min-width:0;max-width:48rem;border:1px solid var(--tcode-border);border-radius:12px;background:var(--tcode-surface);color:var(--tcode-text); }
 .question-sheet-head,.question-sheet-foot,.question-sheet nav,.question-choices { display:flex;align-items:center;flex-wrap:wrap;gap:6px; }

@@ -17,6 +17,11 @@ const text = (value, max) => {
   return value;
 };
 
+function confirmation(value) {
+  expect(typeof value === 'string' && /^[0-9a-f]{64}$/.test(value));
+  return value;
+}
+
 function command(value) {
   if (!value) return undefined;
   expect(Object.getPrototypeOf(value) === Object.prototype);
@@ -27,6 +32,14 @@ function command(value) {
   if (value.action === 'project') {
     expect(Object.keys(value).length === 2 && text(value.name, 100).trim().length);
     return { action: 'project', name: value.name };
+  }
+  if (value.action === 'review_project' || value.action === 'change_project') {
+    const { action, operation } = value;
+    const commit = action === 'change_project';
+    expect(Object.keys(value).length === (commit ? 5 : 4));
+    expect(operation === 'clear' || operation === 'trash' || (commit && operation === 'restore'));
+    return { action, operation, ...project(value),
+      ...(commit ? { confirmation_token: confirmation(value.confirmation_token) } : {}) };
   }
   expect(value.action === 'create' && Object.keys(value).length === 4);
   expect(typeof value.operation_id === 'string' && /^[a-zA-Z0-9._:-]{1,128}$/.test(value.operation_id));
@@ -108,16 +121,41 @@ function projectReply(data, cmd, row) {
       });
       return { ...ref, name: label(p.name, 200), sessions };
     });
-    return { projects };
+    if (data.deleted === undefined) return { projects };
+    expect(Array.isArray(data.deleted));
+    const deleted = data.deleted.map(item => {
+      const ref = project(item);
+      expect(!seen.has(ref.workspace_id));
+      seen.add(ref.workspace_id);
+      return { ...ref, name: label(item.name, 200), confirmation_token: confirmation(item.confirmation_token) };
+    });
+    return { projects, deleted };
   }
   if (cmd.action === 'jobs') return jobsPage(data.result, cmd, row.instance);
   if (cmd.action === 'project') return { workspace_id: id(data.result.workspace_id) };
+  if (cmd.action === 'review_project') {
+    const { total, archived, nested, confirmation_token } = data.result;
+    expect(integer(archived) <= integer(total));
+    return { total, archived, nested: integer(nested), confirmation_token: confirmation(confirmation_token) };
+  }
+  if (cmd.action === 'change_project') {
+    const reply = data.result;
+    if (cmd.operation === 'clear')
+      return { deleted_count: integer(reply.deleted_count), failed_count: integer(reply.failed_count) };
+    expect(reply.status === (cmd.operation === 'trash' ? 'deleted' : 'restored'));
+    return { status: reply.status };
+  }
   const info = session(data.result);
   expect(info.workspace_id === cmd.workspace_id && info.generation === cmd.generation);
   return info;
 }
 
-function friendly(error) {
+function friendly(error, cmd) {
+  if (['review_project', 'change_project'].includes(cmd?.action) && error?.status === 409) {
+    const message = cmd.operation === 'restore' ? '已删除列表有变化，请重新选择工作区'
+      : '请先检查是否有任务运行或会话已锁定。内容有变化时，请重新确认。';
+    return new SiteError(message, 409);
+  }
   const message = { 401: '登录已过期，请重新连接', 403: '此设备没有工作区权限，请重新授权',
     404: '本站工作区不可用，请刷新或在浏览器打开', 409: '内容已变化，请刷新后核对原稿',
     422: '请核对内容后再试', 429: '请求频繁，请稍后重试' }[error?.status] ||

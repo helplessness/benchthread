@@ -20,7 +20,7 @@ def desktop(site, web):
 
 
 def do(d, expected=200, **args):
-    tree = not args or args.get("action") in ("project", "create")
+    tree = not args or args.get("action") in ("project", "create", "review_project", "change_project")
     response = d.client.request("POST" if args else "GET", ROOT, json=args or None,
                                 headers=d.auth if tree else d.headers)
     assert response.status_code == expected, response.text[:300]
@@ -87,6 +87,57 @@ def test_new_grant_only_and_same_name_account_boundary(lab):
     a.call("devices/" + one.device, "DELETE")
     do(one, 401)
     assert do(two)
+
+
+def test_tree_clear_trash_and_restore_are_distinct_scoped_operations(lab):
+    owner = lab.owner()
+    owner.create("member@example.test")
+    other = lab.web("member@example.test")
+    d, second = desktop(lab, owner), desktop(lab, other)
+    root, first = start(lab, owner)
+    _, foreign = start(lab, other)
+    note = root / "notes.txt"
+    note.write_text("unchanged")
+    project = dict(workspace_id="demo", generation=1)
+
+    def review(operation, count):
+        result = do(d, **project, action="review_project", operation=operation)
+        assert (result["total"], result["nested"], result["archived"]) == (count, 0, 0)
+        return dict(**project, action="change_project", operation=operation,
+                    confirmation_token=result["confirmation_token"])
+
+    def deleted(device):
+        return device.client.get(ROOT, headers=device.auth).json()["deleted"]
+
+    clear = review("clear", 1)
+    do(d, 409, **{**clear, "operation": "trash"})
+    do(second, 409, **clear)
+    do(d, 409, **{**clear, "generation": 2})
+    do(d, 422, **{**clear, "operation": "purge"})
+    do(Device(lab, owner).connect(), 403, **clear)
+    assert first in str(do(d)) and foreign in str(do(second))
+    new = do(d, action="create", **project, operation_id=uuid4().hex)["session_id"]
+    do(d, 409, **clear)
+    assert do(d, **review("clear", 2)) == {"deleted_count": 2, "failed_count": 0}
+    for sid in (new, first):
+        owner.get("sessions/" + sid, 404)
+    assert any(p["name"] == "demo" and not p["sessions"] for p in do(d))
+    assert note.read_text() == "unchanged" and not deleted(d)
+    last = do(d, action="create", **project, operation_id=uuid4().hex)["session_id"]
+    trash = review("trash", 1)
+    assert do(d, **trash) == {"status": "deleted"}
+    assert last not in str(do(d)) and not deleted(second)
+    item, = deleted(d)
+    assert item.pop("name") == "demo" and item["workspace_id"] == "demo"
+    restore = dict(action="change_project", operation="restore", **item)
+    do(second, 409, **restore)
+    assert do(d, **restore) == {"status": "restored"}
+    assert last in str(do(d)) and not deleted(d)
+    do(d, 409, **trash)
+    assert do(d, **review("trash", 1))["status"] == "deleted"
+    do(d, 409, **restore)
+    owner.call("workdirs/demo/restore")
+    assert last in str(do(d)) and note.read_text() == "unchanged" and foreign in str(do(second))
 
 
 def test_native_creation_draft_cas_receipt_and_web_readback(lab):

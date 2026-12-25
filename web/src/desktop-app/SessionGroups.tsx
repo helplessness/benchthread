@@ -1,12 +1,17 @@
 import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js';
 import type { RenderStation } from '../components/sessionSources';
-import { reorderSessions } from '../utils/sessionReorder';
+import { reorderSessions, stationSort } from '../utils/sessionReorder';
+import { workspaceAccentHue, workspaceListDefaults } from '../utils/sessionWorkspaces';
+import { confirmClear, confirmTrash, WorkspaceHeading } from '../components/WorkspaceMenu';
+import { showFeedback } from '../components/FeedbackDialog';
+import type { WorkspaceSessionDeletionPreview } from '../api/sessions';
+import { flat, projectKey, stationFolders } from './stationFolders';
 import { StudioGlyph } from '../components/StudioGlyph';
 import { loginAgain, type Connection } from './SiteConnections';
-import { host, manage, where, type Project, type Summary, type Workbench } from './workbench';
+import { host, manage, request, usable, where, type DeletedProject, type ProjectRef, type Summary, type Workbench } from './workbench';
 
 type Source = { hub: Workbench };
-type Filters = { render: RenderStation; query: string; filter: string; adding: string; add: (binding: string) => void };
+type Filters = { grouped: boolean; render: RenderStation; query: string; filter: string; adding: string; add: (binding: string) => void };
 const labels = { online: '', offline: '离线', reauth: '登录', review: '核对', authorizing: '登录中', checking: '连接中' };
 
 export function LocalHeading(props: Source & { expanded: boolean; toggle: () => void; status: string; create: () => void }) {
@@ -31,7 +36,8 @@ function Station(props: Source & Filters & { id: string }) {
   const site = () => group().site;
   const active = () => h.active() === props.id;
   const [expanded, expand] = createSignal(true);
-  const [folded, fold] = createSignal(new Set<string>());
+  const [folders, setFolders] = createSignal(workspaceListDefaults());
+  const [pending, setPending] = createSignal('');
   const [name, rename] = createSignal('');
   const [busy, wait] = createSignal(false);
   // Like Web's site preferences, keep order within this device binding only.
@@ -45,28 +51,53 @@ function Station(props: Source & Filters & { id: string }) {
   const duplicate = () => h.groups().some(g => g.site.id !== props.id && where(g.site) === where(site()));
   const status = () => h.navigating() === props.id ? '打开中' : group().recovery ? '重连中'
     : busy() ? '连接中' : labels[site().status] || (group().error ? '重试' : '');
-  const projects = createMemo(() => {
-    const data = new Map<string, Project>();
-    for (const p of group().data?.projects || []) {
-      const sessions = p.sessions.filter(item => (!query() || [where(site()), host(site()), p.name, item.title]
-        .some(text => text.toLocaleLowerCase().includes(query()))) && (props.filter === 'all' ||
-          (props.filter === 'active' ? item.running : item.state === props.filter)));
-      const key = JSON.stringify([p.workspace_id, p.generation]);
-      const ids = orders().get(key) || [];
-      const rank = (id: string) => ids.includes(id) ? ids.indexOf(id) : ids.length;
-      sessions.sort((a,b) => Number(pinned().includes(b.session_id)) - Number(pinned().includes(a.session_id))
-        || rank(a.session_id) - rank(b.session_id));
-      if (!filtered() || sessions.length) data.set(key, { ...p, sessions });
+  const projects = createMemo(() => new Map((group().data?.projects || []).map(p => [projectKey(p), p])));
+  const list = createMemo(() => stationFolders([...projects().values()], { ...folders(), grouped: props.grouped },
+    pinned(), orders(), props.filter, query(), [where(site()), host(site())]));
+  const rows = () => list().rows;
+  const deleted = () => group().data?.deleted || [];
+  const disabled = () => !online() || !!pending() || !!h.navigating();
+
+  function toggle(key: 'pinned' | 'collapsed', id: string) {
+    setFolders(old => ({ ...old, [key]: old[key].includes(id) ? old[key].filter(k => k !== id) : [...old[key], id] }));
+  }
+
+  async function mutate(operation: 'clear' | 'trash' | 'restore', project: ProjectRef & { name: string }, token?: string) {
+    const original = site();
+    if (disabled() || !usable(original)) return;
+    const key = projectKey(project);
+    const current = () => h.section(props.id)?.site.binding === original.binding;
+    const target = { workspace_id: project.workspace_id, generation: project.generation, operation };
+    setPending(key);
+    let applying = false;
+    try {
+      if (operation !== 'restore') {
+        const preview = await request<WorkspaceSessionDeletionPreview>(original, { action: 'review_project', ...target });
+        if (!current() || !online() || !projects().has(key)) return;
+        const label = list().names.get(key);
+        const title = where(original) + ' · ' + (label && label !== project.name ? label + '（' + project.name + '）' : project.name);
+        const ok = operation === 'clear' ? await confirmClear(title, preview, false) : await confirmTrash(title, false);
+        if (!ok || !projects().has(key)) return;
+        token = preview.confirmation_token;
+      }
+      if (!token || !current() || !online() || h.navigating()) return;
+      applying = true;
+      const result = await request<{ failed_count?: number }>(original, { action: 'change_project', ...target, confirmation_token: token });
+      if (current() && result.failed_count)
+        await showFeedback('还有 ' + result.failed_count + ' 个会话未删除，请刷新后重试。');
+    } catch (error) {
+      if (current()) await showFeedback(error instanceof Error ? error.message : '请刷新后核对工作区状态。');
+    } finally {
+      if (applying && current()) await h.refresh(original.id, true, true);
+      setPending('');
     }
-    return data;
-  });
-  createEffect(on(createMemo(() => site().binding), () => { rename(''); fold(new Set<string>()); pin([]); order(new Map()); }));
+  }
   createEffect(on(adding, open => { if (open) expand(true); }));
   createEffect(on(createMemo(() => active() && h.view()?.detail.session_id), id => {
     if (!id || !active()) return;
     expand(true);
     const item = h.view()!.detail;
-    fold(previous => { const next = new Set(previous); next.delete(JSON.stringify([item.workspace_id, item.generation])); return next; });
+    setFolders(old => ({ ...old, collapsed: old.collapsed.filter(id => id !== projectKey(item)) }));
   }));
   async function connect() {
     if (busy()) return;
@@ -120,41 +151,60 @@ function Station(props: Source & Filters & { id: string }) {
           <button type="submit" class="wb-link" disabled={!name().trim() || !!h.navigating()}>新建</button>
         </form>
       </Show>
-      <For each={[...projects().keys()]} fallback={<Show when={online() && !adding()}>
-        <small class="wb-no-rows">{filtered() ? '没有匹配的会话' : '暂无项目'}</small>
+      <For each={[...rows().keys()]} fallback={<Show when={online() && !adding()}>
+        <small class="wb-no-rows">{filtered() ? '没有匹配的会话' : props.grouped ? '暂无项目' : '暂无会话'}</small>
       </Show>}>{key => {
-        const project = createMemo<Project>(previous => projects().get(key) || previous, projects().get(key)!);
-        const open = () => filtered() || !folded().has(key);
-        const current = () => active() && h.view()?.detail.workspace_id === project().workspace_id &&
-          h.view()?.detail.generation === project().generation;
-        const sessions = createMemo(() => new Map(project().sessions.map(s => [s.session_id, s])));
-        return <section class="session-workspace-group" data-current={current() || undefined}>
-          <div class="session-workspace-heading wb-project">
-            <button type="button" class="wb-group-label" aria-expanded={open()} title={project().name}
-              onClick={() => fold(prev => { const next = new Set(prev); if (next.has(key)) next.delete(key); else next.add(key); return next; })}>
-              <StudioGlyph name="next" size={14}/><StudioGlyph name="assets" size={16}/>
-              <bdi>{project().name}</bdi><small>{sessions().size}</small>
-            </button>
-            <button type="button" class="wb-icon" aria-label={'在' + project().name + '新建会话'} data-hint="新建会话"
-              disabled={!online() || !!h.navigating()} onClick={() => void h.create(props.id, project())}>
-              <StudioGlyph name="compose" size={14}/>
-            </button>
-          </div>
+        const grouped = key !== flat;
+        const project = () => projects().get(key);
+        const title = () => list().names.get(key) || '';
+        const open = () => !grouped || filtered() || !folders().collapsed.includes(key);
+        const sessions = () => rows().get(key) || new Map<string, Summary>();
+        const isTop = () => folders().pinned.includes(key);
+        const peers = () => [...rows().keys()].filter(id => folders().pinned.includes(id) === isTop());
+        const neighbor = (step: number) => { const ids = peers(); return ids[ids.indexOf(key) + step]; };
+        const move = (target: string) => {
+          if (!target || disabled() || !grouped) return;
+          const order = reorderSessions([...list().names.keys()], peers(), key, target);
+          setFolders(old => ({ ...old, order }));
+        };
+        return <section classList={{ 'session-workspace-group': grouped }}
+          style={grouped ? { '--workspace-hue': String(workspaceAccentHue(key)) } : undefined}
+          ref={el => { if (grouped) stationSort(el, move); }}
+          data-workspace-sort-id={grouped ? key : undefined}
+          data-sort-group={grouped ? JSON.stringify([props.id, isTop()]) : undefined}
+          data-current={grouped && active() && h.view() && projectKey(h.view()!.detail) === key || undefined}>
+          <Show when={grouped}>
+            <WorkspaceHeading title={title()} scope={where(site())} expanded={open()}
+              toggle={() => toggle('collapsed', key)} count={sessions().size} countLabel={sessions().size + ' 个会话'}
+              pinned={isTop()} togglePin={() => toggle('pinned', key)}
+              rename={label => setFolders(old => ({ ...old, names: { ...old.names, [key]: label } }))}
+              canMove={step => !disabled() && !!neighbor(step)} move={step => move(neighbor(step))}
+              disabled={disabled()} createLabel={'在' + title() + '新建会话'}
+              create={() => { const p = project(); if (p && !disabled()) void h.create(props.id, p); }}
+              clear={() => { const p = project(); if (p) void mutate('clear', p); }}
+              remove={() => { const p = project(); if (p) void mutate('trash', p); }}/>
+          </Show>
           <Show when={open()}>
             <div class="space-y-1">
               <For each={[...sessions().keys()]}>{id => {
                 const entry = createMemo<Summary>(prev => sessions().get(id) || prev, sessions().get(id)!);
                 const binding = site().binding;
-                const enabled = () => !!binding && h.section(props.id)?.site.binding === binding && online() &&
-                  sessions().has(id) && !h.navigating();
+                const enabled = () => !!binding && h.section(props.id)?.site.binding === binding && !disabled() && sessions().has(id);
                 const isPinned = () => pinned().includes(id);
                 const peers = () => [...sessions().keys()].filter(other => pinned().includes(other) === isPinned());
                 const neighbor = (step: number) => { const list = peers(); return list[list.indexOf(id) + step]; };
+                const drop = (other: string) => {
+                  if (!enabled() || !other) return;
+                  const ids = reorderSessions(list().full.get(key) || [], peers(), id, other);
+                  order(o => new Map(o).set(key, ids));
+                };
                 return props.render({
+                  sortGroup: JSON.stringify([props.id, key]), drop,
+                  get workspace() { return grouped ? undefined : list().names.get(projectKey(entry())); },
                   id,
                   get title() { return entry().title; },
                   get updated() { return entry().updated; },
-                  get current() { return current() && h.view()?.detail.session_id === id; },
+                  get current() { return active() && h.view()?.detail.session_id === id; },
                   get enabled() { return enabled(); },
                   get running() { return entry().running; },
                   get outcome() { return entry().outcome; },
@@ -164,14 +214,7 @@ function Station(props: Source & Filters & { id: string }) {
                     if (enabled()) pin(ids => ids.includes(id) ? ids.filter(k => k !== id) : [id, ...ids]);
                   },
                   canMove: step => enabled() && !!neighbor(step),
-                  move(step) {
-                    const other = neighbor(step);
-                    if (!enabled() || !other) return;
-                    const all = group().data!.projects.find(p => p.workspace_id === project().workspace_id)!.sessions;
-                    const prev = orders().get(key) || [];
-                    const ids = [...new Set([...prev, ...all.map(s => s.session_id)])];
-                    order(o => new Map(o).set(key, reorderSessions(ids, peers(), id, other)));
-                  },
+                  move(step) { drop(neighbor(step)); },
                   select(action) { if (enabled()) void h.open(props.id, entry(), action); },
                 });
               }}</For>
@@ -179,6 +222,18 @@ function Station(props: Source & Filters & { id: string }) {
           </Show>
         </section>;
       }}</For>
+      <Show when={!filtered() && deleted().length > 0}>
+        <details class="wb-trash">
+          <summary>已删除工作区（{deleted().length}）</summary>
+          <For each={deleted()}>{(item: DeletedProject) =>
+            <div class="wb-row">
+              <bdi title={item.name}>{item.name}</bdi>
+              <button type="button" class="wb-link" aria-label={'恢复工作区：' + item.name} disabled={disabled()}
+                onClick={() => void mutate('restore', item, item.confirmation_token)}>恢复</button>
+            </div>}
+          </For>
+        </details>
+      </Show>
     </Show>
   </section>;
 }

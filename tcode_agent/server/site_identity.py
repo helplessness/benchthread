@@ -308,6 +308,14 @@ def workspace_granted(db, device):
         (device, now())).fetchone() is not None
 
 
+def check_workspace(request):
+    principal = actor(request, web=False)
+    if principal.device:
+        with auth._connect() as db:
+            require(workspace_granted(db, principal.device), 403, "当前设备没有工作区权限")
+    return principal
+
+
 def workspace_principal(db, device, key):
     """A page lives across token rotation, never across revocation or re-pairing."""
     if not workspace_granted(db, device):

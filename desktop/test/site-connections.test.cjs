@@ -621,6 +621,40 @@ test('P6 native projection rejects foreign responses and never handles file path
   assert.equal((await call()).sites[0].binding, binding);
 });
 
+test('folder operations use the current binding, review the right scope and never accept purge or paths', async t => {
+  const f = scenario(t);
+  const id = await f.login(A, false);
+  const binding = (await f.act('list')).sites[0].binding;
+  const call = async command => (await f.act('workspace', id, { binding, command })).workspace;
+  const project = { workspace_id: 'demo', generation: 1 };
+  const review = { action: 'review_project', operation: 'clear', ...project };
+  const confirmation_token = 'f'.repeat(64);
+  const commit = { ...review, action: 'change_project', confirmation_token };
+  const size = f.calls.length;
+  for (const cmd of [{ ...review, operation: 'purge' }, { ...review, path: '/tmp' },
+    { ...commit, confirmation_token: 'guess' }, { ...commit, operation: 'purge' }, { ...commit, generation: 0 }])
+    await assert.rejects(call(cmd));
+  assert.equal(f.calls.length, size);
+  const reply = result => { f.server(A).workbench = row => ({ ...row, result: { ...result, path: 'hidden' } }); };
+  const preview = { total: 2, nested: 1, archived: 1, confirmation_token };
+  reply(preview);
+  assert.deepEqual(await call(review), preview);
+  reply({ ...preview, archived: 3 });
+  await assert.rejects(call(review));
+  reply({ deleted_count: 3, failed_count: 0 });
+  assert.deepEqual(await call(commit), { deleted_count: 3, failed_count: 0 });
+  reply({ status: 'deleted' });
+  assert.deepEqual(await call({ ...commit, operation: 'trash' }), { status: 'deleted' });
+  await assert.rejects(call({ ...commit, operation: 'restore' }));
+  const deleted = { ...project, name: 'demo', confirmation_token };
+  f.server(A).workbench = row => ({ ...row, projects: [], deleted: [{ ...deleted, path: 'hidden' }] });
+  assert.deepEqual(await call(), { projects: [], deleted: [deleted] });
+  f.server(A).workbench = row => ({ ...row, deleted: [deleted] });
+  await assert.rejects(call());
+  reply({ status: 'restored' });
+  assert.deepEqual(await call({ ...commit, operation: 'restore' }), { status: 'restored' });
+});
+
 test('P7-B task pages are bounded and reduced to a single verified principal', async t => {
   const f = scenario(t);
   const id = await f.login(A, false);

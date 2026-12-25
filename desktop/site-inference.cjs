@@ -64,7 +64,7 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
 
   async function exchange(row, route, guard, options = {}) {
     const read = (!options.body && (!options.method || options.method === 'GET')) ||
-      (route === '/api/v1/workbench' && options.body?.action === 'jobs');
+      (route === '/api/v1/workbench' && ['jobs', 'review_project'].includes(options.body?.action));
     for (let attempt = 0; ; ++attempt) {
       let value;
       try {
@@ -230,7 +230,7 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
       const data = await exchange(row, api.ROUTE, guard, { body });
       return api.projectReply(data, body, row);
     } catch (error) {
-      throw api.friendly(error);
+      throw api.friendly(error, body);
     } finally {
       streams.delete(key);
     }

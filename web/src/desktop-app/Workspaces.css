@@ -43,22 +43,22 @@ html.studio-theme .studio-shell[data-remote=true][data-nav=false]>.studio-topbar
 .wb-group-label small,.wb-no-rows { font-size:11px; color:var(--bench-subtle); font-weight:400 }
 .wb-group-label small { max-width:45%; text-overflow:ellipsis; white-space:nowrap; overflow:hidden }
 .wb-group-head[data-active=true] .wb-group-label,.wb-group-label:hover { color:var(--bench-accent) }
-.wb-group-head .wb-icon,.wb-project .wb-icon { padding:5px; color:var(--bench-muted) }
+.wb-group-head .wb-icon,[data-multi-site] .session-workspace-heading>.wb-icon { padding:5px; color:var(--bench-muted) }
 .wb-add-site { padding:7px 8px; cursor:pointer; border-radius:7px; margin-top:5px; width:100%; font-size:12px }
 .wb-add-site:hover,.wb-group-head:hover { background:var(--bench-hover) }
 .wb-source { margin-top:5px }
 .wb-no-rows { display:block; margin:4px 0 7px 32px }
 .wb-project-add { padding:4px 0 4px 12px }
-.wb-project .wb-group-label { padding:0; font-weight:inherit; color:inherit; font-size:inherit }
-.wb-project .wb-group-label small { margin-left:auto }
+.wb-trash { margin:6px 0 4px 17px; font-size:12px; color:var(--bench-muted) }
+.wb-trash summary { padding:5px 2px; cursor:pointer }
+.wb-trash bdi { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.wb-trash .wb-row { padding-left:12px }
 .studio-sessions [data-multi-site] .session-workspace-name {
   display:block; white-space:nowrap; text-overflow:ellipsis;
 }
 .studio-sessions [data-multi-site] .session-workspace-count { min-width:1em }
 html.studio-theme .studio-shell .studio-sessions .session-list-scroll[data-multi-site] .session-workspace-group { margin-left:13px }
 html.studio-theme .studio-shell .studio-sessions .session-list-scroll[data-multi-site] .session-workspace-heading { gap:4px }
-html.studio-theme .studio-shell .studio-sessions .session-list-scroll[data-multi-site] .wb-project { display:flex; align-items:center }
-html.studio-theme .studio-shell .studio-sessions .session-workspace-toggle[hidden] { display:none!important }
 .wb-warning { color:var(--bench-warn); overflow-wrap:anywhere; padding:3px 6px; font-size:12px }
 .wb-row { min-height:26px; gap:3px }
 .wb-row input { padding:6px 8px; background:var(--bench-bg); border:1px solid var(--bench-edge); border-radius:7px; min-width:0; width:100%; font:inherit }

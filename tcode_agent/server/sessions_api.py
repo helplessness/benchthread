@@ -1249,6 +1249,36 @@ class ClearWorkspaceSessionsRequest(BaseModel):
     confirmation_token: str = Field(min_length=64, max_length=64)
 
 
+def _site_removal_snapshot(request, context, sessions):
+    """Apply the single-session checks to every member before marking any of them pending."""
+    from . import site_identity
+    from .compute.sessions import require_sessions_idle
+
+    user = site_identity.check_workspace(request).user
+    workdir_utils.verified_site_path(user.tenant_id, user.user_id, context.workspace_id)
+    state = workdir_utils.workspace_state(ServerState.get_workdir(), context)
+    if not state or state["status"] != "active" or (context.tenant_id, context.user_id) != (user.tenant_id, user.user_id):
+        raise HTTPException(409, "工作区已变化，请重新选择")
+    versions = []
+    for s in sessions:
+        if (s.tenant_id != user.tenant_id or s.user_id != user.user_id or s.workspace_id != context.workspace_id
+                or not site_history.private(s)
+                or s.metadata.get("workspace_generation") != state["generation"]):
+            raise HTTPException(409, "工作区含无法核对的会话，未执行操作")
+        _require_session_stopped(s)
+        versions.append([s.id, s.current_revision, str(s.last_active_at), SessionManager.is_archived_session(s)])
+    require_sessions_idle(user.tenant_id, user.user_id, [s.id for s in sessions])
+    return [user.tenant_id, user.user_id, context.workspace_id, state["generation"],
+            str(state["updated_at"]), sorted(versions)]
+
+
+def _require_session_stopped(target):
+    if (target.metadata or {}).get("archive_locked"):
+        raise HTTPException(409, "会话已锁定，无法删除")
+    if _is_chat_session_busy(target.id) or ServerState.get_turn_task(target.id):
+        raise HTTPException(409, "会话正在运行，请先停止")
+
+
 async def _workspace_session_deletion_snapshot(workspace_id: str, request: Request):
     if not workspace_id or workspace_id != workdir_utils.sanitize_workdir_name(workspace_id):
         raise HTTPException(400, "工作区标识无效")
@@ -1274,11 +1304,12 @@ async def _workspace_session_deletion_snapshot(workspace_id: str, request: Reque
         raise HTTPException(409, "该工作区有会话正在保存，请稍后重试")
     known_ids = set(session_ids)
     roots = [session for session in sessions if session.parent_id not in known_ids]
+    stamp = _site_removal_snapshot(request, context, sessions) if site_history.configured() else session_ids
     return owner, session_ids, {
         "total": len(roots),
         "archived": sum(SessionManager.is_archived_session(session) for session in roots),
         "nested": len(sessions) - len(roots),
-        "confirmation_token": hashlib.sha256(json.dumps(session_ids).encode()).hexdigest(),
+        "confirmation_token": hashlib.sha256(json.dumps(stamp).encode()).hexdigest(),
     }
 
 
@@ -1327,10 +1358,7 @@ async def delete_session(session_id: str, request: Request):
         raise HTTPException(404, "Session not found")
     _require_private_session(request, target)
     if site_history.configured():
-        if (target.metadata or {}).get("archive_locked"):
-            raise HTTPException(409, "会话已锁定，无法删除")
-        if _is_chat_session_busy(session_id) or ServerState.get_turn_task(session_id):
-            raise HTTPException(409, "会话正在运行，请先停止")
+        _require_session_stopped(target)
         # Same event-loop turn as the pending mark. Admission rechecks that
         # mark after MCP discovery, inside its acceptance transaction.
         from .compute.sessions import require_session_idle

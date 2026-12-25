@@ -35,6 +35,17 @@ class NewProject(Strict):
     name: str = Field(min_length=1, max_length=100)
 
 
+class ReviewProject(Project):
+    action: Literal["review_project"]
+    operation: Literal["clear", "trash"]
+
+
+class ChangeProject(Project):
+    action: Literal["change_project"]
+    operation: Literal["clear", "trash", "restore"]
+    confirmation_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class NewSession(Project):
     action: Literal["create"]
     operation_id: Token
@@ -89,7 +100,8 @@ class Lookup(Selection):
     operation_id: Token
 
 
-Command = TypeAdapter(Annotated[Union[Draft, Save, Lookup, NewSession, NewProject, Jobs, Attachment, FromResult],
+Command = TypeAdapter(Annotated[Union[Draft, Save, Lookup, NewSession, NewProject, Jobs, Attachment, FromResult,
+                                    ReviewProject, ChangeProject],
                                 Field(discriminator="action")])
 
 
@@ -136,10 +148,32 @@ def _item(session):
                 running=running, state=state, outcome=outcome)
 
 
-def _index(user, sessions):
-    result = []
+def _project_token(actor, ref, operation, version):
+    return digest([site().instance, actor.device, _owner(actor.user, ref.workspace_id),
+                   ref.generation, operation, version])[7:]
+
+
+def _restore_token(actor, ref, state):
+    return _project_token(actor, ref, "restore", str(state["updated_at"]))
+
+
+def _index(actor, sessions, include_deleted):
+    user = actor.user
+    result, deleted = [], []
+    # One lifecycle snapshot. Never present the same project as both active and deleted.
     for path, state in workdirs.list_user_workdir_entries(
-            str(current().root), tenant_id=user.tenant_id, user_id=user.user_id):
+            str(current().root), tenant_id=user.tenant_id, user_id=user.user_id, include_hidden=include_deleted):
+        if include_deleted and state.get("status") == "deleted":
+            try:
+                ref = Project(workspace_id=path.name, generation=state["generation"])
+                desktop_scope.verify_marker(path, state)
+            except (ValueError, OSError, KeyError):
+                continue
+            deleted.append(dict(**ref.model_dump(), name=state.get("display_name") or path.name,
+                                confirmation_token=_restore_token(actor, ref, state)))
+            continue
+        if state.get("status") != "active":
+            continue
         try:
             generation = state["generation"]
             _verify(user, Project(workspace_id=path.name, generation=generation))
@@ -151,7 +185,7 @@ def _index(user, sessions):
         rows.sort(key=lambda item: (-item["updated"], item["session_id"]))
         result.append(dict(workspace_id=path.name, name=state.get("display_name") or path.name,
                            generation=generation, sessions=rows))
-    return result
+    return result, deleted
 
 
 @router.get(ROOT, include_in_schema=False)
@@ -159,8 +193,13 @@ async def index(request: Request):
     actor = _access(request)
     user = actor.user
     sessions = await SessionManager.list(tenant_id=user.tenant_id, user_id=user.user_id)
-    projects = await asyncio.to_thread(_index, user, sessions)
-    return dict(**_identity(actor), projects=projects)
+    allowed = False
+    if actor.device:
+        from . import auth
+        with auth._connect() as db:
+            allowed = site_identity.workspace_granted(db, actor.device)
+    projects, deleted = await asyncio.to_thread(_index, actor, sessions, allowed)
+    return dict(**_identity(actor), projects=projects, deleted=deleted)
 
 
 async def _session(actor, selected):
@@ -195,8 +234,40 @@ def _result_attachment(actor, cmd):
         raise HTTPException(exc.status, "请重新核对原任务和结果权限") from None
 
 
+async def _manage_project(request, actor, cmd):
+    from . import sessions_api, workspaces_api
+
+    user = site_identity.check_workspace(request).user
+    key = cmd.workspace_id
+    if cmd.operation == "restore":
+        ctx = workdirs.WorkspaceContext(**_owner(user, key))
+        state = workdirs.workspace_state(str(current().root), ctx)
+        require(state and state["status"] == "deleted" and state["generation"] == cmd.generation
+                and cmd.confirmation_token == _restore_token(actor, cmd, state), 409)
+        await workspaces_api.restore_from_trash(key, request, expected_state=state)
+        return {"status": "restored"}
+
+    _verify(user, cmd)
+    preview = await sessions_api.preview_workspace_session_deletion(key, request)
+    _verify(actor.check(), cmd)
+    snapshot = preview["confirmation_token"]
+    token = _project_token(actor, cmd, cmd.operation, snapshot)
+    if isinstance(cmd, ReviewProject):
+        return {**preview, "confirmation_token": token}
+    require(cmd.confirmation_token == token, 409, "工作区已变化，请核对后重试")
+    # The existing Web handlers check the underlying snapshot again at the mutation boundary.
+    if cmd.operation == "trash":
+        await workspaces_api.move_to_trash(key, request, expected_snapshot=snapshot)
+        return {"status": "deleted"}
+    result = await sessions_api.clear_workspace_sessions(
+        key, sessions_api.ClearWorkspaceSessionsRequest(confirmation_token=snapshot), request)
+    return dict(deleted_count=len(result["deleted_ids"]), failed_count=result["failed_count"])
+
+
 async def _perform(request, actor, cmd):
     user = actor.user
+    if isinstance(cmd, (ReviewProject, ChangeProject)):
+        return await _manage_project(request, actor, cmd)
     if isinstance(cmd, Jobs):
         from .compute.sessions import job_summaries
 
@@ -253,10 +324,10 @@ async def command(request: Request):
         cmd = Command.validate_python(decode(await request.body()))
     except (ValueError, TypeError, RecursionError):
         raise HTTPException(422) from None
-    # The device tree can create entries and list task summaries. Draft text requires an authenticated
+    # The device tree can manage projects and list task summaries. Draft text requires an authenticated
     # Web page and a verified context, including in the installed application.
     if actor.device:
-        require(isinstance(cmd, (NewProject, NewSession, Jobs)), 403)
+        require(isinstance(cmd, (NewProject, NewSession, Jobs, ReviewProject, ChangeProject)), 403)
     try:
         result = await _perform(request, actor, cmd)
     except site_turns.Conflict as exc:

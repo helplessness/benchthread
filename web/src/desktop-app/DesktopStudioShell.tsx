@@ -34,7 +34,8 @@ export default function DesktopStudioShell(props: StudioShellProps) {
       return <LocalHeading hub={hub} expanded={expanded()} toggle={() => expand(!expanded())}
         status={props.status} create={props.onNewSession}/>;
     },
-    stations: (query: () => string, filter: () => string, render: RenderStation) => <SiteGroups hub={hub} query={query()} render={render}
+    stations: (query: () => string, filter: () => string, render: RenderStation, grouped: () => boolean) =>
+      <SiteGroups hub={hub} query={query()} render={render} grouped={grouped()}
       filter={filter()} adding={adding()} add={add}/>,
   };
   const start = () => {

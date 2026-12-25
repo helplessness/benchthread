@@ -1,0 +1,43 @@
+import { describe, expect, it } from 'vitest';
+import { workspaceListDefaults } from '../utils/sessionWorkspaces';
+import { reorderSessions } from '../utils/sessionReorder';
+import { projectKey, stationFolders } from './stationFolders';
+
+const item = (project: string, id: string, updated: number, running = false) => ({
+  workspace_id: project, generation: 1, session_id: id, title: 'task ' + id, updated, running,
+});
+const a = { workspace_id: 'A', name: 'alpha', generation: 1, sessions: [item('A', 'a', 1), item('A', 'b', 4, true)] };
+const b = { workspace_id: 'B', name: 'beta', generation: 1, sessions: [item('B', 'c', 3, true)] };
+const c = { workspace_id: 'C', name: 'gamma', generation: 1, sessions: [] };
+const folders = [a, b, c];
+const [ka, kb, kc] = folders.map(projectKey);
+const view = { ...workspaceListDefaults(), grouped: true, names: { [ka]: 'Saved' }, pinned: [kb] };
+
+describe('per-site folder and flat session views', () => {
+  it('keeps empty folders, both names searchable and restores each order independently', () => {
+    const orders = new Map([[ka, ['a', 'b']], ['flat', ['b', 'a', 'c']]]);
+    for (const label of ['alpha', 'saved', '']) {
+      const result = stationFolders(folders, view, [], orders, 'all', label, ['lab']);
+      expect([...result.rows.keys()]).toEqual(label ? [ka] : [kb, ka, kc]);
+      expect([...result.rows.get(ka)!.keys()]).toEqual(['a', 'b']);
+    }
+    const flat = stationFolders(folders, { ...view, grouped: false }, ['c'], orders, 'all', 'lab', ['lab']);
+    expect([...flat.rows.get('flat')!.keys()]).toEqual(['c', 'b', 'a']);
+    expect(flat.names.get(projectKey(flat.rows.get('flat')!.get('a')!))).toBe('Saved');
+    expect(a.sessions[0].workspace_id).toBe('A');
+  });
+  it('sorts recent sessions across projects and never moves filtered-out rows', () => {
+    const now = workspaceListDefaults();
+    const result = stationFolders(folders, now, [], new Map(), 'active', '', []);
+    expect(result.full.get('flat')).toEqual(['b', 'c', 'a']);
+    expect([...result.rows.get('flat')!.keys()]).toEqual(['b', 'c']);
+    const filtered = stationFolders(folders, now, [], new Map([['flat', ['c', 'a', 'b']]]), 'active', '', []);
+    expect(reorderSessions(filtered.full.get('flat')!, [...filtered.rows.get('flat')!.keys()], 'b', 'c'))
+      .toEqual(['b', 'a', 'c']);
+  });
+  it('never inherits display preferences from a previous generation', () => {
+    const result = stationFolders([{ ...a, generation: 2 }], view, [], new Map(), 'all', '', []);
+    expect([...result.names.values()]).toEqual(['alpha']);
+    expect(result.rows.has(ka)).toBe(false);
+  });
+});

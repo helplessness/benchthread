@@ -754,6 +754,10 @@ def _resume_interrupted_workspace_purges() -> int:
 
 @router.delete("/api/workdirs/{workdir_name}")
 async def delete_workdir(workdir_name: str, request: Request):
+    return await move_to_trash(workdir_name, request)
+
+
+async def move_to_trash(workdir_name: str, request: Request, *, expected_snapshot=None):
     workspace_context = _workspace_context_from_request(
         request,
         workspace_id=workdir_name,
@@ -772,6 +776,15 @@ async def delete_workdir(workdir_name: str, request: Request):
         if not target.is_dir():
             raise HTTPException(404, "workdir not found")
         current = workdir_utils.workspace_state(server_workdir, workspace_context) or {}
+        from . import site_history
+        if site_history.configured():
+            from .sessions_api import preview_workspace_session_deletion
+
+            # The same review as clearing the folder, under the workspace lock.
+            # An outstanding station job must not lose its original workspace.
+            preview = await preview_workspace_session_deletion(workdir_name, request)
+            if expected_snapshot is not None and expected_snapshot != preview["confirmation_token"]:
+                raise _workspace_changed()
         if current.get("status") in {"purging", "purge_failed", "purged"}:
             raise HTTPException(409, f"workspace is {current['status']}; retry permanent deletion")
         try:
@@ -1011,6 +1024,10 @@ async def workspace_purge_status(workdir_name: str, request: Request):
 
 @router.post("/api/workdirs/{workdir_name}/restore")
 async def restore_workdir(workdir_name: str, request: Request):
+    return await restore_from_trash(workdir_name, request)
+
+
+async def restore_from_trash(workdir_name: str, request: Request, *, expected_state=None):
     workspace_context = _workspace_context_from_request(
         request,
         workspace_id=workdir_name,
@@ -1031,6 +1048,20 @@ async def restore_workdir(workdir_name: str, request: Request):
     async with lock:
         current_state = workdir_utils.workspace_state(server_workdir, workspace_context) or {}
         current_status = str(current_state.get("status") or "active")
+        if expected_state is not None and current_state != expected_state:
+            raise _workspace_changed()
+        from . import site_history
+        if site_history.configured():
+            from .. import desktop_scope
+            from . import site_identity
+
+            site_identity.check_workspace(request)
+            if current_status != "deleted" or target.name != workdir_name:
+                raise _workspace_changed()
+            try:
+                desktop_scope.verify_marker(target, current_state)
+            except desktop_scope.Unavailable:
+                raise _workspace_changed() from None
         if current_status == "purging":
             raise HTTPException(409, "workspace permanent deletion is running")
         if current_status == "purge_failed":

@@ -288,6 +288,19 @@ describe('installed Web selection', () => {
     await h.sync();
     expect(h.frames()).toHaveLength(0);
   });
+  it('keeps other projects mounted for a verified trash entry and closes on loss of ownership', async () => {
+    const {h, child} = await opened();
+    const frame = h.frames()[0];
+    station.mockResolvedValue({...response, workspace:{projects:[], deleted:[{workspace_id:'work', generation:1}]}});
+    await h.refresh(site.id);
+    expect(h.frames()[0]).toBe(frame);
+    expect(h.view()).toBeUndefined();
+    expect(child.postMessage).toHaveBeenLastCalledWith({kind:'unavailable',session_id:'one',
+      workspace_id:'work',generation:1,workspaceRemoved:true},url);
+    station.mockResolvedValue({...response,sites:[]});
+    await h.sync();
+    expect(h.frames()).toHaveLength(0);
+  });
   it('propagates Web renames to the open page without navigating or replacing it', async () => {
     const {h, child} = await opened();
     const frame = h.frames()[0];

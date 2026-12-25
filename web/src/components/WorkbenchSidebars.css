@@ -35,7 +35,7 @@ html.studio-theme .studio-shell .session-list-tools .session-search-morph[data-o
 }
 .studio-shell .session-search-morph[data-open=true] button span,
 .studio-shell .session-search-morph[data-open=false] :is(input,.session-search-close) { display: none }
-html.studio-theme .studio-shell .session-list-tools :is(.session-search-morph button,select,.session-workspace-toggle):hover {
+html.studio-theme .studio-shell .session-list-header :is(.session-search-morph button,select,.session-workspace-toggle):hover {
   background-color: var(--bench-hover); color: var(--bench-text);
 }
 html.studio-theme .studio-shell .session-list-tools select:has(option:checked:not([value=all])) {
@@ -140,7 +140,7 @@ html.studio-theme .studio-shell .studio-tab-options button[aria-current=true] {
   html.studio-theme .studio-shell .studio-sessions .session-row { padding-right: 46px; min-height: 52px }
   html.studio-theme .studio-shell .studio-sessions .session-list-header>div:first-child { height: 44px; margin-right: 92px }
   html.studio-theme .studio-shell .studio-sessions .session-shortcuts-secondary>button,
-  html.studio-theme .studio-shell .session-list-tools :is(.session-search-morph,.session-search-morph button,select,.session-workspace-toggle),
+  html.studio-theme .studio-shell .session-list-header :is(.session-search-morph,.session-search-morph button,select,.session-workspace-toggle),
   html.studio-theme .studio-shell .studio-explorer>header button,
   html.studio-theme .studio-shell .studio-resource-nav>details>summary,
   html.studio-theme .studio-shell .studio-session-status summary,

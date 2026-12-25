@@ -7,7 +7,8 @@ export type ProjectRef = { workspace_id: string; generation: number };
 export type Selection = ProjectRef & { session_id: string };
 export type Summary = Selection & { title: string; updated: number; running: boolean; outcome?: string; state?: 'active' | 'attention' | 'completed' | 'idle' };
 export type Project = ProjectRef & { name: string; sessions: Summary[] };
-type Index = { projects: Project[] };
+export type DeletedProject = ProjectRef & { name: string; confirmation_token: string };
+type Index = { projects: Project[]; deleted?: DeletedProject[] };
 export type Site = Connection & { binding: string; instance: string; subject: NonNullable<Connection['subject']> };
 type Group = { site: Connection; data?: Index; error?: string; loading?: boolean; locked?: boolean; recovery?: { due: number; attempt: number; fallbackExpiry: number } };
 type View = { site: Site; project: Project; detail: Summary };
@@ -169,14 +170,18 @@ export function createWorkbench(openTaskBoard?: () => void) {
       if (v?.site.binding === site.binding && !project) {
         const frame = frameFor(site);
         const sameProject = data.projects.some(p => p.workspace_id === v.detail.workspace_id && p.generation === v.detail.generation);
-        // Archiving or deleting one conversation must not unmount the Web
-        // app and throw away every other session's in-memory attachments.
-        if (frame && sameProject) post(frame, { kind: 'unavailable', ...target(v.detail) });
+        // A verified trash entry is still owned by this account. Retire
+        // only that project, preserving drafts elsewhere on this page.
+        const trashed = data.deleted?.some(p => p.workspace_id === v.detail.workspace_id &&
+          p.generation === v.detail.generation);
+        const keep = frame && (sameProject || trashed);
+        if (frame && keep) post(frame, { kind: 'unavailable', ...target(v.detail),
+          ...(trashed ? { workspaceRemoved: true } : {}) });
         else if (frame) release(frame);
         batch(() => {
           setView();
-          setEmpty(frame && sameProject ? site.binding : '');
-          if (!sameProject) setNote('原项目已不可用，请重新选择。');
+          setEmpty(keep ? site.binding : '');
+          if (!sameProject && !trashed) setNote('原项目已不可用，请重新选择。');
         });
       }
       return data;

@@ -353,7 +353,7 @@ html.studio-theme .studio-shell .session-list-header>div:first-child :is(div,div
 html.studio-theme .studio-shell .studio-sessions .session-list-tools {
   display: flex; align-items: center; gap: 5px; padding: 3px 0; margin: 0;
 }
-html.studio-theme .studio-shell .session-list-tools :is(select,.session-search-morph,.session-workspace-toggle) {
+html.studio-theme .studio-shell .session-list-header :is(.session-list-tools select,.session-search-morph,.session-workspace-toggle) {
   border: 0; background: transparent; color: var(--bench-muted); font-size: 12px; height: 28px;
   min-height: 28px; border-radius: 7px;
 }
@@ -362,11 +362,10 @@ html.studio-theme .studio-shell .session-list-tools .session-search-morph button
 html.studio-theme .studio-shell .session-list-tools .session-search-morph[data-open=true] { width: 100%; background: var(--bench-bg) }
 html.studio-theme .studio-shell .session-list-tools .session-search-morph[data-open=true] ~ * { display: none }
 html.studio-theme .studio-shell .session-list-tools select { width: auto; min-width: 0; margin-left: auto }
-html.studio-theme .studio-shell .session-list-tools .session-workspace-toggle { width: 29px; padding: 3px }
-html.studio-theme .studio-shell .session-list-tools .session-workspace-toggle[aria-pressed=true] {
+html.studio-theme .studio-shell .session-list-header .session-workspace-toggle { width: 26px; min-height: 24px; height: 24px; padding: 3px; flex-shrink:0 }
+html.studio-theme .studio-shell .session-list-header .session-workspace-toggle[aria-pressed=true] {
   color: var(--bench-accent); background: var(--bench-active)
 }
-html.studio-theme .studio-shell .session-list-tools .session-workspace-toggle svg { width: 16px }
 html.studio-theme .studio-shell .studio-sessions .session-list-scroll { padding: 1px 9px 12px; scrollbar-width: thin }
 html.studio-theme .studio-shell .studio-sessions .session-workspace-group {
   background: transparent; border: none; border-radius: 0; box-shadow: none; padding: 0;

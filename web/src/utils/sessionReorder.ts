@@ -7,6 +7,13 @@ export function reorderSessions(order: string[], visible: string[], moving: stri
   return order.map(id => slots.has(id) ? next[index++] : id);
 }
 
+// A multi-site sidebar has one pointer capture host. Each station owns its
+// order and must never fall through to the local preferences after a rebind.
+const stationDrops = new WeakMap<HTMLElement, (target: string) => void>();
+export function stationSort(row: HTMLElement, drop: (target: string) => void) {
+  stationDrops.set(row, drop);
+}
+
 /** Delegated pointer capture survives keyed rows and never hijacks a short click. */
 export function sessionDragSort(host: HTMLElement, callbacks: {
   start: () => void; drop: (id: string, target: string, kind?:string) => void; end: () => void;
@@ -51,16 +58,22 @@ export function sessionDragSort(host: HTMLElement, callbacks: {
     stopTimer(); cancelAnimationFrame(frame);
     const p = pending, d = active; pending = undefined; active = undefined;
     if (!d || !p) return;
-    const positions = new Map(d.rows.map(row => [rowId(row), row.getBoundingClientRect().top]));
+    const positions = new Map(d.rows.map(row => [row, row.getBoundingClientRect().top]));
     for (const row of d.rows) {
       row.style.transition = 'none'; row.style.removeProperty('--session-drag-y'); row.classList.remove('is-session-dragging');
     }
     host.classList.remove('is-session-sorting');
     if (host.hasPointerCapture(p.id)) host.releasePointerCapture(p.id);
-    if (commit && d.from !== d.to) callbacks.drop(rowId(p.row), rowId(d.rows[d.to]),p.row.dataset.workspaceSortId===undefined?'session':'workspace');
+    const target = d.rows[d.to];
+    if (commit && d.from !== d.to && p.row.isConnected && target.isConnected
+      && p.row.dataset.sortGroup === target.dataset.sortGroup) {
+      const station = stationDrops.get(p.row);
+      if (station) station(rowId(target));
+      else callbacks.drop(rowId(p.row), rowId(target), p.row.dataset.workspaceSortId === undefined ? 'session' : 'workspace');
+    }
     callbacks.end();
     for (const row of rows()) {
-      const delta = (positions.get(rowId(row)) ?? row.getBoundingClientRect().top) - row.getBoundingClientRect().top;
+      const delta = (positions.get(row) ?? row.getBoundingClientRect().top) - row.getBoundingClientRect().top;
       if (animate && !reduced() && Math.abs(delta) > .5) {
         const animation = row.animate([{ translate: `0 ${delta}px` }, { translate: '0 0' }], { duration: 460, easing: 'linear(0, .25, .6, .87, 1.02, 1.07, 1.045, 1.015, 1)' });
         animations.add(animation); animation.onfinish = () => animations.delete(animation);

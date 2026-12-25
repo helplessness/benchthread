@@ -1,10 +1,10 @@
 import { workspaceStorage, namedSite, installedOwner, siteName, tellShell } from '../siteSession';
 import { toolDisplayLabel } from '../utils/userFacingLabels';
 import FeedbackDialog, { confirmAction, showFeedback } from './FeedbackDialog';
+import { confirmClear, confirmTrash, WorkspaceHeading } from './WorkspaceMenu';
 import WorkspaceBatchDialog from './WorkspaceBatchDialog';
 import FolderIcon from './FolderIcon';
 import { useClientPlatform } from '../clientPlatform';
-import { StudioGlyph } from './StudioGlyph';
 import { SessionSources, type StationRow, type SessionCommand, type StationCommand } from './sessionSources';
 import { For, Show, useContext, createSignal, createEffect, createMemo, on, onMount, onCleanup } from 'solid-js';
 import { Portal } from 'solid-js/web';
@@ -43,7 +43,7 @@ import {
 } from '../utils/sessionRuntimeNotices';
 import { preferenceKeys, readPreference } from '../utils/userPreferences';
 import UsageDetailModal from './UsageDetailModal';
-import { reorderSessions, sessionDragSort } from '../utils/sessionReorder';
+import { reorderSessions, sessionDragSort, stationSort } from '../utils/sessionReorder';
 import {
   activityLabels, parseWorkspaceList, sessionActivity, sessionIsRunning, sessionWorkspaceKey, sidebarRuntime,
   workspaceAccentHue, workspaceActivity, type SessionActivity, type WorkspaceListPreferences,
@@ -130,7 +130,6 @@ export default function SessionList(props: SessionListProps) {
   const [pinnedSessions, setPinnedSessions] = createSignal<string[]>(
     (() => { try { const value = JSON.parse(workspaceStorage().getItem('tcode.pinned-sessions') || '[]'); return Array.isArray(value) ? value.map(String) : []; } catch { return []; } })(),
   );
-  let recentSessionsRef: HTMLDivElement | undefined;
   let sessionScroll!: HTMLDivElement;
   const orderKey = `tcode.session-order:${readPreference('tcode_agent_identity_scope', 'local')}`;
   const [manualOrder, setManualOrder] = createSignal<string[]>((() => {
@@ -142,18 +141,21 @@ export default function SessionList(props: SessionListProps) {
   const { ProjectFolders, CreateProject } = platform;
   const desktop = () => platform.surface === 'desktop';
   const workspacePreferenceKey=`${orderKey}:workspaces`;
-  const [workspacePreferences,setWorkspacePreferences]=createSignal(parseWorkspaceList(readPreference(workspacePreferenceKey,'')));
+  const savedView = (() => {
+    try { return workspaceStorage().getItem(workspacePreferenceKey); } catch { return null; }
+  })();
+  const [workspacePreferences,setWorkspacePreferences]=createSignal(parseWorkspaceList(savedView));
+  const [configuredView, setConfiguredView] = createSignal(!!savedView);
   const sources = useContext(SessionSources);
   const combined = () => !!sources?.combined();
   const localActive = () => !sources || sources.currentLocal();
-  const grouped=()=>combined() || workspacePreferences().grouped;
+  const grouped = () => configuredView() ? workspacePreferences().grouped : combined();
   createEffect(on(() => sources?.searchRequest(), request => {
     if (!request) return;
     setSearchOpen(true);
     queueMicrotask(() => searchInput?.focus());
   }));
   createEffect(on(localActive, () => setContextMenu(null), { defer: true }));
-  const [renamingWorkspace,setRenamingWorkspace]=createSignal<{id:string;name:string}|null>(null);
   const [editingProject, setEditingProject] = createSignal('');
   const [creatingProject, setCreatingProject] = createSignal(false);
   const editProjectFolders = async (id: string) => {
@@ -164,7 +166,9 @@ export default function SessionList(props: SessionListProps) {
     } catch { await showFeedback('未能读取工作区，请重试。', {title:'编辑工作区'}); }
   };
   function saveWorkspaces(change:Partial<WorkspaceListPreferences>){
-    const next={...workspacePreferences(),...change};setWorkspacePreferences(next);
+    const next={...workspacePreferences(), grouped: grouped(), ...change};
+    setWorkspacePreferences(next);
+    setConfiguredView(true);
     try{workspaceStorage().setItem(workspacePreferenceKey,JSON.stringify(next));}
     catch{setSortAnnouncement('工作区显示已更新，但本地存储不可用，重启后不会保留');}
   }
@@ -435,11 +439,12 @@ export default function SessionList(props: SessionListProps) {
     }
   };
 
-  const handleDeleteWorkdir = async (name: string) => {
-    const confirmed = await confirmAction(
-      `确定删除工作目录“${workdirs().find(d=>d.name===name)?.display_name || name}”吗？\n\n运行中的任务会停止，相关沙盒容器会被删除；宿主机上的文件和历史会话会保留。`,
-    );
-    if (!confirmed) return;
+  const removalLabel = (title: string) => (namedSite ? (siteName() || '本站') : '本机') + ' · ' + title;
+
+  const handleDeleteWorkdir = async (name: string, title?: string) => {
+    if (clearingWorkspace() || workspaceMutationActive()) return;
+    const label = title || workdirs().find(d => d.name === name)?.display_name || name;
+    if (!await confirmTrash(removalLabel(label), !namedSite) || disposed) return;
     setDeletingWorkdirName(name);
     setWorkdirError('');
     try {
@@ -450,7 +455,9 @@ export default function SessionList(props: SessionListProps) {
         setSelectedWorkdirName(remaining[0]?.name || '');
       }
     } catch (e) {
-      setWorkdirError(e instanceof Error ? e.message : '删除工作目录失败');
+      const reason = e instanceof Error ? e.message : '删除工作区失败';
+      if (showWorkdirModal()) setWorkdirError(reason);
+      else await showFeedback(reason);
     } finally {
       setDeletingWorkdirName('');
     }
@@ -462,6 +469,7 @@ export default function SessionList(props: SessionListProps) {
     try {
       await restoreWorkdir(name);
       const current = await refreshWorkdirs();
+      await loadSessions();
       setSelectedWorkdirName(name || current[0]?.name || '');
     } catch (e) {
       setWorkdirError(e instanceof Error ? e.message : '恢复 Workspace 失败');
@@ -567,21 +575,12 @@ export default function SessionList(props: SessionListProps) {
   };
 
   const handleClearWorkspaceSessions = async (workspaceId: string, title: string) => {
-    if (clearingWorkspace()) return;
+    if (clearingWorkspace() || workspaceMutationActive()) return;
     setClearingWorkspace(workspaceId);
     try {
       const preview = await previewWorkspaceSessionDeletion(workspaceId);
       if (disposed) return;
-      if (!preview.total && !preview.nested) {
-        await showFeedback(`「${title}」没有可清空的会话。`, { title: '清空工作区会话', tone: 'info' });
-        return;
-      }
-      const nested = preview.nested ? `另有 ${preview.nested} 个关联子会话会一并删除。` : '';
-      const confirmed = await confirmAction(
-        `将永久删除「${title}」的 ${preview.total} 个会话，其中 ${preview.archived} 个已归档。${nested}进行中的会话会停止。\n\n工作区和本地文件将保留，已删除的会话无法恢复。`,
-        { title: '清空工作区会话', tone: 'danger', confirmLabel: '确认清空' },
-      );
-      if (!confirmed || disposed) return;
+      if (!await confirmClear(removalLabel(title), preview, !namedSite) || disposed) return;
 
       sessionStore.setStatus('正在清空工作区会话…');
       const result = await clearWorkspaceSessions(workspaceId, preview.confirmation_token);
@@ -841,7 +840,7 @@ export default function SessionList(props: SessionListProps) {
     if (!sessionSearch().trim() && sessionFilter() === 'all') {
       for (const workspace of workdirs()) {
         const id = `id:${workspace.name}`;
-        if (groups.has(id) || (!combined() && !archiveCounts().get(workspace.name))) continue;
+        if (groups.has(id)) continue;
         const title = workspacePreferences().names[id] || props.workspaceLabel?.(workspace.name)
           || workspace.project_name || workspace.display_name || workspace.name;
         groups.set(id, { id, title, sessions: [] });
@@ -878,8 +877,9 @@ export default function SessionList(props: SessionListProps) {
     const focused = () => contextMenu()?.sessionId === row.id && contextMenu()?.station === row.station;
     const menu = (event: MouseEvent) => void openSessionMenu(event, row.id, row.title, row.station);
     return <div role="button" tabindex="0"
-      title={row.description + (row.station ? ' · Alt + ↑/↓ 调整位置' : ' · 长按拖动排序；Alt + ↑/↓ 调整位置')}
-      data-session-id={row.station ? undefined : row.id} data-sort-group={row.sort} data-session-pinned={row.pin}
+      title={row.description + ' · 长按拖动排序，Alt + ↑/↓ 调整位置'}
+      ref={element => { if (row.station) stationSort(element, row.station.drop); }}
+      data-session-id={row.id} data-sort-group={row.station?.sortGroup ?? row.sort} data-session-pinned={row.pin}
       aria-disabled={row.station && !row.station.enabled || undefined}
       aria-label={row.description} aria-current={row.current ? 'true' : undefined}
       data-research-session={row.research ? 'true' : undefined} data-context-focused={focused()}
@@ -919,8 +919,8 @@ export default function SessionList(props: SessionListProps) {
     const state = () => row.attention ? 'review' : row.running ? 'running' : undefined;
     const badge = () => taskRuntimeSessionOutcomeBadge({ session_outcome_status: row.outcome });
     const status = () => row.attention ? '等待审核' : row.running ? '运行中' : badge()?.label || '空闲';
-    return <SessionRow id={row.id} title={row.title} station={row} current={row.current} pin={row.pinned}
-      description={[row.title, formatTime(normalizeTimestampMs(row.updated)), status()].join(' · ')}
+    return <SessionRow id={row.id} title={row.title} label={row.workspace} station={row} current={row.current} pin={row.pinned}
+      description={[row.title, row.workspace, formatTime(normalizeTimestampMs(row.updated)), status()].filter(Boolean).join(' · ')}
       activity={state()} activityLabel={state() ? status() : ''} running={row.running}
       showStatus={!state() && !!badge() && status() !== '已完成'} badge={badge()?.class}
       time={normalizeTimestampMs(row.updated)} status={status()} select={() => row.select()} move={row.move}/>;
@@ -991,13 +991,25 @@ export default function SessionList(props: SessionListProps) {
       </div>
 
       <div class="session-list-header shrink-0 px-2 py-2">
-        <div ref={recentSessionsRef} class="mb-2 flex items-center justify-between">
+        <div class="mb-2 flex items-center justify-between">
           <div>
             <div class="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#7bd0ff]">{combined() ? '会话' : grouped() ? '工作区' : '最近任务'}</div>
           </div>
           <Show when={!combined()}><div class="rounded-full border border-[#3e484f] bg-[#171c20] px-2 py-1 text-[10px] text-[#bdc8d1]">
             {visibleSessions().length}
           </div></Show>
+          <button type="button" class="session-workspace-toggle" aria-label="按工作区分组" aria-pressed={grouped()}
+            data-hint={grouped() ? '切换为会话列表' : '按工作区分组'} onClick={() => {
+              setContextMenu(null);
+              saveWorkspaces({grouped: !grouped()});
+            }}>
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
+              stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round">
+              <Show when={grouped()} fallback={<path d="M3 6h.5M8 6h13M3 12h.5M8 12h13M3 18h.5M8 18h13"/>}>
+                <path d="M3 7V5h6l2 2h10v13H3zM3 11h18"/>
+              </Show>
+            </svg>
+          </button>
         </div>
         <div class="session-list-tools session-list-tools--workspaces">
           <div class="session-search-morph" data-open={searchOpen()} onFocusOut={event => {
@@ -1014,9 +1026,6 @@ export default function SessionList(props: SessionListProps) {
           <select value={sessionFilter()} onChange={event=>setSessionFilter(event.currentTarget.value as 'all' | 'active' | 'attention' | 'completed')} aria-label="筛选任务状态">
             <option value="all">全部状态</option><option value="active">运行中</option><option value="attention">待处理</option><option value="completed">已完成</option>
           </select>
-          <button type="button" hidden={combined()} class="session-workspace-toggle" data-hint={grouped() ? '切换为平铺任务列表' : '按工作区分组显示任务'} aria-label="按工作区分组" aria-pressed={grouped()} onClick={()=>{setContextMenu(null);saveWorkspaces({grouped:!grouped()});}}>
-            <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7h7l2 2h9v11H3zM3 7V4h7l2 3M6 13h12M6 17h8"/></svg>
-          </button>
         </div>
       </div>
       <div class="sr-only" role="status" aria-live="polite">{sortAnnouncement()}</div>
@@ -1060,42 +1069,25 @@ export default function SessionList(props: SessionListProps) {
                 : `${group.sessions.length} 个${sessionSearch().trim() ? '匹配' : ''}会话`;
               return <section classList={{'session-workspace-group':grouped()}} style={grouped()?{'--workspace-hue':String(workspaceAccentHue(group.id))}:undefined} data-current={localActive()&&grouped()&&group.sessions.some(session=>session.session_id===sessionStore.currentSessionId())?'true':undefined} data-workspace-sort-id={grouped()?group.id:undefined} data-sort-group={grouped()?String(workspacePreferences().pinned.includes(group.id)):undefined}>
               <Show when={grouped()}>
-                <div class="session-workspace-heading" role="button" tabIndex={0} aria-label={`工作区：${group.title}`} aria-description={activityLabel()} aria-expanded={!collapsed()} title={`${activityLabel() ? activityLabel() + ' · ' : ''}点击${collapsed() ? '展开' : '折叠'}，长按拖动工作区，Alt + ↑/↓ 排序`}
-                  onClick={()=>toggleWorkspace('collapsed',group.id)} onKeyDown={event=>{if(event.target!==event.currentTarget)return;if(event.altKey&&['ArrowUp','ArrowDown'].includes(event.key)){event.preventDefault();stepWorkspace(group.id,event.key==='ArrowUp'?-1:1);}else if(['Enter',' '].includes(event.key)){event.preventDefault();toggleWorkspace('collapsed',group.id);}}}>
-                  <svg class="session-workspace-chevron" aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 5 7 7-7 7"/></svg>
-                  <span class="session-workspace-icon" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M3 11h18"/></svg></span>
-                  <Show when={workspacePreferences().pinned.includes(group.id)}><span class="session-pin-mark" aria-label="已置顶">◆</span></Show>
-                  <span class="session-workspace-name" title={group.title}>{group.title}</span>
-                  <span class="session-workspace-count" aria-label={countLabel()} title={countLabel()}>
-                    <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M20 14a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2Z"/></svg>
-                    <span>{archivedOnly() ? `归档 ${archivedOnly()}` : group.sessions.length}</span>
-                  </span>
-                  <Show when={combined() && workspaceId}>
-                    <button type="button" class="wb-icon" data-hint="新建会话" aria-label={'在本机' + group.title + '新建会话'}
-                      onKeyDown={e => e.stopPropagation()} onClick={e => { e.stopPropagation(); void openWorkdirModal(workspaceId); }}>
-                      <StudioGlyph name="compose" size={14}/>
-                    </button>
-                  </Show>
-                  <details class="session-workspace-menu" onClick={event=>event.stopPropagation()} onKeyDown={event=>{event.stopPropagation();if(event.key==='Escape'){event.currentTarget.open=false;event.currentTarget.querySelector('summary')?.focus();}}}>
-                    <summary data-hint={activityLabel() ? `${activityLabel()} · 工作区操作` : '工作区操作'} aria-label={`工作区操作：${group.title}`}>
-                      <ActivityMenuIcon state={activity()}/>
-                    </summary>
-                    <div onClick={event=>{if((event.target as Element).closest('button'))event.currentTarget.closest('details')!.open=false;}}>
-                      <button type="button" onClick={()=>toggleWorkspace('pinned',group.id)}>{workspacePreferences().pinned.includes(group.id)?'取消置顶':'置顶工作区'}</button>
-                      <button type="button" onClick={()=>setRenamingWorkspace({id:group.id,name:group.title})}>重命名</button>
-                      <Show when={ProjectFolders && workspaceId}>
-                        <button type="button" onClick={() => void editProjectFolders(workspaceId)}>编辑工作区</button>
-                      </Show>
-                      <button type="button" disabled={workspaceMoveGroup(group.id).indexOf(group.id)<=0} onClick={()=>stepWorkspace(group.id,-1)}>上移</button>
-                      <button type="button" disabled={workspaceMoveGroup(group.id).indexOf(group.id)>=workspaceMoveGroup(group.id).length-1} onClick={()=>stepWorkspace(group.id,1)}>下移</button>
-                      <Show when={workspaceId}>
-                        <button type="button" class="danger" disabled={!!clearingWorkspace()} onClick={() => void handleClearWorkspaceSessions(workspaceId, group.title)}>
-                          {clearingWorkspace() === workspaceId ? '正在清空…' : '清空工作区会话'}
-                        </button>
-                      </Show>
-                    </div>
-                  </details>
-                </div>
+                <WorkspaceHeading title={group.title} hint={activityLabel()} expanded={!collapsed()}
+                    toggle={() => toggleWorkspace('collapsed', group.id)}
+                    count={archivedOnly() ? '归档 ' + archivedOnly() : group.sessions.length} countLabel={countLabel()}
+                    create={combined() && workspaceId ? () => void openWorkdirModal(workspaceId) : undefined}
+                    createLabel={'在本机' + group.title + '新建会话'}
+                    pinned={workspacePreferences().pinned.includes(group.id)}
+                    togglePin={() => toggleWorkspace('pinned', group.id)}
+                    rename={name => saveWorkspaces({ names: { ...workspacePreferences().names, [group.id]: name } })}
+                    editFolders={ProjectFolders && workspaceId ? () => void editProjectFolders(workspaceId) : undefined}
+                    canMove={step => {
+                      const peers = workspaceMoveGroup(group.id);
+                      return !!peers[peers.indexOf(group.id) + step];
+                    }}
+                    move={step => stepWorkspace(group.id, step)}
+                    disabled={!!clearingWorkspace() || workspaceMutationActive()} clearing={!!workspaceId && clearingWorkspace() === workspaceId}
+                    remove={workspaceId ? () => void handleDeleteWorkdir(workspaceId, group.title) : undefined}
+                    clear={workspaceId ? () => void handleClearWorkspaceSessions(workspaceId, group.title) : undefined}>
+                    <ActivityMenuIcon state={activity()}/>
+                </WorkspaceHeading>
               </Show>
               <div class="space-y-1" hidden={collapsed()}>
             <For each={Array.from(rows().keys())}>
@@ -1149,7 +1141,7 @@ export default function SessionList(props: SessionListProps) {
                 };
                 const sessionTitle = () => session().title || session().messages[0]?.content || '新会话';
                 const isResearchSession = () => Boolean(researchLink(session()));
-                const label = () => grouped() ? '' : props.workspaceLabel?.(session().workspace_id || session().workdir_name || '') || session().workdir_name;
+                const label = () => grouped() ? '' : workspacePreferences().names[sessionWorkspaceKey(session())] || props.workspaceLabel?.(session().workspace_id || session().workdir_name || '') || session().workdir_name;
                 // Keep tool names, but don't repeat the indicator as a second badge.
                 const showStatus = () => runtimeLabel() !== '空闲'
                   && runtimeLabel() !== rowActivityLabel()
@@ -1173,7 +1165,7 @@ export default function SessionList(props: SessionListProps) {
           </div>
         </Show>
         </Show>
-        {sources?.stations(sessionSearch, sessionFilter, stationRow)}
+        {sources?.stations(sessionSearch, sessionFilter, stationRow, grouped)}
       </div>
 
       <Show when={contextMenu()} keyed>{menu =>
@@ -1224,13 +1216,6 @@ export default function SessionList(props: SessionListProps) {
       <Show keyed when={editingProject()}>{id => <FeedbackDialog title="编辑工作区" eyebrow="本机项目" icon={<FolderIcon/>} onClose={() => setEditingProject('')}>
         {ProjectFolders && <ProjectFolders workspace={id} changed={refreshWorkdirs}/>}
         <footer class="feedback-dialog-actions"><button type="button" onClick={() => setEditingProject('')}>完成</button></footer>
-      </FeedbackDialog>}</Show>
-      <Show when={renamingWorkspace()}>{target=><FeedbackDialog title="重命名工作区" onClose={()=>setRenamingWorkspace(null)}>
-        <form onSubmit={event=>{event.preventDefault();const name=target().name.trim();if(!name)return;saveWorkspaces({names:{...workspacePreferences().names,[target().id]:name}});setRenamingWorkspace(null);}}>
-          <p>只修改会话列表中的显示名称，不修改磁盘目录或会话归属。</p>
-          <input class="input w-full mt-3" aria-label="工作区显示名称" maxLength={100} value={target().name} ref={element=>queueMicrotask(()=>{element.focus();element.select();})} onInput={event=>setRenamingWorkspace({id:target().id,name:event.currentTarget.value})}/>
-          <div class="feedback-dialog-actions"><button type="button" onClick={()=>setRenamingWorkspace(null)}>取消</button><button type="submit" class="feedback-primary" disabled={!target().name.trim()}>保存名称</button></div>
-        </form>
       </FeedbackDialog>}</Show>
       <Show when={renamingSession()}>{target => <Portal>
         <FeedbackDialog title="重命名会话" onClose={()=>setRenamingSession(null)}>

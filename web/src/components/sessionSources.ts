@@ -15,6 +15,9 @@ export interface StationCommand {
 export interface StationRow {
   id: string;
   title: string;
+  workspace?: string;
+  sortGroup: string;
+  drop: (target: string) => void;
   updated: number;
   current: boolean;
   enabled: boolean;
@@ -40,6 +43,6 @@ export const SessionSources = createContext<{
   currentSite?: () => string;
   localOpen: () => boolean;
   home: JSX.Element;
-  stations: (query: () => string, filter: () => SessionFilter, render: RenderStation) => JSX.Element;
+  stations: (query: () => string, filter: () => SessionFilter, render: RenderStation, grouped: () => boolean) => JSX.Element;
   searchRequest: () => number;
 }>();

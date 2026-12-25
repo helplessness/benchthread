@@ -117,7 +117,9 @@ export function bindWorkspace(props: {
     if (data.kind === 'unavailable' && current() === JSON.stringify([data.session_id, data.workspace_id, data.generation])) {
       receipt = undefined;
       deliver();
-      sessionStore.deleteSession(data.session_id);
+      const removed = data.workspaceRemoved === true ? sessionStore.sessions().filter(row =>
+        (row.workspace_id || row.workdir_name) === data.workspace_id).map(row => row.session_id) : [];
+      sessionStore.deleteSessions([...new Set([data.session_id, ...removed])]);
       return;
     }
     if (data.kind === 'manage' && receipt !== undefined && receipt === data.request &&

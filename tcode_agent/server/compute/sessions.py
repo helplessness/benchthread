@@ -208,7 +208,11 @@ def board_issues(actor, workspace, sessions, query, limit, account=False, after=
 
 
 def require_session_idle(session):
-    """Do not orphan a job while the server still has work or an unresolved handoff."""
+    require_sessions_idle(session.tenant_id, session.user_id, [session.id])
+
+
+def require_sessions_idle(tenant, user, session_ids):
+    """Check the entire selection in one read, before scheduling its first deletion."""
     from ...maintenance.runtime import current
 
     service = getattr(current(), "compute", None)
@@ -219,9 +223,9 @@ def require_session_idle(session):
             active = db.execute(
                 """SELECT 1 FROM station_request r JOIN dispatch_attempt d USING(execution_id)
                    WHERE r.instance_id=? AND r.tenant_id=? AND r.user_id=?
-                   AND json_extract(r.approved_spec_ref,'$.session.session_id')=?
+                   AND json_extract(r.approved_spec_ref,'$.session.session_id') IN (SELECT value FROM json_each(?))
                    AND (d.queue_state!='done' OR d.publication_state='pending') LIMIT 1""",
-                (service.instance, session.tenant_id, session.user_id, session.id),
+                (service.instance, tenant, user, json.dumps(session_ids)),
             ).fetchone()
     except (Rejected, OSError, sqlite3.Error):
         raise HTTPException(503, "暂时无法核对会话任务，请稍后再试") from None
