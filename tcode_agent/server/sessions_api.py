@@ -494,8 +494,8 @@ def _serialize_session_summary(session: Session) -> dict[str, Any]:
         session_context=session_context,
         workdir_name=_workdir_name_from_path,
     )
+    summary["title"] = site_history.display_title(session)
     if site_history.configured():
-        summary["title"] = site_history.display_title(session)
         runtime_summary = summary["task_runtime"]
         runtime_summary["session_outcome_status"] = site_history.list_outcome(session, runtime_summary["session_outcome_status"])
     if not session.parent_id:
@@ -1223,7 +1223,7 @@ async def rename_session(session_id: str, payload: dict[str, Any], request: Requ
         session_id,
         **session_owner,
         title=title,
-        mark_user_title=site_history.configured(),
+        mark_user_title=True,
         last_active_at=datetime.now().timestamp(),
     )
     updated = await SessionManager.get(session_id, **session_owner)

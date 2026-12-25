@@ -116,6 +116,36 @@ def set_mode(p, mode):
     desktop_permissions.set_mode(RUN(api._session(p.owner, "same")), mode)
 
 
+def test_local_session_title_uses_visible_prompt_and_respects_explicit_rename(desktop_turn):
+    from tcode_agent.server import sessions_api, site_history
+    from tcode_agent.types import Message
+
+    p = desktop_turn
+    p.req.scope["query_string"] = b"workspace_id=demo"
+    sid = "local-title"
+    seed(p.root, p.owner, sid)
+    SessionManager.clear_projection_cache()
+
+    def title():
+        session = RUN(SessionManager.get(sid))
+        assert session.title == "New Chat"  # A display fallback must not write back.
+        listed = sessions_api._serialize_session_summary(session)["title"]
+        assert listed == site_history.display_title(session)
+        return listed
+
+    assert RUN(SessionManager.update(sid, title="New Chat"))
+    assert title() == "新会话"
+    messages = [Message("assistant", "ignored"), Message("user", "核对附件\n保留第二行")]
+    assert RUN(SessionManager.update(sid, messages=messages))
+    assert title() == "核对附件"
+    stale = dict(RUN(SessionManager.get(sid)).metadata)
+    result = RUN(sessions_api.rename_session(sid, {"title": "New Chat"}, p.req))
+    assert result["session"]["title"] == "New Chat"
+    assert RUN(SessionManager.update(sid, metadata=stale, agent_snapshot=True))
+    SessionManager.clear_projection_cache()
+    assert title() == "New Chat"
+
+
 def test_full_local_mode_writes_one_report_without_a_second_prompt(desktop_turn):
     p = desktop_turn
     set_mode(p, "full")

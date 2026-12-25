@@ -1222,7 +1222,7 @@ class SessionManager:
                         # The supervisor, not the agent's turn snapshot, owns
                         # the goal. An edit can commit while that snapshot waits.
                         metadata["goal_mode"] = live.metadata["goal_mode"]
-                        for selection in ("research_context", "wiki_context", "goal_notebooks", "past_goal_messages", "user_named_session"):
+                        for selection in ("research_context", "wiki_context", "goal_notebooks", "past_goal_messages"):
                             if selection in live.metadata:
                                 metadata[selection] = live.metadata[selection]
                     if guarded and metadata_keys is not None:
@@ -1235,6 +1235,9 @@ class SessionManager:
                             else:
                                 merged.pop(key, None)
                         metadata = merged
+                    if agent_snapshot and (live.metadata or {}).get("user_named_session"):
+                        # A user rename outlives a stale turn, even outside goal mode.
+                        metadata["user_named_session"] = True
                     imports = dict((cls._sessions[session_id].metadata or {}).get("side_chat_imports") or {})
                     imports.update(metadata.get("side_chat_imports") or {})
                     if imports:

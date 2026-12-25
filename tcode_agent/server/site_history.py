@@ -170,9 +170,13 @@ async def personal_read_root(context, *, session=None):
 def display_title(session):
     """Use a single title for the Web list, chat, archive and desktop tree."""
     title = (session.title or "").strip()
-    if not configured() or session.parent_id:
+    # A local chat created before its first prompt (including a one-turn
+    # station model) has the same bootstrap placeholder as a Web chat.
+    # Only project that placeholder. Never rewrite the stored transcript.
+    placeholder = title == "New Chat" and not (session.metadata or {}).get("user_named_session")
+    if session.parent_id or (not placeholder and not configured()):
         return session.title
-    if not title or (title == "New Chat" and not (session.metadata or {}).get("user_named_session")):
+    if not title or placeholder:
         from ..session.manager import SessionManager
         title = next((m.content.strip().splitlines()[0][:52] for m in SessionManager.visible_messages(session)
                       if m.role == "user" and isinstance(m.content, str) and m.content.strip()), "")
