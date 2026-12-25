@@ -38,6 +38,7 @@ interface JobWorkspacePanelProps {
   title?: string;
   onBrowserOpenChange?: (open: boolean) => void;
   onActionComplete?: () => void;
+  onAccessLost?: (id: string) => void;
   questionContext?: TaskSnapshot;
   onQuestionAttached?: () => void;
   hideQuestion?: boolean;
@@ -178,6 +179,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
     onCleanup(watchSiteResult(job, () => {
       closeResult();
       setWithdrawn(true);
+      props.onAccessLost?.(job);
     }));
   });
   const openResult = async () => {

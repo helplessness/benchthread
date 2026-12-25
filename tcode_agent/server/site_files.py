@@ -132,7 +132,7 @@ def _authority(service, tenant, user, principal, *, observe=False):
     return mode, version
 
 
-def _resolve(principal, token="", *, scheduler=False, task_owner=None):
+def _resolve(principal, token="", *, scheduler=False, task_owner=None, listing=False):
     service = _service()
     from tcode_artifacts.space import ACTIONS, PERSONAL, Problem, fingerprint
     from tcode_artifacts.space_access import Access
@@ -194,8 +194,13 @@ def _resolve(principal, token="", *, scheduler=False, task_owner=None):
         if not row["job"] and row["channel"] != binding:
             raise Problem(403, "input_denied")
 
+    # Validate the catalog once per list page. Never carry a snapshot across
+    # requests, or reuse it across the pre/post checks on a file read.
+    page_catalog = None
+
     def check_publication(execution, transfer, ref):
-        from .compute.catalog import Rejected
+        nonlocal page_catalog
+        from .compute.catalog import Catalog, Rejected
         if not re.fullmatch("exec-[0-9a-f]{32}", execution):
             # Non-station SDK jobs belong to the personal namespace only.
             if limit:
@@ -205,8 +210,10 @@ def _resolve(principal, token="", *, scheduler=False, task_owner=None):
         try:
             if not station or not station.enabled:
                 raise Rejected(404)
+            if listing and page_catalog is None:
+                page_catalog = Catalog()
             station.check_publication((issuer.instance, tenant, user), principal, execution,
-                                      transfer, ref, auth_version)
+                                      transfer, ref, auth_version, catalog=page_catalog)
         except Rejected as exc:
             if exc.status >= 500:
                 raise Problem(503, "storage_unavailable") from None
@@ -293,4 +300,5 @@ async def files(action: str, request: Request):
                                 Path(os.environ["TCODE_SITE_EXCHANGE_ROOT"]))
         except (Problem, KeyError, ValueError):
             raise HTTPException(503, "站内文件挂载配置无效") from None
-    return await respond(request, action, lambda: _resolve(principal, token), exchange=exchange)
+    return await respond(request, action, lambda: _resolve(principal, token, listing=action == "list"),
+                         exchange=exchange)

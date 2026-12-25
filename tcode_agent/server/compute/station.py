@@ -555,12 +555,12 @@ class Station:
         require(row, 404, "not_found")
         return row
 
-    def check_publication(self, scope, actor, key, transfer, ref, epoch):
+    def check_publication(self, scope, actor, key, transfer, ref, epoch, *, catalog=None):
         """A personal-space ref does not confer continued access to a site result."""
         with self.store.open() as db:
             # Use the same reader ACL, client scope and protected proof as job reads.
             # A paused dispatcher can still serve a credited, immutable publication.
-            row = self._lookup(db, scope, key, Catalog(), actor)
+            row = self._lookup(db, scope, key, catalog or Catalog(), actor)
             require(row and row["protected"] and row["publication_state"] == "published"
                     and row["execution_state"] == "succeeded" and row["result_ref"], 404, "not_found")
             grant = json.loads(row["approved_spec_ref"])["grant"]

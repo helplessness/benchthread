@@ -814,6 +814,16 @@ export default function SymphonyWorkspace(props: {
     void loadIssues({ silent: true });
   };
 
+  const hideUnavailableJob = (job: string) => {
+    if (!namedSite || !/^exec-[a-f0-9]{32}$/.test(job)) return;
+    if (props.focusRequest?.id === job) closeIssue();
+    // The original receipt may stay in chat after a dismissal. It cannot
+    // keep a revoked result, summary or destructive controls on the board.
+    removeFromBoard(new Set([job]));
+    setSelectedIssueKeys(keys => new Set([...keys].filter(key => key !== job)));
+    sessionStore.setStatus('任务结果已不可访问，已更新看板。');
+  };
+
   const confirmRemoval = (count: number) => confirmAction(
     '只从任务看板移除，原会话和结果文件会保留。',
     { title: count === 1 ? '删除这条任务记录？' : `删除这 ${count} 条任务记录？`, tone: 'danger', confirmLabel: '删除记录' },
@@ -1378,7 +1388,7 @@ export default function SymphonyWorkspace(props: {
                                       questionContext={questionContext(issue())}
                                       onQuestionAttached={closeIssuePanel}
                                       title="任务工作区"
-                                      onBrowserOpenChange={setWorkspaceBrowserOpen}
+                                      onBrowserOpenChange={setWorkspaceBrowserOpen} onAccessLost={hideUnavailableJob}
                                       onActionComplete={() => {
                                         void loadIssues();
                                       }}
@@ -1466,7 +1476,7 @@ export default function SymphonyWorkspace(props: {
                 questionContext={questionContext(selectedIssueModal())}
                 onQuestionAttached={() => { closeIssue(); closeIssuePanel(); }}
                 title="任务工作区"
-                onBrowserOpenChange={setWorkspaceBrowserOpen}
+                onBrowserOpenChange={setWorkspaceBrowserOpen} onAccessLost={hideUnavailableJob}
                 onActionComplete={() => {
                   void loadIssues();
                 }}
