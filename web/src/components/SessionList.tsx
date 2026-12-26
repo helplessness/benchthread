@@ -299,6 +299,16 @@ export default function SessionList(props: SessionListProps) {
     // The installed page already has an outer multi-site list and a verified
     // selection. A second hidden list must never pick a different session.
     if (installedOwner) {
+      // Backfill once for secondary actions (history, search and deletion).
+      // The navigation target already has a verified detail. Refresh only
+      // after selection, and reconcile local changes while the list travels.
+      let started = false;
+      createEffect(() => {
+        if (sessionStore.currentSessionId() && !started) {
+          started = true;
+          queueMicrotask(() => { if (!disposed) void poll('runtime', refreshTaskRuntimeSummaries); });
+        }
+      });
       onCleanup(() => { disposed = true; });
       return;
     }

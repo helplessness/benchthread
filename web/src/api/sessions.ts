@@ -199,7 +199,7 @@ export async function getSession(
     const cacheKey = `session:${sessionId}:${includeToolMessages ? 'with-tools' : 'default'}`;
     const load = async () => {
       const url = `${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}`;
-      const resp = await (options.signal ? fetch(url, { signal: options.signal }) : fetch(url));
+      const resp = await (options.signal ? fetch(url, { signal: options.signal, priority: 'high' }) : fetch(url));
       if (!resp.ok) {
         if ([403, 404, 410].includes(resp.status)) options.onUnavailable?.();
         return null;

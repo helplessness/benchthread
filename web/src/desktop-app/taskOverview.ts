@@ -3,10 +3,11 @@ import type { Handoff } from '../api/compute';
 import { onResultSaved } from '../api/computeFiles';
 import type { SymphonyLocalIssue } from '../api/symphony';
 import { desktop } from './bridge';
-import { completionBanner, LOCAL_BATCH, notificationRetry } from './notifications';
+import { completionBanner, LOCAL_BATCH, notificationRetry, removeReminder } from './notifications';
 import { loginAgain } from './SiteConnections';
 import { marker, taskHistory, type TaskCursor } from './taskHistory';
-import { host, manage, request, usable, where, type Selection, type Site, type Workbench } from './workbench';
+import { projectKey } from './stationFolders';
+import { host, manage, request, usable, where, type Project, type Selection, type Site, type Workbench } from './workbench';
 
 // A site supplies display facts. Only the shell adds routing and navigation.
 export type TaskSummary = {
@@ -35,7 +36,7 @@ export function sourceProblem(group: ReturnType<Workbench['groups']>[number], re
   if (!usable(site) || group.error || readFailed) return '暂不可用';
 }
 export type BoardRow = {
-  key: string; issue: SymphonyLocalIssue; source: string; route: string;
+  key: string; issue: SymphonyLocalIssue; source: string; route: string; projectName?: string;
   later?: boolean; unresolved?: boolean; status?: string; delivery: string; open?: () => void; origin?: () => void;
 };
 export type BoardOverview = {
@@ -87,9 +88,13 @@ export function deliveryLabel(job: TaskSummary, members?: Set<number>) {
   return saved === count ? '已保存到本机' : saved ? '已部分保存 ' + saved + '/' + count : '仅云端';
 }
 
-export function mergeTasks(snapshots: Snapshot[], links: LocalRef[], copies: Map<string, Set<number>>,
+export function mergeTasks(snapshots: (Snapshot & {projects?: Project[]})[], links: LocalRef[], copies: Map<string, Set<number>>,
   label: (s: Site) => string, launch: (s: Site, job: TaskSummary) => void, local: (link: LocalRef) => void) {
   const rows = new Map<string, BoardRow>();
+  // Display the sidebar alias only for this binding and generation. Never use
+  // a human-readable label as the identity when navigating or saving a file.
+  const names = new Map(snapshots.map(({site, projects}) => [site,
+    new Map(projects?.map(p => [projectKey(p), p.folder?.alias || p.name]))]));
   const matched = new Set<LocalRef>();
   const refs = new Map<string, LocalRef | null>();
   for (const link of links) {
@@ -119,7 +124,8 @@ export function mergeTasks(snapshots: Snapshot[], links: LocalRef[], copies: Map
         recovery: needsCheck(job) && active(job) && !job.stopping ? { state: 'retry_wait' } : undefined,
         cancellation: active(job) && job.stopping ? { state: 'pending' } : undefined,
         workspace_id: job.session?.workspace_id, job_ref: {broker: 'tcode-site', job_id: id} } };
-    rows.set(key, { key, issue, source: location(site), route, status, later: origin?.later,
+    const projectName = job.session && !job.detached ? names.get(site)?.get(projectKey(job.session)) || '' : '';
+    rows.set(key, { key, issue, source: location(site), route, projectName, status, later: origin?.later,
       unresolved: active(job) && !job.stopping && (!handoff || needsCheck(job) ||
         (job.source === 'desktop' && origin?.later === undefined)),
       delivery: saving ? (job.detached ? "原项目或会话已移除" : "") : deliveryLabel(job, job.delivery && copies.get(savedKey(site, id, job.delivery.version))),
@@ -199,6 +205,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
   const cleanup = (index: Index, keep = new Set<string>()) => {
     for (const [id, value] of banners) if (value.index === index && value.ids.some(key => !keep.has(key))) {
       banners.delete(id);
+      removeReminder(id);
       void desktop?.dismissTaskNotice?.(id).catch(() => {});
     }
   };
@@ -241,6 +248,14 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     close();
     await hub.open(site.id, target || undefined, undefined, job.execution_id);
   };
+  const activateNotice = (id: string) => {
+    const item = banners.get(id);
+    if (item && current(item.index)) {
+      setFocusSource({value: location(item.index.site)});
+      show(true);
+      void read(item.index, item.ids.length === 1 ? item.ids[0] : undefined);
+    }
+  };
   const notify = async (ix: Index, ids: string[]) => {
     if (!ids.length || !desktop?.notify || !enabled()) return true;
     const id = 'site-task:' + await marker(JSON.stringify([scope(ix.site), ids.slice().sort()]));
@@ -252,8 +267,10 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
       if (!await desktop.notify({ id, ...completionBanner(ids.length, true) })) banners.delete(id);
       return true;
     } catch {
-      banners.delete(id);
       ix.retry.failed(id);
+      if (current(ix) && enabled() && banners.has(id) &&
+          ix.retry.remind(id, ids.length, true, () => activateNotice(id))) return true;
+      banners.delete(id);
       return false;
     }
   };
@@ -385,14 +402,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     if (event && valid(event.site)) downloads.set(event.url, {event, time: Date.now()});
   }));
   onMount(() => {
-    const unsubscribe = desktop?.onNotification?.(id => {
-      const item = banners.get(id);
-      if (item && current(item.index)) {
-        setFocusSource({value: location(item.index.site)});
-        show(true);
-        void read(item.index, item.ids.length === 1 ? item.ids[0] : undefined);
-      }
-    });
+    const unsubscribe = desktop?.onNotification?.(activateNotice);
     const delivered = (site: Site, job: string, version: string, member: number) => {
       const index = sources.get(site.id);
       if (!index || index.site.binding !== site.binding || !current(index)) return;
@@ -419,9 +429,15 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     const resume = () => { if (!document.hidden) tick(true); };
     document.addEventListener('visibilitychange', resume);
     window.addEventListener('online', resume);
+    // A sleeping machine may wake with no visibility or online event. On
+    // the first delayed tick, reconcile the queues even if they were idle.
+    let lastTick = Date.now();
     const timer = window.setInterval(() => {
-      for (const [key, d] of downloads) if (Date.now() - d.time > 1800000) downloads.delete(key);
-      tick();
+      const now = Date.now();
+      const resumed = now - lastTick > 10000 || now < lastTick;
+      lastTick = now;
+      for (const [key, d] of downloads) if (now - d.time > 1800000) downloads.delete(key);
+      tick(resumed);
     }, 5000);
     onCleanup(() => {
       stopped = true;
@@ -447,7 +463,8 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
   }), [], { equals: same });
   const rows = createMemo(() => {
     const names = new Map(choices().map(c => [c.value, c.name]));
-    return mergeTasks(authorized(), links(), copies(), site => names.get(location(site))!, launch, link => {
+    const snapshots = authorized().map(p => ({ ...p, projects: hub.section(p.site.id)?.data?.projects }));
+    return mergeTasks(snapshots, links(), copies(), site => names.get(location(site))!, launch, link => {
       if (!visible() || !links().includes(link)) return;
       close(); hub.local(); openLocal(link.session_id);
     });

@@ -133,6 +133,37 @@ export function leavePage(notify = true) {
 // A restored desktop connection can wake the page before its next scheduled probe.
 export let resumeInstalledPage = async () => false;
 
+// Chromium has six HTTP/1 connections to the installed page. A change of
+// session can start many sidebar, model and status reads at once. Keep
+// slots free for navigation, interactions and the exact task the user chose.
+// No response is cached and queued reads remain bound to this document.
+function backgroundReads() {
+  let active = 0;
+  const waiting = new Set<() => void>();
+  return async (signal: AbortSignal, send: () => Promise<Response>) => {
+    signal.throwIfAborted();
+    if (active >= 3) await new Promise<void>((resolve, reject) => {
+      const next = () => {
+        signal.removeEventListener('abort', abort);
+        waiting.delete(next);
+        resolve();
+      };
+      const abort = () => { waiting.delete(next); reject(signal.reason); };
+      signal.addEventListener('abort', abort, { once: true });
+      waiting.add(next);
+    });
+    else active++;
+    try {
+      signal.throwIfAborted();
+      return await send();
+    } finally {
+      const next = waiting.values().next().value;
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
 export async function startSite() {
   if (!namedSite) return;
   const send = window.fetch.bind(window);
@@ -150,6 +181,7 @@ export async function startSite() {
     return values;
   };
 
+  const schedule = backgroundReads();
   let outage = 0;
   // One API boundary for all feature modules including uploads, delayed
   // form submits and the single-use socket ticket. Never retry a mutation.
@@ -166,11 +198,15 @@ export async function startSite() {
       changing.sent = true;
     }
     const signal = init?.signal || request?.signal;
-    const result = await send(input, { ...init,
-      headers: headers(init?.headers || request?.headers, write),
-      cache: 'no-store', credentials: 'same-origin', redirect: 'error',
-      signal: signal ? AbortSignal.any([signal, ending.signal]) : ending.signal,
-    });
+    const bound = signal ? AbortSignal.any([signal, ending.signal]) : ending.signal;
+    const dispatch = () => {
+      if (ended || changing?.stale) throw Error('此页面已过期');
+      return send(input, { ...init, headers: headers(init?.headers || request?.headers, write),
+        cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal: bound });
+    };
+    const background = installedOwner && !write && init?.priority !== 'high' &&
+      /^(?:\/api\/(?:agents|skills|models|sessions|workflow|async-completions|symphony|chat|v1\/workbench))(?:\/|$)/.test(url.pathname);
+    const result = await (background ? schedule(bound, dispatch) : dispatch());
     if (ended) throw Error('此页面已过期');
     if (result.status === 401 && version) leavePage(false);
     if (result.status === 409 && (await result.clone().json().catch(() => ({}))).code === 'context_changed') {

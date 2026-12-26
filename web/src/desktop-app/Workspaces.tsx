@@ -57,12 +57,10 @@ export function SiteViews(props: { hub: Workbench; onCreate: () => void; onTaskB
         </Show>
       </div>
     </Show>
-    <Show when={h.view() && !h.selected()?.locked && !h.reconnecting() && (h.active() === h.noteSite() && h.note() || h.navigating())}>
+    <Show when={h.view() && !h.selected()?.locked && !h.reconnecting() && !h.opening() && h.active() === h.noteSite() && h.note()}>
       <div class="wb-feedback" role="status">
-        {h.note() || '正在打开会话…'}
-        <Show when={h.note()}>
-          <button type="button" aria-label="关闭提示" onClick={() => h.setNote('')}><StudioGlyph name="close" size={14}/></button>
-        </Show>
+        {h.note()}
+        <button type="button" aria-label="关闭提示" onClick={() => h.setNote('')}><StudioGlyph name="close" size={14}/></button>
       </div>
     </Show>
   </div>;

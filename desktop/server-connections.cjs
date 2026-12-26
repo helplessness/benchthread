@@ -26,7 +26,7 @@ function describe(origin, data) {
 }
 
 function connections({ root, profile, secure, open, confirm, confirmTrust, studio, official = OFFICIAL,
-  send = transport(root), storage = store(root, profile, secure), clock = now }) {
+  pools = new Map(), send = transport(root, { pools }), storage = store(root, profile, secure), clock = now }) {
   const rows = new Map(storage.load().map(row => [row.id, row]));
   const drafts = new Map();
   const pages = new Map(), openingPages = new Map();
@@ -428,7 +428,7 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
       const authorize = guard => inference.pageAccess(id, expected, guard);
       await authorize(signal);
       const page = await require('./studio-page.cjs').createPage({
-        root, ...studio(), station: row.origin, binding: expected, authorize, valid,
+        root, ...studio(), station: row.origin, binding: expected, authorize, valid, sharedPools: pools,
       });
       if (!valid()) { page.close(); throw new SiteError(invalid); }
       discardPage(id);
@@ -515,6 +515,8 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
     closed = true;
     controller.abort();
     closePages();
+    for (const agent of pools.values()) agent.destroy();
+    pools.clear();
     drafts.clear();
     rows.clear();
   }

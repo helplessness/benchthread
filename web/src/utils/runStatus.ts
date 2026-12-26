@@ -287,6 +287,8 @@ export function agentEventDisplayMessage(event: Record<string, any>): string {
 
 export function formatAgentRunError(value: unknown): string {
   const raw = String(value || '').trim() || '请求失败';
+  const unavailable = raw.match(/^Model provider request failed \([^)]*\bstatus=(50[0234])\)/i);
+  if (unavailable) return `模型服务暂时不可用（${unavailable[1]}），请稍后再试`;
   const llmTimeout = raw.match(/^LLM request timed out after ([\d.]+)s(?: in harness)?/i);
   if (llmTimeout) {
     return `主模型在 ${Math.round(Number(llmTimeout[1]))} 秒内未返回结果`;

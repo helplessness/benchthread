@@ -28,7 +28,7 @@ describe('工作区布局', () => {
       const hub = {
         active: () => 'lab', frames: () => [], view: () => loaded ? {} : null, empty: () => '',
         selected: () => ({locked, site: {status: 'online', name:'实验室'}, data: {projects: []}}),
-        navigating: () => false, reconnecting: () => false, noteSite: () => '',
+        navigating: () => false, opening: () => '', reconnecting: () => false, noteSite: () => '',
       } as unknown as Workbench;
       return renderToString(() => <SiteViews hub={hub} onCreate={noop} onTaskBoard={noop}/>);
     };

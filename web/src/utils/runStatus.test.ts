@@ -17,6 +17,10 @@ import {
 } from './runStatus';
 
 describe('run status text', () => {
+  it('distinguishes the model upstream from site connectivity', () => {
+    expect(formatAgentRunError('Model provider request failed (provider=test, model=private, status=502)'))
+      .toBe('模型服务暂时不可用（502），请稍后再试');
+  });
   it('removes review and modification controls once confirmation is accepted', () => {
     expect(canReviewOutcome({advisory:true, confirmation_state:'pending', needs_user_confirmation:true})).toBe(true);
     expect(canReviewOutcome({advisory:true, delivery_state:'accepted'})).toBe(false);

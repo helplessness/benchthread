@@ -89,6 +89,37 @@ describe('list-first services and tasks', () => {
     expect(awaitingStationReview({ ...pending, workspace: { ...workspace, job_ref: undefined } })).toBe(false);
     expect(awaitingStationReview({ ...pending, workspace: { ...workspace, cancellation: { state: 'pending' } } })).toBe(false);
   });
+  it('uses one pending status and the original deadline in both site details and cards', () => {
+    const deadline = 1798285514986;
+    const workspace = {
+      lifecycle_status:'running', job_ref:{ broker:'tcode-site', job_id:'one' },
+      cancellation:{ state:'pending' },
+      handoff:{ execution_id:'one', execution_state:'running', check_state:'unknown', stop_origin:'deadline',
+        time_limits:{ total_deadline_ms:deadline + 14000, queue_deadline_ms:deadline - 6000 }, run_deadline_ms:deadline },
+    } as any;
+    const render = () => renderToString(() => <JobWorkspacePanel workspace={workspace}/>);
+    expect(issueStateLabel('running', { workspace } as any)).toBe('取消待确认');
+    const html = render();
+    expect(html).toContain('取消待确认');
+    expect(html).toContain('已到期限');
+    expect(html).not.toContain('运行中');
+    expect(html).toContain(new Date(deadline).toLocaleString());
+    delete workspace.cancellation;
+    expect(render()).toContain('待核实');
+    workspace.handoff.execution_id = 'other';
+    expect(render()).not.toMatch(/执行期限|已到期限|待核实/);
+    expect(issueStateLabel('running', { workspace } as any)).toBe('进行中');
+    workspace.cancellation = { state: 'pending' };
+    expect(render()).toContain('取消待确认');
+    expect(render()).not.toContain('已到期限');
+    workspace.handoff.execution_id = 'one';
+    workspace.lifecycle_status = 'completed';
+    expect(render()).not.toMatch(/执行期限|已到期限|待核实|取消待确认/);
+    expect(issueStateLabel('completed', { workspace } as any)).toBe('已完成');
+    workspace.lifecycle_status = 'running';
+    workspace.job_ref.broker = 'other';
+    expect(render()).toContain('运行中');
+  });
   it('shows the recovery hint only while awaiting retry', () => {
     for (const workspace of [{ recovery: { state: 'retry_wait', error: '访问被拒绝' } }, { transfer_state: 'retry_wait' }]) {
       expect(issueStateLabel('running', { workspace } as any)).toBe('状态待核对');

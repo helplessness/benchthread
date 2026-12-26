@@ -1,4 +1,5 @@
 import { bindWorkspace } from './web/installedWorkspace';
+import type { JobRead } from './api/symphony';
 import { openResultSession } from './components/ResultConversation';
 import { workspaceStorage, namedSite, installedOwner, tellShell, pageAvailable, siteScope } from './siteSession';
 import { useClientPlatform } from './clientPlatform';
@@ -422,7 +423,7 @@ export default function App(props: AppProps) {
   const [evidenceFocus, setEvidenceFocus] = createSignal<ResearchFocus>();
   const chatTurns = createMemo(() => presentChatTurns(sessionStore.messages(), sessionStore.isRunning()));
   const [searchSkill, setSearchSkill] = createSignal('');
-  const [searchRecordFocus, setSearchRecordFocus] = createSignal<{kind: string; id: string; key: number; account?: boolean; project?: SearchHit['project']; comparison?:ResearchChangeFocus;hypothesis?:HypothesisFocus}>();
+  const [searchRecordFocus, setSearchRecordFocus] = createSignal<{kind: string; id: string; key: number; account?: boolean; pending?: JobRead; project?: SearchHit['project']; comparison?:ResearchChangeFocus;hypothesis?:HypothesisFocus}>();
   const [webTaskBoard, setWebTaskBoard] = createSignal(false);
   const clearJobFocus = (key?: number) => setSearchRecordFocus(current =>
     current?.kind === 'job' && (key === undefined || current.key === key) ? undefined : current);
@@ -583,18 +584,15 @@ export default function App(props: AppProps) {
         if (timer) clearTimeout(timer);
       }
     };
-    // Reconcile the browser cache before any workspace panel can use a session
-    // id.  This must live at the app level because the sidebar can be hidden and
-    // therefore never mount its own session refresh.
-    // The installed proxy can retry a disconnected list GET once (15s per
-    // attempt). Keep the browser's own startup deadline unchanged.
-    const backendSessions = await runStage('正在加载会话…', installedOwner ? 35_000 : 15_000, signal => getSessions({ signal }));
+    // Installed pages have an empty, memory-only store. The outer tree owns
+    // the catalogue, and createSessionNavigator verifies the selected detail
+    // before switching. Never block the first click on a second full list.
+    if (installedOwner) return;
+    // Reconcile the browser cache before any standalone panel can use it.
+    const backendSessions = await runStage('正在加载会话…', 15_000, signal => getSessions({ signal }));
     if (generation !== workspaceInitGeneration || controller.signal.aborted) return;
     sessionStore.mergeSessions(backendSessions.map(item => sessionFromSummary(item)), 'active');
 
-    // The installed shell owns selection. Opening an unrelated "first"
-    // session while waiting for its request races the selected conversation.
-    if (installedOwner) return;
     const sessions = sessionStore.sessions();
     const currentSessionId = sessionStore.currentSessionId();
     
@@ -799,6 +797,16 @@ export default function App(props: AppProps) {
     setMainSection(page);
     if (window.location.hash !== `#/${page}`) window.location.hash = `/${page}`;
   };
+  const focusJob = (detail: { id: string; account?: boolean; sessionId?: string; workspaceId?: string }, pending?: JobRead) => {
+    const account = namedSite && detail?.account === true && /^exec-[a-f0-9]{32}$/.test(detail.id);
+    if (!detail?.id || !pageAvailable('jobs') ||
+        !account && (detail.sessionId !== sessionStore.currentSessionId() || detail.workspaceId !== currentWorkspaceId())) {
+      pending?.cancel.abort();
+      return;
+    }
+    setSearchRecordFocus({ kind: 'job', id: detail.id, key: Date.now(), account, pending });
+    navigate('jobs');
+  };
   const prefillComposer = async (text: string, prepare?: () => void, append = false) => {
     const currentKey = () => composerKey(sessionStore.currentSessionId());
     const key = currentKey();
@@ -847,13 +855,7 @@ export default function App(props: AppProps) {
           window.dispatchEvent(new CustomEvent('tcode-focus-composer'));
         }).catch(() => showFeedback('请从本站项目列表打开新会话。'));
       },
-      'tcode-open-goal-result': event => {
-        const detail = (event as CustomEvent).detail;
-        const account = namedSite && detail?.account === true && /^exec-[a-f0-9]{32}$/.test(detail.id);
-        if (!detail?.id || (!account && (detail.sessionId !== sessionStore.currentSessionId() || detail.workspaceId !== currentWorkspaceId()))) return;
-        setSearchRecordFocus({kind:'job', id:detail.id, key:Date.now(), account});
-        navigate('jobs');
-      },
+      'tcode-open-goal-result': event => focusJob((event as CustomEvent).detail),
       'tcode-open-research-center': () => navigate('research'),
       [excerptEvent]: event => {
         const source = (event as CustomEvent<ExcerptPreview>).detail;
@@ -1312,7 +1314,7 @@ export default function App(props: AppProps) {
     } catch (error) { await showFeedback(error instanceof Error ? error.message : '无法打开搜索结果，请重试'); }
   };
   const stationCommand = bindWorkspace({ ready: () => workspaceInitState() === 'ready', navigation, navigate,
-    history: openHistoryModal, skills: openSkillCenter });
+    history: openHistoryModal, skills: openSkillCenter, focusJob });
   const handleStartConversation = () => {
     if (sessionStore.currentSessionId()) window.dispatchEvent(new CustomEvent('tcode-focus-composer'));
     else openSessionLauncher();

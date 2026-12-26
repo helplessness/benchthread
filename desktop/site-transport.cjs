@@ -238,12 +238,24 @@ function pinnedAgent(root, url, ip, ca, keepAlive, pin) {
     connect(pin);
   };
   if (keepAlive) {
+    // Honour the peer's idle window only on this credential-specific pool.
+    // Older sites do not advertise it and may close connections after 5 s.
+    const idle = new WeakMap();
+    const add = agent.addRequest.bind(agent);
+    agent.addRequest = (request, options) => {
+      request.once('response', response => {
+        const value = /\btimeout=(\d+)\b/i.exec(response.headers['keep-alive'] || '');
+        if (response.socket) idle.set(response.socket, value ? Math.min(20000, Number(value[1]) * 1000 - 1500) : 3500);
+      });
+      return add(request, options);
+    };
     const keep = agent.keepSocketAlive.bind(agent);
     agent.keepSocketAlive = socket => {
       const until = Date.parse(socket.getPeerCertificate()?.valid_to);
       if (!(until > Date.now() + 30000) || !keep(socket)) return false;
-      // Avoid selecting an idle socket that the Web server closes at 5 s.
-      socket.setTimeout(3500);
+      const ms = idle.get(socket) ?? 3500;
+      if (ms <= 0) return false;
+      socket.setTimeout(ms);
       return true;
     };
   }
@@ -383,10 +395,9 @@ async function siteChannel(root, origin, guard, pools, bearer, resolve = lookup,
 // The task list and the transport must agree on the end-to-end read limit.
 const siteReadTimeout = hostname => isIP(hostname) === 4 ? 24000 : 12000;
 
-function transport(root, { resolve = lookup, localFixture = false } = {}) {
-  // The pool belongs to this profile. Partition by the actual bearer without
-  // storing it. No shared DNS entries or cross-credential socket reuse.
-  const pools = new Map();
+function transport(root, { resolve = lookup, localFixture = false, pools = new Map() } = {}) {
+  // The profile's installed Web pages may reuse an idle socket from the
+  // task index. siteChannel keys literal IPs by origin, trust and bearer.
   return async (origin, route, { body, bearer, method = body ? 'POST' : 'GET', signal, stream } = {}) => {
     if (stream) expect(route === '/api/v1/inference/requests' && method === 'POST' &&
       bearer && typeof body === 'string' && /^[A-Za-z0-9_-]{43}$/.test(stream.permit) && typeof stream.frame === 'function');

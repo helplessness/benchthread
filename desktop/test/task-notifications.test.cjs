@@ -91,9 +91,13 @@ test('lost native acknowledgement releases local receipt for retry without a sec
   assert.equal(await f.show(local), false);
 });
 
-test('unavailable platform suppresses delivery before creating a native object', async () => {
+test('unavailable platform signals the in-app fallback without acknowledging delivery', async () => {
   const f = fixture();
   f.Notice.isSupported = () => false;
-  assert.equal(await f.show(), false);
+  await assert.rejects(f.show(), /未送达/);
   assert.equal(f.notices.length, 0);
+  f.Notice.isSupported = () => true;
+  const retry = f.show();
+  f.notices[0].emit('show');
+  assert.equal(await retry, true);
 });

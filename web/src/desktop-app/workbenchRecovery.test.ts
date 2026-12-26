@@ -107,7 +107,7 @@ describe('installed Web selection', () => {
     await h.open(site.id, item, undefined, job);
     const last = () => child.postMessage.mock.calls.slice(-1)[0][0];
     const command = last();
-    expect(command.kind).toBe('open');
+    expect(command).toMatchObject({kind:'open', job, session_id:'one', workspace_id:'work', generation:1});
     await event({kind:'opened',request:command.request-1,ok:true});
     expect(last()).toBe(command);
     await confirm();
@@ -134,6 +134,27 @@ describe('installed Web selection', () => {
     h.local();
     await event({...d,member:2});
     expect(h.download()?.member).toBe(1);
+  });
+
+  it('accepts only a dirty bit from the bound, ready document and discards it on removal', async () => {
+    const { h, event, confirm } = await opening();
+    const input = {kind: 'unsent', dirty: true};
+    await event(input);
+    await event(hello);
+    await confirm();
+    await event(input, 'https://elsewhere.test');
+    await event(input, url, {postMessage: vi.fn()});
+    await event({...input, dirty: 'yes'});
+    expect(h.frames()[0].unsent).toBeFalsy();
+    await event(input);
+    expect(h.frames()[0].unsent).toBe(true);
+    h.local();
+    expect(h.frames()[0].unsent).toBe(true);
+    await event({...input, dirty: false});
+    expect(h.frames()[0].unsent).toBe(false);
+    h.reset();
+    await event(input);
+    expect(h.frames()).toHaveLength(0);
   });
 
   it('keeps the old composer on hold until the current request finishes, even on supersession', async () => {
@@ -347,6 +368,40 @@ describe('installed Web selection', () => {
     expect(h.navigating()).toBe('');
   });
 
+  it('retries the same read on request, ignores late frames and never repeats management commands', async () => {
+    const { h, event, child, confirm } = await opened();
+    const job = 'exec-' + '1'.repeat(32);
+    await h.open(site.id, item, undefined, job);
+    const first = child.postMessage.mock.calls.slice(-1)[0][0];
+    await vi.advanceTimersByTimeAsync(46000);
+    expect(h.failedTask()?.job).toBe(job);
+    expect(h.navigating()).toBe('');
+    await event({kind:'opened',request:first.request,ok:true});
+    expect(h.failedTask()?.job).toBe(job);
+    await h.retryOpen();
+    const second = child.postMessage.mock.calls.slice(-1)[0][0];
+    expect(second).toMatchObject({kind:'open',job,session_id:'one',workspace_id:'work',generation:1});
+    expect(second.request).not.toBe(first.request);
+    expect(h.failedTask()).toBeUndefined();
+    await confirm();
+    expect(child.postMessage.mock.calls.slice(-1)[0][0]).toMatchObject({kind:'job',job});
+    await h.open(site.id, item, 'delete');
+    await vi.advanceTimersByTimeAsync(46000);
+    expect(h.failedTask()).toBeUndefined();
+    expect(child.postMessage.mock.calls.flat().some(c => c.kind === 'manage')).toBe(false);
+  });
+  it('discards failed task navigation when the account binding changes', async () => {
+    const {h,child} = await opened();
+    await h.open(site.id, undefined, undefined, 'exec-' + 'b'.repeat(32));
+    await vi.advanceTimersByTimeAsync(46000);
+    expect(h.failedTask()).toBeDefined();
+    station.mockResolvedValueOnce({sites:[{...site,binding:'replacement'}]});
+    await h.sync();
+    const calls = child.postMessage.mock.calls.length;
+    await h.retryOpen();
+    expect(h.failedTask()).toBeUndefined();
+    expect(child.postMessage.mock.calls.length).toBe(calls);
+  });
   it.each(['timeout','startup-failed'])('allows a clean retry after %s without dropping the tree', async reason => {
     const { h, event } = await opening();
     if (reason === 'timeout') await vi.advanceTimersByTimeAsync(46000);

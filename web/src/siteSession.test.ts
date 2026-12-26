@@ -141,6 +141,33 @@ it.each([true, false])('bounds file and App discovery reads without shortening t
   }
 });
 
+it('reserves installed connection slots for the selected session and task and drops aborted work', async () => {
+  const { response } = await page(true);
+  let release!: () => void;
+  const slow = new Promise<void>(resolve => { release = resolve; });
+  response.mockClear();
+  response.mockImplementation(async url => {
+    if (url.startsWith('/api/skills')) await slow;
+    return Response.json({});
+  });
+  const requests = [1,2,3].map(n => window.fetch('/api/skills?i=' + n));
+  const cancel = new AbortController();
+  const old = window.fetch('/api/sessions/old', { signal: cancel.signal });
+  const later = window.fetch('/api/models');
+  await window.fetch('/api/sessions/new', { priority: 'high' });
+  await window.fetch('/api/symphony/local-issues?q=active', { priority: 'high' });
+  await window.fetch('/api/chat/guidance/session', {method:'POST'});
+  expect(response.mock.calls.map(call => call[0])).toEqual([
+    '/api/skills?i=1','/api/skills?i=2','/api/skills?i=3',
+    '/api/sessions/new','/api/symphony/local-issues?q=active','/api/chat/guidance/session',
+  ]);
+  cancel.abort();
+  await expect(old).rejects.toMatchObject({name:'AbortError'});
+  release();
+  await Promise.all([...requests,later]);
+  expect(response.mock.calls.map(call => call[0]).slice(6)).toEqual(['/api/models']);
+});
+
 it('keeps the same desktop editor active during an outage and never queues a write', async () => {
   const { post, response, reload } = await page(true);
   response.mockRejectedValue(new TypeError('offline'));

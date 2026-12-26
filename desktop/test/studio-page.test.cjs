@@ -91,7 +91,7 @@ test('a local port alone grants no access, only packaged assets are delivered an
   await assert.rejects(fetch(url,{headers}));
 });
 
-test('only a negotiated viewer response passes gzip to the installed page', async t => {
+test('only negotiated viewer and narrow JSON reads pass gzip to the installed page', async t => {
   const { PassThrough } = require('node:stream');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-document-'));
   t.after(() => fs.rm(root, {recursive:true,force:true}));
@@ -125,6 +125,19 @@ test('only a negotiated viewer response passes gzip to the installed page', asyn
   assert.deepEqual(await (await read('/api/sessions/sample')).json(), {});
   assert.equal((await read()).status, 502);
   assert.deepEqual(observed,['gzip',undefined,undefined,'gzip']);
+  const load = (path, extra) => fetch(page.origin + path, { headers: {
+    'X-TCode-Installed-Page':page.gate, 'Accept-Encoding':'gzip', ...extra,
+  }});
+  for (const path of ['/api/sessions/sample', '/api/sessions', '/api/symphony/local-issues?q=task',
+    '/api/async-completions', '/api/runtime/jobs/exec-' + '1'.repeat(32)]) {
+    const doc = await load(path);
+    assert.equal(doc.headers.get('content-encoding'), 'gzip');
+    assert.deepEqual(await doc.json(), {doc:'内容'});
+  }
+  for (const path of ['/api/auth/context','/api/sessions/sample/side-chats','/api/files/read','/api/runtime/jobs/local']) {
+    assert.deepEqual(await (await load(path)).json(), {});
+  }
+  assert.deepEqual(await (await load('/api/sessions/sample',{Range:'bytes=1-3'})).json(), {});
 });
 
 test('a timed-out page connection retries one safe read only while the binding is live', async t => {

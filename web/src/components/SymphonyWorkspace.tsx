@@ -10,12 +10,12 @@ import {
   getSubagents,
   getSymphonyLocalIssues,
   updateSymphonyLocalIssue,
-  type SymphonyLocalIssue,
+  type SymphonyLocalIssue, type JobRead,
 } from '../api/client';
 import { sessionStore } from '../stores/session';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
 import { asyncFinalForIssue, formatAsyncResultSummary } from '../utils/asyncResultSummary';
-import { issueListSignature, reconcileOpenIssue } from '../utils/symphonyIssueSnapshot';
+import { isFinalIssueState, issueListSignature, reconcileOpenIssue, stationProgress } from '../utils/symphonyIssueSnapshot';
 import { hasAcceptedSubmission, isDispatchingSubmission, isUnresolvedSubmission } from '../utils/unresolvedSubmission';
 import HumanReviewPanel from './HumanReviewPanel';
 import JobWorkspacePanel from './JobWorkspacePanel';
@@ -46,27 +46,23 @@ export function boardSummary(count: number, source: string, sites: ReturnType<Bo
   return { counter, empty, action };
 }
 
-// A previous acceptance proves identity only. A site awaiting reconciliation
-// cannot say it is still running, even while it retains the original job ID.
 export function awaitingStationReview(issue?: SymphonyLocalIssue) {
-  const workspace = issue?.workspace;
-  return workspace?.transfer_state === 'publication_held' ||
-    (workspace?.job_ref?.broker === 'tcode-site' && workspace.recovery?.state === 'retry_wait' &&
-      workspace.cancellation?.state !== 'pending' &&
-      !['done', 'completed', 'closed', 'failed', 'cancelled', 'canceled'].includes(String(issue?.state).toLowerCase()));
+  return !!stationProgress(issue?.workspace, issue?.state)?.review;
 }
 
 export const issueStateLabel = (state?: string, issue?: SymphonyLocalIssue) => {
+  const progress = stationProgress(issue?.workspace, state || issue?.state);
+  if (progress) return progress.label;
   if (issue?.workspace?.recovery?.state === 'remote_outcome_unknown') return '连接中断 · 远端结果未知';
   if (issue?.workspace?.recovery?.state === 'submission_unknown') return '提交状态待核对';
-  if (issue?.workspace?.transfer_state === 'publishing') return '结果保存中';
-  if (awaitingStationReview(issue)) return issue?.workspace?.transfer_state === 'publication_held' ? '结果待核实' : '待核实';
+  const local = issue?.workspace?.job_ref?.broker !== 'tcode-site';
+  if (local && issue?.workspace?.transfer_state === 'publishing') return '结果保存中';
   if (issue?.workspace?.transfer_state === 'retry_wait') return '状态待核对';
   if (issue?.workspace?.transfer_state === 'downloading') return '计算完成 · 正在保存';
-  if (issue?.workspace?.cancellation?.state === 'pending') {
-    return issue.workspace.job_ref?.broker === 'tcode-site' ? '取消待确认' : '取消待确认 · 自动重试';
+  if (local && !isFinalIssueState(state || issue?.state)) {
+    if (issue?.workspace?.cancellation?.state === 'pending') return '取消待确认 · 自动重试';
+    if (issue?.workspace?.recovery?.state === 'retry_wait') return '状态待核对';
   }
-  if (issue?.workspace?.recovery?.state === 'retry_wait' && !['done','completed','closed','failed','cancelled','canceled'].includes(String(state).toLowerCase())) return '状态待核对';
   const normalized = String(state || '').trim().toLowerCase();
   if (isDispatchingSubmission(issue)) return '派发中 · 尚未取得远端受理回执';
   if (hasAcceptedSubmission(issue) && ['todo', 'queued', 'pending', 'open'].includes(normalized)) return '进行中 · 远端排队';
@@ -169,14 +165,14 @@ export default function SymphonyWorkspace(props: {
   jobsOnly?: boolean;
   overview?: BoardOverview;
   onBoardClose?: () => void;
-  focusRequest?: {id: string; key: number; account?: boolean};
+  focusRequest?: {id: string; key: number; account?: boolean; pending?: JobRead};
   onDismissFocus?: (key: number) => void;
 } = {}) {
   // Standalone Web shows this account's existing board. The desktop host
   // supplies the sources for its cross-site view of the same component.
   const boardOnly = !!(props.overview || props.onBoardClose);
   const [localIssues, setIssues] = createSignal<SymphonyLocalIssue[]>([]);
-  const [source, filterSource] = createSignal('');
+  const [source, filterSource] = createSignal(props.overview?.focusSource?.()?.value || '');
   const [query, search] = createSignal('');
   createEffect(on(() => props.overview?.focusSource?.(), target => {
     if (target) { filterSource(target.value); search(''); }
@@ -199,7 +195,7 @@ export default function SymphonyWorkspace(props: {
     return [...localIssues(), ...remote().keys()].filter(issue => {
       if (source() && origin(issue) !== source()) return false;
       const text = [route(issue), issue.title, issue.id, issue.identifier, issue.workspace?.workspace_id,
-        status(issue), delivery(issue)].join(' ').toLocaleLowerCase();
+        remote().get(issue)?.projectName, status(issue), delivery(issue)].join(' ').toLocaleLowerCase();
       return tokens.every(token => text.includes(token));
     }).sort((a,b) => (Date.parse(b.updated_at || '') || 0) - (Date.parse(a.updated_at || '') || 0));
   });
@@ -238,6 +234,7 @@ export default function SymphonyWorkspace(props: {
   const receiptSession = (id?: string) => namedSite && id && sessionStore.currentSession()?.metadata
     ?.async_completion_events?.some((event: {identifier: string}) => event.identifier === id)
     ? sessionStore.currentSessionId() || undefined : undefined;
+  const [readingFocus, setReadingFocus] = createSignal(false);
   const closeIssue = () => {
     if (props.focusRequest) props.onDismissFocus?.(props.focusRequest.key);
     setSelectedIssueModal(null);
@@ -245,21 +242,37 @@ export default function SymphonyWorkspace(props: {
   createEffect(on(() => props.focusRequest, request => {
     setSelectedIssueModal(null);
     if (!request) return;
-    let abandoned = false;
-    onCleanup(() => { abandoned = true; });
+    const pending = request.pending;
+    const cancel = pending?.cancel ?? new AbortController();
+    setReadingFocus(true);
+    onCleanup(() => { cancel.abort(); setReadingFocus(false); });
     const workspace = currentWorkspaceId();
+    const session = sessionStore.currentSessionId();
     const account = namedSite && request.account === true;
     const scope = account ? 'all' : 'workspace';
     if (namedSite) setIssueFilterMode(scope);
-    const current = () => !abandoned && props.focusRequest?.key === request.key &&
-      currentWorkspaceId() === workspace && (!namedSite || issueFilterMode() === scope) && !selectedIssueModal();
+    const current = () => !cancel.signal.aborted && props.focusRequest?.key === request.key &&
+      currentWorkspaceId() === workspace && (!namedSite || issueFilterMode() === scope) && !selectedIssueModal() &&
+      (!pending || !account && request.id === pending.id && pending.workspaceId === workspace &&
+        sessionStore.currentSessionId() === pending.sessionId && session === pending.sessionId &&
+        sessionStore.currentSession()?.metadata?.workspace_generation === pending.generation);
     const receiptSessionId = account ? undefined : receiptSession(request.id);
-    void getSymphonyLocalIssues(10, '', {
-      workspaceId: account ? undefined : workspace, account, query: request.id, receiptSessionId,
-    }).then(data => {
+    const read = () => getSymphonyLocalIssues(10, '', {
+      workspaceId: account ? undefined : workspace, account, query: request.id, receiptSessionId, signal: cancel.signal,
+    });
+    const resolve = async () => {
+      if (!pending) return read();
+      const result = await pending.read;
+      // A dismissed board row is still available from its own chat receipt.
+      // Never retry denied or failed requests through a wider scope.
+      if (current() && !result.unavailable && !result.issues.length && receiptSessionId === session) return read();
+      return result;
+    };
+    void resolve().then(data => {
       if (!current()) return;
       if (data.unavailable) { void showFeedback('暂时无法读取原任务，请稍后重试。'); return; }
-      const issue = data.issues.find(item => item.id === request.id || item.identifier === request.id);
+      const issue = data.issues.find(item => (item.id === request.id || item.identifier === request.id) &&
+        (!pending || item.workspace?.workspace_id === workspace && item.workspace.session_id === session));
       setSelectedIssueModal(issue ?? null);
       // A direct link can arrive while the underlying site list is paused.
       // Keep the exact, authorized read visible and refresh the list once.
@@ -269,7 +282,7 @@ export default function SymphonyWorkspace(props: {
       if (!issue) void showFeedback('当前工作区找不到这条任务记录，可能已被删除。');
     }).catch(() => {
       if (current()) void showFeedback('暂时无法读取原任务，请稍后重试。');
-    });
+    }).finally(() => { if (!cancel.signal.aborted) setReadingFocus(false); });
   }));
   const [announcedIssueKeys, setAnnouncedIssueKeys] = createSignal<Set<string>>(loadAnnouncedIssueKeys());
   const [deletingIssue, setDeletingIssue] = createSignal<string | null>(null);
@@ -520,7 +533,7 @@ export default function SymphonyWorkspace(props: {
     return workdir ? workdir.split('/').pop() || '-' : '-';
   };
   const cardContext = (issue: SymphonyLocalIssue) => {
-    const project = issueWorkspaceLabel(issue);
+    const project = remote().get(issue)?.projectName ?? issueWorkspaceLabel(issue);
     if (!props.overview) return '工作区：' + project;
     return [project === '-' ? '' : project, delivery(issue)].filter(Boolean).join(' · ');
   };
@@ -981,7 +994,7 @@ export default function SymphonyWorkspace(props: {
 
   createEffect(() => {
     if (!shouldPollIssues()) return;
-    const intervalMs = activeIssues().length > 0
+    const intervalMs = activeIssues().some(issue => !awaitingStationReview(issue))
       ? ACTIVE_ISSUES_POLL_INTERVAL_MS
       : ISSUES_POLL_INTERVAL_MS;
     const timer = window.setInterval(() => {
@@ -1018,6 +1031,9 @@ export default function SymphonyWorkspace(props: {
         onToggle={() => setAutoRefresh(prev => !prev)}
         onRefresh={() => void loadIssues({ refreshSessions: true })} onOpen={openIssuePanel}/>
 
+      <Show when={readingFocus() && !selectedIssueModal()}>
+        <div class="bench-empty" role="status">正在读取任务详情… <button type="button" class="underline" onClick={closeIssue}>取消打开</button></div>
+      </Show>
       <Show when={readError()}><p class="bench-empty" role="status">暂时无法更新任务，正在恢复连接…</p></Show>
       <Show when={!props.jobsOnly && activeIssues().length > 0}>
         <div class="border-b border-[#2a3136] px-4 py-3">
@@ -1102,7 +1118,7 @@ export default function SymphonyWorkspace(props: {
 
                         <Show when={!progress()}>
                           <div class="mt-2 text-[10px] text-[#7f8b93]">
-                            {awaitingStationReview(issue) ? '请核对本站任务状态，无需重复提交。' : isUnresolvedSubmission(issue) ? '尚未确认远端是否接单，请勿重复提交。打开原任务核对。' : issueKanbanStatus(issue) === 'todo' ? '等待执行器领取任务' : '任务正在后台执行'}
+                            {issue.workspace?.cancellation?.state === 'pending' ? '已请求取消，等待执行端确认。' : awaitingStationReview(issue) ? '请核对本站任务状态，无需重复提交。' : isUnresolvedSubmission(issue) ? '尚未确认远端是否接单，请勿重复提交。打开原任务核对。' : issueKanbanStatus(issue) === 'todo' ? '等待执行器领取任务' : '任务正在后台执行'}
                           </div>
                         </Show>
                       </button>
@@ -1313,9 +1329,10 @@ export default function SymphonyWorkspace(props: {
                           fallback={<div class="rounded-2xl border border-dashed border-[#303539] px-4 py-8 text-center text-xs text-[#6f7d87]">暂无任务</div>}
                         >
                           <For each={(issuesByKanbanStatus().get(column.status) || []).map(issueKey)}>
-                            {key => {
-                              const issue = () => issuesByKey().get(key)!;
-                              return (
+                            {key => (
+                              // Source changes, removals and column moves can retire
+                              // a row before Solid has disposed its card effects.
+                              <Show when={issuesByKey().get(key)}>{issue => (
                               <article class={`overflow-hidden rounded-2xl border bg-[#171c20] shadow-[0_12px_28px_rgba(0,0,0,0.16)] ${selectedIssueKeys().has(key) ? 'border-[#ff9c96]/55 ring-1 ring-[#ff9c96]/20' : 'border-[#2a3136]'}`}>
                                 <div class="relative flex items-start">
                                   <Show when={selectionMode()}>
@@ -1445,7 +1462,8 @@ export default function SymphonyWorkspace(props: {
                                   </div>
                                 </Show>
                               </article>
-                            );}}
+                              )}</Show>
+                            )}
                           </For>
                         </Show>
                       </div>

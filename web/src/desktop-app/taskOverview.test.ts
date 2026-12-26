@@ -31,6 +31,20 @@ const local = {target:{site:a.id, binding:a.binding}, created_ms:0, workspace_id
 const open = vi.fn(), origin = vi.fn();
 
 describe('P7-B execution identity, routing and delivery', () => {
+  it('shows the current folder alias without confusing equal ids at another site or generation', () => {
+    const project = { workspace_id:'lab', generation:1, name:'Lab', sessions:[] };
+    const alias = { ...project, folder:{ alias:'本周报告', pinned:false, rank:0 } };
+    const result = mergeTasks([
+      {site:a, jobs:[siteJob], projects:[alias]},
+      {site:b, jobs:[siteJob], projects:[{...project,name:'第二站'}]},
+      {site:c, jobs:[siteJob], projects:[{...project,generation:2}]}
+    ], [], new Map(), where, open, origin);
+    expect(result.map(r => r.projectName)).toEqual(['本周报告', '第二站', '']);
+    expect(result.every(r => r.issue.workspace?.workspace_id === 'lab')).toBe(true);
+    const [gone] = mergeTasks([{site:a, jobs:[{ ...siteJob, detached:true }], projects:[alias]}],
+      [], new Map(), where, open, origin);
+    expect(gone.projectName).toBe('');
+  });
   it('retains only original handoff proof and the local follow-up known to this computer', () => {
     const proof = {instance_id:a.instance,execution_id:job.execution_id,attempt:1,revision:job.revision,
       request_key:'sha256:'+'b'.repeat(64),acceptance:'accepted',handoff_state:'independent',

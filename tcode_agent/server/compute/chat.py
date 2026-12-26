@@ -156,18 +156,27 @@ class Turn:
         # A second configured service must not turn the submission contract
         # into a free-form bag. Advertise the union, then enforce the exact
         # target schema on submission, including any supplied filenames.
-        variants = {}
+        variants, owners = {}, {}
         for choice in choices:
             schema = choice.schema()
             if len(choices) == 1:
                 required.extend(schema["required"])
             for key, prop in schema["properties"].items():
                 require(key not in route, 409, "contract_changed")
+                owners.setdefault(key, []).append("/".join(choice.route))
                 options = variants.setdefault(key, [])
                 if prop not in options:
                     options.append(prop)
         for key, options in variants.items():
-            fields[key] = options[0] if len(options) == 1 else dict(anyOf=options)
+            if len(owners[key]) != len(choices):
+                # A provider may fill every advertised default. A default from
+                # another target would invalidate an otherwise correct call.
+                options = [{k: v for k, v in prop.items() if k != "default"} for prop in options]
+            schema = options[0] if len(options) == 1 else dict(anyOf=options)
+            if len(owners[key]) != len(choices):
+                schema["description"] = ("仅适用于 " + "、".join(owners[key]) + "。"
+                                         + str(schema.get("description") or ""))
+            fields[key] = schema
         jobs = {"job_id": dict(type="string", description="当前会话中的任务号 exec-…")}
         tools = [
             _definition("describe_target_tool", "查询本站 MCP 的必需参数、可用附件或待补充信息，不会提交。"
@@ -176,6 +185,7 @@ class Turn:
             _definition("submit_job", "通过 Job Protocol 提交一次异步任务，仅在用户明确要求时执行。"
                         "若用户明确要求多个独立任务，在同一批分别提交不同的参数，每组只调用一次。"
                         "先核对工具及参数，缺少必要信息时询问用户。本站自动填入已匹配的附件，"
+                        "只传选中工具的参数，其他工具的可选项和默认值都不要传。"
                         "文件或目录由本站匹配，勿传路径、文件内容或猜测参数。"
                         + labels, fields, required, stamp),
             _definition("get_job_status", "查询当前会话的任务进度，不重复提交。", jobs, ["job_id"], stamp),
@@ -232,6 +242,9 @@ class Turn:
                 require(choice, 403, "forbidden")
                 if choice.question:
                     return stop(choice.question, submission_state="submission_not_sent")
+                if args["target_args"].keys() - choice.schema()["properties"].keys():
+                    return stop("工具参数不匹配，尚未提交。请让助手重新核对所选工具的参数。",
+                                submission_state="submission_not_sent")
                 request = choice.submission(args["target_args"], self.selected, self.stamp)
                 proposal = submit_proposal.get()
                 fingerprint, request_id = self._submission_id(request, proposal)

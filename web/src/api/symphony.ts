@@ -76,6 +76,13 @@ export type SymphonyLocalIssue = {
   timeline?: JobTimelineEntry[];
 };
 
+// A single read owned by one navigation in one installed Web document.
+// Never cache it between clicks, identities or workspace generations.
+export type JobRead = {
+  id: string; workspaceId: string; sessionId: string; generation: number;
+  cancel: AbortController; read: ReturnType<typeof getSymphonyLocalIssues>;
+};
+
 export async function getSymphonyLocalIssues(
   limit = 20,
   sessionId = '',
@@ -84,6 +91,7 @@ export async function getSymphonyLocalIssues(
     workspaceId?: string;
     query?: string;
     receiptSessionId?: string;
+    signal?: AbortSignal;
     account?: boolean;
     after?: number;
   } = {},
@@ -120,7 +128,8 @@ export async function getSymphonyLocalIssues(
     if (filters.receiptSessionId) search.set('receipt_session_id', filters.receiptSessionId);
     if (filters.account) search.set('account', 'true');
     if (filters.after) search.set('after', String(filters.after));
-    const resp = await fetch(`${API_BASE}/api/symphony/local-issues?${search.toString()}`);
+    const url = `${API_BASE}/api/symphony/local-issues?${search.toString()}`;
+    const resp = filters.signal ? await fetch(url, { signal: filters.signal, priority: 'high' }) : await fetch(url);
     const data = await resp.json().catch(() => ({}));
     if (resp.status === 401 || resp.status === 403) {
       return { count: 0, total: 0, issues: [], unavailable: true, denied: true };
@@ -142,7 +151,7 @@ export async function getSymphonyLocalIssues(
       issues: data.issues,
     };
   } catch (e) {
-    console.error('Symphony local issues error:', e);
+    if (!filters.signal?.aborted) console.error('Symphony local issues error:', e);
     return {
       count: 0,
       total: 0,

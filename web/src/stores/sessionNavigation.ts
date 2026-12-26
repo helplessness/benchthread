@@ -142,7 +142,8 @@ export function createSessionNavigator(
         if (options.expected || options.station) home();
       });
       if (options.hydrate) return true;
-      if (data.metadata?.async_completion_events?.length) {
+      if (Array.isArray(data.metadata?.async_completion_events) &&
+          data.metadata.async_completion_events.some((event: { read_at?: string }) => !event?.read_at)) {
         void markSessionAsyncCompletionsRead(id).catch(error => console.error('Failed to mark async completions read:', error));
         sessionStore.setSessions(items => items.map(item => item.session_id === id
           ? { ...item, async_completion_unread_count: 0 } : item));

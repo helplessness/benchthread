@@ -1,4 +1,39 @@
+import type { JobWorkspace } from '../api/jobs';
 import type { SymphonyLocalIssue } from '../api/symphony';
+
+function activeStationProof(workspace: JobWorkspace) {
+  const proof = workspace.handoff;
+  if (workspace.job_ref?.broker === 'tcode-site' && workspace.job_ref.job_id &&
+    proof?.execution_id === workspace.job_ref.job_id &&
+    ['queued', 'running', 'dispatching'].includes(proof.execution_state)) return proof;
+}
+
+export function isFinalIssueState(state?: string) {
+  return ['done', 'completed', 'closed', 'failed', 'cancelled', 'canceled'].includes(String(state).trim().toLowerCase());
+}
+
+// An accepted execution can remain "running" in the ledger until a worker
+// proves it stopped. Cards and detail views must agree on what's confirmed.
+export function stationProgress(workspace?: JobWorkspace, state?: string) {
+  if (workspace?.job_ref?.broker !== 'tcode-site' ||
+    isFinalIssueState(state || workspace.lifecycle_status || workspace.status || workspace.issue_state)) return;
+  if (workspace.transfer_state === 'publication_held') return { label: '结果待核实', review: true };
+  if (workspace.transfer_state === 'publishing') return { label: '结果保存中', review: false };
+  const proof = activeStationProof(workspace);
+  const expired = proof?.stop_origin === 'deadline';
+  if (workspace.cancellation?.state === 'pending') return { label: '取消待确认', review: false, expired };
+  if (workspace.recovery?.state === 'retry_wait' || proof?.check_state === 'unknown')
+    return { label: '待核实', review: true, expired };
+}
+
+export function stationDeadline(workspace: JobWorkspace) {
+  const proof = activeStationProof(workspace);
+  if (!proof || isFinalIssueState(workspace.lifecycle_status || workspace.status || workspace.issue_state)) return;
+  const cutoffs = [proof.time_limits?.total_deadline_ms,
+    proof.execution_state === 'queued' ? proof.time_limits?.queue_deadline_ms : proof.run_deadline_ms]
+    .filter((ms): ms is number => typeof ms === 'number' && Number.isSafeInteger(ms) && ms > 0 && ms <= 8.64e15);
+  if (cutoffs.length) return new Date(Math.min(...cutoffs)).toLocaleString();
+}
 
 export const issueListSignature = (items: SymphonyLocalIssue[]) => JSON.stringify(
   items.map((issue) => ({

@@ -96,6 +96,27 @@ def test_optional_file_slots_do_not_hide_a_target_or_grant_extra_inputs(target):
         choice.submission(dict(index="A.idx", source="B.csv", optional_1="C.dat"), selected, "a" * 64)
 
 
+def test_mixed_routes_do_not_offer_another_targets_defaults(target, monkeypatch):
+    monkeypatch.setattr(chat, "subject", lambda actor: ("site", "tenant", "subject"))
+    def spec(name, fields):
+        return dict(target, target_id=name, tool=name, label=name, files=[],
+                    input_schema=dict(type="object", properties=fields, additionalProperties=False))
+    delay = dict(type="integer", default=2, description="秒")
+    common = dict(type="string", default="compact")
+    numbers = spec("numbers", {"values": {"type": "array"}, "format": common})
+    report = spec("report", {"delay": delay, "format": common})
+    def shape(*targets):
+        turn = chat.Turn(None, dict(session_id="s", request_id="r"), {},
+                         SimpleNamespace(targets=lambda _: {"targets": targets}))
+        tool = turn.definitions()["mcp_job-protocol-mcp_submit_job"]
+        return tool["inputSchema"]["properties"]["input"]["properties"]
+    mixed = shape(numbers, report)
+    assert "default" not in mixed["delay"] and "report/report" in mixed["delay"]["description"]
+    assert mixed["delay"]["description"].endswith("秒")
+    assert mixed["format"] == common and "numbers/numbers" in mixed["values"]["description"]
+    assert shape(report)["delay"] == delay == dict(type="integer", default=2, description="秒")
+
+
 def test_two_services_expose_actual_fields_and_bind_only_the_unique_selection(target, monkeypatch):
     monkeypatch.setattr(chat, "subject", lambda actor: ("site", "tenant", "subject"))
     text = dict(target, target_id="sample", tool="words", label="统计",

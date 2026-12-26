@@ -47,12 +47,12 @@ async function asset(base, file) {
   return fs.readFile(resolved);
 }
 
-async function createPage({ root, assets, owner, station, binding, authorize, valid }) {
+async function createPage({ root, assets, owner, station, binding, authorize, valid, sharedPools }) {
   expect(/^http:\/\/127\.0\.0\.1:\d+$/.test(owner));
   const endpoint = new URL(station);
   expect(endpoint.protocol === 'https:' && endpoint.origin === station);
   const base = await fs.realpath(assets);
-  const gate = secret(), page = secret(), pools = new Map();
+  const gate = secret(), page = secret(), pools = sharedPools || new Map();
   const stop = new AbortController(), connections = new Set();
   let origin;
   const alive = () => !stop.signal.aborted && valid();
@@ -138,11 +138,11 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     if (!alive()) return problem(out, 401);
     guard.throwIfAborted();
     const fields = { Host: url.host, Authorization: 'Bearer ' + access, 'X-TCode-Studio': page };
-    // Negotiate only the installed result document. The renderer handles
-    // gzip, and all other endpoints keep their original byte semantics.
-    const viewer = !socket && method === 'POST' && route === '/api/mcp-apps/v1/job-result'
-      && (headers['accept-encoding'] || '').split(',').some(v => v.trim().toLowerCase() === 'gzip');
-    if (viewer) fields['Accept-Encoding'] = 'gzip';
+    const viewer = !socket && method === 'POST' && route === '/api/mcp-apps/v1/job-result';
+    const summary = read && method === 'GET' && !headers.range &&
+      /^\/api\/(?:sessions(?:\/[a-zA-Z0-9_:-]{1,160})?|symphony\/local-issues|async-completions|runtime\/jobs\/exec-[a-f0-9]{32})$/.test(route.split('?')[0]);
+    const compressed = (viewer || summary) && (headers['accept-encoding'] || '').split(',').some(v => v.trim().toLowerCase() === 'gzip');
+    if (compressed) fields['Accept-Encoding'] = 'gzip';
     const copy = socket ? ['sec-websocket-key','sec-websocket-version','sec-websocket-protocol'] :
       ['accept','content-type','content-length','x-tcode-context-version','x-tcode-csrf','x-tcode-session','x-artifact-part','range','if-range'];
     for (const name of copy) if (headers[name]) fields[name] = headers[name];
@@ -189,8 +189,8 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
       for (const name of ['content-length','content-range','accept-ranges','content-disposition','x-artifact-part','x-artifact-sha256']) {
         if (incoming.headers[name]) reply[name] = incoming.headers[name];
       }
-      if (viewer && incoming.headers['content-encoding']) {
-        if (status !== 200 || !/^application\/json(?:;|$)/i.test(type) || incoming.headers['content-encoding'] !== 'gzip') {
+      if (incoming.headers['content-encoding'] && incoming.headers['content-encoding'] !== 'identity') {
+        if (!compressed || status !== 200 || !/^application\/json(?:;|$)/i.test(type) || incoming.headers['content-encoding'] !== 'gzip') {
           incoming.destroy();
           return problem(out, 502);
         }
@@ -226,8 +226,12 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     stop.abort();
     server.close();
     for (const channel of connections) channel.destroy();
-    for (const agent of pools.values()) agent.destroy();
-    pools.clear();
+    // stop.abort() cancels this page's requests. The profile owns any
+    // shared agents, including requests from other active Web documents.
+    if (!sharedPools) {
+      for (const agent of pools.values()) agent.destroy();
+      pools.clear();
+    }
   }
   await new Promise((resolve, reject) => {
     server.once('error', reject);

@@ -1057,14 +1057,17 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     // caret only if neither the frame nor the shell has taken another focus.
     let editing = false;
     const trackFocus = (event: FocusEvent) => { editing = event.target === textareaRef; };
+    const restoreInput = () => {
+      if (editing && document.activeElement === document.body) textareaRef?.focus({ preventScroll: true });
+    };
     const recover = (event: Event) => {
       reloadAfterModelSetup();
-      if ((event as CustomEvent).detail && editing && document.activeElement === document.body)
-        textareaRef?.focus({ preventScroll: true });
+      if ((event as CustomEvent).detail) restoreInput();
     };
     if (namedSite) {
       document.addEventListener('focusin', trackFocus);
       window.addEventListener('tcode:workspace-reconnected', recover);
+      window.addEventListener('tcode:restore-input', restoreInput);
     }
     window.addEventListener('tcode-focus-composer', focusComposer as EventListener);
     document.addEventListener('pointerdown', dismissSuggestions);
@@ -1074,6 +1077,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
       window.removeEventListener('tcode:settings-changed', reloadAfterModelSetup);
       document.removeEventListener('focusin', trackFocus);
       window.removeEventListener('tcode:workspace-reconnected', recover);
+      window.removeEventListener('tcode:restore-input', restoreInput);
       window.removeEventListener('tcode-focus-composer', focusComposer as EventListener);
       document.removeEventListener('pointerdown', dismissSuggestions);
       window.removeEventListener('tcode-set-research-context', setResearchContext as EventListener);
@@ -1667,7 +1671,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
           acceptSiteDraft();
         } else if (submittedKey === draftKey()) {
           setCommandFeedback(rejected && proof?.status === 'not_found'
-            ? '未受理，草稿已保留。请重新打开会话并核对后发送。'
+            ? '未发送，已保留草稿。请核对最新对话后再发送。'
             : '受理状态待核实，草稿已保留。请勿重复发送。请求号 ' + requestId);
         }
         return;

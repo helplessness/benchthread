@@ -3,6 +3,8 @@ import { createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js'
 import { installedOwner, resumeInstalledPage, siteUser, pageAvailable, tellShell } from '../siteSession';
 import { isStudioPage, studioPages, type StudioPage } from '../utils/studioLayout';
 import { sessionStore } from '../stores/session';
+import { composerDrafts } from '../stores/composer';
+import { getSymphonyLocalIssues, type JobRead } from '../api/symphony';
 import type { createSessionNavigator } from '../stores/sessionNavigation';
 
 // Navigation is the only connection to the containing desktop. It conveys
@@ -10,11 +12,16 @@ import type { createSessionNavigator } from '../stores/sessionNavigation';
 export function bindWorkspace(props: {
   ready: () => boolean; navigation: ReturnType<typeof createSessionNavigator>;
   navigate: (page: StudioPage) => void; history: () => void; skills: () => void;
+  focusJob: (job: { id: string; account: boolean; workspaceId?: string; sessionId?: string }, pending?: JobRead) => void;
 }) {
   if (!installedOwner) return;
   const [command, deliver] = createSignal<StationCommand>();
   let revision = 0, opening = false, selected = false, receipt: number | undefined;
   let accountJob: string | undefined;
+  // Share only the pending read with the job panel in this Web document.
+  // The desktop never receives its contents or supplies a result.
+  let preparing: JobRead | undefined;
+  const discardRead = () => { preparing?.cancel.abort(); preparing = undefined; };
   let lookup: { request: number; cancel: AbortController } | undefined;
   const current = createMemo(() => {
     const item = sessionStore.currentSession();
@@ -41,9 +48,14 @@ export function bindWorkspace(props: {
       return;
     }
     if (!props.ready()) return;
+    if (data.kind === 'restore-input' && selected && !opening) {
+      window.dispatchEvent(new Event('tcode:restore-input'));
+      return;
+    }
     if (data.kind === 'cancel-open' && lookup && lookup.request === data.request) {
       ++revision;
       lookup.cancel.abort();
+      discardRead();
       lookup = undefined;
       opening = false;
       return;
@@ -51,7 +63,7 @@ export function bindWorkspace(props: {
     if (data.kind === 'open-execution' && Number.isSafeInteger(data.request) && Number.isSafeInteger(data.until)
         && typeof data.job === 'string' && /^exec-[a-f0-9]{32}$/.test(data.job)) {
       const ok = data.until > Date.now() && pageAvailable('jobs') && !opening;
-      if (ok) { receipt = data.request; accountJob = data.job; }
+      if (ok) { discardRead(); receipt = data.request; accountJob = data.job; }
       tellShell({ kind: 'opened', request: data.request, ok });
       return;
     }
@@ -59,6 +71,7 @@ export function bindWorkspace(props: {
       const { session_id, workspace_id, generation } = data;
       if (typeof session_id !== 'string' || typeof workspace_id !== 'string' || !Number.isSafeInteger(generation)) return;
       lookup?.cancel.abort();
+      discardRead();
       const cancel = new AbortController();
       lookup = { request: data.request, cancel };
       const seq = ++revision;
@@ -68,6 +81,16 @@ export function bindWorkspace(props: {
       opening = true;
       let ok = false;
       try {
+        if (data.until > Date.now() && pageAvailable('jobs') && typeof data.job === 'string'
+            && /^exec-[a-f0-9]{32}$/.test(data.job)) {
+          // Get the exact row before switching the conversation starts polling
+          // skills, events and the entire board. Both reads check the owner.
+          preparing = { id: data.job, workspaceId: workspace_id, sessionId: session_id, generation,
+            cancel, read: getSymphonyLocalIssues(10, '', {
+            workspaceId: workspace_id, sessionIds: [session_id], query: data.job,
+            signal: AbortSignal.any([cancel.signal, AbortSignal.timeout(Math.max(0, data.until - Date.now()))]),
+          }) };
+        }
         if (data.until <= Date.now()) {
           ok = false;
         } else if (current() === JSON.stringify([session_id, workspace_id, generation])) {
@@ -82,6 +105,7 @@ export function bindWorkspace(props: {
       opening = false;
       selected = selected || ok;
       if (ok) receipt = data.request;
+      else discardRead();
       tellShell({ kind: 'opened', request: data.request, ok });
       return;
     }
@@ -93,11 +117,13 @@ export function bindWorkspace(props: {
         typeof data.job === 'string' && /^exec-[a-f0-9]{32}$/.test(data.job) && pageAvailable('jobs')) {
       if (data.account === true ? data.job !== accountJob :
         !selected || accountJob || current() !== JSON.stringify([data.session_id, data.workspace_id, data.generation])) return;
+      const pending = preparing?.id === data.job && !accountJob ? preparing : undefined;
+      if (!pending) discardRead();
+      preparing = undefined;
       receipt = undefined;
       accountJob = undefined;
-      window.dispatchEvent(new CustomEvent('tcode-open-goal-result', { detail: {
-        id: data.job, account: data.account === true, sessionId: data.session_id, workspaceId: data.workspace_id,
-      } }));
+      props.focusJob({ id: data.job, account: data.account === true,
+        sessionId: data.session_id, workspaceId: data.workspace_id }, pending);
       return;
     }
     if (!selected || opening) return;
@@ -139,6 +165,9 @@ export function bindWorkspace(props: {
     tellShell({ kind: 'ready', user: user?.user_id, tenant: user?.tenant_id, instance: user?.instance_id,
       pages: studioPages.map(p => p.id).filter(pageAvailable) });
   }));
+  // Only disclose whether closing would discard input, never its contents.
+  const unsent = createMemo(() => props.ready() && composerDrafts.volatileInput());
+  createEffect(on(unsent, dirty => { if (props.ready()) tellShell({ kind: 'unsent', dirty }); }));
   createEffect(on(current, notify));
   // Publish changes to the list, not tokens, progress frames or message content.
   const activity = createMemo(() => {
@@ -148,6 +177,6 @@ export function bindWorkspace(props: {
   createEffect(on(activity, () => {
     if (selected && !opening) tellShell({ kind: 'updated' });
   }));
-  onCleanup(() => { ++revision; setSwitchingSession(false); lookup?.cancel.abort(); window.removeEventListener('message', receive); });
+  onCleanup(() => { ++revision; setSwitchingSession(false); lookup?.cancel.abort(); discardRead(); window.removeEventListener('message', receive); });
   return command;
 }

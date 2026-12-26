@@ -503,6 +503,9 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     let socketErrored = false;
     let requestSent = false;
     let admitted = false;
+    let admittedUser = '';
+    let resolvingSiteError = false;
+    const turnOwner = namedSite ? composerIdentity() : '';
     let deliveredReplyId = '';
     let ws: WebSocket;
     try {
@@ -540,19 +543,20 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     };
     activeChatRejects.set(sessionId, settleRejected);
 
-    const syncSessionSnapshot = async (targetSessionId: string, current = () => true, userId = '') => {
+    const syncSessionSnapshot = async (targetSessionId: string, current = () => true, userId = '', replace = false) => {
       if (!targetSessionId) return false;
       const latest = await getSession(targetSessionId, { bustCache: true });
       if (!current() || !latest || latest.session_id !== targetSessionId || !Array.isArray(latest.messages)) return false;
       if (userId && (!latest.metadata?.chat_version || latest.metadata.chat_version === chatVersion ||
         !latest.messages.some(item => item.role === 'user' && item.id === userId))) return false;
+      if (replace && !latest.metadata?.chat_version) return false;
       if (namedSite && latest.metadata?.chat_version) {
         sessionStore.setSessions(items => items.map(row => row.session_id === targetSessionId
           ? { ...row, metadata: { ...row.metadata, chat_version: latest.metadata!.chat_version,
                 async_completion_events: latest.metadata!.async_completion_events } } : row));
       }
       updateSessionMessages(targetSessionId, (current) =>
-        mergeAndStabilizeVisibleMessages(current, latest.messages)
+        replace ? latest.messages : mergeAndStabilizeVisibleMessages(current, latest.messages)
       );
       return true;
     };
@@ -604,7 +608,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     };
 
     ws.onmessage = async (event) => {
-      if (settled) return;
+      if (settled || resolvingSiteError) return;
       const stream = siteStreams.get(ws);
       if (stream) { stream.last = Date.now(); stream.idle = 0; }
       try {
@@ -689,6 +693,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               if (incomingSessionId === sessionId) {
                 admitted = true;
                 if (namedSite && modelCallUserId && clientRequestId && data.accepted_request_id === clientRequestId) {
+                  admittedUser = modelCallUserId;
                   const siteSessionId = incomingSessionId;
                   const identity = composerIdentity();
                   let checking = false;
@@ -1513,15 +1518,29 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             }
             if (targetSessionId) {
               if (!unsent) markLastAssistantErrorForSession(targetSessionId, displayError);
+              // A failed provider call can still have committed the user message.
+              // Reconcile that exact receipt or show a conflicting turn in full.
+              // Never re-send a draft or adopt a version without its history.
+              const conflict = unsent && data.code === 'context_stale';
+              if (namedSite && targetSessionId === sessionId && (admittedUser || conflict)) {
+                resolvingSiteError = true;
+                siteStreams.delete(ws);
+                const owns = () => !settled && turnOwner === composerIdentity()
+                  && activeChatSockets.get(targetSessionId) === ws;
+                await syncSessionSnapshot(targetSessionId, () => owns() &&
+                  sessionStore.sessions().some(row => row.session_id === targetSessionId &&
+                    (row.metadata?.chat_version || chatVersion) === chatVersion), admittedUser, conflict);
+                if (!owns()) { settleRejected(new Error(displayError)); ws.close(); return; }
+              }
               sessionStore.setSessionIsRunning(targetSessionId, false);
             }
             if (!targetSessionId) {
               setIsRunning(false);
               setStatus(displayError);
             }
-            ws.close();
             settleRejected(new Error(displayError));
-            break;
+            ws.close();
+            return;
         }
 
         // Some harnesses deliver the answer in message.finished and send a
@@ -1640,6 +1659,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     };
 
     ws.onclose = async (event) => {
+      if (resolvingSiteError) return; // the terminal handler owns this snapshot
       const targetSessionId = socketSessionId;
       unregisterChatSocket(ws);
       if (targetSessionId) contextCompactingSessions.delete(targetSessionId);

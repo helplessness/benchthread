@@ -4,6 +4,7 @@ import { acceptsGenericFile, copyName, inputTypes, MAX_STATION_ATTACHMENTS, site
 import { FileNameConflict, folderSelection, fileSession, listSiteFiles, readSite, stations, type Entry, type Page } from '../../api/space';
 import { capabilities, namedSite, siteName, siteOrigin, siteScope } from '../../siteSession';
 import { sessionStore } from '../../stores/session';
+import { composerDrafts } from '../../stores/composer';
 
 export type SiteAttachment = Pick<Entry, 'name' | 'ref'>;
 
@@ -34,7 +35,9 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
   };
   const selection = createMemo(() => JSON.stringify([siteScope(), session(), workspace()]));
   createEffect(on(selection, close, { defer: true }));
-  onCleanup(close);
+  // A file chooser can already contain work before the first upload.
+  createEffect(() => composerDrafts.setPendingFiles(!!(review()?.files.length || unverified() || started())));
+  onCleanup(() => { composerDrafts.setPendingFiles(false); close(); });
 
   async function run(label: string, work: (signal: AbortSignal) => Promise<void>) {
     if (!enabled() || !session() || !workspace() || busy()) return;

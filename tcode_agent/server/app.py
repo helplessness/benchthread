@@ -1152,5 +1152,8 @@ def run_server(host: str = "127.0.0.1", port: int = 8080, reload: bool = False, 
         log_config=uvicorn_log_config(),
     )
     if tls is not None:
+        # Desktop reads recur between user actions. Advertise the actual
+        # idle limit so a bound client can reuse the verified TLS socket.
+        options.update(timeout_keep_alive=25, headers=[("Keep-Alive", "timeout=25")])
         return tls.serve("tcode_agent.server.app:app", options)
     uvicorn.run("tcode_agent.server.app:app", **options)

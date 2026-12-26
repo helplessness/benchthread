@@ -38,6 +38,7 @@ type Entry = ComposerDraft & {
   prediction?: ComposerPrediction;
 };
 const [entries, setEntries] = createSignal<Record<string, Entry>>({});
+const [pendingFiles, setPendingFiles] = createSignal(false);
 const prefix = 'tcode-composer-v1:';
 
 export function composerIdentity(): string {
@@ -92,6 +93,18 @@ function sanitizeStagedGuidance(items: unknown, key: string): StagedGuidance[] {
 }
 
 export const composerDrafts = {
+  // Installed Web drafts live only in this document. On the local desktop
+  // text is autosaved, but files and pending instructions are transient.
+  setPendingFiles,
+  volatileInput(): boolean {
+    if (pendingFiles()) return true;
+    const identity = composerIdentity();
+    return Object.entries(entries()).some(([key, value]) =>
+      JSON.parse(key)[0] === identity && Boolean(
+        !desktopPrincipal() && value.text.trim() || value.files.length || value.structureRefs?.length ||
+        value.stagedGuidance?.length || value.failed || value.guidance || value.roundRef
+      ));
+  },
   get(key: string): Entry {
     const cached = entries()[key];
     if (cached) return cached;

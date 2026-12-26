@@ -10,8 +10,11 @@ function createTaskNotifications(Notification) {
     if (!value || typeof value.id !== 'string' || value.id.length > 256 ||
         typeof value.title !== 'string' || typeof value.body !== 'string') throw new Error('无效通知');
     const { id } = value;
-    if (!Notification.isSupported() || delivered.has(id)) return false;
+    if (delivered.has(id)) return false;
     if (active.has(id)) return active.get(id).delivery;
+    // The renderer can still show an in-app reminder on platforms without
+    // native notifications. Suppressing it would acknowledge an unseen item.
+    if (!Notification.isSupported()) return Promise.reject(new Error('系统通知未送达'));
 
     const notice = new Notification({ title: value.title.slice(0, 100), body: value.body.slice(0, 300) });
     const close = () => { try { notice.close(); } catch { /* already disposed */ } };

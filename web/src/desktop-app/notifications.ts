@@ -4,6 +4,17 @@ import { marker } from './taskHistory';
 
 export const LOCAL_BATCH = 'tcode:local-task-batch';
 
+// If the OS rejects two attempts, the mounted shell can acknowledge a
+// generic in-app reminder. Only its existing owner-checked action can open it.
+export type TaskReminder = { id: string; count: number; remote: boolean; open: () => void };
+type ReminderSink = (id: string, reminder?: TaskReminder) => void;
+let sink: ReminderSink | undefined;
+export function registerReminders(render: ReminderSink) {
+  sink = render;
+  return () => { if (sink === render) sink = undefined; };
+}
+export const removeReminder = (id: string) => sink?.(id);
+
 export function completionBanner(count: number, remote: boolean) {
   const subject = remote ? '站点任务' : '本机任务';
   return {title: count === 1 ? '异步任务' : `${count} 项${subject}已结束`,
@@ -24,6 +35,11 @@ export function notificationRetry() {
       previous = id;
       // Retry once on the next read before backing off sustained OS refusal.
       due = Date.now() + delays[Math.min(failures, delays.length) - 1];
+    },
+    remind(id: string, count: number, remote: boolean, open: () => void) {
+      if (previous !== id || failures < 2 || !sink) return false;
+      sink(id, { id, count, remote, open });
+      return true;
     },
     clear() { previous = ''; failures = due = 0; },
   };
@@ -53,16 +69,18 @@ export const connectDesktopNotifications: ConnectNotifications = (identity, isCu
   const events = new Map<string, Receipt | Receipt[]>();
   const pending = new Set<string>();
   const retry = notificationRetry();
+  const activate = (id: string) => {
+    const event = events.get(id);
+    if (!event || !isCurrent()) return;
+    if (Array.isArray(event)) window.dispatchEvent(new Event(LOCAL_BATCH));
+    else open(event);
+  };
   return {
     subscribe() {
-      const unsubscribe = desktop!.onNotification(id => {
-        const event = events.get(id);
-        if (!event || !isCurrent()) return;
-        if (Array.isArray(event)) window.dispatchEvent(new Event(LOCAL_BATCH));
-        else open(event);
-      });
+      const unsubscribe = desktop!.onNotification(activate);
       return () => {
         unsubscribe();
+        for (const id of events.keys()) removeReminder(id);
         events.clear();
       };
     },
@@ -70,7 +88,7 @@ export const connectDesktopNotifications: ConnectNotifications = (identity, isCu
       const visible = new Set(unread.map(event => event.id));
       for (const [id, value] of events) {
         const items = Array.isArray(value) ? value : [value];
-        if (items.every(item => !visible.has(item.id))) events.delete(id);
+        if (items.every(item => !visible.has(item.id))) { events.delete(id); removeReminder(id); }
       }
       if (!isCurrent() || localStorage.getItem('tcode.settings.notify') === '0') return;
       const fresh = unread.filter(event => !pending.has(event.id) && !ledger.has(event.id));
@@ -87,7 +105,14 @@ export const connectDesktopNotifications: ConnectNotifications = (identity, isCu
         retry.clear();
         if (isCurrent()) ledger.remember(...ids);
       } catch {
-        if (id) { events.delete(id); retry.failed(id); }
+        if (id) {
+          retry.failed(id);
+          const key = id;
+          if (isCurrent() && events.has(id) && retry.remind(id, fresh.length, false, () => activate(key))) {
+            retry.clear();
+            ledger.remember(...ids);
+          } else events.delete(id);
+        }
       } finally {
         ids.forEach(item => pending.delete(item));
       }

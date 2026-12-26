@@ -1,6 +1,7 @@
 import { createSignal, createEffect, lazy, on, onCleanup, onMount, Show, Suspense } from 'solid-js';
 import { createTaskOverview } from './taskOverview';
-import { createWorkbench, where } from './workbench';
+import { registerReminders, removeReminder, type TaskReminder } from './notifications';
+import { createWorkbench, usable, where } from './workbench';
 import { SiteViews, remoteNavigation } from './Workspaces';
 import { SessionSources } from '../components/sessionSources';
 import type { RenderStation } from '../components/sessionSources';
@@ -11,6 +12,8 @@ import { openDesktopBrowser } from './browserTabs';
 import ComputerUsePanel from './ComputerUsePanel';
 import { StudioGlyph } from '../components/StudioGlyph';
 import { desktop } from './bridge';
+import { composerDrafts } from '../stores/composer';
+import { confirmAction } from '../components/FeedbackDialog';
 
 const TaskBoard = lazy(() => import('../components/SymphonyWorkspace'));
 
@@ -18,6 +21,12 @@ export default function DesktopStudioShell(props: StudioShellProps) {
   const hub = createWorkbench((): void => tasks.display());
   const tasks = createTaskOverview(hub, () => props.identity, id => props.onOpenLocalSession?.(id));
   const [expanded, expand] = createSignal(true);
+  const [reminders, setReminders] = createSignal<TaskReminder[]>([]);
+  onCleanup(registerReminders((id, reminder) => setReminders(previous => {
+    const next = previous.filter(item => item.id !== id);
+    if (reminder) next.push(reminder);
+    return next;
+  })));
   const [adding, add] = createSignal('');
   const [openRequest, ask] = createSignal(0);
   const [searchRequest, find] = createSignal(0);
@@ -61,9 +70,64 @@ export default function DesktopStudioShell(props: StudioShellProps) {
         search();
       }
     };
+    const check = (event: Event) => {
+      if (composerDrafts.volatileInput() || hub.frames().some(frame => frame.unsent)) event.preventDefault();
+    };
+    const confirm = (event: Event) => {
+      const prompts = (event as CustomEvent<Promise<boolean>[]>).detail;
+      const prior = document.activeElement;
+      const frame = prior instanceof HTMLIFrameElement && hub.frames().find(f => f.window === prior.contentWindow);
+      prompts.push(confirmAction('退出会丢失尚未保存的输入和附件选择。已提交的站点任务会继续运行。', {
+        title: '还有内容未发送，确定退出吗？', confirmLabel: '放弃并退出',
+      }).then(quit => {
+        if (!quit && (document.activeElement === document.body || document.activeElement === prior)) {
+          if (frame && frame.ready && hub.frameFor(hub.selected()?.site) === frame && !hub.selected()?.locked)
+            frame.window?.postMessage({ kind: 'restore-input' }, frame.url);
+          else if (prior instanceof HTMLTextAreaElement && prior.isConnected) prior.focus({ preventScroll: true });
+        }
+        return quit;
+      }));
+    };
+    window.addEventListener('tcode-check-input', check);
+    window.addEventListener('tcode-confirm-quit', confirm);
     window.addEventListener('keydown', keys, true);
-    onCleanup(() => window.removeEventListener('keydown', keys, true));
+    onCleanup(() => {
+      window.removeEventListener('tcode-check-input', check);
+      window.removeEventListener('tcode-confirm-quit', confirm);
+      window.removeEventListener('keydown', keys, true);
+    });
   });
+  // Render outside the hidden site container but inside the themed frame.
+  const Feedback = () => <>
+    <Show when={!hub.opening() && !hub.failedTask() && !tasks.visible() && reminders()[0]}>{notice =>
+      <div class="wb-feedback wb-reminder" role="status">
+        <button type="button" onClick={() => {
+          const task = notice(); removeReminder(task.id); task.open();
+        }}>{notice().count} 项{notice().remote ? '站点' : '本机'}任务已结束 · 查看</button>
+        <button type="button" aria-label="关闭任务提醒" onClick={() => removeReminder(notice().id)}>
+          <StudioGlyph name="close" size={14}/>
+        </button>
+      </div>
+    }</Show>
+    <Show when={!tasks.visible() && hub.failedTask()}>{target => {
+      const group = () => hub.section(target().site.id);
+      const available = () => {
+        const g = group();
+        return g && !g.locked && !g.recovery && usable(g.site) && g.site.binding === target().site.binding;
+      };
+      return <div class="wb-feedback wb-opening" role="status">
+        暂时无法打开{where(target().site)}的任务
+        <button type="button" disabled={!available()} onClick={() => void hub.retryOpen()}>重试打开</button>
+        <button type="button" aria-label="关闭提示" onClick={() => hub.setNote('')}><StudioGlyph name="close" size={14}/></button>
+      </div>;
+    }}</Show>
+    <Show when={hub.opening()}>{id =>
+      <div class="wb-feedback wb-opening" role="status">
+        正在打开{hub.section(id())?.site && where(hub.section(id())!.site)}…
+        <button type="button" onClick={() => hub.cancelOpen(id())}>取消打开</button>
+      </div>
+    }</Show>
+  </>;
   return <><StudioShell {...props} remoteActive={!!hub.active()}
     onOpenTaskBoard={tasks.display}
     actions={<SessionSources.Provider value={sources}>{props.actions}</SessionSources.Provider>}
@@ -72,7 +136,10 @@ export default function DesktopStudioShell(props: StudioShellProps) {
     sidebarCloseRequest={(props.sidebarCloseRequest || 0) + hub.collapsed()}
     onInspectorVisibility={v => props.onInspectorVisibility?.(!hub.active() && v)}
     remote={{
-      get body() { return <SiteViews hub={hub} onCreate={project} onTaskBoard={tasks.display}/>; },
+      get body() { return <>
+        <SiteViews hub={hub} onCreate={project} onTaskBoard={tasks.display}/>
+        <Feedback/>
+      </>; },
       get reveal() { return openRequest(); },
       get canCreate() { return !!hub.selected()?.data && !hub.navigating() && !hub.reconnecting(); },
       start, search

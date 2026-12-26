@@ -228,6 +228,26 @@ def ready_result(ref):
     return {"status": "completed", "summary": "示例计算完成，已上传输入副本和报告", "output_bundle": ref}
 
 
+def _defer_file_access(db, identifier, phase):
+    # Persist the budget for this step. A rejected grant must not trigger
+    # a new request every two seconds forever, including across a restart.
+    db.execute("BEGIN IMMEDIATE")
+    if not db.execute("SELECT 1 FROM jobs WHERE id=? AND status=?", (identifier, phase)).fetchone():
+        return False  # cancellation won the race
+    db.execute("""CREATE TABLE IF NOT EXISTS file_retries (
+        id TEXT NOT NULL, phase TEXT NOT NULL, failures INTEGER NOT NULL, PRIMARY KEY(id, phase))""")
+    db.execute("""INSERT INTO file_retries VALUES (?,?,1)
+        ON CONFLICT(id,phase) DO UPDATE SET failures=failures+1""", (identifier, phase))
+    failures, = db.execute("SELECT failures FROM file_retries WHERE id=? AND phase=?", (identifier, phase)).fetchone()
+    if failures >= 8:
+        # The worker cannot prove a final outcome from an authorization or
+        # transport failure. Preserve the receipt and any prepared output.
+        db.execute("UPDATE jobs SET status='unknown' WHERE id=?", (identifier,))
+        return False
+    db.execute("UPDATE jobs SET ready_at=? WHERE id=?", (time.time() + min(60, 2**failures), identifier))
+    return True
+
+
 def _process(directory, base, startup, tickets):
     from contextlib import nullcontext
 
@@ -321,9 +341,13 @@ def _process(directory, base, startup, tickets):
                 and not legacy
                 and (transient or personal == "station" and isinstance(error, Problem) and error.status == 403)
             ):
+                if personal == "station":
+                    if not _defer_file_access(db, identifier, phase):
+                        return
+                else:
+                    db.execute("UPDATE jobs SET ready_at=? WHERE id=?", (time.time() + 2, identifier))
                 if transient and ticket and ticket.get("expires", 0) > time.time() + 2:
                     tickets[(name, request)] = ticket
-                db.execute("UPDATE jobs SET ready_at=? WHERE id=?", (time.time() + 2, identifier))
             else:
                 status = "unknown" if phase == "publishing" else "failed"
                 db.execute("UPDATE jobs SET status=? WHERE id=? AND status<>'cancelled'", (status, identifier))

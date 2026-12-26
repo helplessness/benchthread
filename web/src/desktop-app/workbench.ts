@@ -13,7 +13,7 @@ type Index = { projects: Project[]; deleted?: DeletedProject[] };
 export type Site = Connection & { binding: string; instance: string; subject: NonNullable<Connection['subject']> };
 type Group = { site: Connection; data?: Index; error?: string; loading?: boolean; locked?: boolean; recovery?: { due: number; attempt: number; fallbackExpiry: number } };
 type View = { site: Site; project: Project; detail: Summary };
-type Frame = { site: Site; url: string; window?: Window; restoreEditor?: boolean; pages?: string[]; ready: boolean };
+type Frame = { site: Site; url: string; window?: Window; restoreEditor?: boolean; pages?: string[]; ready: boolean; unsent?: boolean };
 export const usable = (site: Connection): site is Site => !!(site.status === 'online' && site.instance && site.binding && site.subject);
 export const where = (site: Connection) => site.official ? '官方云端' : site.alias || site.name || new URL(site.origin).hostname;
 export const host = (site: Connection) => new URL(site.origin).host;
@@ -50,10 +50,11 @@ export function createWorkbench(openTaskBoard?: () => void) {
   const [view, setView] = createSignal<View>();
   const [note, changeNote] = createSignal('');
   const [noteSite, setNoteSite] = createSignal('');
+  const [failedTask, setFailedTask] = createSignal<{ site: Site; item?: Summary; job: string }>();
   const [empty, setEmpty] = createSignal('');
   const [download, setDownload] = createSignal<{ site: Site; job: string; member: number; version: string; url: string }>();
   function setNote(message: string, id = navigating() || active()) {
-    batch(() => { changeNote(message); setNoteSite(message ? id : ''); });
+    batch(() => { setFailedTask(); changeNote(message); setNoteSite(message ? id : ''); });
   }
   const [navigating, changeNavigation] = createSignal('');
   const [mounting, setMounting] = createSignal<string>();
@@ -134,6 +135,7 @@ export function createWorkbench(openTaskBoard?: () => void) {
   function retire(id: string, reason: string) {
     const site = section(id)?.site;
     if (!site) return;
+    if (failedTask()?.site.id === id) setFailedTask();
     const f = frameFor(site);
     if (f) release(f);
     if (navigating() === id) endNavigation(reason);
@@ -269,11 +271,27 @@ export function createWorkbench(openTaskBoard?: () => void) {
 
   // Bootstrapping a cold Web page and reading the selected session are
   // separate requests. A slow login must not consume the detail deadline.
+  // Keep only a read-only destination. Never retry a queued management
+  // command, a dispatch, or a selection from an earlier login.
+  function failedOpen(reason: string, site: Site, item?: Summary, job?: string) {
+    endNavigation(job ? '' : reason);
+    if (job && bound(site)) setFailedTask({ site, item, job });
+  }
+  function retryOpen() {
+    const failed = failedTask();
+    if (!failed || navigating() || !bound(failed.site)) return;
+    const {site, item, job} = failed;
+    const entry = section(site.id);
+    if (!entry || !usable(entry.site) || entry.locked || entry.recovery) return;
+    const row = item && locate(entry.data, item)?.sessions.find(row => row.session_id === item.session_id);
+    if (item && !row) { setNote('原会话已变化，请从全部任务重新打开。', site.id); return; }
+    return open(site.id, row, undefined, job);
+  }
   const openTimeout = (seq: number, sent: boolean) => window.setTimeout(() => {
     const op = pending();
     if (!op || op.seq !== seq || op.sent !== sent) return;
     if (!op.frame.ready) release(op.frame);
-    endNavigation('打开较慢，请检查连接后重新选择会话。');
+    failedOpen('打开较慢，请检查连接后重新选择会话。', op.frame.site, op.item, op.job);
   }, 45000);
 
   const sendOpen = () => {
@@ -284,7 +302,7 @@ export function createWorkbench(openTaskBoard?: () => void) {
     op.sent = true;
     op.timer = openTimeout(seq, true);
     const until = Date.now() + 44000;
-    post(frame, item ? { kind: 'open', request: seq, until, ...target(item) }
+    post(frame, item ? { kind: 'open', request: seq, until, ...target(item), ...(job ? { job } : {}) }
       : { kind: 'open-execution', request: seq, until, job });
   };
   async function open(id: string, item?: Summary, action?: SessionCommand, job?: string) {
@@ -312,7 +330,7 @@ export function createWorkbench(openTaskBoard?: () => void) {
       setPending({ seq, frame, item, action, job, sent: false, timer: openTimeout(seq, false) });
       sendOpen();
     } catch (e) {
-      if (seq === navigation) endNavigation(e instanceof Error ? e.message : '无法打开本站工作区');
+      if (seq === navigation) failedOpen(e instanceof Error ? e.message : '无法打开本站工作区', site, item, job);
     }
   }
 
@@ -371,6 +389,10 @@ export function createWorkbench(openTaskBoard?: () => void) {
     if (!f || !bound(f.site) || !data || typeof data !== 'object') return;
     const s = f.site;
     const op = pending();
+    if (data.kind === 'unsent' && f.ready && typeof data.dirty === 'boolean') {
+      f.unsent = data.dirty;
+      return;
+    }
     // The installed Web header may ask the host to display its own board.
     // No selectors, task identifiers or cross-account data cross this boundary.
     if (data.kind === 'all-tasks') {
@@ -401,7 +423,7 @@ export function createWorkbench(openTaskBoard?: () => void) {
       if (op?.frame === f) sendOpen();
     } else if (data.kind === 'startup-failed' && !f.ready) {
       release(f);
-      if (op?.frame === f) endNavigation('站点暂时无法连接，请稍后重试。');
+      if (op?.frame === f) failedOpen('站点暂时无法连接，请稍后重试。', s, op.item, op.job);
     } else if (data.kind === 'unreachable') {
       const group = section(s.id);
       if (group && !group.recovery) interrupt(group.site);
@@ -422,7 +444,7 @@ export function createWorkbench(openTaskBoard?: () => void) {
         if (op.action) post(f, { kind: 'manage', request: op.seq, ...target(op.item), action: op.action });
         if (op.job) post(f, { kind: 'job', request: op.seq, ...target(op.item), job: op.job });
       }
-      else { endNavigation('本站会话暂时无法打开，请重试。'); void refresh(s.id, true); }
+      else { failedOpen('本站会话暂时无法打开，请重试。', s, op.item, op.job); void refresh(s.id, true); }
     } else if (data.kind === 'removed') {
       const prior = view();
       if (prior?.site.binding === s.binding && prior.detail.session_id === data.session_id) {
@@ -490,7 +512,7 @@ export function createWorkbench(openTaskBoard?: () => void) {
     });
   });
   return { active, selected, groups, view, empty, note, noteSite, collapsed, navigating, opening, cancelOpen, local, reset, frames, frameFor, theme, command, current,
-    reconnecting, reconnect, open, create, refresh, sync, section, setNote, receive, download };
+    reconnecting, reconnect, open, create, refresh, sync, section, setNote, receive, download, failedTask, retryOpen };
 }
 
 export type Workbench = ReturnType<typeof createWorkbench>;

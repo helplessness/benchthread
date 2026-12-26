@@ -96,6 +96,8 @@ const cursors = new TaskCursors();
 let backend;
 let origin;
 let quitting = false;
+let exitCheck;
+const forcedQuit = (reason = quitReason) => reason.startsWith('signal_') || reason === 'parent_eof';
 let starting = false;
 const taskNotifications = createTaskNotifications(Notification);
 let shortcutEnabled = false;
@@ -163,9 +165,28 @@ function recordLifecycle(type, fields = {}) {
 }
 
 function requestQuit(reason) {
-  quitReason ||= reason;
+  if (!quitReason || forcedQuit(reason)) quitReason = reason;
+  if (forcedQuit()) exitCheck?.();
   recordLifecycle('quit_requested', { reason: quitReason });
   app.quit();
+}
+
+// Only the desktop document participates. It knows which installed Web
+// editors hold volatile input, without reading or persisting their drafts.
+async function confirmDesktopQuit() {
+  if (forcedQuit() || backgroundTest || !origin || !window || window.isDestroyed() ||
+      window.webContents.isCrashed() || !window.webContents.getURL().startsWith(origin + '/desktop.html')) return true;
+  const contents = window.webContents;
+  const clear = await contents.executeJavaScript(
+    "window.dispatchEvent(new Event('tcode-check-input', {cancelable: true}))"
+  );
+  if (clear || forcedQuit()) return true;
+  if (windowOptions.show && (!window.isVisible() || window.isMinimized())) showWindow();
+  return contents.executeJavaScript(`(async () => {
+    const prompts = [];
+    window.dispatchEvent(new CustomEvent('tcode-confirm-quit', {detail: prompts}));
+    return prompts.length > 0 && (await Promise.all(prompts)).every(Boolean);
+  })()`);
 }
 
 // The renderer's debounce can still be pending when the native Quit menu is
@@ -843,15 +864,19 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
   app.on('window-all-closed', () => {});
   app.on('before-quit', event => {
     event.preventDefault();
-    if (quitting) return;
-    quitting = true;
+    if (quitting || exitCheck) return;
     recordLifecycle('before_quit', { reason: quitReason || 'app_event' });
     void (async () => {
-      if (!await flushWorkflowEdits({interactive: !quitReason.startsWith('signal_') && quitReason !== 'parent_eof'})) {
-        quitting = false;
+      const force = new Promise(resolve => { exitCheck = () => resolve(true); });
+      const accepted = await Promise.race([confirmDesktopQuit().catch(() => false), force]);
+      if ((!accepted && !forcedQuit()) || !await flushWorkflowEdits({interactive: !forcedQuit()})) {
+        exitCheck = undefined;
         quitReason = '';
+        recordLifecycle('quit_cancelled');
         return;
       }
+      quitting = true;
+      exitCheck = undefined;
       await closeBridges();
       await backend?.stop();
       recovery?.cancel();

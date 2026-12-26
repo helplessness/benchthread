@@ -12,6 +12,7 @@ import time
 
 from fastapi import HTTPException
 from starlette.datastructures import Headers, MutableHeaders
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 
@@ -270,6 +271,21 @@ async def _live_socket(app, scope, receive, send, value):
                 await child
 
 
+# Only these existing JSON reads cross the installed bridge as gzip.
+# Auth, file bytes, byte ranges, live streams and writes keep their formats.
+_STUDIO_READ = re.compile(
+    r"/api/(?:sessions(?:/[a-zA-Z0-9_:-]{1,160})?|symphony/local-issues|async-completions|runtime/jobs/exec-[a-f0-9]{32})"
+)
+
+
+def _compact_read(scope):
+    if scope["method"] != "GET" or not _STUDIO_READ.fullmatch(scope["path"]):
+        return False
+    headers = Headers(scope=scope)
+    return ("x-tcode-studio" in headers and "range" not in headers and
+            "gzip" in {item.strip() for item in headers.get("accept-encoding", "").split(",")})
+
+
 class SiteGate:
     def __init__(self, app):
         self.app = app
@@ -357,6 +373,10 @@ class SiteGate:
                     raise ConnectionAbortedError("authorization changed during response")
                 await send(msg)
 
+            if protected and _compact_read(scope):
+                # Keep the authorization checks outside the encoder, including
+                # the final validity check immediately before sending bytes.
+                return await GZipMiddleware(self.app, minimum_size=1536, compresslevel=3)(scope, receive, checked)
             return await self.app(scope, receive, checked)
         except (HTTPException, Blocked, TimeoutError) as exc:
             if started:

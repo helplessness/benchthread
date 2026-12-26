@@ -2,7 +2,7 @@ import { createRoot, createSignal } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncCompletionEvent } from '../api/generated/protocol';
 import { createTaskOverview, type TaskSummary } from './taskOverview';
-import { connectDesktopNotifications, notificationRetry } from './notifications';
+import { connectDesktopNotifications, notificationRetry, registerReminders, type TaskReminder } from './notifications';
 import type { Site, Workbench } from './workbench';
 
 vi.mock('solid-js', () => vi.importActual('solid-js/dist/solid.js'));
@@ -55,6 +55,31 @@ describe('task notification recovery', () => {
     bridge.onNotification.mockImplementation(handler => { click=handler; return () => {}; });
   });
   afterEach(() => { dispose?.(); vi.unstubAllGlobals(); });
+
+  it('checks a previously idle hidden station once after suspended timers, without replaying a result', async () => {
+    Object.defineProperty(document, 'hidden', { value:true });
+    const timers = vi.spyOn(window, 'setInterval');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
+    try {
+      const state = app();
+      await wait(() => !!state.board.verifiedAt?.('site:one'));
+      await idle(state);
+      expect(bridge.notify).not.toHaveBeenCalled();
+      const tick = timers.mock.calls.find(([,period]) => period === 5000)![0] as () => void;
+      results.set(a.id, [done]);
+      clock.mockReturnValue(105000);
+      tick();
+      expect(bridge.siteAccount).toHaveBeenCalledTimes(1);
+      clock.mockReturnValue(120000);
+      tick();
+      await wait(() => bridge.notify.mock.calls.length === 1);
+      await idle(state);
+      clock.mockReturnValue(140000);
+      tick(); await idle(state);
+      expect(bridge.siteAccount).toHaveBeenCalledTimes(3);
+      expect(bridge.notify).toHaveBeenCalledTimes(1);
+    } finally { timers.mockRestore(); clock.mockRestore(); }
+  });
 
   it('distinguishes a pending first read or rebind from a verified empty board', async () => {
     let finish!: (r: ReturnType<typeof page>) => void;
@@ -155,6 +180,57 @@ describe('task notification recovery', () => {
     late(); await wait(()=>state.board.rows().length===0);
     expect(bridge.notify).toHaveBeenCalledTimes(2);
     expect(state.board.sources()[0].value).toBe('site:two');
+  });
+
+  it.each([1, 10])('offers a scoped in-app action after two OS failures (%i)', async count => {
+    const live = new Map<string, TaskReminder>();
+    const remove = registerReminders((id, item) => { if (item) live.set(id,item); else live.delete(id); });
+    try {
+      const state = app();
+      await wait(() => storage.size === 1);
+      results.set(a.id, count === 1 ? [done] : batch);
+      bridge.notify.mockRejectedValue(Error('OS unavailable'));
+      const refresh = async () => { state.board.refresh(); await idle(state); };
+      await refresh();
+      expect(live.size).toBe(0);
+      await refresh();
+      expect(live.size).toBe(1);
+      const reminder = [...live.values()][0];
+      expect(reminder.count).toBe(count);
+      expect(JSON.stringify(reminder)).not.toMatch(/exec-|private|实验室|session-a|https/);
+      await refresh();
+      expect(bridge.notify).toHaveBeenCalledTimes(2);
+      reminder.open();
+      await wait(() => state.visible() && state.board.focusSource?.()?.value === 'site:one');
+      if (count === 1) await wait(() => state.hub.open.mock.calls.length === 1);
+      else expect(state.hub.open).not.toHaveBeenCalled();
+      state.board.close();
+      state.update([]);
+      expect(live.size).toBe(0);
+      reminder.open();
+      expect(state.visible()).toBe(false);
+    } finally { remove(); }
+  });
+
+  it('retires a local fallback on read or logout without redispatching', async () => {
+    const reminders = new Map<string, TaskReminder>();
+    const remove = registerReminders((id, item) => { if (item) reminders.set(id,item); else reminders.delete(id); });
+    const open = vi.fn();
+    const local = connectDesktopNotifications('local', () => true, () => ({title:'one', body:'done'}), open);
+    const stop = local.subscribe();
+    try {
+      const row = {id:'first'} as AsyncCompletionEvent;
+      bridge.notify.mockRejectedValue(Error('no permission'));
+      await local.sync([row]); await local.sync([row]); await local.sync([row]);
+      expect(bridge.notify).toHaveBeenCalledTimes(2);
+      const reminder = [...reminders.values()][0];
+      reminder.open();
+      expect(open).toHaveBeenCalledWith(row);
+      await local.sync([]);
+      expect(reminders.size).toBe(0);
+      reminder.open();
+      expect(open).toHaveBeenCalledOnce();
+    } finally { stop(); remove(); }
   });
 
   it('caps repeated denial, accepts new batches and clears delay after delivery', () => {

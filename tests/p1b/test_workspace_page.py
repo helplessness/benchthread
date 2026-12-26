@@ -97,6 +97,34 @@ def context(d, headers):
                       "X-TCode-CSRF": attrs["csrf_token"]}
 
 
+def test_desktop_catalogue_gzip_is_scoped_to_authenticated_json_reads(lab):
+    owner = lab.owner()
+    for name in ("one", "two", "three"):
+        start(lab, owner, name)
+    device = signed_in(lab, owner)
+    headers = context(device, page(device))
+    client = device.client
+    reference = client.get("/api/sessions", headers={**headers, "Accept-Encoding": "identity"})
+    assert reference.status_code == 200 and len(reference.content) > 1536
+    assert "content-encoding" not in reference.headers
+    for offered, compressed in [("gzip", True), ("deflate, gzip", True), ("gzip;q=0", False)]:
+        reply = client.get("/api/sessions", headers={**headers, "Accept-Encoding": offered})
+        assert reply.status_code == 200
+        assert (reply.headers.get("content-encoding") == "gzip") == compressed
+        assert reply.json() == reference.json()
+        assert "no-store" in reply.headers["cache-control"]
+        if compressed:
+            # Starlette may stream gzip without a Content-Length.
+            assert "accept-encoding" in reply.headers["vary"].lower()
+            if "content-length" in reply.headers:
+                assert int(reply.headers["content-length"]) < len(reply.content)
+    for url, extra in [("/api/auth/context", {}), ("/api/sessions", {"Range": "bytes=0-9"})]:
+        response = client.get(url, headers={**headers, **extra, "Accept-Encoding": "gzip"})
+        assert "content-encoding" not in response.headers
+    owner.call("devices/" + device.device, "DELETE")
+    assert client.get("/api/sessions", headers={**headers, "Accept-Encoding": "gzip"}).status_code == 401
+
+
 def test_only_the_packaged_structure_viewer_is_embeddable_by_the_same_site(lab):
     client = signed_in(lab, lab.owner()).client
     res = client.get('/molstar.html')

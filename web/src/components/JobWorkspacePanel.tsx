@@ -1,6 +1,7 @@
 import { Show, For, createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
 import { jobStatusLabel, toolDisplayLabel } from '../utils/userFacingLabels';
 import { localJobResultRoot } from '../utils/jobResultLocation';
+import { stationDeadline, stationProgress } from '../utils/symphonyIssueSnapshot';
 import {
   cancelRuntimeJob,
   createJobPreviewTicket,
@@ -78,7 +79,8 @@ function formatTimestamp(value?: string) {
 }
 
 function describeLifecycleStatus(workspace: JobWorkspace) {
-  return jobStatusLabel(workspace.lifecycle_status || workspace.status || workspace.issue_state || workspace.tracker_status);
+  return stationProgress(workspace)?.label ??
+    jobStatusLabel(workspace.lifecycle_status || workspace.status || workspace.issue_state || workspace.tracker_status);
 }
 
 function relativePathFromRoot(path: string, root: string) {
@@ -716,6 +718,9 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
             ? props.questionContext?.title || effectiveWorkspace().tool || '本站计算'
             : toolDisplayLabel(effectiveWorkspace().tool || effectiveWorkspace().task_type)}</div>
           <div>状态: {describeLifecycleStatus(effectiveWorkspace())}</div>
+          <Show when={stationProgress(effectiveWorkspace())?.expired}>
+            <div>已到期限，任务是否停止仍待核实。请勿重复提交。</div>
+          </Show>
           <Show when={!props.hideQuestion && !loadingWorkspace()}>
             <ExecutionQuestionButton question={taskQuestion({
               ...props.questionContext, workspace: effectiveWorkspace(), runtime: runtimeJob(),
@@ -817,6 +822,9 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
 
           <Show when={effectiveWorkspace().submitted_at}><div>提交时间: {formatTimestamp(effectiveWorkspace().submitted_at)}</div></Show>
           <Show when={effectiveWorkspace().started_at}><div>开始时间: {formatTimestamp(effectiveWorkspace().started_at)}</div></Show>
+          <Show when={stationDeadline(effectiveWorkspace())}>{deadline =>
+            <div>执行期限: {deadline()}</div>
+          }</Show>
           <Show when={effectiveWorkspace().completed_at}><div>完成时间: {formatTimestamp(effectiveWorkspace().completed_at)}</div></Show>
           <Show when={effectiveWorkspace().cancelled_at}><div>取消时间: {formatTimestamp(effectiveWorkspace().cancelled_at)}</div></Show>
           <Show when={effectiveWorkspace().retry_of || effectiveWorkspace().resume_of}>

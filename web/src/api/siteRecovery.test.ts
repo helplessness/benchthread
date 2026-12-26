@@ -73,6 +73,59 @@ it('recovers a silent admitted socket only from a new snapshot with the original
   expect(sessionStore.getSessionRuntimeState(id).deliveryTurnRunning).toBe(false);
 });
 
+it.each(['admitted', 'wrong-receipt', 'conflict', 'late'])('reads the visible history after a %s site error without another send', async mode => {
+  const id = 'site-error-' + mode;
+  const messages = [{ role: 'user', content: '旧问题', id: 'u0' }, { role: 'assistant', content: '旧回答', id: 'a0' }];
+  let sends = 0, reads = 0;
+  class Socket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    readyState = 1;
+    onopen?: () => void;
+    onclose?: (event: { code: number }) => void;
+    onmessage?: (frame: {data: string}) => void;
+    constructor() { queueMicrotask(() => this.onopen?.()); }
+    send(payload: string) {
+      sends++;
+      const request = JSON.parse(payload);
+      const frame = (data: object) => this.onmessage?.({ data: JSON.stringify({ session_id: id, ...data }) });
+      queueMicrotask(() => {
+        if (mode !== 'conflict') frame({ type: 'session', accepted_request_id: request.request_id, user_message_id: 'u1' });
+        frame({ type: 'error', code: mode === 'conflict' ? 'context_stale' : 'provider_failed', error: '未完成', done: true });
+        this.close();
+      });
+    }
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.({ code: 1000 });
+    }
+  }
+  vi.stubGlobal('window', { location: { protocol: 'http:', host: 'localhost' } });
+  vi.stubGlobal('WebSocket', Socket);
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url !== '/api/sessions/' + id) throw Error(url);
+    reads++;
+    if (mode === 'late') sessionStore.setSessions([{ session_id: id, metadata: { chat_version: 'newer' } } as any]);
+    return Response.json({ session_id: id, metadata: { chat_version: 'current' },
+      messages: [...messages, { role: 'user', id: mode === 'wrong-receipt' ? 'other' : 'u1',
+        content: mode === 'conflict' ? '另一端发送' : '这一次' }, { role: 'assistant', id: 'a1', content: '服务端记录' }] });
+  }));
+  sessionStore.setSessions([{ session_id: id, metadata: { chat_version: 'initial' } } as any]);
+  sessionStore.setCurrentSessionId(id);
+  sessionStore.setMessages([...messages] as any);
+  const admit = vi.fn();
+  await expect(sendMessage('这一次', { onSiteAdmission: admit })).rejects.toThrow('未完成');
+  expect([sends, reads, admit.mock.calls.length]).toEqual([1, 1, mode === 'conflict' ? 0 : 1]);
+  expect(sessionStore.currentSession()?.metadata?.chat_version)
+    .toBe(mode === 'late' ? 'newer' : mode === 'wrong-receipt' ? 'initial' : 'current');
+  const shown = sessionStore.messages().map(item => item.content);
+  expect(shown).toContain('旧回答');
+  expect(shown.includes('服务端记录')).toBe(mode === 'admitted' || mode === 'conflict');
+  if (mode === 'conflict') expect(shown).toEqual(['旧问题', '旧回答', '另一端发送', '服务端记录']);
+  expect(hasActiveChatSocket(id)).toBe(false);
+});
+
 it.each(['reserve','part','seal','partial','unverified'])('recovers %s via the original transfer receipt', async mode => {
   const file = new File([new Uint8Array(4100)], 'test.txt');
   const client = fileSession('project', {} as Station, false);

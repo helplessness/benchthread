@@ -955,11 +955,18 @@ test('Pinned LAN connections stay inside one profile, credential and CA. No writ
     attempts.push(opts.agent);
     throw Error('stop before connecting');
   });
-  const send = transport(root);
+  const pools = new Map();
+  const send = transport(root, { pools });
   const write = (bearer, call = send) => assert.rejects(
     call(endpoint, '/api/v1/workbench', { bearer, body: { action: 'save' } }), /无法连接/);
   install(0);
   await write('first');
+  const page = await require('../site-transport.cjs').siteChannel(root, endpoint,
+    new AbortController().signal, pools, 'first');
+  assert.equal(page.agent, attempts[0]);
+  const independent = await require('../site-transport.cjs').siteChannel(root, endpoint,
+    new AbortController().signal, pools, 'other');
+  assert.notEqual(independent.agent, page.agent);
   await write('first');
   await write('other');
   await write('first', transport(root));
