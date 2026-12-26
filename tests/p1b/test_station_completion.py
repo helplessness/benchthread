@@ -145,6 +145,75 @@ def principal(who):
     return site_identity.identify(who.client.cookies[site_identity.COOKIE])
 
 
+def test_same_number_two_sites_replay_and_continue_independently(rig, monkeypatch):
+    # Each server owns its own SQLite files. Only the execution ID is fixed.
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from uuid import UUID, uuid4
+    from tcode_agent.server.compute import station
+
+    rig.remote = "completed"
+    key = "exec-" + "7" * 32
+    sessions = {}
+    for name in ("north", "south"):
+        with rig.server(name) as s:
+            owner = s.owner()
+            with monkeypatch.context() as patch:
+                ids = iter((UUID(hex=key[5:]), uuid4()))
+                patch.setattr(station, "uuid4", lambda: next(ids))
+                execution, sid = bind(s, owner, rig)
+            assert execution == key and sid not in sessions.values()
+            sessions[name] = sid
+            # North loses the delivery before shutdown. South delivers first.
+            if name == "south":
+                s.client().portal.call(completions.deliver, rig.svc, key)
+    assert rig.count("submitTool") == 2
+
+    for name, advance in [("north", True), ("north", False), ("south", True), ("south", False)]:
+        with rig.server(name) as s:
+            sid = sessions[name]
+            owner, portal = s.owner(), s.client().portal
+            before = [records_digest(p) for p in (rig.station, rig.gateway)]
+            for _ in range(2):
+                portal.call(completions.deliver, rig.svc, key)
+            [card] = owner.get("async-completions")["events"]
+            assert card["identifier"] == key and card["session_id"] == sid
+            assert bool(owner.get("async-completions?unread_only=true")["events"]) == advance
+            with signed(owner):
+                session = portal.call(SessionManager.get, sid)
+            assert sum(m.presentation == "async_completion" for m in session.messages) == 1
+            if advance:
+                assert card["can_continue"]
+                auth = principal(owner)
+                ready = Barrier(2)
+
+                def claim(request):
+                    with signed(owner):
+                        ready.wait(timeout=10)
+                        try:
+                            return async_resume.claim_resume(session, key, request, station_actor=auth)
+                        except ValueError as exc:
+                            assert "already_claimed" in str(exc)
+                            return None
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    [lease] = [r for r in pool.map(claim, ("browser", "desktop")) if r is not None]
+                with signed(owner):
+                    portal.call(partial(async_resume.commit_resume, lease, session_id=sid,
+                                        tenant_id=owner.tid, user_id=owner.uid, workspace_id="demo"))
+                async_resume.finish_resume(lease, completed=True)
+                owner.call(f"sessions/{sid}/async-completions/{key}/continued")
+                owner.call(f"sessions/{sid}/async-completions/read")
+            else:
+                # can_continue records the original result's capability. The durable
+                # continuation_status and the claim check govern subsequent clicks.
+                assert card["continuation_status"] == "continued"
+                with signed(owner), pytest.raises(ValueError, match="already_continued"):
+                    async_resume.claim_resume(session, key, "after-restart", station_actor=principal(owner))
+            assert before == [records_digest(p) for p in (rig.station, rig.gateway)]
+    assert rig.count("submitTool") == 2
+
+
 def test_deliver_resume_once_current_owner_only(rig, monkeypatch):
     rig.remote = "completed"
     with rig.server() as s:

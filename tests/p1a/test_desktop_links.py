@@ -206,6 +206,38 @@ def test_overview_is_local_only_and_does_not_rebind_pending_receipts(linked):
     assert t.call("overview") == {"links": []}
 
 
+def test_two_historical_sites_same_job_and_local_session_stay_independent(linked, monkeypatch):
+    t = linked
+    second = dict(t.station, site="s2", origin="https://s2.test", instance="S2", binding="b" * 64)
+    other = resume.SITE_PREFIX + "e" * 32
+    key = t.receipt["execution_id"]
+    with project_roots.database(str(t.root)) as db, db:
+        db.execute("UPDATE desktop_compute_refs SET state='accepted',execution_id=?", (key,))
+        db.execute("""INSERT INTO desktop_compute_refs
+            SELECT ?,request_id,?,source,workspace_id,generation,session_id,target_id,target_version,
+                delivery,?,execution_id,state,created,?,session_stamp,instruction_hash,follow_up,contract_digest
+            FROM desktop_compute_refs WHERE local_task_ref=?""",
+            (compute._scope(second), compute.digest("second"), second["binding"], other, t.ref))
+    t.actors = [second, t.station]
+    cold(monkeypatch)
+    overview = {v["reference"]: v for v in t.call("overview")["links"]}
+    assert set(overview) == {t.ref, other}
+    assert {v["execution_id"] for v in overview.values()} == {key}
+    assert {v["session_id"] for v in overview.values()} == {"same"}
+    assert overview[t.ref]["target"]["site"] == "s1" and overview[other]["target"]["site"] == "s2"
+    # Even if the numeric execution and request IDs match, S2 cannot use S1's reference.
+    with pytest.raises(HTTPException):
+        t.call("unlink", key=t.ref)
+    t.actors = [second]
+    by_ref = {v["reference"]: v for v in t.call("links")["links"]}
+    assert by_ref[t.ref]["target"] is None and by_ref[other]["target"]["site"] == "s2"
+    assert t.call("unlink", key=other)["detached"]
+    t.actors = [t.station]
+    assert t.calls == [] and t.read()["continuation"] == "ready"
+    assert t.calls == ["requests/my-origin"]
+    assert [v["reference"] for v in t.call("links")["links"]] == [t.ref]
+
+
 def test_cold_recover_and_detach(linked, monkeypatch):
     t = linked
     assert t.ref.startswith(resume.SITE_PREFIX) and "S1" not in t.ref

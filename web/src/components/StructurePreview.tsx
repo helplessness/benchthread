@@ -71,7 +71,7 @@ export default function StructurePreview(props: StructurePreviewProps) {
             <span class="text-xs tabular-nums">构象 {index()+1} / {records.count}</span>
             <button type="button" aria-label="下一个构象" class={button} disabled={loading() || index()+1 >= records.count} onClick={() => void display(index()+1)}>›</button>
           </Show>
-          <button type="button" class={button} disabled={!atoms()} onClick={() => void api?.run({action:'reset'}).catch(fail)}>复位</button>
+          <button type="button" class={button} disabled={!atoms()} onClick={() => void api?.run({ action: 'reset', expected_sha256: props.sha256 }).catch(fail)}>复位</button>
           <button type="button" class={button} disabled={!atoms()} onClick={() => api?.controls()}>工具</button>
         </div>
       </Show>

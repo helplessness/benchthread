@@ -9,6 +9,11 @@ import type { ViewerWindow, ViewerApi, ViewState, Residue, StructureSelector, Vi
 
 declare const molstar: { Viewer: typeof Viewer; lib: typeof lib };
 
+// Mol* constrains the shorter viewport dimension. Zero means the tab is hidden.
+function previewAspect({ width, height }: { width: number; height: number }) {
+  return width > 0 && height > 0 ? Math.min(1, width / height) : 0;
+}
+
 async function initialize(): Promise<ViewerApi> {
   const compact = window.location.hash === '#preview';
   const viewer = await molstar.Viewer.create('viewer', {
@@ -108,12 +113,32 @@ async function initialize(): Promise<ViewerApi> {
     if (selector.radius !== undefined) loci = E.Loci.extendToWholeResidues(E.Loci.extendToRadius(loci, selector.radius));
     return loci;
   }
+  // The preview iframe may open at a transient size. Mol* fits a sphere to
+  // the shorter viewport dimension but retains the absolute zoom on resize.
+  let fittedAspect: number | undefined;
   const fitPreview = (structure: Structure) => {
-    const sphere = structure.boundary.sphere;
-    plugin.managers.camera.focusSphere(sphere, {
-      minRadius: 1.5, extraRadius: Math.max(0.85, 0.15 * sphere.radius), durationMs: 0,
+    const { center, radius } = structure.boundary.sphere;
+    const padded = Math.max(1.5, radius + Math.max(1, 0.18 * radius));
+    plugin.canvas3d!.requestCameraReset({
+      durationMs: 0,
+      snapshot: (_scene, camera) => {
+        fittedAspect = previewAspect(camera.viewport);
+        return fittedAspect ? camera.getFocus(center, padded) : camera.getSnapshot();
+      },
     });
   };
+  if (compact) viewer.subscribe(plugin.canvas3d!.resized, () => {
+    const camera = plugin.canvas3d!.camera;
+    const next = previewAspect(camera.viewport);
+    if (fittedAspect === undefined || !next || next === fittedAspect) return;
+    if (!fittedAspect) return fitPreview(current().structure);
+    // Keep the user's rotation, target and relative zoom when resizing.
+    const { position, target } = camera.getSnapshot();
+    const offset = Vec3.sub(Vec3(), position, target);
+    Vec3.scaleAndAdd(position, target, offset, fittedAspect / next);
+    fittedAspect = next;
+    camera.setState({ position }, 0);
+  });
   const remember = () => { previous.push(plugin.canvas3d!.camera.getSnapshot()); previous = previous.slice(-10); };
   function measurementAtom(atom: MeasurementAtom) {
     const { structure } = current();
@@ -212,6 +237,7 @@ async function initialize(): Promise<ViewerApi> {
   return {
     async load(text, format, nextPath, digest) {
       sha256 = ''; sourceData = undefined; previous = []; measurements = []; inventoryStructure = undefined;
+      fittedAspect = undefined;
       await plugin.clear();
       await viewer.loadStructureFromData(text, (format === 'cif' ? 'mmcif' : format) as Parameters<Viewer['loadStructureFromData']>[1], { dataLabel: nextPath });
       const structures = plugin.managers.structure.hierarchy.current.structures;
