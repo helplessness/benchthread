@@ -67,6 +67,7 @@ export function TaskBoardButton(props: { onOpen?: () => void }) {
 
 export default function StudioShell(props: StudioShellProps & {
   remote?: { body: JSX.Element; canCreate: boolean; start: () => void; search: () => void; reveal: number };
+  taskReminder?: JSX.Element;
   nativeTools?: JSX.Element; commandTrigger?: JSX.Element; onOpenBrowser?: () => void;
   onThemeChange?: (theme: 'light' | 'dark') => void;
 }) {
@@ -85,10 +86,12 @@ export default function StudioShell(props: StudioShellProps & {
   createEffect(on(() => props.remote?.reveal, signal => {
     if (signal && ui.hidden('tree')) ui.toggle('tree');
   }));
+  const compactNav = () => ui.hidden('tree') || ui.narrow();
   return <ui.Frame>
     <header class="studio-topbar" hidden={ui.settingsMode()}>
       <div class="studio-identity">
         <ui.Brand/>
+        <Show when={!compactNav()}>{props.taskReminder}</Show>
         <button type="button" class="studio-nav-toggle"
           aria-label={ui.hidden('tree') ? '工具与会话' : '收起资源与会话'} aria-expanded={!ui.hidden('tree')}
           data-hint={ui.hidden('tree') ? '展开工具与会话' : '收起工具与会话'}
@@ -133,6 +136,7 @@ export default function StudioShell(props: StudioShellProps & {
         <Show when={group === '扩展' && props.onOpenBrowser}><button aria-label="浏览器" aria-disabled={props.remoteActive || undefined} aria-description={props.remoteActive ? '仅本机会话可操作本机浏览器' : undefined}
           data-hint={props.remoteActive ? '仅本机会话可操作本机浏览器' : '打开浏览器 · Bing 搜索'} onClick={() => { if (!props.remoteActive) props.onOpenBrowser?.(); }}><StudioGlyph name="浏览器" size={19}/><span class="studio-group-label">浏览器</span></button></Show>
       </>}</For>
+      <Show when={compactNav()}>{props.taskReminder}</Show>
     </nav>
     <aside id="studio-tree" class="studio-explorer" hidden={ui.hidden('tree')} aria-label="资源与会话"
       data-fit-nav={ui.layout().navigationShare === defaultStudioLayout().navigationShare}

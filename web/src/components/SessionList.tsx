@@ -10,6 +10,7 @@ import { SessionSources, type StationRow, type SessionCommand, type StationComma
 import { For, Show, useContext, createSignal, createEffect, createMemo, on, onMount, onCleanup } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { sessionStore, type Session } from '../stores/session';
+import { composerDrafts, composerIdentity } from '../stores/composer';
 import { sessionFromSummary, sessionTimestamp as normalizeTimestampMs, type SessionNavigator } from '../stores/sessionNavigation';
 import { researchLink } from '../utils/sessionPlaces';
 import {
@@ -102,6 +103,12 @@ export default function SessionList(props: SessionListProps) {
   const [batchOpen, setBatchOpen] = createSignal(false);
   const [manageWorkdirs, setManageWorkdirs] = createSignal(false);
   const workdirs = () => props.workdirs();
+  createEffect(() => {
+    const row = sessionStore.currentSession();
+    const workspace = row?.workspace_id || row?.workdir_name;
+    if (row && workspace) composerDrafts.track(row.session_id, workspace,
+      row.metadata?.workspace_generation ?? workdirs().find(dir => dir.name === workspace)?.generation);
+  });
   const [deletedWorkdirs, setDeletedWorkdirs] = createSignal<DeletedWorkdirItem[]>([]);
   const [selectedWorkdirName, setSelectedWorkdirName] = createSignal('');
   const [creatingSession, setCreatingSession] = createSignal(false);
@@ -535,7 +542,8 @@ export default function SessionList(props: SessionListProps) {
     const item = deletedWorkdirs().find(d => d.workspace_id === name);
     if (!item || workspaceMutationActive() || clearingWorkspace()) return;
     const owner = siteScope();
-    const current = () => !disposed && siteScope() === owner;
+    const account = composerIdentity();
+    const current = () => !disposed && siteScope() === owner && account === composerIdentity();
     const label = item.display_name || name;
     setPurgingWorkdirName(name);
     setWorkdirError('');
@@ -545,6 +553,7 @@ export default function SessionList(props: SessionListProps) {
           label, item.list_alias, item.status === 'purged') || !current()) return;
       if (namedSite) {
         await siteWorkspacePurge(item, token);
+        if (current() && item.status === 'deleted') composerDrafts.retireWorkspace(name, item.generation);
         if (current()) await refreshDeleted();
         if (current() && deletedWorkdirs().some(d => d.workspace_id === name && d.status === 'purging')) {
           await new Promise(resolve => setTimeout(resolve, 650));
@@ -552,7 +561,9 @@ export default function SessionList(props: SessionListProps) {
         }
         return;
       }
-      await purgeWorkdir(name, item.updated_at);
+      const accepted = await purgeWorkdir(name, item.updated_at);
+      if (current() && item.status === 'deleted' && accepted.status === 'purging')
+        composerDrafts.retireWorkspace(name, item.generation);
       for (let attempt = 0; attempt < 600 && current(); attempt++) {
         await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 350 : 1000));
         if (!current()) return;
@@ -608,9 +619,12 @@ export default function SessionList(props: SessionListProps) {
     if (deletingSessionIds()[sessionId]) return;
     setDeletingSessionIds(prev => ({ ...prev, [sessionId]: true }));
     sessionStore.setStatus('正在删除会话...');
+    const account = composerIdentity();
     if (!namedSite) sessionStore.deleteSession(sessionId);
     try {
       await deleteSessionApi(sessionId);
+      if (account !== composerIdentity()) return;
+      composerDrafts.forgetSessions([sessionId]);
       if (namedSite) {
         tellShell({kind: 'removed', session_id: sessionId});
         sessionStore.deleteSession(sessionId);
@@ -632,6 +646,7 @@ export default function SessionList(props: SessionListProps) {
 
   const handleClearWorkspaceSessions = async (workspaceId: string, title: string) => {
     if (clearingWorkspace() || workspaceMutationActive()) return;
+    const account = composerIdentity();
     setClearingWorkspace(workspaceId);
     try {
       const preview = await previewWorkspaceSessionDeletion(workspaceId);
@@ -639,8 +654,9 @@ export default function SessionList(props: SessionListProps) {
       if (!await confirmClear(removalLabel(title, workspaceId), preview, !namedSite) || disposed) return;
 
       sessionStore.setStatus('正在清空工作区会话…');
+      if (account !== composerIdentity()) return;
       const result = await clearWorkspaceSessions(workspaceId, preview.confirmation_token);
-      if (disposed) return;
+      if (disposed || account !== composerIdentity()) return;
       if (!result.failed_count) {
         archiveCountsRevision = sidebarListRequest;
         const remaining = new Map(archiveCounts());
@@ -648,6 +664,7 @@ export default function SessionList(props: SessionListProps) {
         setArchiveCounts(remaining);
       }
       const previous = sessionStore.currentSessionId();
+      composerDrafts.forgetSessions(result.deleted_ids);
       sessionStore.deleteSessions(result.deleted_ids);
       if (namedSite && previous === sessionStore.currentSessionId()) await refreshTaskRuntimeSummaries();
       else await loadSessions();

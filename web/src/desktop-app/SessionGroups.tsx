@@ -85,6 +85,8 @@ function Station(props: Source & Filters & { id: string }) {
     const target = { workspace_id: project.workspace_id, generation: project.generation, operation };
     setPending(key);
     let reconcile = false;
+    // Only the conversations present before review can belong to this clear.
+    const reviewed = operation === 'clear' ? projects().get(key)?.sessions.map(s => s.session_id) : undefined;
     try {
       if (operation === 'purge') {
         const originalItem = () => deleted().find(row => projectKey(row) === key);
@@ -104,10 +106,12 @@ function Station(props: Source & Filters & { id: string }) {
       }
       if (!token || !current() || !online() || h.navigating()) return;
       reconcile = true;
-      const result = await request<{ failed_count?: number }>(original, {
+      const result = await request<{ status?: string; failed_count?: number }>(original, {
         action: 'change_project', ...target, confirmation_token: token,
         ...(operation === 'purge' ? { confirmed_name: project.name } : {}),
       });
+      if (current() && operation === 'purge' && result.status === 'purging') h.retireDrafts(original, target);
+      if (current() && reviewed?.length && result.failed_count === 0) h.retireDrafts(original, target, reviewed);
       if (current() && result.failed_count)
         await showFeedback('还有 ' + result.failed_count + ' 个会话未删除，请刷新后重试。');
     } catch (error) {

@@ -446,6 +446,21 @@ describe('installed Web selection', () => {
     h.command('history');
     expect(child.postMessage.mock.calls.slice(-1)[0]?.[0].kind).toBe('history');
   });
+  it('sends a retirement receipt only to the matching installed site, even when it is hidden', async () => {
+    const { h, child } = await opened();
+    const original = h.frames()[0].site;
+    h.local();
+    child.postMessage.mockClear();
+    h.retireDrafts({...original, binding: 'not-the-same-account'}, item);
+    expect(child.postMessage).not.toHaveBeenCalled();
+    h.retireDrafts(original, item);
+    h.retireDrafts(original, item, ['one']);
+    expect(child.postMessage.mock.calls).toEqual([
+      [{kind:'drafts-retired',workspace_id:'work',generation:1}, url],
+      [{kind:'drafts-retired',workspace_id:'work',generation:1,session_ids:['one']}, url],
+    ]);
+  });
+
   it('refreshes the installed directory only for workspace changes, without reloading the editor', async () => {
     const { h, child } = await opened();
     const frame = h.frames()[0];

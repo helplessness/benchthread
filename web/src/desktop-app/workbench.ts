@@ -88,6 +88,14 @@ export function createWorkbench(openTaskBoard?: () => void) {
   const bound = (site: Site) => !closed && section(site.id)?.site.binding === site.binding;
   const reconnecting = () => !!selected()?.recovery;
   const post = (f: Frame, data: Record<string, unknown>) => f.window?.postMessage(data, f.url);
+  // The shell knows the accepted deletion; the original page alone owns its input.
+  function retireDrafts(site: Site, ref: ProjectRef, sessions?: string[]) {
+    const frame = frameFor(site);
+    if (frame?.ready && bound(site)) post(frame, {
+      kind: 'drafts-retired', workspace_id: ref.workspace_id, generation: ref.generation,
+      ...(sessions && {session_ids: sessions}),
+    });
+  }
   function command(kind: 'history' | 'skills' | 'navigate', page?: ReturnType<typeof current>) {
     const frame = frameFor(selected()?.site);
     if (!frame?.ready || !bound(frame.site) || navigating() || reconnecting()) return;
@@ -528,7 +536,7 @@ export function createWorkbench(openTaskBoard?: () => void) {
       document.removeEventListener('visibilitychange', resume);
     });
   });
-  return { active, selected, groups, view, empty, note, noteSite, collapsed, navigating, opening, cancelOpen, local, reset, frames, frameFor, theme, command, current,
+  return { active, selected, groups, view, empty, note, noteSite, collapsed, navigating, opening, cancelOpen, local, reset, frames, frameFor, theme, command, retireDrafts, current,
     reconnecting, reconnect, open, create, refresh, sync, section, setNote, receive, download, failedTask, retryOpen };
 }
 

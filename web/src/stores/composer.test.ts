@@ -1,15 +1,49 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { addSmartReference, composerDrafts, composerKey } from './composer';
+import { sideChatDraftKey } from '../utils/sideChat';
 
 beforeEach(() => {
   const values = new Map<string, string>();
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => values.get(key) ?? null,
+    removeItem: (key: string) => values.delete(key),
     setItem: (key: string, value: string) => values.set(key, value),
   });
 });
 
 describe('composer draft persistence', () => {
+  it('retires only confirmed workspace drafts, including side chats, and ignores late writes', () => {
+    localStorage.setItem('tcode_agent_identity_scope', 'account-1');
+    const first = composerKey('first'), next = composerKey('next'), other = composerKey('other');
+    const side = sideChatDraftKey('first', 'child'), blank = sideChatDraftKey('first', '');
+    composerDrafts.track('first', 'lab', 1);
+    composerDrafts.track('other', 'lab-2', 1);
+    composerDrafts.track('next', 'lab', 2);
+    for (const key of [first, side, blank, other, next]) {
+      composerDrafts.update(key, {text:'copy', files:[{id:'a', name:'a', mode:'content', content:'1'}]});
+    }
+    localStorage.setItem('tcode_agent_identity_scope', 'account-2');
+    composerDrafts.retireWorkspace('lab', 1);
+    localStorage.setItem('tcode_agent_identity_scope', 'account-1');
+    composerDrafts.retireWorkspace('lab', 0);
+    composerDrafts.track('already-cleared', 'lab', 1);
+    composerDrafts.update(composerKey('already-cleared'), {text:'stale'});
+    composerDrafts.retireWorkspace('lab', 1, new Set(['already-cleared']));
+    expect(composerDrafts.get(composerKey('already-cleared')).text).toBe('');
+    expect(composerDrafts.get(first).text).toBe('copy');
+    composerDrafts.retireWorkspace('lab', 1);
+    for (const key of [first, side, blank]) {
+      composerDrafts.update(key, {text:'late'});
+      expect(composerDrafts.get(key)).toMatchObject({text:'', files:[]});
+      expect(localStorage.getItem('tcode-composer-v1:' + key)).toBeNull();
+    }
+    expect(composerDrafts.get(other).files).toHaveLength(1);
+    expect(composerDrafts.get(next).text).toBe('copy');
+    expect(composerDrafts.volatileInput()).toBe(true);
+    composerDrafts.retireWorkspace('lab', 2);
+    composerDrafts.forgetSessions(['other']);
+    expect(composerDrafts.volatileInput()).toBe(false);
+  });
   it('adds a reference when a Web client does not expose crypto.randomUUID', () => {
     vi.stubGlobal('crypto', {});
     try {

@@ -8,6 +8,7 @@ import {
   unarchiveSession as unarchiveSessionApi,
   bootstrapSession,
 } from '../api/client';
+import { composerDrafts, composerIdentity } from '../stores/composer';
 import { sessionStore } from '../stores/session';
 import { isFixedTeamBootstrapAgent } from '../utils/teamRegistry';
 import { restoredSchedulerMode } from '../utils/schedulerCapabilities';
@@ -149,6 +150,7 @@ export default function ArchivedSessionsModal(props: ArchivedSessionsModalProps)
 
   const handleDelete = async (event: Event, sessionId: string) => {
     event.stopPropagation();
+    const account = composerIdentity();
     const target = archivedSessions().find(item => item.session_id === sessionId);
     if (!target || !await confirmAction(
       `${namedSite ? (siteName() + ' · ') : ''}“${target.title || '未命名会话'}”将被永久删除，此操作无法撤销。`,
@@ -157,7 +159,10 @@ export default function ArchivedSessionsModal(props: ArchivedSessionsModalProps)
     setBusySessionId(sessionId);
     setError('');
     try {
+      if (account !== composerIdentity()) return;
       await deleteSessionApi(sessionId);
+      if (account !== composerIdentity()) return;
+      composerDrafts.forgetSessions([sessionId]);
       sessionStore.deleteSession(sessionId);
       tellShell({ kind: 'removed', session_id: sessionId });
     } catch (e) {

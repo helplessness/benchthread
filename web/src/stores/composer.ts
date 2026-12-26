@@ -1,7 +1,7 @@
 import { namedSite, workspaceStorage } from '../siteSession';
 import { createSignal } from 'solid-js';
 import type { SessionExcerpt } from '../api/sessionExcerpt';
-import { desktopPrincipal, editorFor } from './desktopDraft';
+import { desktopPrincipal, editorFor, forgetEditor } from './desktopDraft';
 import { generateId } from '../utils/id';
 
 export type AttachedFile = {
@@ -40,6 +40,11 @@ type Entry = ComposerDraft & {
 const [entries, setEntries] = createSignal<Record<string, Entry>>({});
 const [pendingFiles, setPendingFiles] = createSignal(false);
 const prefix = 'tcode-composer-v1:';
+// The visible sessions list changes on archive, trash and reconnect. None of
+// those is proof of permanent deletion. Keep only the owner of a draft here.
+const owners = new Map<string, { workspace: string; generation: number }>();
+const sideParents = new Map<string, string>();
+const retired = new Set<string>();
 
 export function composerIdentity(): string {
   if (desktopPrincipal()) return desktopPrincipal();
@@ -49,6 +54,32 @@ export function composerIdentity(): string {
 
 export function composerKey(sessionId: string | null): string {
   return JSON.stringify([composerIdentity(), sessionId || 'new']);
+}
+
+export function sideDraftKey(parentId: string, sideId: string) {
+  const key = composerKey(sideId || 'side-new:' + parentId);
+  if (parentId && !retired.has(key)) sideParents.set(key, composerKey(parentId));
+  return key;
+}
+
+function forgetKeys(keys: Set<string>) {
+  if (!keys.size) return;
+  for (const [side, parent] of sideParents) if (keys.has(parent)) keys.add(side);
+  for (const key of keys) {
+    retired.add(key); // a late upload or save callback cannot resurrect this draft
+    forgetEditor(key);
+    owners.delete(key);
+    sideParents.delete(key);
+    try {
+      workspaceStorage().removeItem(prefix + key);
+      workspaceStorage().removeItem('tcode-side-chat-v1:' + key);
+    } catch { /* The live cache must still be cleared. */ }
+  }
+  setEntries(previous => {
+    const next = { ...previous };
+    for (const key of keys) delete next[key];
+    return next;
+  });
 }
 
 function sanitizeFiles(files: unknown, key: string): AttachedFile[] {
@@ -96,6 +127,25 @@ export const composerDrafts = {
   // Installed Web drafts live only in this document. On the local desktop
   // text is autosaved, but files and pending instructions are transient.
   setPendingFiles,
+  track(session: string, workspace: string, generation: number | undefined) {
+    if (!session || !workspace || !generation || !Number.isSafeInteger(generation) || generation < 1) return;
+    const key = composerKey(session);
+    if (!retired.has(key) && !owners.has(key)) owners.set(key, {workspace, generation});
+  },
+  forgetSessions(ids: string[]) {
+    forgetKeys(new Set(ids.filter(Boolean).map(composerKey)));
+  },
+  retireWorkspace(workspace: string, generation: number | undefined, sessions?: Set<string>) {
+    if (!workspace || !generation || !Number.isSafeInteger(generation) || generation < 1) return;
+    const identity = composerIdentity();
+    const keys = new Set<string>();
+    for (const [key, ref] of owners) {
+      if (ref.workspace !== workspace || ref.generation !== generation) continue;
+      const [owner, id] = JSON.parse(key);
+      if (owner === identity && (!sessions || sessions.has(id))) keys.add(key);
+    }
+    forgetKeys(keys);
+  },
   volatileInput(): boolean {
     if (pendingFiles()) return true;
     const identity = composerIdentity();
@@ -108,7 +158,7 @@ export const composerDrafts = {
   get(key: string): Entry {
     const cached = entries()[key];
     if (cached) return cached;
-    if (desktopPrincipal() || key.startsWith('["desktop/')) return { text: '', files: [], structureRefs: [] };
+    if (retired.has(key) || desktopPrincipal() || key.startsWith('["desktop/')) return { text: '', files: [], structureRefs: [] };
     try {
       const value = JSON.parse(workspaceStorage().getItem(prefix + key) || '{}');
       return {
@@ -130,11 +180,12 @@ export const composerDrafts = {
     } catch { return { text: '', files: [], structureRefs: [] }; }
   },
   restoreText(key: string, text: string) {
-    if (JSON.parse(key)[0] !== desktopPrincipal()) return;
+    if (retired.has(key) || JSON.parse(key)[0] !== desktopPrincipal()) return;
     const value = { ...this.get(key), text };
     setEntries(previous => ({ ...previous, [key]: value }));
   },
   update(key: string, patch: Partial<Entry>): void {
+    if (retired.has(key)) return;
     if ((desktopPrincipal() || key.startsWith('["desktop/')) && JSON.parse(key)[0] !== desktopPrincipal()) return;
     const previous = this.get(key);
     const value = { ...previous, ...patch };

@@ -19,8 +19,22 @@ html.studio-theme .studio-shell[data-remote=true][data-nav=false]>.studio-topbar
   padding:5px 10px; box-shadow:var(--tcode-popover-shadow) }
 .wb-feedback.wb-opening { position:fixed; z-index:90; max-width:85vw; overflow-wrap:anywhere; border:1px solid var(--bench-line) }
 .wb-opening button { flex:none; padding:4px 6px }
-.wb-feedback.wb-reminder { position:fixed; left:auto; right:16px; max-width:calc(100vw - 32px); transform:none; z-index:89; border:1px solid var(--bench-line) }
-.wb-reminder button { display:inline-flex; align-items:center; padding:5px }
+/* Keep the fallback visible within the host chrome. Never cover site tabs. */
+.studio-identity:has(.wb-reminder) { container: reminder-slot / inline-size }
+@container reminder-slot (max-width: 264px) {
+  html.studio-theme .studio-identity:has(.wb-reminder) .studio-brand b { display: none }
+}
+.studio-shell .wb-reminder {
+  display: inline-flex; flex: none; align-items: center; color: var(--bench-accent);
+  background: var(--bench-active); border-radius: 9px; padding: 1px;
+}
+html.studio-theme .studio-shell :is(.studio-rail, .studio-identity) .wb-reminder button {
+  display: inline-flex; flex-direction: row; align-items: center; justify-content: center; gap: 3px;
+  min-width: 26px; min-height: 28px; height: 28px; padding: 0 5px; border: 0; border-radius: 8px;
+  color: inherit; font: 600 12px/1 var(--tcode-font, sans-serif); background: transparent; cursor: pointer;
+}
+html.studio-theme .studio-shell .wb-reminder button:is(:hover,:focus-visible) { background: var(--bench-hover) }
+.studio-rail .wb-reminder { flex-direction: column; margin-top: auto }
 .studio-shell[data-remote=true] [aria-disabled=true] { color:var(--bench-muted); opacity:.60; cursor:not-allowed }
 .studio-shell[data-remote=true] [aria-disabled=true]:focus-visible { opacity:1; outline:2px solid var(--bench-accent); outline-offset:-2px }
 .wb-icon,.wb-row,.wb-link {

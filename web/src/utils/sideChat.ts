@@ -3,7 +3,7 @@ import type { Message } from '../stores/session';
 import { composerIdentity } from '../stores/composer';
 
 export const sideChatSelectionKey = (parentId: string) => `tcode-side-chat-v1:${JSON.stringify([composerIdentity(), parentId])}`;
-export const sideChatDraftKey = (parentId: string, sideId: string) => JSON.stringify([composerIdentity(), sideId || `side-new:${parentId}`]);
+export { sideDraftKey as sideChatDraftKey } from '../stores/composer';
 
 export function readSideChatSelection(parentId: string): string | null {
   try { return workspaceStorage().getItem(sideChatSelectionKey(parentId)); } catch { return null; }

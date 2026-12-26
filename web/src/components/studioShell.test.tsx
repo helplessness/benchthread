@@ -37,6 +37,14 @@ describe('工作区布局', () => {
     expect(html(true, true).match(/aria-label="全部任务"/g)).toHaveLength(1);
     expect(html(false, true)).not.toContain('全部任务');
   });
+  it.each([true, false])('完成提醒只在桌面导航显示一次，不占文件标签的点击区域（远端 %s）', remote => {
+    const html = renderToString(() => <StudioShell {...props} remoteActive={remote}
+      taskReminder={<button aria-label="关闭任务提醒"/>}/>);
+    const navigation = html.match(/<div class="studio-identity">[\s\S]*?studio-nav-toggle/)?.[0];
+    expect(navigation).toContain('关闭任务提醒');
+    expect(html.match(/关闭任务提醒/g)).toHaveLength(1);
+  });
+
   it('全部任务只在顶部出现一次，桌面聚合与本站看板共用入口', () => {
     const html = renderToString(() => <DesktopStudioShell {...props}/>);
     const header = html.match(/<header[^>]*class="studio-topbar"[\s\S]*?<\/header>/)?.[0];

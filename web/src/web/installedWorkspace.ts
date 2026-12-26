@@ -49,6 +49,12 @@ export function bindWorkspace(props: {
       return;
     }
     if (!props.ready()) return;
+    if (data.kind === 'drafts-retired' && typeof data.workspace_id === 'string') {
+      const ids = data.session_ids;
+      if (ids !== undefined && (!Array.isArray(ids) || !ids.every(id => typeof id === 'string'))) return;
+      composerDrafts.retireWorkspace(data.workspace_id, data.generation, ids && new Set<string>(ids));
+      return;
+    }
     if (data.kind === 'directory-changed') {
       // Use the site's own authenticated directory, never a path or label supplied by the host.
       void props.refreshDirectory().catch(() => undefined);

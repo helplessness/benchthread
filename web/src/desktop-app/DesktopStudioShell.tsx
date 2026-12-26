@@ -97,18 +97,21 @@ export default function DesktopStudioShell(props: StudioShellProps) {
       window.removeEventListener('keydown', keys, true);
     });
   });
-  // Render outside the hidden site container but inside the themed frame.
+  // A fallback notification must not intercept a file tab in the site frame.
+  const Reminder = () => <Show when={!hub.opening() && !hub.failedTask() && !tasks.visible() && reminders()[0]}>{notice => {
+    const title = () => `${notice().count} 项${notice().remote ? '站点' : '本机'}任务已结束，点击查看`;
+    return <div class="wb-reminder" role="status">
+      <button type="button" aria-label={title()} data-hint={title()} onClick={() => {
+        const task = notice(); removeReminder(task.id); task.open();
+      }}>
+        <StudioGlyph name="bell" size={15}/><span>{notice().count > 9 ? '9+' : notice().count}</span>
+      </button>
+      <button type="button" aria-label="关闭任务提醒" data-hint="" onClick={() => removeReminder(notice().id)}>
+        <StudioGlyph name="close" size={13}/>
+      </button>
+    </div>;
+  }}</Show>;
   const Feedback = () => <>
-    <Show when={!hub.opening() && !hub.failedTask() && !tasks.visible() && reminders()[0]}>{notice =>
-      <div class="wb-feedback wb-reminder" role="status">
-        <button type="button" onClick={() => {
-          const task = notice(); removeReminder(task.id); task.open();
-        }}>{notice().count} 项{notice().remote ? '站点' : '本机'}任务已结束 · 查看</button>
-        <button type="button" aria-label="关闭任务提醒" onClick={() => removeReminder(notice().id)}>
-          <StudioGlyph name="close" size={14}/>
-        </button>
-      </div>
-    }</Show>
     <Show when={!tasks.visible() && hub.failedTask()}>{target => {
       const group = () => hub.section(target().site.id);
       const available = () => {
@@ -129,7 +132,7 @@ export default function DesktopStudioShell(props: StudioShellProps) {
     }</Show>
   </>;
   return <><StudioShell {...props} remoteActive={!!hub.active()}
-    onOpenTaskBoard={tasks.display}
+    onOpenTaskBoard={tasks.display} taskReminder={<Reminder/>}
     actions={<SessionSources.Provider value={sources}>{props.actions}</SessionSources.Provider>}
     sidebar={<SessionSources.Provider value={sources}>{props.sidebar}</SessionSources.Provider>}
     remotePages={remoteNavigation(hub)}

@@ -23,6 +23,10 @@ export function bindDesktopEditor(user: string) {
 }
 export const desktopPrincipal = () => principal;
 export const editorFor = (key: string) => editors.get(key);
+export function forgetEditor(key: string) {
+  editors.get(key)?.dispose();
+  editors.delete(key);
+}
 export function openSessionEditor(key: string, workspace: string, sid: string,
   restore: (text: string) => void, initial?: string, draftId = '') {
   if (!principal || !workspace || !sid) return;
