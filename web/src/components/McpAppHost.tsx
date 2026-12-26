@@ -7,7 +7,7 @@ import {
 import { sanitizeMessageContentBlocks, type McpAppContentBlock } from '../utils/contentBlocks';
 import { sessionStore } from '../stores/session';
 import { accessLost, watchSiteResult } from '../api/viewAccess';
-import { jobResultRequest, openJobApp } from '../api/jobApp';
+import { jobResultRequest, readJobApp } from '../api/jobApp';
 import { installedOwner, namedSite } from '../siteSession';
 
 type McpAppHostProps = { block: McpAppContentBlock };
@@ -158,7 +158,7 @@ export default function McpAppHost(props: McpAppHostProps) {
     () => (!props.block.async_task || opened()) && JSON.stringify([props.block.app_id,props.block.session_id,props.block.resource_uri,props.block.async_task]),
     async (): Promise<HostedResource> => {
       if (props.block.async_task) {
-        const payload = await openJobApp(props.block, lifetime.signal);
+        const payload = await readJobApp(props.block, lifetime.signal);
         const item = payload.contents?.[0];
         const html = item?.text ?? (typeof item?.blob === 'string'
           ? new TextDecoder().decode(Uint8Array.from(atob(item.blob), c => c.charCodeAt(0))) : '');
@@ -269,9 +269,7 @@ export default function McpAppHost(props: McpAppHostProps) {
               || sessionStore.currentSessionId() !== props.block.session_id || collapsed()) {
             throw new Error('请在原任务中打开交互结果');
           }
-          const response = await jobResultRequest(props.block, {name: params.name, arguments: args});
-          if (!response.ok) throw new Error('暂时无法读取结果，请重新打开或查看结果文件');
-          return await response.json();
+          return await readJobApp(props.block, lifetime.signal, { name: params.name, arguments: args });
         }
         if (pendingToolCall()) {
           throw new Error('已有 MCP App 工具调用等待确认');

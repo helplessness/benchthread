@@ -148,8 +148,13 @@ function Station(props: Source & Filters & { id: string }) {
           <StudioGlyph name="new" size={16}/>
         </button>
       </>}>
-        <button type="button" class="wb-link" disabled={busy() || ['authorizing', 'checking'].includes(site().status) || !!h.navigating()}
-          title={description()} onClick={() => void connect()}>{status()}</button>
+        <Show when={h.opening() === props.id} fallback={
+          <button type="button" class="wb-link" disabled={busy() || ['authorizing', 'checking'].includes(site().status) || !!h.navigating()}
+            title={description()} onClick={() => void connect()}>{status()}</button>
+        }>
+          <button type="button" class="wb-link" aria-label={'取消打开' + where(site()) + '的会话'} title="取消打开，留在当前页面"
+            onClick={() => h.cancelOpen(props.id)}>打开中<StudioGlyph name="close" size={12}/></button>
+        </Show>
       </Show>
     </div>
     <Show when={h.noteSite() === props.id && h.note() && !active()}>

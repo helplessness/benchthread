@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { discoverJobApp, jobResultRequest, openJobApp } from './jobApp';
+import { discoverJobApp, jobResultRequest, readJobApp } from './jobApp';
 
 const block = {schema: 'tcode.mcp-app.v2', app_id: 'sample', tool_input: {}, tool_result: {},
   mime_type: 'text/html;profile=mcp-app', fallback: '', type: 'mcp_app', session_id: 'test', async_task: 'exec-test',
@@ -16,11 +16,11 @@ describe('station job results', () => {
       .mockResolvedValueOnce({ok:true, json:async () => ({contents:[]})});
     vi.stubGlobal('fetch', fetcher);
     const owner = new AbortController();
-    await expect(openJobApp(block, owner.signal)).rejects.toThrow('加载超时');
+    await expect(readJobApp(block, owner.signal)).rejects.toThrow('加载超时');
     expect(timeout).toHaveBeenCalledWith(45000);
     expect(fetcher.mock.calls[0][1].signal.aborted).toBe(true);
     expect(fetcher).toHaveBeenCalledTimes(1);
-    await expect(openJobApp(block, owner.signal)).resolves.toEqual({contents:[]});
+    await expect(readJobApp(block, owner.signal)).resolves.toEqual({contents:[]});
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(fetcher.mock.calls[1][1].signal.aborted).toBe(false);
     for (const [,init] of fetcher.mock.calls)
@@ -35,14 +35,28 @@ describe('station job results', () => {
   ] as const)('classifies a failed viewer request (%#) without repeating it', async (reply, message) => {
     const fetcher = vi.fn(async () => reply());
     vi.stubGlobal('fetch', fetcher);
-    await expect(openJobApp(block, new AbortController().signal)).rejects.toThrow(message);
+    await expect(readJobApp(block, new AbortController().signal)).rejects.toThrow(message);
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the same bounded one-shot read for a viewer tool without showing composer errors', async () => {
+    const fetcher = vi.fn().mockRejectedValueOnce(new DOMException('草稿仍在本页', 'NetworkError'))
+      .mockResolvedValueOnce({ok:true, json:async () => ({content:[]})});
+    vi.stubGlobal('fetch', fetcher);
+    const owner = new AbortController();
+    const call = {name:'read', arguments:{job_id:'example'}};
+    await expect(readJobApp(block, owner.signal, call)).rejects.toThrow('恢复后重新加载结果');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await expect(readJobApp(block, owner.signal, call)).resolves.toEqual({content:[]});
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    for (const [,init] of fetcher.mock.calls)
+      expect(JSON.parse(init.body)).toEqual({session_id:'test',identifier:'exec-test',resource_uri:block.resource_uri,call});
   });
 
   it('discards a late response after leaving the conversation', async () => {
     const owner = new AbortController();
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ok:true, json:async () => { owner.abort(); return {}; }}));
-    await expect(openJobApp(block, owner.signal)).rejects.toMatchObject({name:'AbortError'});
+    await expect(readJobApp(block, owner.signal)).rejects.toMatchObject({name:'AbortError'});
   });
 
   it('recovers just the descriptor when the workspace returns, without resubmitting a job or loading the App', async () => {

@@ -229,6 +229,54 @@ describe('installed Web selection', () => {
     expect(station.mock.calls.map(([arg]) => arg.command?.action || arg.action)).toEqual(['workspace']);
     expect(child.postMessage.mock.calls.filter(([v])=>v.kind==='open')).toHaveLength(1);
   });
+  it('gives a late, verified first page a separate detail deadline and sends only once', async () => {
+    const { h, event, child } = await opening();
+    expect(h.opening()).toBe(site.id);
+    await vi.advanceTimersByTimeAsync(42803);
+    const start = Date.now();
+    await event(hello);
+    const op = child.postMessage.mock.calls.slice(-1)[0][0];
+    expect(op).toMatchObject({kind:'open', session_id:item.session_id, until:start+44000});
+    await vi.advanceTimersByTimeAsync(3500);
+    await event(hello);
+    expect(child.postMessage.mock.calls.filter(([m])=>m.kind==='open')).toHaveLength(1);
+    expect(h.navigating()).toBe(site.id);
+    await event({kind:'opened',request:op.request,ok:true});
+    expect(h.view()?.detail.session_id).toBe(item.session_id);
+    expect(h.opening()).toBeUndefined();
+  });
+
+  it('discards an unconfirmed selection on cancel without accepting a late page', async () => {
+    const { h, event, child } = await opening();
+    h.cancelOpen('other');
+    expect(h.opening()).toBe(site.id);
+    h.cancelOpen(site.id);
+    expect(h.frames()).toHaveLength(0);
+    expect(h.navigating()).toBe('');
+    await event(hello);
+    expect(child.postMessage).not.toHaveBeenCalled();
+    expect(h.view()).toBeUndefined();
+    expect(switchingSession()).toBe(false);
+  });
+
+  it('cancels only the selected read, keeping the previous page and suppressing late commands', async () => {
+    const { h, child, event } = await opened();
+    const before = h.view();
+    const frame = h.frames()[0];
+    await h.open(site.id, item, 'delete');
+    const request = child.postMessage.mock.calls.slice(-1)[0][0].request;
+    h.cancelOpen(site.id);
+    await event({kind:'opened',request,ok:true});
+    await vi.advanceTimersByTimeAsync(46000);
+    expect(child.postMessage).toHaveBeenCalledWith({kind:'cancel-open',request}, url);
+    expect(child.postMessage.mock.calls.some(([m]) => m.kind === 'manage')).toBe(false);
+    expect(h.view()).toBe(before);
+    expect(h.frames()[0]).toBe(frame);
+    expect(h.note()).toBe('');
+    expect(h.navigating()).toBe('');
+    expect(switchingSession()).toBe(false);
+  });
+
   it.each(['timeout','startup-failed'])('allows a clean retry after %s without dropping the tree', async reason => {
     const { h, event } = await opening();
     if (reason === 'timeout') await vi.advanceTimersByTimeAsync(46000);

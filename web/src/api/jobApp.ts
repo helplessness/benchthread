@@ -1,10 +1,11 @@
 import { sanitizeMessageContentBlocks, type McpAppContentBlock } from '../utils/contentBlocks';
 import { networkFailure } from './space';
 
+type ViewerCall = {name: string; arguments: Record<string, unknown>};
 const endpoint = '/api/mcp-apps/v1/job-result';
 
 export function jobResultRequest(
-  block: McpAppContentBlock, call?: {name: string; arguments: Record<string, unknown>}, signal?: AbortSignal,
+  block: McpAppContentBlock, call?: ViewerCall, signal?: AbortSignal,
 ) {
   return fetch(endpoint, {
     method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
@@ -12,13 +13,13 @@ export function jobResultRequest(
   });
 }
 
-// Fetching the document is a separate, user-initiated action. Never repeat
+// Opening the document and reading its viewer data are user actions. Never repeat
 // the request on an ambiguous response, or leak raw transport errors to chat.
-export async function openJobApp(block: McpAppContentBlock, owner: AbortSignal) {
+export async function readJobApp(block: McpAppContentBlock, owner: AbortSignal, call?: ViewerCall) {
   const timeout = AbortSignal.timeout(45000);
   const signal = AbortSignal.any([owner, timeout]);
   try {
-    const response = await jobResultRequest(block, undefined, signal);
+    const response = await jobResultRequest(block, call, signal);
     if (response.ok) {
       const payload = await response.json();
       signal.throwIfAborted();
@@ -31,7 +32,7 @@ export async function openJobApp(block: McpAppContentBlock, owner: AbortSignal) 
     if (error instanceof SyntaxError) throw new Error('交互界面数据不完整，请重新打开。');
     if (!networkFailure(error)) throw error;
   }
-  throw new Error('连接暂时中断，请在恢复后重新打开。');
+  throw new Error(call ? '连接暂时中断，请在恢复后重新加载结果。' : '连接暂时中断，请在恢复后重新打开。');
 }
 
 const temporary = (status: number) => [408, 429, 500, 502, 503, 504].includes(status);
