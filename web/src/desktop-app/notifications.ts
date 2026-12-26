@@ -10,6 +10,25 @@ export function completionBanner(count: number, remote: boolean) {
     body: count === 1 ? `有一项${subject}已结束，点击查看。` : '打开全部任务查看结果'};
 }
 
+// One retry schedule per current site binding (or local account), not per
+// job. A different batch can notify immediately. No delayed callbacks survive
+// logout, and every retry re-reads the current authorized unread set.
+export function notificationRetry() {
+  const delays = [0, 30_000, 60_000, 120_000, 240_000, 480_000, 900_000];
+  let previous = '', failures = 0, due = 0;
+  return {
+    get due() { return due; },
+    ready: (id: string) => id !== previous || Date.now() >= due,
+    failed(id: string) {
+      failures = id === previous ? failures + 1 : 1;
+      previous = id;
+      // Retry once on the next read before backing off sustained OS refusal.
+      due = Date.now() + delays[Math.min(failures, delays.length) - 1];
+    },
+    clear() { previous = ''; failures = due = 0; },
+  };
+}
+
 /** Keep OS banners independent of unread state; reading remains an explicit action. */
 export function desktopNotificationLedger(identity: string, storage: Pick<Storage, 'getItem' | 'setItem'>) {
   const key = `tcode-desktop-notifications-v1:${identity}`;
@@ -33,6 +52,7 @@ export const connectDesktopNotifications: ConnectNotifications = (identity, isCu
   type Receipt = Parameters<typeof open>[0];
   const events = new Map<string, Receipt | Receipt[]>();
   const pending = new Set<string>();
+  const retry = notificationRetry();
   return {
     subscribe() {
       const unsubscribe = desktop!.onNotification(id => {
@@ -60,13 +80,14 @@ export const connectDesktopNotifications: ConnectNotifications = (identity, isCu
       let id: string | undefined;
       try {
         id = 'local-task:' + await marker(JSON.stringify([identity, ids]));
-        if (!isCurrent()) return;
+        if (!isCurrent() || !retry.ready(id)) return;
         events.set(id, fresh.length === 1 ? fresh[0] : fresh);
         const banner = fresh.length === 1 ? format(fresh[0]) : completionBanner(fresh.length, false);
         if (!await desktop!.notify({id, ...banner})) events.delete(id);
+        retry.clear();
         if (isCurrent()) ledger.remember(...ids);
       } catch {
-        if (id) events.delete(id);
+        if (id) { events.delete(id); retry.failed(id); }
       } finally {
         ids.forEach(item => pending.delete(item));
       }

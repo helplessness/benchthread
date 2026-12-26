@@ -2,7 +2,7 @@ import { createRoot, createSignal } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncCompletionEvent } from '../api/generated/protocol';
 import { createTaskOverview, type TaskSummary } from './taskOverview';
-import { connectDesktopNotifications } from './notifications';
+import { connectDesktopNotifications, notificationRetry } from './notifications';
 import type { Site, Workbench } from './workbench';
 
 vi.mock('solid-js', () => vi.importActual('solid-js/dist/solid.js'));
@@ -105,6 +105,69 @@ describe('task notification recovery', () => {
     late(); await wait(()=>state.board.rows().length===0);
     expect(bridge.notify).toHaveBeenCalledTimes(2);
     expect(state.board.sources()[0].value).toBe('site:two');
+  });
+
+  it('caps repeated denial, accepts new batches and clears delay after delivery', () => {
+    const retry = notificationRetry();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(100);
+    try {
+      for (const delay of [0, 30, 60, 120, 240, 480, 900, 900]) {
+        retry.failed('first');
+        expect(retry.due).toBe(100 + delay * 1000);
+        expect(retry.ready('second')).toBe(true);
+      }
+      expect(retry.ready('first')).toBe(false);
+      retry.clear();
+      expect(retry.ready('first')).toBe(true);
+    } finally { now.mockRestore(); }
+  });
+
+  it('backs off repeated native failures, keeps updating the board and retries the same receipt', async () => {
+    const state = app();
+    await wait(() => storage.size === 1);
+    const before = [...storage.entries()];
+    const refresh = async () => { state.board.refresh(); await idle(state); };
+    results.set(a.id, [done]);
+    bridge.notify.mockRejectedValueOnce(Error('denied')).mockRejectedValueOnce(Error('denied'));
+    await refresh(); await refresh(); await refresh();
+    expect(bridge.notify).toHaveBeenCalledTimes(2);
+    expect([...storage.entries()]).toEqual(before);
+    results.set(a.id, [done, {...run, execution_id:'another'}]);
+    await refresh();
+    expect(state.board.rows()).toHaveLength(2);
+    expect(bridge.notify).toHaveBeenCalledTimes(2);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31000);
+    try {
+      await refresh(); await refresh();
+      expect(bridge.notify).toHaveBeenCalledTimes(3);
+      expect(bridge.notify.mock.calls[2][0]).toEqual(bridge.notify.mock.calls[0][0]);
+      expect([...storage.entries()]).not.toEqual(before);
+    } finally { now.mockRestore(); }
+  });
+
+  it('does not hold another site or a new local batch behind a failed notification', async () => {
+    const state = app([a,b]);
+    await wait(() => storage.size === 2);
+    const refresh = async () => { state.board.refresh(); await idle(state); };
+    results.set(a.id, [done]);
+    bridge.notify.mockRejectedValueOnce(Error('OS')).mockRejectedValueOnce(Error('OS'));
+    await refresh(); await refresh();
+    results.set(b.id, [done]);
+    await refresh();
+    expect(bridge.notify).toHaveBeenCalledTimes(3);
+    expect(bridge.notify.mock.calls[2][0].id).not.toBe(bridge.notify.mock.calls[0][0].id);
+    const local = connectDesktopNotifications('local', () => true, () => ({title:'one', body:'result'}), vi.fn());
+    const stop = local.subscribe();
+    const row = {id:'first'} as AsyncCompletionEvent;
+    bridge.notify.mockRejectedValueOnce(Error('OS')).mockRejectedValueOnce(Error('OS'));
+    await local.sync([row]); await local.sync([row]); await local.sync([row]);
+    expect(bridge.notify).toHaveBeenCalledTimes(5);
+    const next = {id:'next'} as AsyncCompletionEvent;
+    await local.sync([row, next]);
+    await local.sync([row, next]);
+    expect(bridge.notify).toHaveBeenCalledTimes(6);
+    expect(bridge.notify.mock.calls[5][0].title).toContain('2 项本机任务');
+    stop();
   });
 
   it('routes clicks to the original attempt only and distinguishes a later attempt', async()=>{

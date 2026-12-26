@@ -3,7 +3,7 @@ import type { Handoff } from '../api/compute';
 import { onResultSaved } from '../api/computeFiles';
 import type { SymphonyLocalIssue } from '../api/symphony';
 import { desktop } from './bridge';
-import { completionBanner, LOCAL_BATCH } from './notifications';
+import { completionBanner, LOCAL_BATCH, notificationRetry } from './notifications';
 import { loginAgain } from './SiteConnections';
 import { marker, taskHistory, type TaskCursor } from './taskHistory';
 import { host, manage, request, usable, where, type Selection, type Site, type Workbench } from './workbench';
@@ -160,7 +160,7 @@ export async function reconcileTasks(site: Site, jobs: TaskSummary[], previous?:
 }
 
 type Index = { site: Site; running: boolean; due: number; failures: number;
-  scope: Promise<string>; cursors?: Map<string, TaskCursor>; focus?: string };
+  retry: ReturnType<typeof notificationRetry>; scope: Promise<string>; cursors?: Map<string, TaskCursor>; focus?: string };
 
 export function createTaskOverview(hub: Workbench, identity: () => string, openLocal: (id: string) => void) {
   const [visible, show] = createSignal(false);
@@ -233,7 +233,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
   const notify = async (ix: Index, ids: string[]) => {
     if (!ids.length || !desktop?.notify || !enabled()) return true;
     const id = 'site-task:' + await marker(JSON.stringify([scope(ix.site), ids.slice().sort()]));
-    if (!current(ix)) return false;
+    if (!current(ix) || !ix.retry.ready(id)) return false;
     banners.set(id, {index: ix, ids});
     try {
       // false means the shell has deliberately suppressed the banner (duplicate,
@@ -242,6 +242,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
       return true;
     } catch {
       banners.delete(id);
+      ix.retry.failed(id);
       return false;
     }
   };
@@ -287,11 +288,13 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
       const delivered = await notify(ix, finished.map(id => settled.get(id)!));
       if (!current(ix)) return;
       if (delivered) {
+        ix.retry.clear();
         ix.cursors = cursors;
         history.checkpoint(owner, cursors);
       } else {
-        // Retry the same batch at the next read without hiding the current board.
-        ix.due = Date.now() + 5000;
+        // Keep refreshing the board on its usual schedule. A persistent
+        // notification error must not force an idle site to poll every 5s.
+        ix.due = Math.min(ix.due, Math.max(Date.now() + 5000, ix.retry.due));
       }
       const job = ix.focus && rows.find(j => noticeKey(j) === ix.focus && !j.detached && ready(j));
       ix.focus = undefined;
@@ -363,7 +366,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     }
     for (const {site, recovery, locked, error} of groups) {
       if (sources.has(site.id) || !usable(site) || recovery || locked || error) continue;
-      sources.set(site.id, {site, running: false, due: 0, failures: 0, scope: marker(JSON.stringify(scope(site)))});
+      sources.set(site.id, {site, running: false, due: 0, failures: 0, retry: notificationRetry(), scope: marker(JSON.stringify(scope(site)))});
     }
     tick();
   }));
