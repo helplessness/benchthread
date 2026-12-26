@@ -165,6 +165,10 @@ async def access_job_app(payload: JobAppBody, request: Request):
             # No station error can fall through to the local tracker, or send a
             # transport diagnostic (potentially including secrets) to the renderer.
             if payload.probe:
+                # A transient discovery error must not look like a result with
+                # no viewer. Keep authorization failures and absent Apps opaque.
+                if isinstance(exc, (TimeoutError, ConnectionError, httpx.TransportError)):
+                    raise HTTPException(503, "暂时无法查询交互结果入口") from None
                 return {"block": None}
             raise HTTPException(409, "无法打开此任务的交互结果，请核对原服务和文件是否仍可用。") from None
     if payload.probe:

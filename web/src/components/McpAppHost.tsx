@@ -7,7 +7,7 @@ import {
 import { sanitizeMessageContentBlocks, type McpAppContentBlock } from '../utils/contentBlocks';
 import { sessionStore } from '../stores/session';
 import { accessLost, watchSiteResult } from '../api/viewAccess';
-import { jobResultRequest } from '../api/jobApp';
+import { jobResultRequest, openJobApp } from '../api/jobApp';
 import { installedOwner, namedSite } from '../siteSession';
 
 type McpAppHostProps = { block: McpAppContentBlock };
@@ -152,13 +152,13 @@ export default function McpAppHost(props: McpAppHostProps) {
     reject: (reason: unknown) => void;
   };
   const [pendingToolCall, setPendingToolCall] = createSignal<PendingToolCall | null>(null);
+  const lifetime = new AbortController();
+  onCleanup(() => lifetime.abort());
   const [resource, { refetch, mutate }] = createResource(
     () => (!props.block.async_task || opened()) && JSON.stringify([props.block.app_id,props.block.session_id,props.block.resource_uri,props.block.async_task]),
     async (): Promise<HostedResource> => {
       if (props.block.async_task) {
-        const response = await jobResultRequest(props.block);
-        if (!response.ok) throw new Error('无法读取原任务的交互结果；已有产物不受影响');
-        const payload = await response.json();
+        const payload = await openJobApp(props.block, lifetime.signal);
         const item = payload.contents?.[0];
         const html = item?.text ?? (typeof item?.blob === 'string'
           ? new TextDecoder().decode(Uint8Array.from(atob(item.blob), c => c.charCodeAt(0))) : '');
@@ -436,7 +436,7 @@ export default function McpAppHost(props: McpAppHostProps) {
           <div class="px-4 py-4 text-sm text-[var(--tcode-text-muted)]" role={resource.error ? 'alert' : 'status'}
             style={{ height: props.block.async_task && resource.loading ? viewportLimit : undefined }}>
             {resource.error
-              ? `${props.block.fallback}（${resource.error.message}）`
+              ? (props.block.async_task ? resource.error.message : `${props.block.fallback}（${resource.error.message}）`)
               : '正在加载交互界面…'}
             <Show when={props.block.async_task && resource.error}>
               <button type="button" class="ml-2 underline" onClick={() => void refetch()}>重新打开</button>

@@ -42,6 +42,13 @@ def test_result_route_requires_owner_web_or_workspace_and_never_dispatches(rig, 
         owner.call(PATH, **request, server_name='other', status=422)
         d = signed_in(s, owner)
         headers = context(d, page(d))
+        async def unavailable(session, actor, body):
+            raise TimeoutError("private worker address")
+
+        monkeypatch.setattr(completions, 'view_result', unavailable)
+        probing = d.client.post('/api/' + PATH, headers=headers, json={**request, 'probe': True})
+        assert probing.status_code == 503 and 'private' not in probing.text
+        owner.call(PATH, **request, resource_uri=URI, status=409)
         seen = []
         async def read(session, actor, body):
             from tcode_agent.maintenance.runtime import current
