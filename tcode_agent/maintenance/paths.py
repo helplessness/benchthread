@@ -147,7 +147,11 @@ def targets(root: Path) -> dict[str, Path]:
     paths = {"workdir": root, "control": root / ".tcode"}
     # A directory reservation alone does not cover a link placed inside it.
     # Check only state locations. Do not traverse arbitrary user uploads here.
-    for relative in (".tcode", "tmp", "workdirs", ".tcode/runtime", ".tcode/workflow",
+    desktop_paths = {}
+    if env.get("TCODE_DESKTOP_MANAGED") == env.get("TCODE_DESKTOP_SINGLE_USER") == "1":
+        desktop_paths = {"TCODE_MCP_CONFIG": ".tcode/desktop-mcp.effective.json",
+                         "PLUGIN_RUNTIME_ROOT": ".tcode/plugin-workers"}
+    for relative in (".tcode", *desktop_paths.values(), "tmp", "workdirs", ".tcode/runtime", ".tcode/workflow",
                      ".tcode/session_events", ".tcode/sessions", ".tcode/agent-gateway.sqlite3",
                      ".tcode/auth.sqlite", ".tcode/sessions.sqlite", ".tcode/workspaces.sqlite3",
                      ".tcode/job-protocol", ".tcode/job-protocol/tcode-jobs.sqlite3",
@@ -195,6 +199,13 @@ def targets(root: Path) -> dict[str, Path]:
                 if not (label in {"CONFIG_ROOT", "TCODE_MCP_CONFIG"} and config
                         and path.is_relative_to(config) and os.statvfs(path).f_flag & os.ST_RDONLY):
                     raise Blocked("wrong_owner")
+    # prepare_services publishes these *after* the desktop has taken its lease.
+    # Both leaves already belong to the reserved .tcode directory. Validate
+    # links, owner and type above, but never fingerprint a second location for
+    # the same managed file. An actual override stays in the reservation.
+    for label, relative in desktop_paths.items():
+        if paths.get(label) == root / relative:
+            del paths[label]
     return paths
 
 

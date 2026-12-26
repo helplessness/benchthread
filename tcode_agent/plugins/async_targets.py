@@ -242,6 +242,9 @@ def find_target(workdir, server, owner=''):
 def approved_servers(workdir, owner):
     from .registry import PluginRegistry
 
+    if not workdir or not (Path(workdir) / '.tcode/plugin-async-targets.sqlite').is_file():
+        return set()
+
     with store(workdir) as db:
         rows = db.execute('SELECT plugin,data FROM bindings WHERE owner=?', (owner,)).fetchall()
     return {data.get('alias', data['server']).lower() if data.get('origin') == 'mcp-config' else data['server']
