@@ -96,13 +96,17 @@ def verify_inputs(access, req):
 
 def output_budget(req, count, budget=None):
     """Size one publication from verified *members*, including directory inputs."""
-    from tcode_artifacts.space import MAX_BYTES, MAX_MEMBERS
-
     if req.output_contract != "artifact-bundle-v1":
         return 0, 0
     if budget is not None:
         # Explicit operator caps always win. One additional slot holds the bundle.
         return budget["bytes"], budget["members"] + 1
+
+    from ...artifact_sdk import sdk
+
+    sdk()
+    from tcode_artifacts.space import MAX_BYTES, MAX_MEMBERS
+
     # Preserve the original zero/single-file allowance. Batch jobs can produce
     # both a human-readable report and a structured result for each member.
     overhead = max(1, count) * 256 * 1024

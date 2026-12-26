@@ -82,11 +82,7 @@ def test_continuation_capsule_only_includes_verified_text_and_keeps_relative_nam
 
 def test_file_output_reservation_counts_verified_members_and_keeps_operator_limits():
     from types import SimpleNamespace
-    from tcode_agent.artifact_sdk import sdk
     from tcode_agent.server.compute.station import output_budget
-
-    sdk()
-    from tcode_artifacts.space import MAX_BYTES, MAX_MEMBERS
 
     req = SimpleNamespace(output_contract="artifact-bundle-v1", inputs=[SimpleNamespace(size=64)])
     assert output_budget(req, 0) == (256 * 1024 + 64, 2)
@@ -94,6 +90,8 @@ def test_file_output_reservation_counts_verified_members_and_keeps_operator_limi
     assert output_budget(req, 2) == (512 * 1024 + 64, 5)
     assert output_budget(req, 64) == (64 * 256 * 1024 + 64, 129)
     assert output_budget(req, 2, dict(bytes=900, members=1)) == (900, 2)
+    from tcode_artifacts.space import MAX_BYTES, MAX_MEMBERS
+
     req.inputs[0].size = MAX_BYTES
     assert output_budget(req, MAX_MEMBERS) == (MAX_BYTES, MAX_MEMBERS + 1)
     req.output_contract = "json"
