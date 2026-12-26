@@ -36,7 +36,7 @@ function scenario(t, options = {}) {
     const user = { user_id: s.user, email: 'same@example.test', tenant_id: s.tenant, role: 'member' };
     if (route.startsWith('/.well-known/')) return {
       origin, instance_id: s.instance, issuer: s.issuer || origin, display_name: 'lab',
-      registration: 'invite', protocol_min: s.protocol, protocol_max: s.protocol, desktop_login: 1,
+      registration: 'invite', protocol_min: s.protocol, protocol_max: s.protocol, desktop_login: 1, refresh_receipt: s.receipts ? 1 : undefined,
     };
     if (bearer) {
       if (bearer !== s.access || s.revoked) throw Object.assign(Error('revoked'), { status: 401 });
@@ -57,7 +57,14 @@ function scenario(t, options = {}) {
     }
     assert.equal(body.instance_id, s.instance);
     assert.equal(body.audience, origin);
+    if (route.endsWith('refresh-receipt')) {
+      assert.equal(body.generation, s.generation);
+      assert.ok(!('refresh_token' in body));
+      assert.equal(body.receipt_key, s.receiptKey);
+      return s.readReceipt(s.committed);
+    }
     if (route.endsWith('refresh')) {
+      if (s.noSocket) throw Object.assign(new SiteTimeout('no delivery'), {beforeDelivery: true});
       assert.equal(body.refresh_token, s.refresh);
       assert.equal(body.generation, s.generation);
       s.count++;
@@ -78,10 +85,16 @@ function scenario(t, options = {}) {
     s.access = digest(id());
     s.refresh = digest(id());
     const workspace = s.web !== false && body.workspace_session === 'web';
-    return { user, instance_id: s.instance, issuer: origin, audience: origin, device_id: s.device, generation: s.generation,
+    const grant = { user, instance_id: s.instance, issuer: origin, audience: origin, device_id: s.device, generation: s.generation,
       ...(workspace ? {workspace_session:'web'} : {}),
       access_token: s.access, refresh_token: s.refresh, expires_at: at + (s.ttl || (s.web ? 604800 : 300)),
       refresh_until: at + (workspace || s.ttl ? 2592000 : 2000), scope: 'account' };
+    if (s.readReceipt && route.endsWith('refresh')) {
+      s.committed = grant;
+      s.receiptKey = body.receipt_key;
+      throw new SiteTimeout('lost reply');
+    }
+    return grant;
   }
   async function open(url) { urls.push(url); }
   const start = () => connections({ root, profile, secure, open, confirm: async () => false,
@@ -349,6 +362,90 @@ for (const mode of ['saved', 'temporary', 'logout', 'lost']) {
     }
   });
 }
+
+for (const mode of ['saved', 'temporary', 'restart', 'denied', 'logout', 'stale', 'unadvertised']) {
+  test('P7-A-10 only a confirmed current receipt recovers a lost reply: ' + mode, async t => {
+    const f = scenario(t);
+    const id = await f.login(A, mode !== 'temporary');
+    await f.login(B);
+    const target = (await f.act('list')).sites[0];
+    const a = f.server(A);
+    a.receipts = mode !== 'unadvertised';
+    const started = wait(), resume = wait();
+    let reads = 0;
+    a.readReceipt = async value => {
+      ++reads;
+      if (mode === 'denied') throw Object.assign(Error('denied'), { status: 401 });
+      if (mode === 'stale') return { ...value, generation: 1 };
+      if (mode === 'logout') { started.resolve(); await resume.promise; }
+      return value;
+    };
+    f.elapse();
+    if (mode === 'restart') f.restart();
+    const rotate = f.act('check', id);
+    if (mode === 'logout') {
+      await started.promise;
+      await f.act('logout', id);
+      resume.resolve();
+    }
+    const [site] = (await rotate).sites;
+    const ok = ['saved', 'temporary', 'restart'].includes(mode);
+    assert.equal(site.status, ok ? 'online' : 'reauth');
+    assert.equal(a.count, 1);
+    assert.equal(reads, a.receipts ? 1 : 0);
+    if (a.receipts) {
+      assert.match(a.receiptKey, /^[A-Za-z0-9_-]{43}$/);
+      assert.ok(!f.raw().includes(a.receiptKey));
+      assert.ok(!JSON.stringify(site).includes(a.receiptKey));
+    }
+    if (ok) {
+      assert.equal(await f.access(id, target.binding), a.access);
+      assert.equal(site.binding, target.binding);
+    }
+    f.restart();
+    const [after, second] = (await f.act('check')).sites;
+    assert.equal(after.status, ok && mode !== 'temporary' ? 'online' : 'reauth');
+    assert.equal(second.status, 'online');
+    assert.equal(a.count, 1);
+  });
+}
+
+test('P7-A-10 a cold receipt waits for both identity checks before releasing or saving the session', async t => {
+  const f = scenario(t), id = await f.login(A);
+  const a = f.server(A), [before] = (await f.act('list')).sites;
+  a.receipts = true;
+  a.readReceipt = grant => grant;
+  a.readFault = async route => { if (route === '/api/tenants') throw new SiteTimeout('offline'); };
+  f.elapse();
+  f.restart();
+  assert.equal((await f.act('check', id)).sites[0].status, 'offline');
+  await assert.rejects(f.access(id, before.binding), { status:503 });
+  assert.ok(!f.raw().includes('sealed'));
+  a.readFault = null;
+  assert.equal(await f.access(id, before.binding), a.access);
+  assert.ok(f.raw().includes('sealed'));
+  f.restart();
+  assert.equal((await f.act('check', id)).sites[0].status, 'online');
+  assert.equal(a.count, 1);
+});
+
+test('P7-A-10 no delivery before connection preserves the exact offline binding for the next check', async t => {
+  const f = scenario(t), id = await f.login(A);
+  const a = f.server(A), [before] = (await f.act('list')).sites;
+  f.elapse();
+  a.receipts = a.noSocket = true;
+  const [site] = (await f.act('check', id)).sites;
+  assert.equal(site.status, 'offline');
+  assert.equal(site.retryable, true);
+  assert.equal(site.binding, before.binding);
+  assert.equal(a.count, 0);
+  f.restart();
+  a.noSocket = false;
+  const [after] = (await f.act('check', id)).sites;
+  assert.equal(after.binding, before.binding);
+  assert.equal(after.status, 'online');
+  assert.equal(a.count, 1);
+});
 
 for (const mode of ['identity', 'membership', 'twice', 'denied', 'logout']) {
   test('P7-A-10 verify an acknowledged refresh with at most one extra account GET: ' + mode, async t => {

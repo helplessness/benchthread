@@ -56,6 +56,7 @@ export function createWorkbench(openTaskBoard?: () => void) {
     batch(() => { changeNote(message); setNoteSite(message ? id : ''); });
   }
   const [navigating, changeNavigation] = createSignal('');
+  const [mounting, setMounting] = createSignal<string>();
   const [frames, setFrames] = createSignal<Frame[]>([]);
   const [collapsed, closeSidebar] = createSignal(0);
   const [current, changePage] = createSignal<import('../utils/studioLayout').StudioPage>('console');
@@ -104,13 +105,13 @@ export function createWorkbench(openTaskBoard?: () => void) {
       clearTimeout(op.timer);
       if (op.sent) post(op.frame, { kind: 'cancel-open', request: op.seq });
     }
-    batch(() => { setPending(undefined); setNote(message); setNavigating(next); });
+    batch(() => { setMounting(undefined); setPending(undefined); setNote(message); setNavigating(next); });
   }
-  const opening = () => pending()?.frame.site.id;
+  const opening = () => pending()?.frame.site.id ?? mounting();
   function cancelOpen(id: string) {
     const op = pending();
-    if (!op || op.frame.site.id !== id) return;
-    if (!op.frame.ready) release(op.frame);
+    if (opening() !== id) return;
+    if (op && !op.frame.ready) release(op.frame);
     endNavigation();
   }
   function local() {
@@ -236,6 +237,10 @@ export function createWorkbench(openTaskBoard?: () => void) {
       }
     }
     const before = groups();
+    // A successful sign-in supersedes the previous binding's error. An
+    // ordinary refresh must not discard notices about unconfirmed operations.
+    const previous = before.find(g => g.site.id === noteSite())?.site;
+    if (previous && list.some(s => s.id === previous.id && usable(s) && s.binding !== previous.binding)) setNote('');
     const next = list.map(site => {
       const match = before.find(g => g.site.id === site.id && g.site.binding === site.binding);
       if (!site.binding && !site.retryable && match?.recovery) return { site };
@@ -291,8 +296,15 @@ export function createWorkbench(openTaskBoard?: () => void) {
     try {
       let frame = frameFor(site);
       if (!frame) {
+        // Mount may wait for the site's pending renewal. The user can stay
+        // on their original page without cancelling that shared renewal.
+        setMounting(id);
         const result = await desktop?.siteAccount?.({ action: 'mount', id, binding: site.binding });
-        if (!bound(site) || seq !== navigation) return;
+        if (!bound(site) || seq !== navigation) {
+          if (result?.page && mounting() !== id && !frameFor(site)) release({ site, url: result.page, ready: false });
+          return;
+        }
+        setMounting(undefined);
         if (!result?.page || !/^http:\/\/127\.0\.0\.1:\d+$/.test(result.page)) throw Error(result?.error || '无法打开本站工作区');
         frame = { site, url: result.page, ready: false };
         setFrames(prev => [...prev, frame!]);

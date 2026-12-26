@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from ..runtime.deferred import deferred
 
+import asyncio
+import gzip
 import hashlib
 import hmac
 import json
@@ -12,6 +14,7 @@ import os
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..agui.auth import APIKeyPrincipal
@@ -143,6 +146,20 @@ class JobAppBody(BaseModel):
     resource_uri: str = Field(default="", max_length=2000)
 
 
+def _viewer_document(result: dict) -> Response:
+    # This document contains the bundled app (often a large 3-D library).
+    # It is never cached. Do not apply compression globally to account or
+    # attachment traffic, or to subsequent tool calls.
+    plain = JSONResponse(result, headers={"Vary": "Accept-Encoding"})
+    if len(plain.body) < 4096:
+        return plain
+    encoded = gzip.compress(plain.body, compresslevel=4, mtime=0)
+    if len(encoded) >= len(plain.body):
+        return plain
+    return Response(encoded, media_type="application/json",
+                    headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+
+
 @router.post("/job-result")
 async def access_job_app(payload: JobAppBody, request: Request):
     import httpx
@@ -159,7 +176,11 @@ async def access_job_app(payload: JobAppBody, request: Request):
         actor = site_identity.actor(request)
         site_identity.throttle(f"job-app:{actor.user.tenant_id}:{actor.user.user_id}", limit=120)
         try:
-            return await view_result(session, actor, payload)
+            result = await view_result(session, actor, payload)
+            if (not payload.probe and payload.call is None and payload.resource_uri
+                    and "gzip" in (v.strip().lower() for v in request.headers.get("accept-encoding", "").split(","))):
+                return await asyncio.to_thread(_viewer_document, result)
+            return result
         except Exception as exc:
             logging.getLogger(__name__).info("Optional job viewer unavailable (%s)", type(exc).__name__)
             # No station error can fall through to the local tracker, or send a

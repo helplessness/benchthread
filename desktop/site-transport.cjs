@@ -250,7 +250,7 @@ function pinnedAgent(root, url, ip, ca, keepAlive, pin) {
   return agent;
 }
 
-function direct(url, ip, agent, route, method, payload, bearer, signal, stream) {
+function direct(url, ip, agent, route, method, payload, bearer, signal, stream, assigned) {
   return new Promise((resolve, reject) => {
     const part = route === '/api/v1/space/part';
     const binary = route === '/api/v1/space/read';
@@ -333,6 +333,7 @@ function direct(url, ip, agent, route, method, payload, bearer, signal, stream) 
         catch { reject(new SiteError('无法识别的站点响应')); }
       });
     });
+    if (assigned) req.once('socket', assigned);
     req.on('error', reject);
     req.end(body);
   });
@@ -396,15 +397,21 @@ function transport(root, { resolve = lookup, localFixture = false } = {}) {
     const timer = AbortSignal.timeout(stream ? 195000 : literal ? 24000 : 12000);
     const guard = signal ? AbortSignal.any([signal, timer]) : timer;
     guard.throwIfAborted();
+    let noSocket = route === '/api/devices/refresh';
+    const networkError = error => {
+      if (noSocket) error.beforeDelivery = true;
+      return error;
+    };
     try {
       const { ip, agent } = await siteChannel(root, origin, guard, stream ? null : pools, bearer, resolve, localFixture);
-      return await direct(url, ip, agent, route, method, body, bearer, guard, stream);
+      return await direct(url, ip, agent, route, method, body, bearer, guard, stream,
+        noSocket ? () => { noSocket = false; } : undefined);
     } catch (error) {
       if (error instanceof SiteError) throw error;
       if (/CERT|SSL|TLS|ISSUER|SELF_SIGNED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|ERR_OSSL/.test(error?.code)) throw new SiteError('证书验证失败，请核对域名和信任链');
-      if (timer.aborted && !signal?.aborted) throw new SiteTimeout('连接站点超时，请检查网络后重试');
+      if (timer.aborted && !signal?.aborted) throw networkError(new SiteTimeout('连接站点超时，请检查网络后重试'));
       if (!signal?.aborted && /^(E(?:HOSTUNREACH|CONNRESET|CONNREFUSED|PIPE|NETUNREACH|TIMEDOUT|AI_AGAIN|NOTFOUND|NETDOWN|HOSTDOWN)|ERR_STREAM_PREMATURE_CLOSE)$/.test(error?.code))
-        throw new SiteNetworkError('连接暂时中断，请稍后重试');
+        throw networkError(new SiteNetworkError('连接暂时中断，请稍后重试'));
       throw new SiteError('暂时无法连接站点，请检查网络后重试');
     }
   };

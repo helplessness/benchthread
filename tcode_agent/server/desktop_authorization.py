@@ -5,7 +5,8 @@ import asyncio
 import re
 import uuid
 
-from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
+from cryptography.fernet import Fernet, InvalidToken
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 from . import auth, site_identity as identity
 from . import registration
@@ -14,7 +15,8 @@ from .site_identity import (actor, cleanup, fingerprint, membership, now, publis
                             revoke_device, secret, transaction)
 
 router = APIRouter()
-NATIVE = {"/api/devices/" + path for path in ("login", "register", "refresh")}
+NATIVE = {"/api/devices/" + path for path in ("login", "register", "refresh", "refresh-receipt")}
+RECEIPT_TTL = 180
 ACCESS_TTL = 300
 MAX_WORKSPACE_TTL = 7 * 86400
 DEVICE_TTL = 30 * 86400
@@ -38,7 +40,6 @@ def _native(request, payload):
 
 def _pair(db, user, installation, device="", *, generation=1, expiry=None, workspace=False):
     at = now()
-    cfg = site()
     access, refresh = secret(), secret()
     refresh_until = expiry or at + DEVICE_TTL
     # Only a signed-in Web workspace receives the longer foreground lifetime.
@@ -52,6 +53,11 @@ def _pair(db, user, installation, device="", *, generation=1, expiry=None, works
     else:
         db.execute("""UPDATE site_devices SET access=?,access_until=?,refresh=?,refresh_until=?,generation=?,
                       revoked=NULL WHERE id=?""", (*params, device))
+    return _grant(user, device, generation, access, refresh, access_until, refresh_until, workspace)
+
+
+def _grant(user, device, generation, access, refresh, access_until, refresh_until, workspace):
+    cfg = site()
     return {"user": auth.serialize_user(user), "instance_id": cfg.instance, "issuer": cfg.origin,
             "audience": cfg.origin, "scope": SCOPE, "device_id": device, "generation": generation,
             "access_token": access, "refresh_token": refresh, "expires_at": access_until,
@@ -128,8 +134,46 @@ def refresh(payload: dict, request: Request):
         workspace = payload.get("workspace_session") == "web" and identity.workspace_granted(db, row["id"])
         result = _pair(db, user, row["installation"], row["id"], workspace=workspace,
                        generation=row["generation"]+1, expiry=row["refresh_until"])
+        if workspace and "receipt_key" in payload:
+            # Only the initiating desktop keeps this random per-attempt key, in
+            # memory. A lost reply can be read without accepting an old token.
+            key = _token(payload, "receipt_key")
+            ref = fingerprint("refresh-receipt", key)
+            cleanup(db)
+            pair = (result["access_token"] + "." + result["refresh_token"]).encode()
+            sealed = Fernet(key + "=").encrypt(pair).decode()
+            saved = db.execute("""INSERT OR IGNORE INTO site_ephemeral VALUES (?, 'rotation', ?, ?)""",
+                               (ref, sealed, min(now() + RECEIPT_TTL, result["expires_at"])))
+            require(saved.rowcount == 1, 409)
         publish(db, "rotate", user.user_id, row["id"])
     return result
+
+
+@router.post("/api/devices/refresh-receipt")
+def refresh_receipt(payload: dict, request: Request):
+    """Read the exact current Web grant. Never rotate or extend its lifetime."""
+    _native(request, payload)
+    key = _token(payload, "receipt_key")
+    require(isinstance(payload.get("device_id"), str) and type(payload.get("generation")) is int
+            and 1 < payload["generation"] <= 2**53 and "refresh_token" not in payload, 400)
+    with transaction() as db:
+        at = now()
+        row = db.execute("""SELECT * FROM site_devices WHERE id=? AND generation=? AND installation=?
+            AND access_until>? AND refresh_until>? AND revoked IS NULL""",
+                         (payload["device_id"], payload["generation"],
+                          fingerprint("installation", _token(payload, "installation")), at, at)).fetchone()
+        require(row and row["user"] == payload.get("user_id") and row["tenant"] == payload.get("tenant_id")
+                and identity.workspace_granted(db, row["id"]), 401)
+        user = membership(db, row["user"], row["tenant"])
+        receipt = db.execute("""SELECT session FROM site_ephemeral
+            WHERE id=? AND purpose='rotation' AND expires>?""", (fingerprint("refresh-receipt", key), at)).fetchone()
+        require(user and receipt, 401)
+        try:
+            access, refresh = Fernet(key + "=").decrypt(receipt[0].encode()).decode().split(".")
+        except (InvalidToken, ValueError):
+            raise HTTPException(401, "站点登录已失效") from None
+        require(row["access"] == fingerprint("access", access) and row["refresh"] == fingerprint("refresh", refresh), 401)
+        return _grant(user, row["id"], row["generation"], access, refresh, row["access_until"], row["refresh_until"], True)
 
 
 @router.get("/api/devices")

@@ -112,4 +112,4 @@ def discovery():
     return {"instance_id": cfg.instance, "origin": cfg.origin, "issuer": cfg.origin,
             "display_name": cfg.name, "protocol_min": PROTOCOL, "protocol_max": PROTOCOL,
             "registration": cfg.registration, "desktop_login": 1,
-            "workspace_protocol": 1}
+            "workspace_protocol": 1, "refresh_receipt": 1}

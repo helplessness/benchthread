@@ -60,6 +60,25 @@ def test_result_route_requires_owner_web_or_workspace_and_never_dispatches(rig, 
         result = d.client.post('/api/' + PATH, headers=headers, json=request)
         assert result.json() == {'read': 2}
         assert seen == [(owner.uid, sid, key)] * 2
+
+        doc = {'contents': [{'text': '三维结构' * 2000}]}
+
+        async def document(session, actor, body):
+            return doc
+
+        monkeypatch.setattr(completions, 'view_result', document)
+        for accepted, compressed in [('gzip, deflate, br', True), ('identity', False), ('gzip;q=0', False)]:
+            reply = d.client.post('/api/' + PATH, headers={**headers, 'Accept-Encoding': accepted},
+                                  json=dict(request, resource_uri=URI))
+            assert reply.status_code == 200 and reply.json() == doc
+            assert (reply.headers.get('content-encoding') == 'gzip') is compressed
+            assert 'no-store' in reply.headers['cache-control']
+            if compressed:
+                assert int(reply.headers['content-length']) < len(reply.content)
+        probe = d.client.post('/api/' + PATH, headers={**headers, 'Accept-Encoding': 'gzip'},
+                              json=dict(request, probe=True))
+        assert probe.json() == doc and not probe.headers.get('content-encoding')
+        peer.call(PATH, status=404, **request, resource_uri=URI)
         owner.call('devices/' + d.device, 'DELETE')
         assert d.client.post('/api/' + PATH, headers=headers, json=request).status_code in (401, 403)
         monkeypatch.setenv('TCODE_MCP_APPS_ENABLED', '0')

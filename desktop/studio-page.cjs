@@ -138,6 +138,11 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     if (!alive()) return problem(out, 401);
     guard.throwIfAborted();
     const fields = { Host: url.host, Authorization: 'Bearer ' + access, 'X-TCode-Studio': page };
+    // Negotiate only the installed result document. The renderer handles
+    // gzip, and all other endpoints keep their original byte semantics.
+    const viewer = !socket && method === 'POST' && route === '/api/mcp-apps/v1/job-result'
+      && (headers['accept-encoding'] || '').split(',').some(v => v.trim().toLowerCase() === 'gzip');
+    if (viewer) fields['Accept-Encoding'] = 'gzip';
     const copy = socket ? ['sec-websocket-key','sec-websocket-version','sec-websocket-protocol'] :
       ['accept','content-type','content-length','x-tcode-context-version','x-tcode-csrf','x-tcode-session','x-artifact-part','range','if-range'];
     for (const name of copy) if (headers[name]) fields[name] = headers[name];
@@ -180,6 +185,13 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
       const reply = { ...apiHeaders, 'Content-Type': safe ? type : 'application/octet-stream' };
       for (const name of ['content-length','content-range','accept-ranges','content-disposition','x-artifact-part','x-artifact-sha256']) {
         if (incoming.headers[name]) reply[name] = incoming.headers[name];
+      }
+      if (viewer && incoming.headers['content-encoding']) {
+        if (status !== 200 || !/^application\/json(?:;|$)/i.test(type) || incoming.headers['content-encoding'] !== 'gzip') {
+          incoming.destroy();
+          return problem(out, 502);
+        }
+        reply['Content-Encoding'] = 'gzip';
       }
       if (!safe) reply['content-disposition'] = 'attachment';
       out.writeHead(status, reply);

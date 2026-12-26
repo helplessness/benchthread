@@ -246,6 +246,52 @@ describe('installed Web selection', () => {
     expect(h.opening()).toBeUndefined();
   });
 
+  it('lets users cancel before the desktop has mounted a page and closes only an unused late page', async () => {
+    const h = createRoot(() => createWorkbench());
+    await h.sync();
+    await h.refresh(site.id);
+    let release!: (value: typeof response) => void;
+    station.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const open = h.open(site.id, item);
+    expect(h.opening()).toBe(site.id);
+    h.cancelOpen(site.id);
+    expect(switchingSession()).toBe(false);
+    release(response);
+    await open;
+    expect(station).toHaveBeenCalledWith({ action:'release', id:site.id, binding:site.binding, page:url });
+    expect(h.frames()).toHaveLength(0);
+    expect(h.view()).toBeUndefined();
+  });
+
+  it('keeps a newer mount of the same binding when an older request returns late', async () => {
+    const h = createRoot(() => createWorkbench());
+    await h.sync();
+    await h.refresh(site.id);
+    let release!: (value: typeof response) => void;
+    station.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const first = h.open(site.id, item);
+    h.cancelOpen(site.id);
+    await h.open(site.id, item);
+    release(response);
+    await first;
+    expect(h.frames()).toHaveLength(1);
+    expect(h.opening()).toBe(site.id);
+    expect(station.mock.calls.some(([cmd]) => cmd.action === 'release')).toBe(false);
+    h.cancelOpen(site.id);
+  });
+
+  it('clears a previous sign-in error on verified re-login, not on an ordinary list refresh', async () => {
+    const h = createRoot(() => createWorkbench());
+    station.mockResolvedValueOnce({ sites: [{ ...site, status:'reauth', binding:undefined }] });
+    await h.sync();
+    h.setNote('登录已失效', site.id);
+    await h.sync();
+    expect(h.note()).toBe('');
+    h.setNote('请核对未确认操作', site.id);
+    await h.sync();
+    expect(h.note()).toBe('请核对未确认操作');
+  });
+
   it('discards an unconfirmed selection on cancel without accepting a late page', async () => {
     const { h, event, child } = await opening();
     h.cancelOpen('other');

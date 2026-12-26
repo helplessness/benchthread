@@ -91,6 +91,42 @@ test('a local port alone grants no access, only packaged assets are delivered an
   await assert.rejects(fetch(url,{headers}));
 });
 
+test('only a negotiated viewer response passes gzip to the installed page', async t => {
+  const { PassThrough } = require('node:stream');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-document-'));
+  t.after(() => fs.rm(root, {recursive:true,force:true}));
+  const observed = [];
+  t.mock.method(require('node:https'), 'request', options => {
+    const encoding = options.headers['Accept-Encoding'];
+    observed.push(encoding);
+    const call = new PassThrough();
+    call.setTimeout = () => {};
+    call.resume();
+    call.once('finish', () => {
+      const reply = new PassThrough();
+      reply.statusCode = 200;
+      reply.headers = {'content-type':'application/json'};
+      if (encoding) reply.headers['content-encoding'] = observed.length === 4 ? 'br' : 'gzip';
+      call.emit('response', reply);
+      reply.end(encoding ? require('node:zlib').gzipSync('{"doc":"内容"}') : '{}');
+    });
+    return call;
+  });
+  const page = await createPage({root, owner:'http://127.0.0.1:9345',assets:root,station:'https://10.20.30.40:18663',
+    binding:'mine', authorize: async () => 'current', valid: () => true});
+  t.after(()=>page.close());
+  const read = (route = '/api/mcp-apps/v1/job-result', encoding = 'gzip, deflate') =>
+    fetch(page.origin + route, {method:'POST',body:'{}',headers:{
+      'X-TCode-Installed-Page':page.gate, Origin:page.origin,'Accept-Encoding':encoding}});
+  const compressed = await read();
+  assert.equal(compressed.headers.get('content-encoding'), 'gzip');
+  assert.deepEqual(await compressed.json(), {doc:'内容'});
+  assert.deepEqual(await (await read(undefined,'gzip;q=0')).json(), {});
+  assert.deepEqual(await (await read('/api/sessions/sample')).json(), {});
+  assert.equal((await read()).status, 502);
+  assert.deepEqual(observed,['gzip',undefined,undefined,'gzip']);
+});
+
 test('late denial after rotation keeps the Web page, retries one read and no writes', async t => {
   const { PassThrough } = require('node:stream');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-rotation-'));

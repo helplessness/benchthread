@@ -586,7 +586,9 @@ export default function App(props: AppProps) {
     // Reconcile the browser cache before any workspace panel can use a session
     // id.  This must live at the app level because the sidebar can be hidden and
     // therefore never mount its own session refresh.
-    const backendSessions = await runStage('正在加载会话…', 15_000, signal => getSessions({ signal }));
+    // The installed proxy can retry a disconnected list GET once (15s per
+    // attempt). Keep the browser's own startup deadline unchanged.
+    const backendSessions = await runStage('正在加载会话…', installedOwner ? 35_000 : 15_000, signal => getSessions({ signal }));
     if (generation !== workspaceInitGeneration || controller.signal.aborted) return;
     sessionStore.mergeSessions(backendSessions.map(item => sessionFromSummary(item)), 'active');
 

@@ -1,4 +1,6 @@
 // Native account and typed workspace connections. No renderer HTTP proxy or remote page.
+const { randomBytes } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const { relay, REFRESH_WINDOW } = require('./site-inference.cjs');
 const { CertificateReview, forgetTrust, transport, canonical, SiteError, SiteTimeout, transient, expect } = require('./site-transport.cjs');
 const { id, isId, label, principal, same, store, digest, token } = require('./site-store.cjs');
@@ -20,7 +22,7 @@ function describe(origin, data) {
   expect(Number.isInteger(data.protocol_min) && data.protocol_min === 1 &&
     Number.isInteger(data.protocol_max) && data.protocol_max >= 1, '不支持此站点版本，请联系管理员升级');
   return { origin, instance: data.instance_id, name: label(data.display_name, 60) || new URL(origin).hostname,
-    registration: data.registration };
+    registration: data.registration, refreshReceipt: data.refresh_receipt === 1 };
 }
 
 function connections({ root, profile, secure, open, confirm, confirmTrust, studio, official = OFFICIAL,
@@ -162,7 +164,7 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
   async function inspect(row, bearer, device, user, guard = signal, afterRefresh = false) {
     const options = { bearer, signal: guard };
     // One read retry across both identity checks after an acknowledged rotation.
-    // A lost refresh reply, a denial or a cancelled account must never be replayed.
+    // Account checks never submit another rotation, even after a lost reply.
     let canRetry = afterRefresh;
     async function read(route) {
       try { return await send(row.origin, route, options); }
@@ -182,7 +184,7 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
     return principal(me);
   }
 
-  async function pair(row, reply, user, remember, gen, guard) {
+  async function pair(row, reply, user, remember, gen, guard, canResume = false) {
     const workspace = reply?.workspace_session === WORKSPACE_SESSION;
     const maxSeconds = workspace ? MAX_WORKSPACE_SECONDS : 300;
     expect(reply?.issuer === row.origin && reply.audience === row.origin && reply.instance_id === row.instance &&
@@ -198,10 +200,11 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
       next.subject = await inspect(row, reply.access_token, reply.device_id, user, guard, gen > 1);
     } catch (err) {
       // Device rotation was acknowledged, but the following account reads
-      // failed. Only a live, unchanged binding may wait in memory. No page
-      // request is authorised, or vault entry saved, until both reads pass.
+      // failed. A previously live binding, or the exact saved device that
+      // just completed a recoverable rotation, may wait offline in memory.
+      // No page request or vault save is allowed until both reads pass.
       guard.throwIfAborted();
-      if (gen < 2 || !row.live || !transient(err)) throw err;
+      if (gen < 2 || !(row.live || (canResume && row.sealed)) || !transient(err)) throw err;
       return { ...next, pendingSave: remember ? reply : undefined, offline: true, retryable: true };
     }
     expect(reply.expires_at > clock(), '授权已过期，请重新登录');
@@ -273,11 +276,39 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
     }
   }
 
+  async function rotate(row, value, guard, recoverable) {
+    const base = { ...identity(row), device_id: row.device, user_id: row.subject.userId, tenant_id: row.subject.tenant,
+      installation: installation(row) };
+    // Never send the old refresh token twice. A receipt is a separate,
+    // short-lived read capability, kept only in the initiating process.
+    if (recoverable) base.receipt_key = randomBytes(32).toString('base64url');
+    try {
+      return await send(row.origin, '/api/devices/refresh', { signal: guard, body: {
+        ...base, generation: value.generation, refresh_token: value.refresh, workspace_session: WORKSPACE_SESSION,
+      } });
+    } catch (error) {
+      guard.throwIfAborted();
+      if (!recoverable || !transient(error) || error.beforeDelivery) throw error;
+    }
+    for (const ms of [0, 1200, 4000, 9000, 16000]) {
+      if (ms) await delay(ms, undefined, { signal: guard });
+      guard.throwIfAborted();
+      try {
+        return await send(row.origin, '/api/devices/refresh-receipt', {
+          signal: guard, body: { ...base, generation: value.generation + 1 },
+        });
+      } catch (error) {
+        if (!transient(error)) throw error;
+      }
+    }
+    throw new SiteError('无法核实登录状态，请重新登录本站');
+  }
+
   async function verifyCurrent(row, guard, minimum) {
     let current = row;
     let rotating = false;
     try {
-      await verify(row, guard);
+      const details = await verify(row, guard);
       guard.throwIfAborted();
       expect(!pending.has(row.id) && rows.get(row.id) === row, invalid);
       if (row.live && row.live.expires > clock()+minimum) {
@@ -316,13 +347,19 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
       rotating = true;
       current = invalidate(row, { warning: true }, true);
       if (row.live) renewing.set(current, !!(row.sealed || row.pendingSave));
-      const result = await send(row.origin, '/api/devices/refresh', { signal: guard, body: {
-        ...identity(row), device_id: row.device, user_id: row.subject.userId, tenant_id: row.subject.tenant,
-        generation: value.generation, installation: installation(row), refresh_token: value.refresh,
-        workspace_session: WORKSPACE_SESSION,
-      } });
+      let result;
+      try {
+        result = await rotate(row, value, guard, details.refreshReceipt);
+      } catch (error) {
+        guard.throwIfAborted();
+        if (!error.beforeDelivery || !transient(error)) throw error;
+        // The pinned connection failed before this request even acquired
+        // a socket. No grant was submitted, so a later normal check is safe.
+        write(current, { ...row, offline: true, retryable: true });
+        return;
+      }
       expect(rows.get(row.id) === current && !closed, invalid);
-      const updated = await pair(row, result, row.subject, !!(row.sealed || row.pendingSave), value.generation + 1, guard);
+      const updated = await pair(row, result, row.subject, !!(row.sealed || row.pendingSave), value.generation + 1, guard, details.refreshReceipt);
       write(current, updated);
     } catch (error) {
       if (rows.get(row.id) !== current || closed) return;

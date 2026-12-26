@@ -14,6 +14,74 @@ def signed_in(lab, owner):
     return d.adopt(d.login(workspace_session="web"))
 
 
+def test_recover_only_committed_web_rotation_without_replaying_refresh(lab):
+    owner = lab.owner()
+    d, other = signed_in(lab, owner), signed_in(lab, owner)
+    key = secrets.token_urlsafe(32)
+    proof = dict(d.renew, generation=2, receipt_key=key)
+    proof.pop("refresh_token")
+
+    def receipt(**change):
+        return d.post("refresh-receipt", proof | change)
+
+    assert receipt().status_code == 401
+    first = d.refresh(workspace_session="web", receipt_key=key)
+    assert first.status_code == 200
+    d.me(401)
+    assert d.refresh(workspace_session="web", receipt_key=key).status_code == 401
+    for _ in range(2):
+        assert receipt().json() == first.json()
+    with auth._connect() as db:
+        rows = db.execute("SELECT * FROM site_ephemeral WHERE purpose='rotation'").fetchall()
+        assert len(rows) == 1
+        assert all(v not in str(tuple(rows[0])) for v in (key, first.json()["access_token"], first.json()["refresh_token"]))
+    for bad in (dict(installation=other.installation), dict(user_id="changed"), dict(tenant_id="other"),
+                dict(device_id=other.device), dict(generation=3), dict(receipt_key=secrets.token_urlsafe(32))):
+        assert receipt(**bad).status_code == 401
+    assert receipt(refresh_token=d.renew["refresh_token"]).status_code == 400
+    assert receipt(receipt_key="invalid").status_code == 400
+    assert d.client.post("/api/devices/refresh-receipt", headers={"Origin": lab.origin},
+                         json=d.params | proof).status_code == 403
+    d.adopt(first).me()
+    d.adopt(d.refresh(workspace_session="web"))
+    assert receipt().status_code == 401
+    other.me()
+
+
+@pytest.mark.parametrize("reason", ["revoke", "expire", "tamper", "relogin"])
+def test_pending_refresh_receipt_denied_after_transition(lab, reason):
+    owner = lab.owner()
+    d = signed_in(lab, owner)
+    key = secrets.token_urlsafe(32)
+    d.adopt(d.refresh(workspace_session="web", receipt_key=key))
+    proof = dict(d.renew, receipt_key=key)
+    proof.pop("refresh_token")
+    if reason == "revoke":
+        owner.call("devices/" + d.device, "DELETE")
+    elif reason == "relogin":
+        signed = Device(lab, owner, installation=d.installation)
+        signed.adopt(signed.login(workspace_session="web")).me()
+    else:
+        with auth._connect() as db:
+            if reason == "expire":
+                db.execute("UPDATE site_ephemeral SET expires=0 WHERE purpose='rotation'")
+            else:
+                db.execute("UPDATE site_ephemeral SET session='broken' WHERE purpose='rotation'")
+    assert d.post("refresh-receipt", proof).status_code == 401
+    d.me(401 if reason in ("revoke", "relogin") else 200)
+
+
+def test_refresh_receipt_cannot_upgrade_an_ordinary_grant(lab):
+    d = Device(lab, lab.owner()).connect()
+    key = secrets.token_urlsafe(32)
+    d.adopt(d.refresh(workspace_session="web", receipt_key=key))
+    proof = dict(d.renew, receipt_key=key)
+    proof.pop("refresh_token")
+    assert d.post("refresh-receipt", proof).status_code == 401
+    with auth._connect() as db:
+        assert not db.execute("SELECT 1 FROM site_ephemeral WHERE purpose='rotation'").fetchone()
+
+
 def page(d):
     return d.auth | {"X-TCode-Studio": secrets.token_hex(32)}
 
