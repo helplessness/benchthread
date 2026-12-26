@@ -398,3 +398,197 @@ def test_relocated_site_replays_each_owner_without_authorizing_a_user(sites, mon
                            dict(metadata=dict(meta, private_site="other"))):
                 with pytest.raises(desktop_scope.Unavailable):
                     desktop_scope.rebase_session(snapshot | change)
+
+
+def test_workspace_purge_is_scoped_to_reviewed_deleted_version_and_exact_name(lab, monkeypatch):
+    import time
+    from tcode_agent.server import job_protocol, workdirs
+
+    web = lab.owner()
+    web.create("peer@example.test")
+    peer = lab.web("peer@example.test")
+    d, second = desktop(lab, web), desktop(lab, peer)
+    root, sid = start(lab, web)
+    other, _ = start(lab, peer)
+    (root / "note.txt").write_text("fixture")
+    ref = dict(workspace_id="demo", generation=1)
+    review = dict(action="review_project", operation="purge", **ref)
+    ctx = workdirs.WorkspaceContext(web.tid, web.uid, "demo")
+
+    def state():
+        return workdirs.workspace_state(str(lab.root), ctx)
+
+    def trash():
+        preview = do(d, action="review_project", operation="trash", **ref)
+        do(d, action="change_project", operation="trash", **ref,
+           confirmation_token=preview["confirmation_token"])
+        return d.client.get(ROOT, headers=d.auth).json()["deleted"][0]["confirmation_token"]
+
+    do(d, 409, **review)
+    restore = trash()
+    original = state()
+    preview = do(d, **review)
+    body = dict(action="change_project", operation="purge", confirmed_name="demo", **ref, **preview)
+    do(d, 409, **dict(body, confirmed_name="other"))
+    do(d, 409, **dict(body, confirmation_token=restore))
+    do(second, 409, **body)
+    do(Device(lab, web).connect(), 403, **body)
+    assert state() == original and (root / "note.txt").is_file()
+    web.call("workdirs/demo/restore")
+    trash()
+    do(d, 409, **body)
+    body.update(do(d, **review))
+    with monkeypatch.context() as m:
+        m.setattr(job_protocol, "workspace_jobs_idle", lambda *_: False)
+        do(d, 423, **review)
+        do(d, 423, **body)
+    assert state()["status"] == "deleted" and (root / "note.txt").read_text() == "fixture"
+    assert do(d, **body)["status"] == "purging"
+    for _ in range(150):
+        if state()["status"] != "purging":
+            break
+        time.sleep(.04)
+    assert state()["status"] == "purged", state()
+    assert not root.exists() and other.is_dir()
+    assert not d.client.get(ROOT, headers=d.auth).json()["deleted"]
+    do(d, 409, **body)
+    _, fresh = start(lab, web)
+    assert fresh != sid and root.exists() and not (root / "note.txt").exists()
+    assert state()["generation"] > 1 and other.is_dir()
+    do(d, 409, **body)
+    assert root.is_dir()
+
+
+
+def test_purge_retry_keeps_the_original_generation_and_rejects_replaced_directories(lab, monkeypatch):
+    import time
+    from tcode_agent.server import workdirs, workspaces_api as service
+
+    web = lab.owner()
+    d = desktop(lab, web)
+    root, _ = start(lab, web)
+    ctx = workdirs.WorkspaceContext(web.tid, web.uid, "demo")
+    quarantine = workdirs.workspace_purge_path(str(lab.root), ctx)
+    ref = dict(workspace_id="demo", generation=1)
+    review = do(d, action="review_project", operation="trash", **ref)
+    do(d, action="change_project", operation="trash", confirmation_token=review["confirmation_token"], **ref)
+    (root / "original").write_text("original")
+
+    def wait_for(status):
+        for _ in range(180):
+            state = workdirs.workspace_state(str(lab.root), ctx)
+            if state["status"] == status:
+                return state
+            time.sleep(.04)
+        raise AssertionError(state)
+
+    def submit():
+        token = do(d, action="review_project", operation="purge", **ref)
+        return do(d, action="change_project", operation="purge", confirmed_name="demo", **ref, **token)
+
+    with monkeypatch.context() as m:
+        def interrupt(*_):
+            raise OSError("injected cleanup interruption")
+        m.setattr(service, "_make_purge_tree_owner_writable", interrupt)
+        assert submit()["status"] == "purging"
+        failed = wait_for("purge_failed")
+        assert failed["generation"] == 2
+    assert not root.exists() and (quarantine / "original").is_file()
+    listing = d.client.get(ROOT, headers=d.auth).json()["deleted"][0]
+    assert listing["status"] == "purge_failed"
+    ref["generation"] = listing["generation"]
+    root.mkdir()
+    (root / "new").write_text("preserve")
+    do(d, 409, action="review_project", operation="purge", **ref)
+    assert wait_for("purge_failed") == failed and (root / "new").read_text() == "preserve"
+    root.rename(root.with_name("other"))
+    marker = quarantine / ".tcode/site-workspace.json"
+    owner = marker.read_bytes()
+    marker.write_text("{}")
+    do(d, 409, action="review_project", operation="purge", **ref)
+    marker.write_bytes(owner)
+    assert submit()["status"] == "purging"
+    assert wait_for("purged")["generation"] == failed["generation"]
+    assert not quarantine.exists() and (root.with_name("other") / "new").read_text() == "preserve"
+
+
+@pytest.mark.parametrize("already_removed,interrupted", [(False, False), (True, False), (False, True)])
+def test_purge_erases_hidden_history_drafts_archives_and_revision_index(lab, monkeypatch, already_removed, interrupted):
+    import sqlite3
+    import time
+    from contextlib import closing
+    from tcode_agent.server import workdirs
+    from tcode_agent.session.events import SessionEventStore as Events
+    from tcode_agent.session.revision_archive import RevisionArchiveStore
+
+    web = lab.owner()
+    d = desktop(lab, web)
+    directory, sid = start(lab, web)
+    _, keep = start(lab, web, name="keep")
+    ref = dict(workspace_id="demo", generation=1)
+    sel = dict(session_id=sid, **ref)
+    draft_id = do(d, action="draft", **sel)["draft_id"]
+    do(d, action="save", draft_id=draft_id, **sel, revision=0, text="synthetic draft", operation_id=uuid4().hex)
+    base = lab.root / ".tcode"
+    owner = dict(tenant_id=web.tid, user_id=web.uid, workspace_id="demo")
+    ctx = workdirs.WorkspaceContext(**owner)
+    before = Events.project(sid)["session"]
+    assert before["id"] == sid
+    RevisionArchiveStore.archive(session=before, revision=1, messages=[{"role": "user", "content": "discard me"}])
+    Events.compact(sid, snapshot=before, owner=owner)
+    assert list((base / "session_events/archive" / sid).glob("*.gz"))
+    assert list((base / "session_revisions/archive" / sid).glob("*.gz"))
+    def count(path, table, column, key=sid):
+        with closing(sqlite3.connect(base / path)) as db:
+            return db.execute(f"SELECT count(1) FROM {table} WHERE {column}=?", (key,)).fetchone()[0]
+    assert count("sessions.sqlite", "site_text_draft", "sid") == 1
+    if already_removed:
+        review = do(d, action="review_project", operation="clear", **ref)
+        do(d, action="change_project", operation="clear", confirmation_token=review["confirmation_token"], **ref)
+        assert Events.project(sid)["deleted"]
+    review = do(d, action="review_project", operation="trash", **ref)
+    do(d, action="change_project", operation="trash", confirmation_token=review["confirmation_token"], **ref)
+    if not already_removed:
+        assert count("sessions.sqlite", "sessions", "id") == 1
+    def submit(expected):
+        state = workdirs.workspace_state(str(lab.root), ctx)
+        params = dict(ref, generation=state["generation"])
+        token = do(d, action="review_project", operation="purge", **params)
+        do(d, action="change_project", operation="purge", confirmed_name="demo", **params, **token)
+        for _ in range(200):
+            state = workdirs.workspace_state(str(lab.root), ctx)
+            if state["status"] != "purging":
+                break
+            time.sleep(.03)
+        assert state["status"] == expected, state
+
+    if interrupted:
+        from tcode_agent.session import preflight, retirement
+        def stop(*args, **kwargs):
+            raise OSError("injected interruption between marker and archive removal")
+        with monkeypatch.context() as m:
+            m.setattr(retirement, "_archives", stop)
+            submit("purge_failed")
+        assert not count("sessions.sqlite", "sessions", "id")
+        assert (base / "session_events/archive" / sid).exists()
+        SessionManager.clear_projection_cache()
+        preflight._retired.pop(Events.path_for(sid), None)
+        preflight._checked.pop(Events.path_for(sid), None)
+        assert sid not in preflight.scan(str(lab.root))
+        assert Events.project(sid)["deleted"]
+    submit("purged")
+    assert not directory.exists()
+    assert count("sessions.sqlite", "sessions", "id") == 0
+    assert count("sessions.sqlite", "site_text_draft", "sid") == 0
+    assert count("sessions.sqlite", "sessions", "id", keep) == 1
+    assert count("session_events/archive_index.sqlite3", "events", "session_id") == 0
+    assert count("session_revisions/index.sqlite3", "revisions", "session_id") == 0
+    assert not (base / "session_events/archive" / sid).exists()
+    assert not (base / "session_revisions/archive" / sid).exists()
+    events = Events.list(sid)
+    assert len(events) == 1 and events[0]["event_type"] == "session.deleted"
+    assert not Events.project(keep)["deleted"]
+    SessionManager.clear_projection_cache()
+    assert not asyncio.run(SessionManager.get(sid))
+    assert count("sessions.sqlite", "sessions", "id") == 0
+    assert count("sessions.sqlite", "sessions", "id", keep) == 1

@@ -267,6 +267,9 @@ class Turn:
                 return ToolResult(title="异步任务", output="", error="当前会话无法访问该工具或任务。")
             # Only the read-only preflight can reject this exact attempt with proof
             # that it never reserved a slot. A timeout during admission is ambiguous.
+            if dispatching and isinstance(error, Rejected) and error.code == "admission_paused":
+                return stop("该工具已暂停接收新任务，本次未提交。已提交的任务仍可查看。",
+                            submission_state="submission_not_sent")
             if (dispatching and isinstance(error, Rejected) and error.status == 503
                     and error.code == "target_unavailable"
                     and getattr(error, "request_id", None) == request.request_id):

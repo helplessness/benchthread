@@ -173,12 +173,7 @@ class ComputeAccessDenied(ValueError):
     """The remote service answered the authorization probe but did not grant access."""
 
 
-def retire_workspace_jobs(server_workdir, context):
-    """Retire completed local receipts at permanent purge, never on ordinary delete.
-
-    The station gateway owns its own rows in this DB. Keep only the opaque
-    idempotency key for ordinary jobs so delayed saves/retries cannot revive them.
-    """
+def _workspace_job_db(server_workdir):
     root = Path(server_workdir).resolve()
     path = root / ".tcode/job-protocol/tcode-jobs.sqlite3"
     if path.resolve() != path:
@@ -188,18 +183,16 @@ def retire_workspace_jobs(server_workdir, context):
             info = path.with_name(path.name + suffix).lstat()
         except FileNotFoundError:
             if not suffix:
-                return 0
+                return None
             continue
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise RuntimeError("本机任务库文件异常")
 
-    scope = (context.tenant_id, context.user_id, context.workspace_id)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        state = workspace_lifecycle_for_owner(root, scope)
-        if not all(scope) or not state or state["status"] != "purging":
-            raise RuntimeError("工作区未进入永久删除流程")
-        rows = db.execute("""
+    return path
+
+
+def _workspace_job_rows(db, scope):
+    return db.execute("""
             SELECT id, json_extract(data,'$.status') FROM jobs
             WHERE coalesce(json_extract(data,'$.managed'),0)=0
               AND json_array_length(data,'$.scope')=3
@@ -207,6 +200,34 @@ def retire_workspace_jobs(server_workdir, context):
               AND json_extract(data,'$.scope[1]')=?
               AND json_extract(data,'$.scope[2]')=?
         """, scope).fetchall()
+
+
+def workspace_jobs_idle(server_workdir, context):
+    path = _workspace_job_db(server_workdir)
+    if path is None:
+        return True
+    scope = (context.tenant_id, context.user_id, context.workspace_id)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+        return all(status in TERMINAL for _, status in _workspace_job_rows(db, scope))
+
+
+def retire_workspace_jobs(server_workdir, context):
+    """Retire completed local receipts at permanent purge, never on ordinary delete.
+
+    The station gateway owns its own rows in this DB. Keep only the opaque
+    idempotency key for ordinary jobs so delayed saves/retries cannot revive them.
+    """
+    root = Path(server_workdir).resolve()
+    path = _workspace_job_db(root)
+    if path is None:
+        return 0
+    scope = (context.tenant_id, context.user_id, context.workspace_id)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        state = workspace_lifecycle_for_owner(root, scope)
+        if not all(scope) or not state or state["status"] != "purging":
+            raise RuntimeError("工作区未进入永久删除流程")
+        rows = _workspace_job_rows(db, scope)
         if any(status not in TERMINAL for _, status in rows):
             raise RuntimeError("仍有本机任务尚未确认结束，请核实任务状态后重试")
         db.executemany("UPDATE jobs SET data=? WHERE id=?", (('{"purged":true}', key) for key, _ in rows))

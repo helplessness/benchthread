@@ -374,7 +374,6 @@ from .workspaces_api import (
     _quiesce_workspace_sessions as _quiesce_workspace_sessions,
     _record_targets_hidden_workspace as _record_targets_hidden_workspace,
     _resume_interrupted_workspace_purges as _resume_interrupted_workspace_purges,
-    _terminate_workspace_tracker_jobs as _terminate_workspace_tracker_jobs,
     delete_workdir as delete_workdir,
     list_deleted_workdirs as list_deleted_workdirs,
     purge_workdir as purge_workdir,

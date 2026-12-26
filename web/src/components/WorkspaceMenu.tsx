@@ -25,11 +25,22 @@ export function confirmTrash(title: string, local: boolean) {
     { title: '删除工作区？', tone: 'warning', confirmLabel: '删除工作区' });
 }
 
-export function WorkspaceTrash<T>(props: {
+export function confirmPurge(source: string, name: string, alias?: string, residual = false) {
+  const title = alias && alias !== name ? alias + '（' + name + '）' : name;
+  const message = residual ? '将清理该工作区的残留文件，无法恢复。'
+    : '将永久删除工作区内的文件和会话，无法恢复。外部文件夹和单独保存的个人文件不受影响。';
+  return confirmAction(source + ' · ' + title + '\n\n' + message, {
+    title: residual ? '清理残留文件？' : '永久删除工作区？',
+    tone: 'danger', requiredName: name, confirmLabel: residual ? '确认清理' : '确认永久删除',
+  });
+}
+
+export function WorkspaceTrash<T extends { status?: string; files_present?: boolean }>(props: {
   items: T[];
   label: (item: T) => string;
   original: (item: T) => string;
   restore: (item: T) => void;
+  purge: (item: T) => void;
   disabled: boolean;
 }) {
   return <Show when={props.items.length > 0}>
@@ -38,8 +49,16 @@ export function WorkspaceTrash<T>(props: {
       <For each={props.items}>{item =>
         <div>
           <bdi title={props.original(item)}>{props.label(item)}</bdi>
-          <button type="button" aria-label={'恢复工作区：' + props.label(item)} disabled={props.disabled}
-            onClick={() => props.restore(item)}>恢复</button>
+          <Show when={(!item.status || item.status === 'deleted') && item.files_present !== false}>
+            <button type="button" aria-label={'恢复工作区：' + props.label(item)} disabled={props.disabled}
+              onClick={() => props.restore(item)}>恢复</button>
+          </Show>
+          <Show when={item.status !== 'purging'} fallback={<span role="status">清理中…</span>}>
+            <button type="button" class="workspace-purge" aria-label={'永久删除工作区：' + props.label(item)}
+              disabled={props.disabled} onClick={() => props.purge(item)}>
+              {item.status === 'purge_failed' ? '重试清理' : '永久删除'}
+            </button>
+          </Show>
         </div>}
       </For>
     </details>

@@ -803,7 +803,7 @@ test('station folder views persist only validated references and display fields'
   await assert.rejects(call());
 });
 
-test('folder operations use the current binding, review the right scope and never accept purge or paths', async t => {
+test('folder operations use the current binding, require a separate purge confirmation and never accept paths', async t => {
   const f = scenario(t);
   const id = await f.login(A, false);
   const binding = (await f.act('list')).sites[0].binding;
@@ -813,7 +813,7 @@ test('folder operations use the current binding, review the right scope and neve
   const confirmation_token = 'f'.repeat(64);
   const commit = { ...review, action: 'change_project', confirmation_token };
   const size = f.calls.length;
-  for (const cmd of [{ ...review, operation: 'purge' }, { ...review, path: '/tmp' },
+  for (const cmd of [{ ...review, operation: 'purge', path:'/tmp' }, { ...review, operation: 'force' }, { ...review, path: '/tmp' },
     { ...commit, confirmation_token: 'guess' }, { ...commit, operation: 'purge' }, { ...commit, generation: 0 }])
     await assert.rejects(call(cmd));
   assert.equal(f.calls.length, size);
@@ -835,6 +835,15 @@ test('folder operations use the current binding, review the right scope and neve
   await assert.rejects(call());
   reply({ status: 'restored' });
   assert.deepEqual(await call({ ...commit, operation: 'restore' }), { status: 'restored' });
+  reply({ confirmation_token, name: 'not the requested name' });
+  assert.deepEqual(await call({ ...review, operation: 'purge' }), { confirmation_token });
+  const purge = { ...commit, operation: 'purge', confirmed_name: 'demo' };
+  await assert.rejects(call(purge)); // acknowledgement missing
+  reply({ status: 'purging' });
+  await assert.rejects(call({ ...purge, confirmed_name: '' }));
+  assert.deepEqual(await call(purge), { status: 'purging' });
+  f.server(A).workbench = row => ({ ...row, projects: [], deleted: [{ ...deleted, status: 'purge_failed' }] });
+  assert.deepEqual((await call()).deleted, [{ ...project, name: 'demo', status: 'purge_failed' }]);
 });
 
 test('P7-B task pages give a direct IP the full transport budget without extending hostnames', async t => {

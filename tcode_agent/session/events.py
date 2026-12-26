@@ -478,6 +478,9 @@ class SessionEventStore:
             cls._append_transaction_bytes(path, batch)
             transaction_path.unlink(missing_ok=True)
             cls._fsync_directory(transaction_path.parent)
+            if any(event["event_type"] == "session.deleted" for event in prepared):
+                from .preflight import remember_retired
+                remember_retired(path, existing + prepared)
             return prepared
 
     @classmethod

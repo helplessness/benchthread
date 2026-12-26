@@ -208,7 +208,8 @@ async def _public_scoped(name, entry, request):
     if "site_async" in entry and station_mcp.registry():
         user = require_current_user(request)
         settings = entry["site_async"]
-        public.update(site_async=True, members=settings["members"].get(user.tenant_id, []),
+        from .compute.tool_policy import public_settings
+        public.update(**public_settings(entry), site_async=True, members=settings["members"].get(user.tenant_id, []),
                       tools=[tool["name"] for tool in settings["declaration"]["tools"]])
     settings = entry.get('file_transfer')
     if settings:

@@ -92,6 +92,7 @@ export async function deleteWorkdir(name: string, snapshot?: string): Promise<De
 }
 
 export type DeletedWorkdirItem = {
+  generation?: number;
   list_alias?: string;
   display_name?: string;
   workspace_id: string;
@@ -124,6 +125,28 @@ export async function restoreWorkdir(name: string): Promise<Record<string, unkno
     throw new Error(data.detail || '恢复 Workspace 失败');
   }
   return data;
+}
+
+// Browser and the desktop shell use the same reviewed action on named sites.
+// No desktop path, project selector or foreign account is sent to this endpoint.
+export async function siteWorkspacePurge(item: DeletedWorkdirItem, token?: string): Promise<string> {
+  if (!item.generation) throw Error('请刷新已删除工作区后再试。');
+  const result = await fetch('/api/v1/workbench', {
+    method: 'POST', redirect: 'error', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: token ? 'change_project' : 'review_project', operation: 'purge',
+      workspace_id: item.workspace_id, generation: item.generation,
+      ...(token ? { confirmation_token: token, confirmed_name: item.display_name || item.workspace_id } : {}),
+    }),
+  });
+  const data = await result.json().catch(() => null);
+  if (result.status === 423) throw Error('工作区有运行中、已锁定或结果待核实的任务，请先核对。');
+  if (result.status === 409) throw Error('工作区已变化，请刷新后重新确认。');
+  if (!result.ok || (token ? data?.result?.status !== 'purging'
+    : !/^[a-f0-9]{64}$/.test(data?.result?.confirmation_token ?? ''))) {
+    throw Error('未能确认工作区状态，请刷新已删除工作区核对。');
+  }
+  return token ? data.result.status : data.result.confirmation_token;
 }
 
 export async function purgeWorkdir(name: string, expectedUpdatedAt?: number): Promise<Record<string, unknown>> {

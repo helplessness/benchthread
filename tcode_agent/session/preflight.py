@@ -20,7 +20,36 @@ from .events import SessionEventIntegrityError, SessionEventStore, _LOCK
 _blocked: dict[Path, str] = {}
 _checked: dict[Path, tuple] = {}
 _deleted: set[Path] = set()
+# Rebuilt by the existing startup verification. This is an index of IDs, never authority.
+_retired: dict[Path, tuple] = {}
 _guard = threading.RLock()
+
+
+def retirement_scope(events):
+    """Recover the retired generation even when the querying projection is gone."""
+    owner = next((e.get("owner") or {} for e in reversed(events) if e.get("event_type") == "session.deleted"), {})
+    for event in reversed(events):
+        payload = event.get("payload") or {}
+        if event.get("event_type") == "session.deleted" and payload.get("source") == "workspace.purge":
+            generation = payload.get("generation")
+        elif event.get("event_type") in {"session.snapshot", "session.baseline"}:
+            snapshot = (payload.get("projection") or payload).get("session") or {}
+            generation = (snapshot.get("metadata") or {}).get("workspace_generation")
+        else:
+            continue
+        return (*(owner.get(k) for k in ("tenant_id", "user_id", "workspace_id")), generation)
+    return ()
+
+
+def remember_retired(path, events):
+    with _guard:
+        _retired[path.absolute()] = retirement_scope(events)
+
+
+def retired_ids(workdir, key):
+    root = SessionEventStore._base_dir(workdir, create=False).absolute()
+    with _guard:
+        return {p.stem for p, value in _retired.items() if value == key and p.parent == root}
 
 
 def _stamp(path: Path) -> tuple:
@@ -59,6 +88,12 @@ def sidecars(path: Path) -> None:
 
 def _archive_check(path: Path, sid: str, first: dict, collect: tuple[str, list] | None = None) -> None:
     folder = path.parent / "archive" / path.stem
+    # A verified, terminal purge marker has no history to replay. Cold files
+    # can still be awaiting removal after a crash. Never read them as a baseline.
+    if first.get("event_type") == "session.deleted" and first.get("payload", {}).get("source") == "workspace.purge":
+        if collect is not None:
+            raise SessionEventIntegrityError("deleted_session")
+        return
     baseline = first.get("event_type") == "session.baseline"
     if not baseline and not folder.exists():
         return
@@ -134,6 +169,7 @@ def _validate_history(sid: str, events: list, workdir, prefix: int, stamp_before
         raise SessionEventIntegrityError("session_log_changed_during_read")
     if projection["deleted"]:
         _deleted.add(path)
+        remember_retired(path, events)
     _checked[path] = (stamp, events[0].get("event_type") == "session.baseline")
 
 

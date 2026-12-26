@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
+from ...protocol.compute import file_branches
+
 MAX_SELECTION = 64  # protocol.compute.Submission.inputs
 
 
@@ -52,7 +54,8 @@ def _slot(field, props):
         isinstance(x, str) and re.fullmatch(r"[.][a-zA-Z0-9.]+", x) for x in ext
     )):
         raise ValueError("invalid extension hint")
-    return Slot(key, str(prop.get("title") or key)[:72], field["kind"],
+    title = prop.get("title") or {"input_file": "文件", "input_directory": "文件夹"}.get(key, key)
+    return Slot(key, str(title)[:72], field["kind"],
                 tuple(x.lower() for x in ext or ()), repeated,
                 max(1, prop.get("minItems", 1)) if repeated else 1,
                 min(MAX_SELECTION, prop.get("maxItems", MAX_SELECTION)) if repeated else 1)
@@ -72,16 +75,11 @@ def file_choices(target, selected):
         return None
     try:
         slots = [_slot(field, props) for field in target["files"]]
+        groups = file_branches(schema, (slot.key for slot in slots))
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
     by_key = {slot.key: slot for slot in slots}
     required = set(schema.get("required", ())) & by_key.keys()
-    groups = []
-    for operator in ("oneOf", "anyOf"):
-        branches = schema.get(operator, ())
-        if branches and all(set(b) == {"required"} and set(b["required"]) <= by_key.keys()
-                            for b in branches):
-            groups.append((operator, [set(b["required"]) for b in branches]))
     alternatives = set().union(*(branch for _, group in groups for branch in group))
     if isinstance(selected, dict):
         kinds = {name: item["ref"]["kind"] for name, item in selected.items()}
@@ -95,10 +93,13 @@ def file_choices(target, selected):
     missing = [s.label for s in slots if s.key in required and len(choices[s.key]) < s.minimum]
     for _, group in groups:
         if not any(all(len(choices[k]) >= by_key[k].minimum for k in branch) for branch in group):
-            missing.append("或".join("、".join(by_key[k].label for k in sorted(branch)) for branch in group))
-    if missing or not kinds:
-        return {}, ("还缺" + "、".join(missing or ["计算所需的附件"]) +
-                    "。请用附件按钮上传或从本站文件选择，再将所需文件一起发送。")
+            missing.append(" 或 ".join("、".join(by_key[k].label for k in sorted(branch)) for branch in group))
+    if missing:
+        destination = "，上传时选择「用于计算」" if any(
+            not s.extensions and s.kind != "directory" for s in slots if s.key in required | alternatives
+        ) else ""
+        return {}, ("还需要 " + "、".join(missing) +
+                    f"。请用附件按钮添加{destination}，或从本站文件选择，再一起发送。")
 
     # A declared exclusive choice of scalar or list represents one input
     # role. With a single matching object use the scalar form.

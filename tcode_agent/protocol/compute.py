@@ -110,6 +110,29 @@ _KINDS = {
 }
 
 
+def file_branches(schema, fields):
+    """Keep ordinary JSON conditions separate from the finite attachment picker."""
+    branches = []
+    keys = set(fields)
+    if not keys:
+        return branches
+    for operator in ("oneOf", "anyOf"):
+        alternatives = schema.get(operator, ())
+        if not alternatives:
+            continue
+        if not all(isinstance(branch, dict) for branch in alternatives):
+            raise ValueError("unsupported attachment choice")
+        groups = [set(branch.get("required", ())) for branch in alternatives]
+        if not any((group | branch.get("properties", {}).keys()) & keys
+                   for group, branch in zip(groups, alternatives)):
+            continue
+        if not all(set(branch) == {"required"} and group and group <= keys
+                   for group, branch in zip(groups, alternatives)):
+            raise ValueError("mixed attachment choice")
+        branches.append((operator, groups))
+    return branches
+
+
 def file_fields(files, schema):
     """Only declared flat fields. A list expands to /field/0, /field/1, ... in order."""
     shapes = {}
@@ -129,6 +152,7 @@ def file_fields(files, schema):
         if actual != _KINDS[kind]:
             raise ValueError("invalid file type")
         shapes[pointer] = (actual, repeated)
+    file_branches(schema, (p[1:] for p in shapes))
     return shapes
 
 
@@ -136,10 +160,9 @@ def valid_inputs(files, schema, task, *, files_only=False):
     """Check all placeholders against exactly one ordered immutable input manifest."""
     try:
         shapes = file_fields(files, schema)
-        if bool(shapes) != bool(task.inputs):
+        if not set(schema.get("required", ())) <= task.parameters.keys():
             return False
-        if files_only and (set(task.parameters) - {p[1:] for p in shapes}
-                           or not set(schema.get("required", [])) <= task.parameters.keys()):
+        if files_only and set(task.parameters) - {p[1:] for p in shapes}:
             return False
         if len(task.inputs) > 64:
             return False

@@ -183,7 +183,10 @@ def test_public_example_file_or_folder_and_no_hint():
         assert valid_inputs(spec["files"], spec["input_schema"], task)
         assert task.inputs[0].ref == value["ref"]
         assert task.parameters[key]["kind"] == value["ref"]["kind"]
-    assert chat.file_choices(spec, [])[1]
+    missing = chat.file_choices(spec, [])[1]
+    assert "1 个文件 或 1 个文件夹" in missing
+    assert "用于计算" in missing and "input_" not in missing
+    assert "从本站文件选择" in missing
 
 
 def test_exclusive_file_or_list_preserves_order_and_pins_every_input(target):
@@ -416,3 +419,41 @@ def test_ordered_proposal_has_stable_slots_for_distinct_site_jobs(monkeypatch):
     assert run([[1, 3]]) == [first, None]
     assert run([[2, 1]])[0] is None
     assert len(seen) == 2
+
+
+def test_json_options_and_optional_artifact_remain_independent(target):
+    from tcode_agent.server.compute.gateway import payload
+    schema = target["input_schema"]
+    schema["required"] = ["caption", "settings"]
+    schema["properties"].update(
+        caption={"type": "string"},
+        settings={"type": "object", "required": ["order"], "additionalProperties": False,
+                  "properties": {"order": {"type": "array", "items": {"type": "integer"}}}},
+    )
+    values = {"caption": "file.csv", "settings": {"order": [3, 1, 2]}}
+    for selected in ({}, {"subset.idx": item("subset.idx", "q")}):
+        choice = chat.Choice(target, *chat.file_choices(target, selected))
+        assert not choice.question
+        request = choice.submission(values, selected, "c" * 64)
+        assert valid_inputs(target["files"], schema, request)
+        assert len(request.inputs) == len(selected)
+        row = dict(tenant_id="lab", user_id="user", workspace_id="session", run_id="test",
+                   target_id="pair", target_version="v-1")
+        actual = payload(row, dict(request=request.model_dump(), target=target, mapping={"rules": {}}))["arguments"]
+        assert actual == {**values, **({"index": selected["subset.idx"]["ref"]} if selected else {})}
+        for invalid in ({"caption": "test"}, {**values, "settings": {"order": ["3"]}},
+                        {**values, "source": "file.csv"}):
+            with pytest.raises(chat.Rejected):
+                choice.submission(invalid, selected, "c" * 64)
+    assert chat.file_choices(target, ["ambiguous.csv"])[1]
+    assert chat.file_choices(target, ["a.idx", "ignored.png"])[1]
+
+
+def test_all_or_none_for_unsupported_and_ambiguous_attachments(target):
+    schema = target["input_schema"]
+    schema["properties"]["note"] = {"type": "string"}
+    schema["oneOf"] = [{"required": ["source"]}, {"required": ["note"]}]
+    assert chat.file_choices(target, ["A.idx", "B.csv"]) is None
+    del schema["oneOf"]
+    target["files"][0]["pointer"] = "/settings/source"
+    assert chat.file_choices(target, ["A.idx", "B.csv"]) is None

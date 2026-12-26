@@ -151,3 +151,97 @@ def test_generation_changes_during_discovery_block_late_delivery_but_allow_a_new
     assert calls == ["run", "fresh"]
     assert reply == broker.lookup_submission(fresh)
     assert len(scheduled) == len(contents(broker)) == 1
+
+
+@pytest.mark.parametrize("state", ["queued", "running", "unknown", "publishing"])
+def test_idle_review_never_cancels_or_changes_an_unverified_job(tmp_path, broker, state):
+    with broker.db() as db:
+        broker.save(db, receipt(broker, state))
+    before = contents(broker)
+    workdirs.set_workspace_state(tmp_path, OWNER, "deleted")
+    assert not jobs.workspace_jobs_idle(tmp_path, OWNER)
+    peer = workdirs.WorkspaceContext("lab", "peer", "project")
+    assert jobs.workspace_jobs_idle(tmp_path, peer)
+    assert contents(broker) == before
+    assert workdirs.workspace_state(tmp_path, OWNER)["status"] == "deleted"
+
+
+def test_purge_guard_rechecks_publication_by_original_project_not_only_session():
+    from sqlite3 import connect
+    from tcode_agent.server.compute.sessions import has_unfinished_workspace_job
+
+    with connect(":memory:") as db:
+        db.executescript("""
+        CREATE TABLE station_request(execution_id, tenant_id, user_id, instance_id, approved_spec_ref, handoff_state DEFAULT 'finished');
+        CREATE TABLE dispatch_attempt(execution_id, queue_state, check_state, execution_state, publication_state);
+        INSERT INTO station_request(execution_id,tenant_id,user_id,instance_id,approved_spec_ref) VALUES(1,'lab','member','site','{"session":{"workspace_id":"project"}}');
+        """)
+        def blocked(user="member", project="project"):
+            return has_unfinished_workspace_job(db, "site", "lab", user, project)
+        assert blocked()  # missing downstream row is not a terminal proof
+        assert not blocked("peer") and not blocked(project="other")
+        db.execute("INSERT INTO dispatch_attempt VALUES(1,'done','known','succeeded','pending')")
+        assert blocked()
+        db.execute("UPDATE dispatch_attempt SET publication_state='published', check_state='unknown'")
+        assert blocked()
+        db.execute("UPDATE dispatch_attempt SET check_state='known', execution_state='running'")
+        assert blocked()
+        db.execute("UPDATE dispatch_attempt SET execution_state='succeeded'")
+        assert not blocked()
+        db.execute("UPDATE station_request SET handoff_state='accepted'")
+        assert blocked()
+
+
+def test_purge_waits_for_tracker_and_scheduler_and_respects_the_actual_owner(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tcode_agent.server import workspaces_api as api
+
+    scheduled, tracked = [], []
+    owner = dict(tenant_id=OWNER.tenant_id, user_id=OWNER.user_id, workspace_id=OWNER.workspace_id)
+    def running(*args):
+        assert args == tuple(owner.values())
+        return bool(scheduled)
+    scheduler = SimpleNamespace(store=SimpleNamespace(has_running_workspace_task=running))
+    monkeypatch.setattr(api, "get_scheduled_task_service", lambda: scheduler)
+    def tasks(*args, **kwargs):
+        assert kwargs["include_deleted"] and kwargs["kind"] == "symphony_local_issue"
+        return tracked
+    monkeypatch.setattr(api.SharedTracker, "list_tasks", tasks)
+
+    def idle():
+        return api._jobs_idle(tmp_path, OWNER, tmp_path, tmp_path / "quarantine")
+
+    assert idle()
+    scheduled.append("run")
+    assert not idle()
+    scheduled.clear()
+    tracked.append(dict(workspace=dict(owner, user_id="another"), status="running"))
+    assert idle()
+    tracked.append(dict(workspace=owner, status="running"))
+    assert not idle()
+    tracked[-1].update(status="failed", metadata={"workspace_purge": {"remote_terminated": False}})
+    assert not idle()
+    tracked[-1]["metadata"]["workspace_purge"]["remote_terminated"] = True
+    assert idle()
+
+
+def test_quarantine_does_not_follow_links_or_rewrite_shared_file_modes(tmp_path):
+    from tcode_agent.server import workspaces_api as api
+
+    parent = workdirs.workspace_purge_path(str(tmp_path), OWNER).parent
+    parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (parent / OWNER.workspace_id).symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError):
+        workdirs.workspace_purge_path(str(tmp_path), OWNER)
+    original = outside / "shared"
+    original.write_text("retained")
+    original.chmod(0o444)
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    (hidden / "ref").hardlink_to(original)
+    (hidden / "resource").symlink_to(original)
+    before = original.stat().st_mode
+    api._make_purge_tree_owner_writable(hidden)
+    assert original.stat().st_mode == before

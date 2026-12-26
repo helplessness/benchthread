@@ -1,7 +1,7 @@
 import {afterEach, expect, it, vi} from 'vitest';
 import {fileSession, folderSelection, type Station} from './space';
 import {readSitePreview} from './sitePreview';
-import {acceptsGenericFile, inputTypes, sameSiteObject} from './computeFiles';
+import {acceptsGenericFile, inputTypes, sameSiteObject, uploadDestinations} from './computeFiles';
 import type {Target} from './compute';
 
 vi.mock('../siteSession', async importOriginal => ({
@@ -106,4 +106,15 @@ it.each(['unchanged','swapped','moved'])('checks directory conflict by path and 
   else await expect(task).rejects.toThrow('同名文件');
   expect(calls).toEqual(['open','reserve','list','stat',...(mode==='unchanged'?['verify']:[])]);
   client.close();
+});
+
+it('offers an explicit calculation destination even with required JSON parameters', () => {
+  const t = {files:[{pointer:'/source',kind:'file'}],input_schema:{
+    required:['count'],properties:{source:{type:'object'},count:{type:'integer'}}}} as unknown as Target;
+  expect(acceptsGenericFile([t])).toBe(true);
+  expect(uploadDestinations(0, 1, true)).toEqual(['project','personal']);
+  expect(uploadDestinations(0, 1, false)).toEqual(['project']);
+  expect(uploadDestinations(1, 0, false)).toEqual(['personal','project']);
+  expect(uploadDestinations(1, 1, false)).toEqual(['auto','project']);
+  expect(uploadDestinations(1, 1, true)).toEqual(['auto','project','personal']);
 });

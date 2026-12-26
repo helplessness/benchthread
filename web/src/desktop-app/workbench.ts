@@ -8,7 +8,7 @@ export type ProjectRef = { workspace_id: string; generation: number };
 export type Selection = ProjectRef & { session_id: string };
 export type Summary = Selection & { title: string; updated: number; running: boolean; outcome?: string; state?: 'active' | 'attention' | 'completed' | 'idle' };
 export type Project = ProjectRef & { name: string; folder?: FolderView; sessions: Summary[] };
-export type DeletedProject = ProjectRef & { name: string; folder?: FolderView; confirmation_token: string };
+export type DeletedProject = ProjectRef & { name: string; folder?: FolderView; status?: 'purging' | 'purge_failed'; confirmation_token?: string };
 type Index = { projects: Project[]; deleted?: DeletedProject[] };
 
 // The installed Web directory is loaded once. A new folder or renamed alias

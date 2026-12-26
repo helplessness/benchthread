@@ -826,6 +826,9 @@ html.studio-theme .usage-activity button[aria-pressed=true] {
 }
 .station-pick-line,.station-pick-files>* { display:flex; gap:8px; align-items:center; width:100% }
 .station-pick-line { flex-wrap:wrap; justify-content:flex-end }
+.station-destination { display:inline-flex; flex-wrap:wrap; padding:2px; border-radius:9px; background:var(--bench-hover) }
+.station-pick .station-destination button { font-size:12px; min-height:28px; color:var(--bench-muted) }
+.station-pick .station-destination button[aria-pressed=true] { color:var(--bench-accent); background:var(--bench-bg); box-shadow:0 1px 3px #0002; font-weight:600 }
 .station-pick-line strong,.station-pick-hint { margin-inline-end:auto }
 .station-pick-hint { color:var(--bench-muted); font-size:12px }
 .station-pick-line [role="status"] { overflow-wrap:anywhere }

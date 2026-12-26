@@ -1113,6 +1113,14 @@ class ScheduledTaskStore:
             conn.commit()
         return deleted
 
+    def has_running_workspace_task(self, tenant: str, user: str, workspace: str) -> bool:
+        with self._lock, self._connect() as conn:
+            return conn.execute(
+                """SELECT 1 FROM scheduled_tasks t JOIN scheduled_task_runs r ON r.task_id=t.id
+                   WHERE t.tenant_id=? AND t.user_id=? AND t.workspace_id=? AND r.status='running' LIMIT 1""",
+                (tenant, user, workspace),
+            ).fetchone() is not None
+
     def delete_workspace_data(
         self,
         *,

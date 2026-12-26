@@ -173,6 +173,11 @@ class Target:
         return (not device or self.info["external"]) and ("*" in granted or scope[2] in granted)
 
     @property
+    def accepting(self):
+        # Draining a method leaves its original transport, grants and receipt reader intact.
+        return not self.config.get("paused", False)
+
+    @property
     def files(self):
         return self.info["files"]
 
@@ -181,7 +186,7 @@ class Target:
         return bool(self.files) or self.info["output"]["contract"] == "artifact-bundle-v1"
 
     def preserves_publication(self, row, spec):
-        """Allow historical App reads after *only* dropping unused optional file fields.
+        """Allow sealed App reads after dropping unused file fields or editing future quotas.
 
         Restrict to discovered routes, whose revision includes the credential epoch.
         Reconstruct both old hashes. No input lease or submit may use this check.
@@ -196,7 +201,7 @@ class Target:
         old = previous["inputSchema"].get("properties", {})
         new = current["inputSchema"].get("properties", {})
         removed = old.keys() - new.keys()
-        if (not removed or removed.intersection(previous["inputSchema"].get("required", ()))
+        if (removed.intersection(previous["inputSchema"].get("required", ()))
                 or removed.intersection(spec["request"]["parameters"])):
             return False
         pointers = {"/" + name for name in removed}
@@ -206,6 +211,12 @@ class Target:
         files = [f for f in previous["files"] if f["pointer"] not in pointers]
         schema = dict(previous["inputSchema"], properties={k: v for k, v in old.items() if k not in removed})
         projected = dict(original, tool=dict(previous, files=files, inputSchema=schema))
+        # A new reservation cap can neither rewrite a sealed output nor
+        # authorize another input lease. Keep every other mapping field exact.
+        if "output_budget" in self.mapping:
+            projected["output_budget"] = self.mapping["output_budget"]
+        else:
+            projected.pop("output_budget", None)
         version = "v1-" + digest(original)[7:]
         contract = digest(dict(profile=PROFILE, target_id=row["target_id"], target_version=version,
                                input_schema=previous["inputSchema"], files=previous["files"], output=previous["output"]))
@@ -289,8 +300,9 @@ class Catalog:
         except (Rejected, KeyError, TypeError, OSError, ValueError, RecursionError, SchemaError, ValidationError):
             raise Rejected(503, "site_unavailable") from None
 
-    def get(self, target, scope, device):
+    def get(self, target, scope, device, *, existing=False):
         require(target not in self.invalid, 409, "contract_changed")
         entry = self.entries.get(target)
         require(entry and entry.permits(scope, device), 403, "forbidden")
+        require(existing or entry.accepting, 409, "admission_paused")
         return entry

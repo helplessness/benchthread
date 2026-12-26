@@ -16,6 +16,7 @@ from .. import site_identity
 from .api import PUBLIC_ERRORS
 from .catalog import CONFIG, Rejected, require
 from .clients import MCP, Client
+from .mcp_config import registry
 
 router = APIRouter()
 VERSIONS = ("2025-03-26", "2025-06-18", "2025-11-25")
@@ -51,7 +52,7 @@ def methods(actor, service):
     if "submit" in actor.permissions:
         names.append("submit_job")
     if "cancel" in actor.permissions and any(
-        "cancel" in t["actions"] for t in service.targets(actor)["targets"]
+        "cancel" in t["actions"] for t in service.targets(actor, existing=True)["targets"]
     ):
         names.append("cancel_job")
     return names
@@ -86,7 +87,7 @@ def content(result, *, error=False):
 @router.post(MCP, include_in_schema=False)
 async def endpoint(request: Request):
     actor = site_identity.actor(request, web=False)
-    if not isinstance(actor, Client) or not os.getenv(CONFIG):
+    if not isinstance(actor, Client) or not (os.getenv(CONFIG) or registry()):
         raise HTTPException(403)
     service = getattr(current(), "compute", None)
     if not service or not service.enabled:
@@ -144,7 +145,7 @@ async def endpoint(request: Request):
     except (Rejected, HTTPException) as exc:
         status = exc.status if isinstance(exc, Rejected) else exc.status_code
         code, follow = PUBLIC_ERRORS.get(status, ("unavailable", "stop"))
-        if getattr(exc, "code", "") in {"idempotency_conflict", "contract_changed", "unsupported_capability"}:
+        if getattr(exc, "code", "") in {"idempotency_conflict", "contract_changed", "admission_paused", "unsupported_capability"}:
             code = exc.code
         result = content(dict(status=status, reason_code=code, next_action=follow, retryable=False), error=True)
     except (ValueError, TypeError, RecursionError):

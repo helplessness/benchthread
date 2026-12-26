@@ -45,12 +45,13 @@ class Organize(Strict):
 
 class ReviewProject(Project):
     action: Literal["review_project"]
-    operation: Literal["clear", "trash"]
+    operation: Literal["clear", "trash", "purge"]
 
 
 class ChangeProject(Project):
     action: Literal["change_project"]
-    operation: Literal["clear", "trash", "restore"]
+    operation: Literal["clear", "trash", "restore", "purge"]
+    confirmed_name: str | None = Field(default=None, min_length=1, max_length=200)
     confirmation_token: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
@@ -171,6 +172,11 @@ def _index(actor, sessions, include_deleted):
     # One lifecycle snapshot. Never present the same project as both active and deleted.
     for path, state in workdirs.list_user_workdir_entries(
             str(current().root), tenant_id=user.tenant_id, user_id=user.user_id, include_hidden=include_deleted):
+        if include_deleted and state.get("status") in {"purging", "purge_failed"}:
+            ref = Project(workspace_id=path.name, generation=state["generation"])
+            deleted.append(dict(**ref.model_dump(), name=state.get("display_name") or path.name,
+                                folder=workdirs.folder_view(state), status=state["status"]))
+            continue
         if include_deleted and state.get("status") == "deleted":
             try:
                 ref = Project(workspace_id=path.name, generation=state["generation"])
@@ -247,6 +253,27 @@ async def _manage_project(request, actor, cmd):
 
     user = site_identity.check_workspace(request).user
     key = cmd.workspace_id
+    if isinstance(cmd, ChangeProject):
+        require((cmd.operation == "purge") == ("confirmed_name" in cmd.model_fields_set), 422)
+        require(cmd.operation != "purge" or cmd.confirmed_name is not None, 422)
+    if cmd.operation == "purge":
+        ctx = workdirs.WorkspaceContext(**_owner(user, key))
+        root = str(current().root)
+        state = workdirs.workspace_state(root, ctx)
+        require(state and state["status"] in ("deleted", "purge_failed")
+                and state["generation"] == cmd.generation, 409, "请重新核对已删除工作区")
+        name = state.get("display_name") or key
+        token = _project_token(actor, cmd, "purge",
+                               [actor.context, state["status"], str(state["updated_at"]), name])
+        if isinstance(cmd, ReviewProject):
+            await workspaces_api.require_purge_idle(ctx)
+            require(workdirs.workspace_state(root, ctx) == state, 409)
+            return {"confirmation_token": token}
+        require(cmd.confirmed_name == name and cmd.confirmation_token == token, 409)
+        result = await workspaces_api.purge_workdir(key, {
+            "confirm_workspace_id": key, "expected_updated_at": state["updated_at"],
+        }, request)
+        return {"status": result["status"]}
     if cmd.operation == "restore":
         ctx = workdirs.WorkspaceContext(**_owner(user, key))
         state = workdirs.workspace_state(str(current().root), ctx)

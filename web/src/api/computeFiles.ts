@@ -26,10 +26,18 @@ export function acceptsGenericFile(targets: Target[]) {
     if (!['file', 'file_or_directory'].includes(field.kind)) return false;
     const key = field.pointer.slice(1);
     const p = t.input_schema.properties?.[key];
-    const required = t.input_schema.required || [];
-    return !!p && (!required.length || required.includes(key)) &&
-      !(p['x-file-extensions'] || p.items?.['x-file-extensions']);
+    return !!p && !(p['x-file-extensions'] || p.items?.['x-file-extensions']);
   }));
+}
+
+export type UploadDestination = 'project' | 'personal' | 'auto';
+
+// Never promote a generic project file to a personal artifact without an explicit choice.
+// The first choice describes what the existing per-extension defaults actually do.
+export function uploadDestinations(personal: number, project: number, generic: boolean): UploadDestination[] {
+  if (!project) return ['personal', 'project'];
+  if (!personal) return generic ? ['project', 'personal'] : ['project'];
+  return generic ? ['auto', 'project', 'personal'] : ['auto', 'project'];
 }
 
 // Keep the original manifest name as the lookup key and title.

@@ -118,6 +118,17 @@ def test_narrowing_optional_uploads_preserves_only_sealed_app_reads(monkeypatch)
         return Dispatcher.check(dispatcher, row, spec, catalog=catalog, **opts)
 
     assert verify(read_publication=True) is current
+    # Future reservations alone must not orphan the App for a sealed result.
+    with monkeypatch.context() as patch:
+        budget_only = deepcopy(prior)
+        budget_only.mapping["output_budget"] = {"bytes": 4096, "members": 5}
+        patch.setitem(catalog.entries, "report", budget_only)
+        assert verify(read_publication=True) is budget_only
+        with pytest.raises(Rejected):
+            verify(before_send=True)
+        budget_only.mapping["version"] = "another-credential"
+        with pytest.raises(Rejected):
+            verify(read_publication=True)
     with pytest.raises(Rejected):
         verify()
     with pytest.raises(Rejected):

@@ -6,7 +6,6 @@ Routes retain their original paths and are registered by app.py.
 import asyncio
 import os
 import shutil
-import signal
 import stat
 import weakref
 from datetime import datetime, timezone
@@ -15,7 +14,6 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 
-from ..mcp.manager_auto import MCPManager
 from ..research import (
     ResearchDeadLetterReplayer,
     ResearchEventStore,
@@ -23,7 +21,6 @@ from ..research import (
 )
 from ..runtime.sandbox import get_sandbox_runtime, load_sandbox_config, sandbox_enabled
 from ..runtime.shared_tracker import SharedTracker
-from ..runtime.workspace_registry import registry_workspace
 from ..scheduled_tasks import get_scheduled_task_service
 from ..session.manager import SessionManager
 from ..team.registry import WorkerRegistry
@@ -240,23 +237,41 @@ def _record_targets_hidden_workspace(
     return hidden
 
 
-def _move_workspace_to_purge_quarantine(
-    target: Path,
-    quarantine: Path,
-) -> bool:
-    """Move files atomically before central records are removed."""
+def _check_purge_tree(target, quarantine, state):
+    """Only the generation reviewed before fencing may be moved or erased."""
+    from .. import desktop_scope
 
+    message = "工作区目录已变化，已停止清理。请核对原工作区。"
+    if (target.resolve() != target or quarantine.resolve() != quarantine
+            or (target.exists() and quarantine.exists())):
+        raise HTTPException(409, message)
+    if not desktop_scope.managed():
+        return
+    if not state:
+        raise HTTPException(409, message)
+    generation = state["generation"]
+    if state["status"] == "deleted":
+        if not target.is_dir():
+            raise HTTPException(409, message)
+    else:
+        # The first transition to purging fenced the retired generation.
+        # Re-entering after a failure must never fence a second generation.
+        generation -= 1
+    folder = target if target.exists() else quarantine
+    if folder.exists():
+        try:
+            desktop_scope.verify_marker(folder, dict(state, generation=generation))
+        except (OSError, ValueError):
+            raise HTTPException(409, message) from None
+
+
+def _move_workspace_to_purge_quarantine(target: Path, quarantine: Path, state) -> bool:
+    """Move the verified original tree before removing central records."""
     quarantine.parent.mkdir(parents=True, exist_ok=True)
+    _check_purge_tree(target, quarantine, state)
     if target.exists():
-        if quarantine.exists():
-            # A previous purge may have moved the original tree and then a
-            # late watcher/worker recreated the visible workspace before the
-            # operation failed.  Permanent deletion is already authorized, so
-            # both trees are purge residue.  Keep them in place until central
-            # records are removed, then delete and verify both below.
-            return True
-        os.replace(target, quarantine)
-        return True
+        os.rename(target, quarantine)
+        _check_purge_tree(target, quarantine, state)
     return quarantine.exists()
 
 
@@ -275,7 +290,10 @@ def _make_purge_tree_owner_writable(root: Path) -> None:
 
     def make_writable(path: Path, *, directory: bool) -> None:
         try:
-            current_mode = path.lstat().st_mode
+            info = path.lstat()
+            current_mode = info.st_mode
+            if not directory and info.st_nlink > 1:
+                return
         except FileNotFoundError:
             return
         if stat.S_ISLNK(current_mode):
@@ -310,163 +328,69 @@ def _make_purge_tree_owner_writable(root: Path) -> None:
             make_writable(current / name, directory=False)
 
 
-def _workspace_tracker_store_path(
-    target: Path,
-    quarantine: Path,
-) -> str:
-    if target.exists():
-        return target.as_posix()
-    if quarantine.exists():
-        return quarantine.as_posix()
-    return ""
+_BUSY = "工作区还有运行中或结果待核实的任务，请先在任务看板核对。"
 
 
-async def _terminate_workspace_tracker_jobs(
-    workspace_context: workdir_utils.WorkspaceContext,
-    *,
-    target: Path,
-    quarantine: Path,
-) -> dict[str, Any]:
-    """Revoke Tracker leases and terminate known Job Protocol jobs."""
+def _jobs_idle(root, context, target, quarantine):
+    from ..maintenance.runtime import current
+    from . import job_protocol, site_history
+    from .compute.sessions import has_unfinished_workspace_job
 
-    tracker_workdir = _workspace_tracker_store_path(target, quarantine)
-    if not tracker_workdir:
-        return {
-            "tasks_cancelled": 0,
-            "jobs_terminated": 0,
-            "job_refs": 0,
-            "processes_signalled": 0,
-        }
+    key = _workspace_owner_key(context)
+    if not job_protocol.workspace_jobs_idle(root, context):
+        return False
+    if site_history.configured():
+        service = getattr(current(), "compute", None)
+        if service is not None:
+            with service.store.open() as db:
+                if has_unfinished_workspace_job(db, service.instance, *key):
+                    return False
+        elif (Path(root) / ".tcode/site-compute.sqlite3").exists():
+            raise RuntimeError("站点任务服务不可用")
+    if get_scheduled_task_service().store.has_running_workspace_task(*key):
+        return False
+    folder = target if target.exists() else quarantine
+    if folder.exists():
+        tasks = SharedTracker.list_tasks(str(folder), kind="symphony_local_issue", include_deleted=True)
+        for task in tasks:
+            workspace = task.get("workspace") or {}
+            if _record_owner_key(workspace) != key:
+                continue
+            status = task.get("status")
+            purge = (task.get("metadata") or {}).get("workspace_purge")
+            if (status not in {"completed", "failed", "cancelled", "duplicate"}
+                    or (purge and not purge.get("remote_terminated"))):
+                return False
+    return True
+
+
+async def require_purge_idle(context):
+    """Read-only preflight, repeated at acceptance and on crash recovery. Never cancel to make progress."""
+    from .sessions_api import _require_session_stopped
+
+    root = ServerState.get_workdir()
+    target = workdir_utils.resolve_user_workdir_path(
+        root, context.workspace_id, tenant_id=context.tenant_id, user_id=context.user_id)
+    quarantine = workdir_utils.workspace_purge_path(root, context)
     try:
-        tasks = await asyncio.to_thread(
-            SharedTracker.list_tasks,
-            tracker_workdir,
-            kind="symphony_local_issue",
-            include_deleted=True,
-            limit=10000,
-        )
-    except Exception:
-        tasks = []
-
-    owner = {
-        "tenant_id": workspace_context.tenant_id,
-        "user_id": workspace_context.user_id,
-        "workspace_id": workspace_context.workspace_id,
-    }
-    job_refs: list[dict[str, Any]] = []
-    cancelled = 0
-    seen_jobs: set[tuple[str, str]] = set()
-    job_tasks: dict[tuple[str, str], list[str]] = {}
-    execution_pids: set[int] = set()
-    for task in tasks:
-        if not isinstance(task, dict):
-            continue
-        workspace = task.get("workspace") if isinstance(task.get("workspace"), dict) else {}
-        if any(
-            str(workspace.get(key) or "").strip() != expected
-            for key, expected in owner.items()
-        ):
-            continue
-        identifier = str(task.get("identifier") or "").strip()
-        if identifier:
-            try:
-                from ..runtime.async_watcher import unregister
-
-                unregister(identifier)
-            except Exception:
-                pass
-        job_ref = task.get("job_ref") if isinstance(task.get("job_ref"), dict) else {}
-        status = str(task.get("status") or "").strip().lower()
-        metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-        purge = metadata.get("workspace_purge") if isinstance(metadata.get("workspace_purge"), dict) else {}
-        # A local purge cancellation is not a remote termination receipt.
-        pending_termination = status == "cancelled" and bool(purge) and not purge.get("remote_terminated")
-        if status in {"completed", "failed", "cancelled", "duplicate"} and not pending_termination:
-            continue
-        job_key = (
-            str(job_ref.get("job_id") or "").strip(),
-            str(job_ref.get("process_id") or "").strip(),
-        )
-        if all(job_key) and job_key not in seen_jobs:
-            seen_jobs.add(job_key)
-            job_refs.append(dict(job_ref))
-        if all(job_key):
-            job_tasks.setdefault(job_key, []).append(str(task.get("task_id") or task.get("id") or ""))
-        if pending_termination:
-            continue
-        try:
-            execution_pid = int(metadata.get("execution_pid") or 0)
-        except (TypeError, ValueError):
-            execution_pid = 0
-        if execution_pid > 1:
-            execution_pids.add(execution_pid)
-        updated = await asyncio.to_thread(
-            SharedTracker.record_result,
-            task_id=str(task.get("task_id") or task.get("id") or ""),
-            status="cancelled",
-            source="workspace_purge",
-            result_summary="cancelled by workspace purge generation fence",
-            metadata_patch={
-                "workspace_purge": {
-                    "generation": workdir_utils.workspace_generation(
-                        ServerState.get_workdir(), workspace_context
-                    ),
-                    "cancelled_at": datetime.now(timezone.utc).isoformat(),
-                }
-            },
-            workdir=tracker_workdir,
-        )
-        if updated is not None:
-            cancelled += 1
-
-    processes_signalled = 0
-    for execution_pid in execution_pids:
-        try:
-            os.killpg(execution_pid, signal.SIGTERM)
-            processes_signalled += 1
-        except ProcessLookupError:
-            continue
-        except (OSError, PermissionError):
-            continue
-
-    terminated = 0
-    # Gateway connections belong to the backend service scope, not whichever
-    # chat workspace happened to issue the deletion request.
-    with registry_workspace(ServerState.get_workdir()):
-        if job_refs and not MCPManager.is_initialized():
-            await MCPManager.initialize(ServerState.get_workdir())
-        for job_ref in job_refs:
-            response = await MCPManager.call_tool(
-                "job-protocol-mcp",
-                "terminate_job",
-                {
-                    "input": {
-                        "job_id": str(job_ref.get("job_id") or ""),
-                        "process_id": str(job_ref.get("process_id") or ""),
-                        "job_token": str(job_ref.get("job_token") or ""),
-                        **dict(job_ref.get("request_scope") or {}),
-                    }
-                },
-            )
-            if isinstance(response, dict) and response.get("isError") is True:
-                raise RuntimeError(
-                    "job-protocol terminate_job failed for "
-                    f"{job_ref.get('job_id')}: {response}"
-                )
-            for task_id in job_tasks[(str(job_ref['job_id']).strip(), str(job_ref['process_id']).strip())]:
-                recorded = await asyncio.to_thread(SharedTracker.get_task, task_id=task_id, workdir=tracker_workdir)
-                purge_metadata = dict(((recorded or {}).get('metadata') or {}).get('workspace_purge') or {})
-                await asyncio.to_thread(
-                    SharedTracker.record_result, task_id=task_id, status="cancelled", source="workspace_purge",
-                    metadata_patch={"workspace_purge": {**purge_metadata, "remote_terminated": True}}, workdir=tracker_workdir,
-                )
-            terminated += 1
-    return {
-        "tasks_cancelled": cancelled,
-        "jobs_terminated": terminated,
-        "job_refs": len(job_refs),
-        "processes_signalled": processes_signalled,
-    }
+        state = workdir_utils.workspace_state(root, context)
+        _check_purge_tree(target, quarantine, state)
+        if not await asyncio.to_thread(_jobs_idle, root, context, target, quarantine):
+            raise HTTPException(423, _BUSY)
+        rows = await SessionManager._workspace_cleanup_rows(context, state)
+        for row in rows:
+            if not _record_targets_workspace(row, context, server_workdir=root):
+                raise _workspace_changed()
+            _require_session_stopped(row, busy_status=423)
+        for sid, runtime in list(ServerState.sessions.items()):
+            if (_record_targets_workspace(runtime, context, server_workdir=root)
+                    and (ServerState.get_turn_task(sid) or ServerState.get_guidance_task(sid))):
+                raise HTTPException(423, _BUSY)
+        return rows
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(503, "暂时无法核对工作区任务，未执行清理。") from exc
 
 
 async def _purge_workspace_data(
@@ -505,21 +429,8 @@ async def _purge_workspace_data(
 
         try:
             checkpoint("fencing")
-            tracker_job_cleanup = await _terminate_workspace_tracker_jobs(
-                workspace_context,
-                target=target,
-                quarantine=quarantine,
-            )
+            session_rows = await require_purge_idle(workspace_context)
             checkpoint("quiescing_sessions")
-            session_rows = [
-                session
-                for session in await SessionManager.list()
-                if _record_targets_workspace(
-                    session,
-                    workspace_context,
-                    server_workdir=server_workdir,
-                )
-            ]
             sessions = await _quiesce_workspace_sessions(workspace_context)
             for session in session_rows:
                 await _cancel_symphony_issues_for_session(session.id)
@@ -607,6 +518,7 @@ async def _purge_workspace_data(
                 _move_workspace_to_purge_quarantine,
                 target,
                 quarantine,
+                current,
             )
 
             checkpoint("metadata_cleanup")
@@ -615,8 +527,12 @@ async def _purge_workspace_data(
             # 必须为每条根/子 Session 的 canonical event log 写入墓碑。
             # 仅清 SQLite 会在重启重放快照时复活；按实际 workdir 收集 ID
             # 还能覆盖旧版本写错 owner metadata 的历史 Session。
-            await SessionManager.clear(
-                session_ids=[session.id for session in session_rows]
+            from ..session.retirement import erase_deleted_history
+            ids = [session.id for session in session_rows]
+            if ids:
+                await SessionManager.clear(session_ids=ids)
+            await asyncio.to_thread(
+                erase_deleted_history, server_workdir, workspace_context, current["generation"] - 1, ids,
             )
 
             scheduled_deleted = await asyncio.to_thread(
@@ -647,17 +563,12 @@ async def _purge_workspace_data(
             )
 
             checkpoint("delete_files")
-            # Delete both the atomic quarantine and any visible workspace
-            # recreated by a late background writer.  This also makes retrying
-            # a partially completed purge idempotent.
-            for purge_tree in (quarantine, target):
-                if not purge_tree.exists():
-                    continue
-                await asyncio.to_thread(
-                    _make_purge_tree_owner_writable,
-                    purge_tree,
-                )
-                await asyncio.to_thread(shutil.rmtree, purge_tree)
+            # Never recurse into a directory recreated at the visible path.
+            _check_purge_tree(target, quarantine, current)
+            if quarantine.exists():
+                await asyncio.to_thread(_make_purge_tree_owner_writable, quarantine)
+                _check_purge_tree(target, quarantine, current)
+                await asyncio.to_thread(shutil.rmtree, quarantine)
             remaining = [
                 path.as_posix()
                 for path in (target, quarantine)
@@ -677,7 +588,6 @@ async def _purge_workspace_data(
                 "sessions_deleted": len(session_rows),
                 "scheduled_records_deleted": sum(scheduled_deleted.values()),
                 "tracker_records_deleted": sum(tracker_deleted.values()),
-                "tracker_job_cleanup": tracker_job_cleanup,
                 "local_job_receipts_retired": retired_jobs,
                 "hidden_kanban_records_deleted": hidden_kanban_deleted,
                 "wiki_share_records_deleted": sum(wiki_shares_deleted.values()),
@@ -986,6 +896,15 @@ async def purge_workdir(
             "workspace_id": workspace_context.workspace_id,
             "workspace_state": state,
         }
+    await require_purge_idle(workspace_context)
+    from . import site_history, site_identity
+    if site_history.configured():
+        actor = site_identity.check_workspace(request)
+        if (actor.user.tenant_id, actor.user.user_id) != key[:2]:
+            raise _workspace_changed()
+    if (workdir_utils.workspace_state(server_workdir, workspace_context) != state
+            or key in _WORKSPACE_PURGE_TASKS):
+        raise _workspace_changed()
     lock = _WORKSPACE_DELETE_LOCKS.get(key)
     if lock is not None and lock.locked():
         raise _workspace_changed()

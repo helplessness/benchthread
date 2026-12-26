@@ -2,7 +2,7 @@ import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js'
 import type { RenderStation } from '../components/sessionSources';
 import { reorderSessions, stationSort } from '../utils/sessionReorder';
 import { folderCommand, siteFolderPreferences, type FolderOperation, workspaceAccentHue, workspaceListDefaults } from '../utils/sessionWorkspaces';
-import { confirmClear, confirmTrash, WorkspaceHeading, WorkspaceTrash } from '../components/WorkspaceMenu';
+import { confirmClear, confirmPurge, confirmTrash, WorkspaceHeading, WorkspaceTrash } from '../components/WorkspaceMenu';
 import { showFeedback } from '../components/FeedbackDialog';
 import type { WorkspaceSessionDeletionPreview } from '../api/sessions';
 import { flat, projectKey, stationFolders } from './stationFolders';
@@ -77,7 +77,7 @@ function Station(props: Source & Filters & { id: string }) {
     }
   }
 
-  async function mutate(operation: 'clear' | 'trash' | 'restore', project: ProjectRef & { name: string }, token?: string) {
+  async function mutate(operation: 'clear' | 'trash' | 'restore' | 'purge', project: ProjectRef & { name: string }, token?: string) {
     const original = site();
     if (disabled() || !usable(original)) return;
     const key = projectKey(project);
@@ -86,7 +86,14 @@ function Station(props: Source & Filters & { id: string }) {
     setPending(key);
     let reconcile = false;
     try {
-      if (operation !== 'restore') {
+      if (operation === 'purge') {
+        const originalItem = () => deleted().find(row => projectKey(row) === key);
+        const { confirmation_token } = await request<{ confirmation_token: string }>(original, { action: 'review_project', ...target });
+        const item = originalItem();
+        if (!item || !current() || !online() || item.status === 'purging') return;
+        if (!await confirmPurge(where(original), item.name, item.folder?.alias) || !originalItem()) return;
+        token = confirmation_token;
+      } else if (operation !== 'restore') {
         const preview = await request<WorkspaceSessionDeletionPreview>(original, { action: 'review_project', ...target });
         if (!current() || !online() || !projects().has(key)) return;
         const label = list().names.get(key);
@@ -97,7 +104,10 @@ function Station(props: Source & Filters & { id: string }) {
       }
       if (!token || !current() || !online() || h.navigating()) return;
       reconcile = true;
-      const result = await request<{ failed_count?: number }>(original, { action: 'change_project', ...target, confirmation_token: token });
+      const result = await request<{ failed_count?: number }>(original, {
+        action: 'change_project', ...target, confirmation_token: token,
+        ...(operation === 'purge' ? { confirmed_name: project.name } : {}),
+      });
       if (current() && result.failed_count)
         await showFeedback('还有 ' + result.failed_count + ' 个会话未删除，请刷新后重试。');
     } catch (error) {
@@ -108,7 +118,13 @@ function Station(props: Source & Filters & { id: string }) {
         tone: status === 423 || status === 409 ? 'info' : 'danger',
       });
     } finally {
-      if (reconcile && current()) await h.refresh(original.id, true, true);
+      if (reconcile && current()) {
+        await h.refresh(original.id, true, true);
+        if (operation === 'purge' && current() && deleted().some(row => row.workspace_id === project.workspace_id && row.status === 'purging')) {
+          await new Promise(resolve => setTimeout(resolve, 650));
+          if (current() && online()) await h.refresh(original.id, true, true);
+        }
+      }
       setPending('');
     }
   }
@@ -250,7 +266,8 @@ function Station(props: Source & Filters & { id: string }) {
       <Show when={!filtered()}>
         <WorkspaceTrash items={deleted()} disabled={disabled()} original={item => item.name}
           label={item => item.folder?.alias || item.name}
-          restore={item => void mutate('restore', item, item.confirmation_token)}/>
+          restore={item => void mutate('restore', item, item.confirmation_token)}
+          purge={item => void mutate('purge', item)}/>
       </Show>
     </Show>
   </section>;

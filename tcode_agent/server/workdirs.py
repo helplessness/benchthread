@@ -180,7 +180,7 @@ def set_workspace_state(
 
         now = time.time()
         previous_status = str(existing.get("status") or "").strip().lower()
-        starting_purge = normalized == "purging" and previous_status != "purging"
+        starting_purge = normalized == "purging" and previous_status not in {"purging", "purge_failed", "purged"}
         generation = max(1, int(existing.get("generation") or 1)) + int(starting_purge)
         next_purge_stage = str(existing.get("purge_stage") or "").strip()
         if purge_stage is not None:
@@ -524,7 +524,9 @@ def workspace_purge_path(server_workdir: str, context: WorkspaceContext) -> Path
     safe_workspace = sanitize_workdir_name(context.workspace_id)
     if not safe_workspace:
         raise ValueError("invalid workspace id")
-    quarantine = (root / safe_tenant / safe_user / safe_workspace).resolve(strict=False)
+    quarantine = root / safe_tenant / safe_user / safe_workspace
+    if quarantine.resolve(strict=False) != quarantine:
+        raise ValueError("workspace purge path must not follow symlinks")
     try:
         quarantine.relative_to(root.resolve(strict=False))
     except ValueError as exc:

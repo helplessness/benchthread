@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { handoffText, siteTargets } from '../../api/compute';
-import { acceptsGenericFile, copyName, inputTypes, MAX_STATION_ATTACHMENTS, siteFileLabel } from '../../api/computeFiles';
+import { acceptsGenericFile, copyName, inputTypes, MAX_STATION_ATTACHMENTS, siteFileLabel, uploadDestinations, type UploadDestination } from '../../api/computeFiles';
 import { FileNameConflict, folderSelection, fileSession, listSiteFiles, readSite, stations, type Entry, type Page } from '../../api/space';
 import { capabilities, namedSite, siteName, siteOrigin, siteScope } from '../../siteSession';
 import { sessionStore } from '../../stores/session';
@@ -23,9 +23,13 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
   const [library, setLibrary] = createSignal<Page>();
   const [message, setMessage] = createSignal('');
   const [busy, setBusy] = createSignal('');
-  const [destination, setDestination] = createSignal<'project' | 'personal' | 'auto'>('auto');
+  const [destination, setDestination] = createSignal<UploadDestination>('auto');
   const isPersonal = (item: Review, file: File) =>
     destination() === 'personal' || (destination() === 'auto' && item.personal.includes(file));
+  const destinations = createMemo(() => {
+    const r = review();
+    return r && !r.folder ? uploadDestinations(r.personal.length, r.project.length, !!r.generic) : [];
+  });
   const [previous, setPrevious] = createSignal<number[]>([]);
   let current: AbortController | undefined;
   const close = () => {
@@ -105,12 +109,12 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
     const personal = item.files.filter(f => isPersonal(item, f));
     const project = item.files.filter(f => !isPersonal(item, f));
     void run('正在上传…', async signal => {
+      if (personal.some(file => file.size > 64 * 1024**2)) throw Error('个人文件单个上限为 64 MB。');
       setStarted(true);
       const entries: SiteAttachment[] = [];
       if (personal.length) {
         const client = await openSpace(signal);
         try {
-          if (personal.some(file => file.size > 64 * 1024**2)) throw Error('个人文件单个上限为 64 MB。');
           for (const file of item.folder ? personal.slice(0, 1) : personal) {
             signal.throwIfAborted();
             const name = copies().get(file) || item.folder?.root || file.name;
@@ -162,12 +166,15 @@ export function createSiteAttachments(attach: () => ((entries: SiteAttachment[],
           <Show when={!busy()}>
             <div class="station-pick-line">
               <Show when={!copies().size}><small class="station-pick-hint">{started() ? '已保留选择，继续时核对进度' : '待本机确认 · 尚未上传'}</small></Show>
-              <Show when={!r.folder && !started() && (r.personal.length || r.generic)}>
-                <select aria-label="保存位置" value={destination()} onChange={e => setDestination(e.currentTarget.value as ReturnType<typeof destination>)}>
-                  <option value="auto">按文件类型选择</option>
-                  <Show when={r.personal.length}><option value="project">仅存入项目</option></Show>
-                  <Show when={r.generic && r.project.length}><option value="personal">全部用于计算</option></Show>
-                </select>
+              <Show when={!started() && destinations().length > 1}>
+                <div class="station-destination" role="group" aria-label="附件用途">
+                  <For each={destinations()}>{option =>
+                    <button type="button" aria-pressed={(destination() === 'auto' ? destinations()[0] : destination()) === option}
+                      onClick={() => setDestination(option)}>
+                      {option === 'auto' ? '按类型' : option === 'project' ? '仅存项目' : '用于计算'}
+                    </button>
+                  }</For>
+                </div>
               </Show>
               <button type="button" onClick={close}>取消上传</button>
               <button type="button" class="station-confirm" onClick={() => confirm(r)}>

@@ -56,15 +56,30 @@ export function SettingsFormDialog(props: {
   </FeedbackDialog>;
 }
 
-function requestFeedback(message:string,options:{title:string;tone:Tone;confirmLabel:string;cancel:boolean}):Promise<boolean>{
+function requestFeedback(message:string,options:{title:string;tone:Tone;confirmLabel:string;cancel:boolean;requiredName?:string}):Promise<boolean>{
   return new Promise(resolve=>{
     const mount=document.createElement('div');document.body.appendChild(mount);
     let dispose:()=>void,finished=false;
     const finish=(confirmed:boolean)=>{if(finished)return;finished=true;queueMicrotask(()=>{dispose();mount.remove();resolve(confirmed);});};
-    dispose=render(()=><FeedbackDialog title={options.title} tone={options.tone} onClose={()=>finish(false)}><p>{message}</p><footer class="feedback-dialog-actions">{options.cancel&&<button type="button" autofocus onClick={()=>finish(false)}>取消</button>}<button type="button" class="feedback-primary" autofocus={!options.cancel} onClick={()=>finish(true)}>{options.confirmLabel}</button></footer></FeedbackDialog>,mount);
+    const [typed, setTyped] = createSignal('');
+    const allowed = () => !options.requiredName || typed() === options.requiredName;
+    dispose = render(() => <FeedbackDialog title={options.title} tone={options.tone} onClose={()=>finish(false)}>
+      <p>{message}</p>
+      <Show when={options.requiredName}>{name =>
+        <label>输入原工作区名称「<bdi>{name()}</bdi>」以确认
+          <input aria-label="确认工作区名称" type="text" autocomplete="off" spellcheck={false}
+            value={typed()} onInput={e => setTyped(e.currentTarget.value)} />
+        </label>}
+      </Show>
+      <footer class="feedback-dialog-actions">
+        {options.cancel && <button type="button" autofocus onClick={()=>finish(false)}>取消</button>}
+        <button type="button" class="feedback-primary" autofocus={!options.cancel} disabled={!allowed()}
+          onClick={() => allowed() && finish(true)}>{options.confirmLabel}</button>
+      </footer>
+    </FeedbackDialog>,mount);
   });
 }
-export function confirmAction(message:string,options?:{title?:string;tone?:Tone;confirmLabel?:string}){return requestFeedback(message,{title:options?.title||'确认这项操作？',tone:options?.tone||'warning',confirmLabel:options?.confirmLabel||'确认继续',cancel:true});}
+export function confirmAction(message:string,options?:{title?:string;tone?:Tone;confirmLabel?:string;requiredName?:string}){return requestFeedback(message,{title:options?.title||'确认这项操作？',tone:options?.tone||'warning',confirmLabel:options?.confirmLabel||'确认继续',cancel:true,requiredName:options?.requiredName});}
 export async function showFeedback(message:string,options?:{title?:string;tone?:Tone}){await requestFeedback(message,{title:options?.title||'操作未完成',tone:options?.tone||'danger',confirmLabel:'知道了',cancel:false});}
 export function promptAction(message:string,defaultValue=''):Promise<string|null>{
   return new Promise(resolve=>{

@@ -351,16 +351,18 @@ class Station:
         self.gateway.store.guard()
         require(self.enabled and not self.paused, 503, "site_unavailable")
 
-    def targets(self, actor, tid=None):
+    def targets(self, actor, tid=None, *, existing=False):
         scope = subject(actor)
         catalog = Catalog()
+        device = actor.device and not isinstance(actor, Client)
         if tid:
-            selected = catalog.get(tid, scope, actor.device)
+            selected = catalog.get(tid, scope, device, existing=existing)
             require(not isinstance(actor, Client) or actor.allows(selected), 403, "forbidden")
             return selected.info
         if self.paused:
             return {"targets": []}
-        return {"targets": [t.info for t in catalog.entries.values() if t.permits(scope, actor.device)
+        return {"targets": [t.info for t in catalog.entries.values()
+                            if (existing or t.accepting) and t.permits(scope, device)
                             and (not isinstance(actor, Client) or actor.allows(t))]}
 
     def _lookup(self, db, scope, value, catalog, actor, *, request=False):
@@ -390,11 +392,11 @@ class Station:
             403,
             "forbidden",
         )
-        target = catalog.get(req.target_id, scope, actor.device)
+        target = catalog.get(req.target_id, scope, actor.device and not isinstance(actor, Client))
         if isinstance(actor, Client):
             require(actor.allows(target) and "submit" in actor.permissions, 403, "forbidden")
         target.validate(req)
-        if target.storage_required:
+        if req.inputs:
             verify_inputs(file_access(scope, actor=actor), req)
         return None, target
 
@@ -435,9 +437,17 @@ class Station:
         limits = target.limits(req.time_limits)
         key = "exec-" + uuid4().hex
         rid = "run-" + uuid4().hex
-        access = file_access(scope, actor=actor) if target.storage_required else None
+        needs_files = req.inputs or req.output_contract == "artifact-bundle-v1"
+        access = file_access(scope, actor=actor) if needs_files else None
         worker = None
         with self.store.change(key, "accept", create=True) as db:
+            # The site editor uses the same station write lock. Recheck its current
+            # decision inside admission, not just before waiting for this lock.
+            if "paused" in target.config:
+                active = Catalog().get(req.target_id, scope, actor.device and not isinstance(actor, Client))
+                require(active.mapping == target.mapping, 409, "contract_changed")
+                if isinstance(actor, Client):
+                    require(actor.allows(active), 403, "forbidden")
             n, personal = db.execute(
                 """SELECT count(*),coalesce(sum(tenant_id=? AND user_id=?),0)
                                     FROM reservation WHERE released_ms IS NULL""",

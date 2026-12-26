@@ -68,6 +68,16 @@ if token := os.environ.get("JSON_ASYNC_TOKEN"):
 mcp = FastMCP("JSON async sum", lifespan=lifespan, auth=auth)
 
 
+if token:
+    @mcp.resource("tcode://async-target/v1", mime_type="application/json")
+    def station_declaration() -> dict:
+        """Publish the same tool schema as the bundled, preconfigured target."""
+        manifest = Path(__file__).parent / "plugin/async-targets.json"
+        target, = json.loads(manifest.read_text(encoding="utf-8"))["targets"]
+        return dict(version=1, server="numbers", label="整数求和",
+                    execution=target["execution"], tools=target["tools"])
+
+
 @mcp.tool
 def submit_sum(request_id: str, tool: str, arguments: dict) -> dict:
     """Persist the request and return its job ID without waiting for computation."""

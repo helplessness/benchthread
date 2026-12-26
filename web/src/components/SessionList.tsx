@@ -1,7 +1,8 @@
 import { workspaceStorage, namedSite, siteScope, installedOwner, siteName, tellShell } from '../siteSession';
 import { toolDisplayLabel } from '../utils/userFacingLabels';
 import FeedbackDialog, { confirmAction, showFeedback } from './FeedbackDialog';
-import { confirmClear, confirmTrash, WorkspaceHeading, WorkspaceTrash } from './WorkspaceMenu';
+import { siteWorkspacePurge } from '../api/workdirs';
+import { confirmClear, confirmPurge, confirmTrash, WorkspaceHeading, WorkspaceTrash } from './WorkspaceMenu';
 import WorkspaceBatchDialog from './WorkspaceBatchDialog';
 import FolderIcon from './FolderIcon';
 import { useClientPlatform } from '../clientPlatform';
@@ -109,8 +110,6 @@ export default function SessionList(props: SessionListProps) {
   const [deletingWorkdirName, setDeletingWorkdirName] = createSignal('');
   const [purgingWorkdirName, setPurgingWorkdirName] = createSignal('');
   const [restoringWorkdirName, setRestoringWorkdirName] = createSignal('');
-  const [purgeConfirmation, setPurgeConfirmation] = createSignal<{ name: string; label: string; residual: boolean; updatedAt?: number } | null>(null);
-  const [purgeTyped, setPurgeTyped] = createSignal('');
   const [showUsageDetail, setShowUsageDetail] = createSignal(false);
   const [deletingSessionIds, setDeletingSessionIds] = createSignal<Record<string, boolean>>({});
   const [clearingWorkspace, setClearingWorkspace] = createSignal('');
@@ -327,7 +326,7 @@ export default function SessionList(props: SessionListProps) {
       if (namedSite && !clearingWorkspace() && !workspaceMutationActive()) void poll('folders', async () => {
         const before = workdirs();
         const after = await props.refreshDirectory();
-        if (!disposed && (before.length !== after.length ||
+        if (!disposed && (deletedWorkdirs().length || before.length !== after.length ||
             before.some((row, i) => row.name !== after[i].name || row.generation !== after[i].generation))) {
           await refreshDeleted();
         }
@@ -393,12 +392,14 @@ export default function SessionList(props: SessionListProps) {
   );
 
   let trashRequest = 0;
-  const recoverable = createMemo(() => deletedWorkdirs().filter(item => item.status === 'deleted'
-    && item.files_present && !workdirs().some(active => active.name === item.workspace_id)));
+  const trashItems = createMemo(() => deletedWorkdirs().filter(item =>
+    ['deleted', 'purging', 'purge_failed'].includes(item.status)
+      && !workdirs().some(active => active.name === item.workspace_id)));
   const refreshDeleted = async () => {
+    const owner = siteScope();
     const current = ++trashRequest;
     const deleted = await getDeletedWorkdirs();
-    if (!disposed && trashRequest === current) setDeletedWorkdirs(deleted);
+    if (!disposed && trashRequest === current && owner === siteScope()) setDeletedWorkdirs(deleted);
   };
   const refreshWorkdirs = async () => {
     const [items] = await Promise.all([props.refreshDirectory(), refreshDeleted()]);
@@ -530,41 +531,44 @@ export default function SessionList(props: SessionListProps) {
     }
   };
 
-  const handlePurgeWorkdir = (name: string) => {
+  const handlePurgeWorkdir = async (name: string) => {
     const item = deletedWorkdirs().find(d => d.workspace_id === name);
-    if (!item) return;
-    setWorkdirError('');
-    setPurgeTyped('');
-    setPurgeConfirmation({ name, label: item.display_name || name, residual: item.status === 'purged', updatedAt: item.updated_at });
-  };
-
-  const handleConfirmPurgeWorkdir = async () => {
-    const confirmation = purgeConfirmation();
-    if (!confirmation) return;
-    if (purgeTyped() !== confirmation.label) {
-      setWorkdirError('输入的 Workspace 名称不匹配，未执行永久删除。');
-      return;
-    }
-    const name = confirmation.name;
-    setPurgeConfirmation(null);
+    if (!item || workspaceMutationActive() || clearingWorkspace()) return;
+    const owner = siteScope();
+    const current = () => !disposed && siteScope() === owner;
+    const label = item.display_name || name;
     setPurgingWorkdirName(name);
     setWorkdirError('');
     try {
-      await purgeWorkdir(name, confirmation.updatedAt);
-      for (let attempt = 0; attempt < 600; attempt += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1000));
-        const status = await getWorkdirPurgeStatus(name);
-        await refreshWorkdirs();
-        if (status.status === 'purged') return;
-        if (status.status === 'purge_failed') {
-          throw new Error(status.error || '永久删除失败，可以在回收站中重试。');
+      const token = namedSite ? await siteWorkspacePurge(item) : undefined;
+      if (!current() || !await confirmPurge(namedSite ? siteName() || '本站' : '本机',
+          label, item.list_alias, item.status === 'purged') || !current()) return;
+      if (namedSite) {
+        await siteWorkspacePurge(item, token);
+        if (current()) await refreshDeleted();
+        if (current() && deletedWorkdirs().some(d => d.workspace_id === name && d.status === 'purging')) {
+          await new Promise(resolve => setTimeout(resolve, 650));
+          if (current()) await refreshDeleted();
         }
-        if (status.status !== 'purging' || !status.running) throw new Error('清理未完成，请在回收站核对后重试。');
+        return;
       }
-      throw new Error('永久删除仍在后台运行，请稍后重新打开回收站查看。');
+      await purgeWorkdir(name, item.updated_at);
+      for (let attempt = 0; attempt < 600 && current(); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 350 : 1000));
+        if (!current()) return;
+        const status = await getWorkdirPurgeStatus(name);
+        await refreshDeleted();
+        if (status.status === 'purged') return;
+        if (status.status === 'purge_failed') throw Error(status.error || '永久删除失败，可以重试清理。');
+        if (status.status !== 'purging' || !status.running) throw Error('请刷新后核对清理状态。');
+      }
+      if (current()) throw Error('仍在后台清理，请稍后再查看。');
     } catch (e) {
-      setWorkdirError(e instanceof Error ? e.message : '永久删除 Workspace 失败');
-      await refreshWorkdirs().catch(() => undefined);
+      if (!current()) return;
+      const reason = e instanceof Error ? e.message : '未能确认工作区状态，请刷新后核对。';
+      if (showWorkdirModal()) setWorkdirError(reason);
+      else await showFeedback(reason);
+      if (current()) await refreshDeleted().catch(() => undefined);
     } finally {
       setPurgingWorkdirName('');
     }
@@ -1257,11 +1261,12 @@ export default function SessionList(props: SessionListProps) {
           </div>
         </Show>
         <Show when={!filtering()}>
-          <WorkspaceTrash items={recoverable()}
+          <WorkspaceTrash items={trashItems()}
             label={item => item.list_alias || workspacePreferences().names['id:' + item.workspace_id] || item.display_name || item.workspace_id}
             original={item => item.display_name || item.workspace_id}
             disabled={workspaceMutationActive() || !!clearingWorkspace()}
-            restore={item => void handleRestoreWorkdir(item.workspace_id)}/>
+            restore={item => void handleRestoreWorkdir(item.workspace_id)}
+            purge={item => void handlePurgeWorkdir(item.workspace_id)}/>
         </Show>
         </Show>
         {sources?.stations(sessionSearch, sessionFilter, stationRow, grouped)}
@@ -1521,7 +1526,7 @@ export default function SessionList(props: SessionListProps) {
                               {restoringWorkdirName() === dir.workspace_id ? '恢复中...' : '恢复'}
                             </button>
                           </Show>
-                          <Show when={!namedSite}>
+                          <Show when={!namedSite || ['deleted', 'purging', 'purge_failed'].includes(dir.status)}>
                           <Show
                             when={dir.status === 'deleting'}
                             fallback={(
@@ -1611,70 +1616,6 @@ export default function SessionList(props: SessionListProps) {
             }
             await loadSessions();
           }}/>
-      </Show>
-      <Show when={purgeConfirmation()} keyed>
-        {(confirmation) => (
-          <div class="fixed inset-0 z-[110] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-            <div
-              class="w-full max-w-md overflow-hidden rounded-2xl border border-[#5a3030] bg-[#11171b] shadow-[0_30px_90px_rgba(0,0,0,0.55)]"
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="purge-workspace-title"
-            >
-              <div class="border-b border-[#3a2c2d] px-5 py-4">
-                <div id="purge-workspace-title" class="text-sm font-semibold text-[#ffb0aa]">
-                  {confirmation.residual ? '清理残留文件' : '永久删除 Workspace'}
-                </div>
-                <div class="mt-2 text-xs leading-5 text-[#b9a6a8]">
-                  {confirmation.residual
-                    ? `“${confirmation.label}”已永久删除。此操作将清理残留文件，且无法恢复。`
-                    : `此操作将清除“${confirmation.label}”的文件、Memory、会话历史和关联任务，且无法恢复。`}
-                </div>
-              </div>
-              <form
-                class="space-y-3 px-5 py-4"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void handleConfirmPurgeWorkdir();
-                }}
-              >
-                <label class="block text-xs text-[#9faeb7]" for="purge-workspace-confirmation">
-                  输入 Workspace 名称 <span class="font-semibold text-[#e6edf3]">{confirmation.label}</span> 以确认
-                </label>
-                <input
-                  id="purge-workspace-confirmation"
-                  autofocus
-                  class="w-full rounded-xl border border-[#3d3536] bg-[#0f1418] px-3 py-2 text-sm text-[#e6edf3] outline-none transition-colors placeholder:text-[#6f6668] focus:border-[#c95b55]"
-                  value={purgeTyped()}
-                  onInput={(event) => setPurgeTyped(event.currentTarget.value)}
-                  autocomplete="off"
-                />
-                <Show when={workdirError()}>
-                  <div class="text-xs text-[#ff9c96]">{workdirError()}</div>
-                </Show>
-                <div class="flex justify-end gap-2 pt-1">
-                  <button
-                    type="button"
-                    class="rounded-xl border border-[#303539] bg-[#171c20] px-4 py-2 text-sm text-[#9faeb7] hover:text-[#e6edf3]"
-                    onClick={() => {
-                      setPurgeConfirmation(null);
-                      setWorkdirError('');
-                    }}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="submit"
-                    class="rounded-xl border border-[#7c3030] bg-[#6b2929] px-4 py-2 text-sm font-semibold text-[#ffd6d2] transition-colors hover:bg-[#813333] disabled:cursor-not-allowed disabled:opacity-50"
-                    disabled={purgeTyped() !== confirmation.label}
-                  >
-                    {confirmation.residual ? '确认清理' : '确认永久删除'}
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
       </Show>
     </div>
   );

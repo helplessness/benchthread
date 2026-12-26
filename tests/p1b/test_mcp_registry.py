@@ -129,6 +129,12 @@ def test_held_publication_allows_only_permissions_without_rediscovery_or_resumin
         held(None)
         original = call(member, "jobs/" + key)
         before = list(discovery[1])
+        for paused in (True, False):
+            server, = admin.get("mcp/config")["servers"]
+            admin.call(path, "PUT", **settings(token="", policy_version=server["policy_version"],
+                                                tool_policies={"sum_numbers": {"paused": paused}}))
+            assert bool(call(member, "targets")["targets"]) is not paused
+            assert call(member, "jobs/" + key) == original
         admin.call(path, "PUT", **reduced)
         call(member, "jobs/" + key, status=404)
         assert not call(member, "targets")["targets"]

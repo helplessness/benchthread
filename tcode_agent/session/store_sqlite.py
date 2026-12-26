@@ -1904,6 +1904,22 @@ class SessionSQLiteStore:
                 conn.close()
 
     @classmethod
+    def workspace_inventory(cls, tenant_id, user_id, workspace_id):
+        """No visibility join. A hidden or isolated row is not proof of an empty workspace."""
+        if not all((tenant_id, user_id, workspace_id)):
+            raise ValueError("incomplete workspace owner")
+        with _LOCK:
+            conn = cls._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT id,metadata_json FROM sessions WHERE tenant_id=? AND user_id=? AND workspace_id=?",
+                    (tenant_id, user_id, workspace_id),
+                )
+                return [(row["id"], json.loads(row["metadata_json"])) for row in rows]
+            finally:
+                conn.close()
+
+    @classmethod
     def list_workspace_metadata(cls, workdir: Optional[str] = None) -> list[dict[str, str]]:
         """List workspace owners without materializing messages or session snapshots."""
         cls.ensure_initialized(workdir, force_migration=False)

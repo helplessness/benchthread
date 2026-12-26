@@ -88,6 +88,8 @@
 .session-workspace-trash>div { display:flex; align-items:center; gap:6px; padding-left:12px }
 .session-workspace-trash bdi { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .session-workspace-trash button { padding:5px; color:var(--bench-accent,var(--tcode-text)); cursor:pointer }
+.session-workspace-trash button.workspace-purge { color:var(--tcode-danger,#b54438) }
+.session-workspace-trash button,.session-workspace-trash span { flex:none; white-space:nowrap }
 .session-workspace-trash button:hover { text-decoration:underline }
 .session-workspace-trash button:disabled { cursor:wait; opacity:.55 }
 .session-workspace-menu { position:relative;flex-shrink:0;font-weight:400; }

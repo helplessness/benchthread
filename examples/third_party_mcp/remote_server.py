@@ -44,6 +44,14 @@ if personal == "station":
     ):
         raise ValueError("station mode requires an authenticated instance and a trusted file endpoint")
 
+    @mcp.resource("tcode://async-target/v1", mime_type="application/json")
+    def station_declaration() -> dict:
+        """Expose the file example only on its dedicated station transport."""
+        manifest = Path(__file__).parent / "async-plugin/async-targets.json"
+        target, = json.loads(manifest.read_text(encoding="utf-8"))["targets"]
+        return dict(version=1, server="report", label="文件核对报告",
+                    execution=target["execution"], tools=target["tools"])
+
 
 def job_root():
     if personal == "personal-tokens":

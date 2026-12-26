@@ -42,7 +42,7 @@ class Client(identity.Principal):
         return _resolve(db, self.key) == self
 
     def allows(self, target):
-        return (_eligible(target) and target.info["target_id"] in self.targets
+        return (_eligible(target) and _grant_key(target) in self.targets
                 and (not target.storage_required or "files" in self.permissions))
 
     def can_read(self, row, target):
@@ -51,7 +51,16 @@ class Client(identity.Principal):
 
 def _eligible(target):
     # Existing desktop grants alone do not opt a deployment into a new API.
-    return target.info["external"] and target.config.get("integrations") is True
+    return (target.config.get("integrations") is True
+            and (target.info["external"] or bool(target.config.get("app_generation"))))
+
+
+def _grant_key(target):
+    # '@' is outside the target ID grammar. Keep static grants byte-compatible,
+    # and never let a reopened managed method revive an unrelated old grant.
+    epoch = target.config.get("app_generation")
+    key = target.info["target_id"]
+    return f"{key}@{epoch}" if epoch else key
 
 
 def _resolve(db, token_hash):
@@ -61,8 +70,20 @@ def _resolve(db, token_hash):
     if row:
         user = identity.membership(db, row["user"], row["tenant"])
         if user and row["version"] == identity.version(db, row["id"], user):
-            return Client(user, token_hash, row["version"], "client-" + row["id"], row["id"],
-                          tuple(json.loads(row["permissions"])), tuple(json.loads(row["targets"])))
+            client = Client(user, token_hash, row["version"], "client-" + row["id"], row["id"],
+                            tuple(json.loads(row["permissions"])), tuple(json.loads(row["targets"])))
+            if any("@" in grant for grant in client.targets):
+                # Also fence file-only requests, which have no job target to check.
+                # A pause preserves a grant. Removing the last eligible tool does not.
+                scope = (site().instance, user.tenant_id, user.user_id)
+                try:
+                    entries = Catalog().entries
+                except (Rejected, OSError):
+                    return None
+                if not any((target := entries.get(grant.partition("@")[0])) and
+                           target.permits(scope, False) and client.allows(target) for grant in client.targets):
+                    return None
+            return client
     return None
 
 
@@ -85,7 +106,8 @@ def check_dispatch(client_id, scope, target):
 
 def _expose(row):
     return dict(id=row["id"], name=row["name"], expires=row["expires"],
-                targets=json.loads(row["targets"]), permissions=json.loads(row["permissions"]))
+                targets=[key.partition("@")[0] for key in json.loads(row["targets"])],
+                permissions=json.loads(row["permissions"]))
 
 
 @router.get(ROOT, include_in_schema=False)
@@ -100,19 +122,24 @@ def index(request: Request):
     try:
         available = [dict(id=t.info["target_id"], label=t.info["label"], files=t.storage_required,
                           cancel="cancel" in t.info["actions"])
-                     for t in Catalog().entries.values() if _eligible(t) and t.permits(scope, True)]
+                     for t in Catalog().entries.values() if t.accepting and _eligible(t) and t.permits(scope, False)]
     except (Rejected, OSError):
         available = []
     return {"clients": selected, "targets": available, "endpoint": site().origin + MCP}
 
 
-def _targets(u, targets, permissions):
+def _targets(u, targets, permissions, *, rotating=False):
     try:
         catalog = Catalog()
+        checked = []
         for name in targets:
-            target = catalog.get(name, (site().instance, u.tenant_id, u.user_id), True)
+            target = catalog.get(name.partition("@")[0], (site().instance, u.tenant_id, u.user_id), False)
             require(_eligible(target), 403, "该工具未开放第三方访问")
             require(not target.storage_required or "files" in permissions, 422, "该工具需要独立文件授权")
+            key = _grant_key(target)
+            require(not rotating or name == key, 403, "工具授权已变化，请重新创建授权")
+            checked.append(key)
+        return checked
     except (KeyError, Rejected):
         raise HTTPException(403, "工具未获准开放") from None
 
@@ -124,13 +151,13 @@ def issue(request: Request, grant: Grant):
     token, key = "tc1." + identity.secret(), uuid4().hex
     with identity.transaction() as db:
         u = identity.actor(request, db).user
-        _targets(u, grant.targets, grant.permissions)
+        checked = _targets(u, grant.targets, grant.permissions)
         now = int(identity.now())
         require(db.execute("""SELECT count(*) FROM site_clients WHERE tenant=? AND user=?
                  AND revoked IS NULL AND expires>?""", (u.tenant_id, u.user_id, now)).fetchone()[0] < 32, 429)
         db.execute("INSERT INTO site_clients VALUES (?,?,?,?,?,?,?,?,?,NULL)",
                    (key, u.tenant_id, u.user_id, grant.name.strip(), identity.fingerprint("client", token),
-                    identity.version(db, key, u), json.dumps(grant.targets), json.dumps(grant.permissions),
+                    identity.version(db, key, u), json.dumps(checked), json.dumps(grant.permissions),
                     now + 86400 * grant.days))
         identity.publish(db, "client-issued", u.user_id, key)
     return dict(id=key, token=token, endpoint=site().origin + MCP)
@@ -151,7 +178,7 @@ def change(request: Request, key: str):
             return {"revoked": True}
         require(row["revoked"] is None and row["expires"] > identity.now()
                 and row["version"] == identity.version(db, key, u), 403)
-        _targets(u, json.loads(row["targets"]), json.loads(row["permissions"]))
+        _targets(u, json.loads(row["targets"]), json.loads(row["permissions"]), rotating=True)
         token = "tc1." + identity.secret()
         db.execute("UPDATE site_clients SET token=? WHERE id=?", (identity.fingerprint("client", token), key))
         identity.publish(db, "client-rotated", u.user_id, key)

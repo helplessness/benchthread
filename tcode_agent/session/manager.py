@@ -1691,6 +1691,40 @@ class SessionManager:
         )
 
     @classmethod
+    async def _workspace_cleanup_rows(cls, context, state):
+        """Internal lifecycle guard. Never expose hidden sessions through list/get."""
+        from .. import desktop_scope
+
+        if state["status"] not in {"deleted", "purging", "purge_failed", "purged"}:
+            raise SessionOwnerConflict("workspace not fenced")
+        owner = (context.tenant_id, context.user_id, context.workspace_id)
+        generation = state["generation"] - int(state["status"] != "deleted")
+        site = desktop_scope.managed() and not desktop_scope.local()
+        instance = desktop_scope.identity()[1] if site else None
+
+        def select():
+            cls._load_from_disk()
+            rows = []
+            for sid, meta in SessionSQLiteStore.workspace_inventory(*owner):
+                if desktop_scope.managed():
+                    if site and meta.get("private_site") != instance:
+                        raise SessionOwnerConflict("unverified workspace owner")
+                    if 0 < meta.get("workspace_generation", 0) < generation:
+                        continue
+                    if meta.get("workspace_generation") != generation:
+                        raise SessionOwnerConflict("unverified workspace generation")
+                session = cls._sessions.get(sid)
+                if (not session or not preflight.visible(sid)
+                        or (session.tenant_id, session.user_id, session.workspace_id) != owner
+                        or session.metadata.get("workspace_generation") != meta.get("workspace_generation")):
+                    raise SessionOwnerConflict("session changed during deletion")
+                rows.append(session)
+            return rows
+
+        async with cls._get_lock():
+            return await asyncio.to_thread(select)
+
+    @classmethod
     async def clear(
         cls,
         *,

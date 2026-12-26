@@ -50,9 +50,11 @@ function command(value) {
   if (value.action === 'review_project' || value.action === 'change_project') {
     const { action, operation } = value;
     const commit = action === 'change_project';
-    expect(Object.keys(value).length === (commit ? 5 : 4));
-    expect(operation === 'clear' || operation === 'trash' || (commit && operation === 'restore'));
-    return { action, operation, ...project(value),
+    const purge = commit && operation === 'purge';
+    expect(Object.keys(value).length === (purge ? 6 : commit ? 5 : 4));
+    expect(['clear', 'trash', 'purge'].includes(operation) || (commit && operation === 'restore'));
+    if (purge) expect(value.confirmed_name && label(value.confirmed_name, 200) === value.confirmed_name);
+    return { action, operation, ...project(value), ...(purge ? { confirmed_name: value.confirmed_name } : {}),
       ...(commit ? { confirmation_token: confirmation(value.confirmation_token) } : {}) };
   }
   expect(value.action === 'create' && Object.keys(value).length === 4);
@@ -150,7 +152,12 @@ function projectReply(data, cmd, row) {
       const ref = project(item);
       expect(!seen.has(ref.workspace_id));
       seen.add(ref.workspace_id);
-      return { ...ref, name: label(item.name, 200), ...folder(item), confirmation_token: confirmation(item.confirmation_token) };
+      const entry = { ...ref, name: label(item.name, 200), ...folder(item) };
+      if (item.status !== undefined) {
+        expect(item.status === 'purging' || item.status === 'purge_failed');
+        return { ...entry, status: item.status };
+      }
+      return { ...entry, confirmation_token: confirmation(item.confirmation_token) };
     });
     return { projects, deleted };
   }
@@ -162,6 +169,7 @@ function projectReply(data, cmd, row) {
   }
   if (cmd.action === 'review_project') {
     const { total, archived, nested, confirmation_token } = data.result;
+    if (cmd.operation === 'purge') return { confirmation_token: confirmation(confirmation_token) };
     expect(integer(archived) <= integer(total));
     return { total, archived, nested: integer(nested), confirmation_token: confirmation(confirmation_token) };
   }
@@ -169,7 +177,7 @@ function projectReply(data, cmd, row) {
     const reply = data.result;
     if (cmd.operation === 'clear')
       return { deleted_count: integer(reply.deleted_count), failed_count: integer(reply.failed_count) };
-    expect(reply.status === (cmd.operation === 'trash' ? 'deleted' : 'restored'));
+    expect(reply.status === ({ trash: 'deleted', restore: 'restored', purge: 'purging' })[cmd.operation]);
     return { status: reply.status };
   }
   const info = session(data.result);
@@ -181,7 +189,7 @@ function friendly(error, cmd) {
   if (cmd?.action === 'organize' && error?.status === 409)
     return new SiteError('工作区已变化，请刷新后重试。', 409);
   if (['review_project', 'change_project'].includes(cmd?.action)) {
-    if (error?.status === 423) return new SiteError('工作区内有会话正在运行或已锁定。请等任务结束或解除锁定后再试。', 423);
+    if (error?.status === 423) return new SiteError('工作区有运行中、已锁定或结果待核实的任务，请先核对。', 423);
     if (error?.status === 409) return new SiteError(cmd.operation === 'restore'
       ? '已删除列表有变化，请重新选择工作区。' : '工作区内容已变化，请核对最新会话后再确认。', 409);
   }

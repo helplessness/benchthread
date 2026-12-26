@@ -64,6 +64,8 @@
 .feedback-dialog .settings-form.mcp-editor .settings-toggle input:focus-visible+i { outline:2px solid var(--feedback-accent); outline-offset:3px }
 .feedback-dialog .mcp-editor>details { border-color:var(--tcode-border); padding-top:6px }
 .feedback-dialog .mcp-editor>details>summary { font-size:13px; font-weight:550; padding-block:6px; color:var(--tcode-text); min-height:32px }
+.feedback-dialog .mcp-editor summary small { color:var(--tcode-text-muted); font-weight:400; margin-inline-start:6px }
+.feedback-dialog .settings-form.mcp-editor details.site-tool-settings .settings-toggle { padding-block:2px }
 .feedback-dialog .mcp-editor>details[open]>*+* { margin-top:10px }
 .feedback-dialog .mcp-editor>.feedback-dialog-actions {
   position:sticky; z-index:1; bottom:0; gap:8px; align-items:center;
@@ -73,10 +75,7 @@
 .feedback-dialog .mcp-editor>.feedback-dialog-actions .service-remove { color:var(--tcode-danger,#ae3737); border:1px solid transparent; margin-inline-end:auto }
 @media(max-width:520px) {
   .feedback-dialog:has(.mcp-editor)>.feedback-dialog-body { padding:0 12px }
-  .feedback-dialog .site-mcp-members { display:grid; gap:6px; max-height:20dvh; overflow:auto; padding-inline:2px }
-.feedback-dialog .mcp-editor .site-mcp-members label:not(.settings-toggle) { display:flex; align-items:center; gap:8px; cursor:pointer; min-height:30px }
-.feedback-dialog .site-mcp-members input[type=checkbox] { flex:none; margin:0; width:16px; height:16px }
-.feedback-dialog .mcp-editor .mcp-form-grid { grid-template-columns:minmax(0,1fr) }
+  .feedback-dialog .mcp-editor .mcp-form-grid { grid-template-columns:minmax(0,1fr) }
   .feedback-dialog .mcp-editor>.feedback-dialog-actions { gap:5px }
   .feedback-dialog .mcp-editor>.feedback-dialog-actions button { padding-inline:8px; min-width:0 }
   .feedback-dialog .settings-form.mcp-editor :is(input:not([type=checkbox]):not([type=radio]),select) { font-size:16px }

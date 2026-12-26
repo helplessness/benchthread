@@ -132,7 +132,7 @@ def failure(status, reason=None, *, request_id=None):
     if status == 409:
         if reason in ("idempotency_conflict", "resource_in_use", "lease_lost"):
             code, action = reason, "reconcile"
-        elif reason == "contract_changed":
+        elif reason in ("contract_changed", "admission_paused"):
             code = reason
         elif reason == "cursor_invalid":
             code = "cursor_stale"

@@ -224,6 +224,22 @@ def require_session_idle(session):
     require_sessions_idle(session.tenant_id, session.user_id, [session.id])
 
 
+_UNSETTLED = """SELECT 1 FROM station_request r LEFT JOIN dispatch_attempt d USING(execution_id)
+    WHERE r.instance_id=? AND r.tenant_id=? AND r.user_id=?
+      AND (r.handoff_state!='finished' OR d.execution_id IS NULL OR d.queue_state!='done'
+           OR d.check_state!='known' OR d.execution_state NOT IN ('succeeded','failed','cancelled')
+           OR d.publication_state NOT IN ('none','published'))"""
+
+
+def has_unfinished_workspace_job(db, instance, tenant, user, workspace):
+    # station_request.workspace_id is the execution sandbox. The frozen chat
+    # link remains authoritative even after the session is hidden or removed.
+    return db.execute(
+        _UNSETTLED + " AND json_extract(r.approved_spec_ref,'$.session.workspace_id')=? LIMIT 1",
+        (instance, tenant, user, workspace),
+    ).fetchone() is not None
+
+
 def require_sessions_idle(tenant, user, session_ids, *, busy_status=409):
     """Check the entire selection in one read, before scheduling its first deletion."""
     from ...maintenance.runtime import current
@@ -234,10 +250,7 @@ def require_sessions_idle(tenant, user, session_ids, *, busy_status=409):
     try:
         with service.store.open() as db:
             active = db.execute(
-                """SELECT 1 FROM station_request r JOIN dispatch_attempt d USING(execution_id)
-                   WHERE r.instance_id=? AND r.tenant_id=? AND r.user_id=?
-                   AND json_extract(r.approved_spec_ref,'$.session.session_id') IN (SELECT value FROM json_each(?))
-                   AND (d.queue_state!='done' OR d.publication_state='pending') LIMIT 1""",
+                _UNSETTLED + " AND json_extract(r.approved_spec_ref,'$.session.session_id') IN (SELECT value FROM json_each(?)) LIMIT 1",
                 (service.instance, tenant, user, json.dumps(session_ids)),
             ).fetchone()
     except (Rejected, OSError, sqlite3.Error):

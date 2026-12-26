@@ -40,10 +40,20 @@ export type MCPFileTransfer = {
 };
 export type MCPFileDiscovery = Array<{name: string; inputSchema: Record<string, unknown>; fields: Array<{pointer: string; label: string; schema: Record<string, unknown>}>}>;
 
-type SiteMcpSettings = { site_async: true; url: string; enabled: boolean; members: string[]; token?: string; create_only?: boolean };
+export type SiteToolPolicy = {
+  paused: boolean;
+  integrations: boolean;
+  output_budget: { members: number; bytes: number } | null;
+};
+type SiteMcpSettings = {
+  site_async: true; url: string; enabled: boolean; members: string[]; token?: string; create_only?: boolean;
+  policy_version?: string; tool_policies?: Record<string, SiteToolPolicy>;
+};
 
 export type MCPConfigServer = {
   site_async?: boolean;
+  policy_version?: string;
+  tool_policies?: Record<string, SiteToolPolicy & { file_output: boolean }>;
   members?: string[];
   tools?: string[];
   name: string;
