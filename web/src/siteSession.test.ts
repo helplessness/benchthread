@@ -5,7 +5,7 @@ async function page(installed = false, anonymous = false) {
   vi.useFakeTimers();
   const post = vi.fn();
   const reload = vi.fn();
-  const response = vi.fn(async (path: string) => {
+  const response = vi.fn(async (path: string, _init?: RequestInit) => {
     if (path === '/api/auth/context') return Response.json({
       site: true, instance_id: 'lab', csrf_token: 'csrf', user: anonymous ? undefined : { instance_id: 'lab', context_version: 'before' },
     });
@@ -52,6 +52,48 @@ it.each([{ instance_id: 'new' }, { instance_id: 'lab', user: { user_id: 'another
     expect(login).not.toHaveBeenCalled();
     expect(reload).toHaveBeenCalledTimes(1);
   });
+
+it('allows a slow desktop identity read to finish before the next heartbeat and still retires a revoked session', async () => {
+  const { post, response, reload } = await page(true);
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+    const ctrl = new AbortController();
+    setTimeout(() => ctrl.abort(), ms);
+    return ctrl.signal;
+  });
+  try {
+    response.mockImplementationOnce((path, init) => new Promise<Response>((resolve, reject) => {
+      expect(path).toBe('/api/auth/me');
+      init?.signal?.addEventListener('abort', () => reject(new Error('timeout')), { once: true });
+      setTimeout(() => resolve(Response.json({ user: { context_version: 'before' } })), 19000);
+    }));
+    await vi.advanceTimersByTimeAsync(25000 + 19500);
+    expect(post).not.toHaveBeenCalled();
+    expect(response.mock.calls.map(([path]) => path)).toEqual(['/api/auth/context', '/api/auth/me']);
+    await vi.advanceTimersByTimeAsync(5500);
+    expect(post).toHaveBeenCalledExactlyOnceWith({kind: 'retired'}, 'http://127.0.0.1:30101');
+    expect(reload).not.toHaveBeenCalled();
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
+it.each([true, false])('bounds file and App discovery reads without shortening the desktop transport (%s)', async installed => {
+  await page(installed);
+  const { readSite } = await import('./api/space');
+  const { discoverJobApp } = await import('./api/jobApp');
+  const timeout = vi.spyOn(AbortSignal, 'timeout');
+  try {
+    const signal = new AbortController().signal;
+    await readSite(signal, async () => 'ok');
+    const probe = vi.fn().mockResolvedValue(Response.json({}));
+    vi.stubGlobal('fetch', probe);
+    await discoverJobApp('current', 'test', signal);
+    expect(timeout.mock.calls.flat()).toEqual(installed ? [24000, 24000] : [9000, 10000]);
+    expect(probe).toHaveBeenCalledTimes(1);
+  } finally {
+    timeout.mockRestore();
+  }
+});
 
 it('keeps the same desktop editor active during an outage and never queues a write', async () => {
   const { post, response, reload } = await page(true);

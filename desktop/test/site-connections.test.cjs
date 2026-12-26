@@ -485,6 +485,40 @@ for (const mode of ['identity', 'membership', 'twice', 'denied', 'logout']) {
   });
 }
 
+for (const mode of ['identity', 'membership', 'both', 'denied', 'cancel']) {
+  test('P7-A-10 acknowledged login retries at most one timed-out GET, never credentials: ' + mode, async t => {
+    const f = scenario(t);
+    const id = await f.add(A);
+    const observed = [];
+    const first = wait(), resume = wait();
+    f.server(A).readFault = async path => {
+      if (path !== '/api/auth/me' && path !== '/api/tenants') return;
+      observed.push(path);
+      if (mode === 'denied') throw Object.assign(Error('denied'), { status: 403 });
+      if (mode === 'cancel') { first.resolve(); await resume.promise; }
+      if (mode === 'both' || mode === 'cancel' || (mode === 'identity' && observed.length === 1)
+          || (mode === 'membership' && observed.length === 2)) throw new SiteTimeout('slow login verification');
+    };
+    const login = f.act('login', id, { remember: true });
+    if (mode === 'cancel') {
+      await first.promise;
+      await f.act('cancel', id);
+      resume.resolve();
+    }
+    const me = '/api/auth/me', spaces = '/api/tenants';
+    if (mode === 'identity' || mode === 'membership') {
+      assert.equal((await login).sites[0].status, 'online');
+      assert.deepEqual(observed, mode === 'identity' ? [me, me, spaces] : [me, spaces, spaces]);
+    } else {
+      await assert.rejects(login);
+      assert.equal((await f.act('list')).sites.length, 0);
+      assert.deepEqual(observed, mode === 'both' ? [me, me] : [me]);
+    }
+    assert.equal(f.calls.filter(([, route]) => route === '/api/devices/login').length, 1);
+    assert.equal(f.calls.filter(([, route]) => route === '/api/devices/refresh').length, 0);
+  });
+}
+
 test('P7-A-10 one timeout budget covers both account reads, never a second refresh', async t => {
   const f = scenario(t);
   const id = await f.login(A);
@@ -801,6 +835,24 @@ test('folder operations use the current binding, review the right scope and neve
   await assert.rejects(call());
   reply({ status: 'restored' });
   assert.deepEqual(await call({ ...commit, operation: 'restore' }), { status: 'restored' });
+});
+
+test('P7-B task pages give a direct IP the full transport budget without extending hostnames', async t => {
+  const f = scenario(t);
+  for (const [origin, ms] of [['https://192.168.50.10:8080', 24000], [A, 12000]]) {
+    const id = await f.login(origin, false);
+    const binding = (await f.act('list')).sites.find(s => s.id === id).binding;
+    f.server(origin).workbench = row => ({ ...row, result: { jobs: [], next: null } });
+    const timeout = t.mock.method(AbortSignal, 'timeout');
+    try {
+      const command = { action: 'jobs', after: 0, limit: 10 };
+      const result = await f.act('workspace', id, { binding, command });
+      assert.deepEqual(result.workspace.jobs, []);
+      assert.deepEqual(timeout.mock.calls.map(c => c.arguments[0]), [ms]);
+    } finally {
+      timeout.mock.restore();
+    }
+  }
 });
 
 test('P7-B task pages are bounded and reduced to a single verified principal', async t => {

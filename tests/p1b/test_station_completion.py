@@ -100,6 +100,24 @@ def test_file_output_reservation_counts_verified_members_and_keeps_operator_limi
     assert output_budget(req, 2) == (0, 0)
 
 
+@pytest.mark.parametrize("result", [{"sum": 1138}, {}])
+def test_file_input_with_inline_result_has_no_missing_delivery(result):
+    from tcode_agent.server.compute.sessions import _issue
+
+    row = dict(execution_id="sample", target_label="Sum", target_server="one", target_tool="sum",
+               attempt=1, revision=5, accepted_at="now", updated_ms=1000, started_ms=900,
+               stop_origin=None, execution_state="succeeded", publication_state="none",
+               check_state="known", allowed_actions=[], file_required=True, result=result)
+    issue = _issue(row, None)
+    assert issue["state"] == "completed"
+    assert json.loads(issue["result_summary"]) == result
+    assert issue["workspace"]["result_revision"] == row["revision"]
+    assert "artifact_catalog" not in issue["workspace"]
+    missing = _issue(dict(row, result=None, publication_state="published"), None)
+    assert "暂时无法读取结果文件" in missing["result_summary"]
+    assert "result_revision" not in missing["workspace"]
+
+
 @pytest.mark.parametrize("check, status, transfer", [
     ("known", "running", "publishing"), ("unknown", "pending", "publication_held"),
 ])

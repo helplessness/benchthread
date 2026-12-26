@@ -9,6 +9,9 @@ export const namedSite = typeof document !== 'undefined' &&
 const owner = namedSite && typeof window !== 'undefined' && window.parent && window.parent !== window
   ? document.querySelector('meta[name="tcode-studio"]')?.getAttribute('content') || '' : '';
 export const installedOwner = /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(owner) ? owner : '';
+// Installed pages cross the desktop's verified transport. Give read-only
+// probes one full transport window, still shorter than the 25 s heartbeat.
+export const siteReadDeadline = (webMs: number) => AbortSignal.timeout(installedOwner ? 24000 : webMs);
 export const tellShell = (event: Record<string, unknown>) => {
   if (installedOwner) window.parent.postMessage(event, installedOwner);
 };
@@ -209,7 +212,7 @@ export async function startSite() {
     checking = (async () => {
       try {
         const response = await send('/api/auth/me', {
-          headers: headers(), cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(installedOwner ? 12000 : 5000),
+          headers: headers(), cache: 'no-store', redirect: 'error', signal: siteReadDeadline(5000),
         });
         if ([401, 403, 409].includes(response.status)) return leavePage(false);
         if (!response.ok) throw Error();

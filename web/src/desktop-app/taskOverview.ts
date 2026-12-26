@@ -80,8 +80,8 @@ export function deliveryLabel(job: TaskSummary, members?: Set<number>) {
   if (job.detached) return '原项目或会话已移除';
   if (needsCheck(job) || active(job) || job.execution_state !== 'succeeded') return '';
   if (job.publication_state === 'pending') return '结果保存中';
-  if (job.file_required && !job.delivery) return '结果待核实';
-  if (!job.delivery) return '结果在本站';
+  // file_required covers inputs too. Only a published bundle needs a delivery record.
+  if (!job.delivery) return job.publication_state === 'published' ? '结果待核实' : '结果在本站';
   const { count } = job.delivery;
   const saved = [...members || []].filter(n => n >= 0 && n < count).length;
   return saved === count ? '已保存到本机' : saved ? '已部分保存 ' + saved + '/' + count : '仅云端';

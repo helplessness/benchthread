@@ -1,7 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { readSitePreview, decodeSiteText, memberPreviewLabel, textPreviewBytes } from './sitePreview';
 
-vi.mock('../siteSession', () => ({siteOrigin: ()=>'https://one.test',siteName:()=> 's1',
+vi.mock('../siteSession', async importOriginal => ({
+  ...await importOriginal<typeof import('../siteSession')>(),
+  siteOrigin: ()=>'https://one.test',siteName:()=> 's1',
   installedOwner:false,tellShell:vi.fn(),capabilities:()=>({files:true}),
   siteUser:()=>({tenant_id:'lab',email:'example@test'})}));
 afterEach(()=>vi.unstubAllGlobals());

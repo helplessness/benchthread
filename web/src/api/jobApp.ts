@@ -1,4 +1,5 @@
 import { sanitizeMessageContentBlocks, type McpAppContentBlock } from '../utils/contentBlocks';
+import { siteReadDeadline } from '../siteSession';
 import { networkFailure } from './space';
 
 type ViewerCall = {name: string; arguments: Record<string, unknown>};
@@ -60,7 +61,7 @@ export async function discoverJobApp(session: string, id: string, signal: AbortS
   const delays = [2000, 5000, 10000, 20000, 40000];
   for (let attempt = 0; !signal.aborted; attempt++) {
     try {
-      const block = await probe(session, id, AbortSignal.any([signal, AbortSignal.timeout(10000)]));
+      const block = await probe(session, id, AbortSignal.any([signal, siteReadDeadline(10000)]));
       return signal.aborted ? undefined : block;
     } catch (error) {
       if (signal.aborted || !networkFailure(error)) return;

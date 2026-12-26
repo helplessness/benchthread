@@ -87,10 +87,11 @@ def _issue(job, link):
             workspace["transfer_state"] = "catalog"
             workspace["artifact_catalog"] = dict(source="site", total_files=artifact["count"], ref=artifact["ref"])
             summary = f"已生成 {artifact['count']} 个文件，可按需下载。"
+        elif job.get("result") is not None:
+            # An input-only file grant can still produce a plain JSON result.
+            summary = json.dumps(job["result"], ensure_ascii=False)[:2000]
         elif job["file_required"] and status == "completed":
             summary = "计算已完成，暂时无法读取结果文件。"
-        elif job.get("result") is not None:
-            summary = json.dumps(job["result"], ensure_ascii=False)[:2000]
     else:
         # Keep the handoff hint conditional on the same proof and deadlines
         # as a single job read. This contains no file contents or credentials.

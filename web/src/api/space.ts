@@ -1,4 +1,4 @@
-import { capabilities, siteName, siteOrigin, siteUser } from '../siteSession';
+import { capabilities, siteName, siteOrigin, siteReadDeadline, siteUser } from '../siteSession';
 
 export type Station = {
   site: string; binding: string; label: string; account: string; tenant: string; origin: string;
@@ -115,7 +115,7 @@ export async function readSite<T>(signal: AbortSignal, read: (guard: AbortSignal
   for (let attempt = 0; ; ++attempt) {
     signal.throwIfAborted();
     try {
-      const value = await read(AbortSignal.any([signal, AbortSignal.timeout(9000)]));
+      const value = await read(AbortSignal.any([signal, siteReadDeadline(9000)]));
       signal.throwIfAborted();
       return value;
     } catch (error) {
@@ -125,8 +125,9 @@ export async function readSite<T>(signal: AbortSignal, read: (guard: AbortSignal
 }
 
 export async function listSiteFiles(workspace: string, station: Station, offset: number,
-  signal: AbortSignal, recovering: () => void): Promise<Page> {
-  const until = Date.now() + 90000;
+  owner: AbortSignal, recovering: () => void): Promise<Page> {
+  // Close the current client even if the list request itself never resolves.
+  const signal = AbortSignal.any([owner, AbortSignal.timeout(90000)]);
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
     const client = fileSession(workspace, station, false);
@@ -134,9 +135,12 @@ export async function listSiteFiles(workspace: string, station: Station, offset:
     try {
       await client.open();
       signal.throwIfAborted();
-      return await client.list(offset);
+      const page = await client.list(offset);
+      signal.throwIfAborted();
+      return page;
     } catch (cause) {
-      if (signal.aborted || Date.now() >= until || !networkFailure(cause)) throw cause;
+      signal.throwIfAborted();
+      if (!networkFailure(cause)) throw cause;
     } finally {
       signal.removeEventListener('abort', client.close);
       client.close();

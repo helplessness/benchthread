@@ -1,7 +1,7 @@
 // The typed workspace and backend channels share a verified device binding.
 // Neither exposes a generic request, a credential, or the system vault.
 const { createHash } = require('node:crypto');
-const { SiteError, expect, computeRoute } = require('./site-transport.cjs');
+const { SiteError, expect, computeRoute, siteReadTimeout } = require('./site-transport.cjs');
 
 // File, page and model readers must enter the same rotation as the status
 // check. Otherwise the latter can invalidate a live request while eligibility is checked.
@@ -222,7 +222,7 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
     const cancel = new AbortController();
     const body = api.command(command);
     const guards = [signal, cancel.signal];
-    if (body?.action === 'jobs') guards.push(AbortSignal.timeout(12000));
+    if (body?.action === 'jobs') guards.push(AbortSignal.timeout(siteReadTimeout(new URL(original.origin).hostname)));
     const guard = AbortSignal.any(guards);
     try {
       const row = await ready(original, guard, 20);

@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { getChatRuntimeStatus, hasActiveChatSocket, sendMessage } from './chat';
 import { sessionStore } from '../stores/session';
-import { FileNameConflict, fileSession, readSite, type Station } from './space';
+import { FileNameConflict, fileSession, listSiteFiles, readSite, type Station } from './space';
 
 vi.mock('../siteSession', async importOriginal => ({
   ...await importOriginal<typeof import('../siteSession')>(), namedSite: true, siteSocket: async () => [],
@@ -164,6 +164,30 @@ it.each(['same','changed','different-channel','absent','revoked','regular-upload
     client.close();
   }
 );
+
+it.each(['deadline', 'closed'])('stops an in-flight station file list when %s', async mode => {
+  const owner = new AbortController();
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms =>
+    ms === 90000 ? deadline.signal : new AbortController().signal);
+  const retry = vi.fn();
+  const calls: string[] = [];
+  vi.stubGlobal('fetch', async (url: string) => {
+    const action = url.split('/').pop()!;
+    calls.push(action);
+    if (action === 'open') return Response.json({binding:'verified'});
+    (mode === 'deadline' ? deadline : owner).abort();
+    return Response.json({items:['stale']});
+  });
+  try {
+    const station: Station = {site:'', binding:'', label:'lab', account:'account', tenant:'tenant', origin:'https://lab.test'};
+    await expect(listSiteFiles('demo', station, 0, owner.signal, retry)).rejects.toMatchObject({name:'AbortError'});
+    expect(calls).toEqual(['open','list']);
+    expect(retry).not.toHaveBeenCalled();
+  } finally {
+    timeout.mockRestore();
+  }
+});
 
 it('drops a late file response after switching identities and does not retry refusals', async () => {
   const c = new AbortController();

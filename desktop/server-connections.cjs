@@ -161,11 +161,11 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
     } finally { opening.delete(hostname); }
   }
 
-  async function inspect(row, bearer, device, user, guard = signal, afterRefresh = false) {
+  async function inspect(row, bearer, device, user, guard = signal, afterGrant = false) {
     const options = { bearer, signal: guard };
-    // One read retry across both identity checks after an acknowledged rotation.
-    // Account checks never submit another rotation, even after a lost reply.
-    let canRetry = afterRefresh;
+    // A confirmed login or rotation may retry one timed-out read across both
+    // checks. Credentials and refresh tokens are never submitted a second time.
+    let canRetry = afterGrant;
     async function read(route) {
       try { return await send(row.origin, route, options); }
       catch (error) {
@@ -197,7 +197,7 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
     const next = { ...row, device: reply.device_id, sealed: undefined, pendingSave: undefined, offline: false, retryable: false,
       live: { access: reply.access_token, expires: reply.expires_at, refresh: reply.refresh_token, generation: gen } };
     try {
-      next.subject = await inspect(row, reply.access_token, reply.device_id, user, guard, gen > 1);
+      next.subject = await inspect(row, reply.access_token, reply.device_id, user, guard, true);
     } catch (err) {
       // Device rotation was acknowledged, but the following account reads
       // failed. A previously live binding, or the exact saved device that

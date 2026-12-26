@@ -380,6 +380,9 @@ async function siteChannel(root, origin, guard, pools, bearer, resolve = lookup,
   return { url, ip, agent };
 }
 
+// The task list and the transport must agree on the end-to-end read limit.
+const siteReadTimeout = hostname => isIP(hostname) === 4 ? 24000 : 12000;
+
 function transport(root, { resolve = lookup, localFixture = false } = {}) {
   // The pool belongs to this profile. Partition by the actual bearer without
   // storing it. No shared DNS entries or cross-credential socket reuse.
@@ -391,10 +394,9 @@ function transport(root, { resolve = lookup, localFixture = false } = {}) {
     expect(origin === url.origin && (route.startsWith('/api/v1/compute/')
       ? !!bearer && !stream && computeRoute(route, method)
       : /^\/(?:\.well-known|api)\/[A-Za-z0-9/-]+$/.test(route)));
-    const literal = isIP(url.hostname) === 4;
     // A pinned private host may sit behind a slow VPN. Do not retry writes
     // when the response is late. A caller's shorter budget still wins.
-    const timer = AbortSignal.timeout(stream ? 195000 : literal ? 24000 : 12000);
+    const timer = AbortSignal.timeout(stream ? 195000 : siteReadTimeout(url.hostname));
     const guard = signal ? AbortSignal.any([signal, timer]) : timer;
     guard.throwIfAborted();
     let noSocket = route === '/api/devices/refresh';
@@ -417,4 +419,4 @@ function transport(root, { resolve = lookup, localFixture = false } = {}) {
   };
 }
 
-module.exports = { CertificateReview, forgetTrust, transport, siteChannel, browserBundle, canonical, addresses, privateFile, SiteError, SiteTimeout, transient, expect, computeRoute };
+module.exports = { CertificateReview, forgetTrust, transport, siteReadTimeout, siteChannel, browserBundle, canonical, addresses, privateFile, SiteError, SiteTimeout, transient, expect, computeRoute };

@@ -89,6 +89,15 @@ describe('P7-B execution identity, routing and delivery', () => {
     expect(offline.open).toBeUndefined();
     expect(offline.key).not.toContain(job.execution_id);
   });
+  it('keeps input-only file grants distinct from missing published outputs', () => {
+    const inline: TaskSummary = {...job, execution_state:'succeeded', check_state:'known',
+      file_required:true, publication_state:'none'};
+    const [row] = mergeTasks([{site:a, jobs:[inline]}], [], new Map(), where, open, origin);
+    expect(row.issue.state).toBe('completed');
+    expect(row.delivery).toBe('结果在本站');
+    expect(deliveryLabel({...inline, publication_state:'published'})).toBe('结果待核实');
+  });
+
   it('does not present computed but unsealed files as completed on either board', () => {
     for (const check_state of ['known', 'unknown'] as const) {
       const record: TaskSummary = {...job, check_state, execution_state:'succeeded', publication_state:'pending'};
