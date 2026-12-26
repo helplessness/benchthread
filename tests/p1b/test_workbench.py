@@ -443,12 +443,30 @@ def test_workspace_purge_is_scoped_to_reviewed_deleted_version_and_exact_name(la
         do(d, 423, **review)
         do(d, 423, **body)
     assert state()["status"] == "deleted" and (root / "note.txt").read_text() == "fixture"
-    assert do(d, **body)["status"] == "purging"
-    for _ in range(150):
-        if state()["status"] != "purging":
-            break
-        time.sleep(.04)
-    assert state()["status"] == "purged", state()
+    # A busy journal in another project must not block this idle, fenced one.
+    from tcode_agent.file_lock import StateLockBusy
+    from tcode_agent.session.events import SessionEventStore as Events
+    project = Events.project
+    def reject_global_scan(*args, **kwargs):
+        raise StateLockBusy()
+    def project_without_blocking(session_id, *args, **kwargs):
+        if session_id == sid:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                raise StateLockBusy()
+        return project(session_id, *args, **kwargs)
+    with monkeypatch.context() as m:
+        m.setattr(SessionManager, "get_all_sync", reject_global_scan)
+        m.setattr(Events, "project", project_without_blocking)
+        assert do(d, **body)["status"] == "purging"
+        for _ in range(150):
+            if state()["status"] != "purging":
+                break
+            time.sleep(.04)
+        assert state()["status"] == "purged", state()
     assert not root.exists() and other.is_dir()
     assert not d.client.get(ROOT, headers=d.auth).json()["deleted"]
     do(d, 409, **body)
@@ -512,7 +530,9 @@ def test_purge_retry_keeps_the_original_generation_and_rejects_replaced_director
     assert not quarantine.exists() and (root.with_name("other") / "new").read_text() == "preserve"
 
 
-@pytest.mark.parametrize("already_removed,interrupted", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("already_removed,interrupted", [
+    (False, None), (True, None), (False, "archive"), (False, "projection"),
+])
 def test_purge_erases_hidden_history_drafts_archives_and_revision_index(lab, monkeypatch, already_removed, interrupted):
     import sqlite3
     import time
@@ -564,17 +584,22 @@ def test_purge_erases_hidden_history_drafts_archives_and_revision_index(lab, mon
 
     if interrupted:
         from tcode_agent.session import preflight, retirement
+        from tcode_agent.session.store_sqlite import SessionSQLiteStore
         def stop(*args, **kwargs):
-            raise OSError("injected interruption between marker and archive removal")
+            raise OSError("injected interruption after deletion marker")
         with monkeypatch.context() as m:
-            m.setattr(retirement, "_archives", stop)
+            if interrupted == "projection":
+                m.setattr(SessionSQLiteStore, "delete", stop)
+            else:
+                m.setattr(retirement, "_archives", stop)
             submit("purge_failed")
-        assert not count("sessions.sqlite", "sessions", "id")
+        assert count("sessions.sqlite", "sessions", "id") == int(interrupted == "projection")
         assert (base / "session_events/archive" / sid).exists()
-        SessionManager.clear_projection_cache()
-        preflight._retired.pop(Events.path_for(sid), None)
-        preflight._checked.pop(Events.path_for(sid), None)
-        assert sid not in preflight.scan(str(lab.root))
+        if interrupted == "archive":
+            SessionManager.clear_projection_cache()
+            preflight._retired.pop(Events.path_for(sid), None)
+            preflight._checked.pop(Events.path_for(sid), None)
+            assert sid not in preflight.scan(str(lab.root))
         assert Events.project(sid)["deleted"]
     submit("purged")
     assert not directory.exists()

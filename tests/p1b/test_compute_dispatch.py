@@ -1195,6 +1195,47 @@ def test_board_delete_terminal_only_preserves_receipts_and_history(rig):
         assert [row["id"] for row in s.owner().get(board)["issues"]] == [active, first]
 
 
+@pytest.mark.parametrize("failure", ["transient", "persistent", "delete_during_wait"])
+def test_busy_session_journal_does_not_lose_or_duplicate_station_job(rig, monkeypatch, failure):
+    from test_surface import start
+    from tcode_agent.file_lock import StateLockBusy
+    from tcode_agent.protocol.compute import ROOT
+    from tcode_agent.server import session_lifecycle
+    from tcode_agent.server.compute import sessions
+
+    with rig.server() as s:
+        owner = s.owner()
+        _, sid = start(s, owner)
+        original = sessions.session_link
+        calls = []
+        pending = set()
+        monkeypatch.setattr(session_lifecycle, "_SESSION_DELETE_PENDING", pending)
+
+        def contended(actor, key):
+            if key == sid:
+                calls.append(key)
+                if len(calls) == 2 or (failure == "persistent" and len(calls) > 2):
+                    if failure == "delete_during_wait":
+                        pending.add(key)
+                    raise StateLockBusy()
+            return original(actor, key)
+
+        monkeypatch.setattr(sessions, "session_link", contended)
+        request = data(owner, "busy")
+        response = owner.client.post(ROOT + "/jobs", json=request, headers={**owner.headers, "x-tcode-session": sid})
+        if failure == "transient":
+            assert response.status_code == 201, response.text
+            assert submit_session_job(owner, "busy", sid) == response.json()["execution_id"]
+            assert len(rig.rows()) == 1
+        else:
+            if failure == "persistent":
+                assert response.status_code == 503 and response.json()["acceptance"] == "rejected"
+                assert response.json()["request_id"] == request["request_id"]
+            else:
+                assert response.status_code == 409
+            assert not rig.rows() and not rig.count("submitTool") and not rig.held()
+
+
 def test_deletion_cannot_strand_a_job_in_admission(rig, monkeypatch):
     from test_surface import start
     from test_compute import wait

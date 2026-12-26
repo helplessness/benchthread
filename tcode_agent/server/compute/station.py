@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
+from ...file_lock import StateLockBusy
 from ...maintenance.paths import Blocked
 from ...protocol.compute import Action, Submission, input_fact
 from ...protocol.inference import digest
@@ -321,6 +323,10 @@ def release(db, row, now, *, executed=False, end=None, output=None):
         )
 
 
+class _BusyAtAdmission(Exception):
+    """Only raised before a session-linked reservation can commit."""
+
+
 class Station:
     def __init__(self, control):
         self.owner = control
@@ -408,7 +414,10 @@ class Station:
         if session is not None:
             from .sessions import session_link
 
-            session_link(actor, session)
+            try:
+                await asyncio.to_thread(session_link, actor, session)
+            except StateLockBusy:
+                raise self._busy_rejection(req) from None
         context = (
             dict(
                 rules=target.mapping["rules"], values=req.call_context.values, target_version=req.target_version
@@ -428,6 +437,26 @@ class Station:
             error = Rejected(503, "target_unavailable")
             error.request_id = req.request_id
             raise error from None
+
+        # The final session check must be inside admission. If its journal
+        # is briefly locked, release SQLite first and retry only that local
+        # transaction with the same request ID and all guards re-evaluated.
+        for delay in (0, .02, .05, .1, .2):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                return self._accept(actor, req, session)
+            except _BusyAtAdmission:
+                continue
+        raise self._busy_rejection(req)
+
+    @staticmethod
+    def _busy_rejection(req):
+        error = Rejected(503, "session_busy")
+        error.request_id = req.request_id
+        return error
+
+    def _accept(self, actor, req, session):
         catalog = Catalog()
         previous, target = self.admitted(actor, req, catalog)
         if previous:
@@ -468,6 +497,14 @@ class Station:
                 507,
                 "insufficient_storage",
             )
+            if session is not None:
+                from ..session_lifecycle import _SESSION_DELETE_PENDING
+                from .sessions import session_link
+                require(session not in _SESSION_DELETE_PENDING, 409, "version_conflict")
+                try:
+                    _, link = session_link(actor, session)
+                except StateLockBusy:
+                    raise _BusyAtAdmission from None
             if access:
                 worker = register_files(db, req, access, key, size=size, slots=slots)
                 self.before("reserved", key)
@@ -496,9 +533,7 @@ class Station:
             if isinstance(actor, Client):
                 spec["client_id"] = actor.client_id
             if session is not None:
-                from ..session_lifecycle import _SESSION_DELETE_PENDING
-                require(session not in _SESSION_DELETE_PENDING, 409, "version_conflict")
-                _, spec["session"] = session_link(actor, session)
+                spec["session"] = link
             db.execute(
                 """INSERT INTO station_request VALUES(
                 ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,1,?,'verifying')""",

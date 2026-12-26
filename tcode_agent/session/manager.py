@@ -887,6 +887,11 @@ class SessionManager:
                 cls._save_to_disk([staged_session.id], staged_session=staged_session,
                                   related_events_by_session=related_events_by_session)
 
+        await cls._run_locked_write(persist, staged_session=staged_session)
+
+    @classmethod
+    async def _run_locked_write(cls, persist, *, staged_session=None):
+        """Keep the session guard through disk I/O, including caller cancellation."""
         save = asyncio.create_task(asyncio.to_thread(persist))
         try:
             await asyncio.shield(save)
@@ -1705,6 +1710,7 @@ class SessionManager:
         def select():
             cls._load_from_disk()
             rows = []
+            resuming = state["status"] in {"purging", "purge_failed"}
             for sid, meta in SessionSQLiteStore.workspace_inventory(*owner):
                 if desktop_scope.managed():
                     if site and meta.get("private_site") != instance:
@@ -1714,7 +1720,7 @@ class SessionManager:
                     if meta.get("workspace_generation") != generation:
                         raise SessionOwnerConflict("unverified workspace generation")
                 session = cls._sessions.get(sid)
-                if (not session or not preflight.visible(sid)
+                if (not session or not preflight.visible(sid, include_deleted=resuming)
                         or (session.tenant_id, session.user_id, session.workspace_id) != owner
                         or session.metadata.get("workspace_generation") != meta.get("workspace_generation")):
                     raise SessionOwnerConflict("session changed during deletion")
@@ -1732,10 +1738,11 @@ class SessionManager:
         tenant_id: Optional[str] = None,
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
+        _retiring: tuple[str, str, str, int] | None = None,
     ):
         """持久删除匹配 Session，并为每条权威事件链写入终态墓碑。"""
         async with cls._get_lock():
-            cls._load_from_disk()
+            await asyncio.to_thread(cls._load_from_disk)
             has_requested_ids = session_ids is not None
             raw_session_ids = (
                 [session_ids]
@@ -1768,45 +1775,66 @@ class SessionManager:
 
             from .events import SessionEventStore
 
-            for session_id in target_ids:
-                await asyncio.to_thread(preflight.check, session_id, creating=True)
-            # 先把所有 Tombstone 可靠落盘，再删除查询投影。中途失败时仍
-            # 保留全部 SQLite 行，避免出现查询投影已清空但事件尚可复活。
-            for session_id in target_ids:
-                session = cls._sessions.get(session_id)
-                if session is None:
-                    continue
-                if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
-                    from ..server.desktop_permissions import set_mode
+            def persist():
+                from .. import desktop_scope
+                retired = set()
+                if _retiring and (not requested_ids or set(target_ids) != requested_ids):
+                    raise SessionOwnerConflict("workspace sessions changed")
+                for session_id in target_ids:
+                    if not _retiring:
+                        preflight.check(session_id, creating=True)
+                        continue
+                    session = cls._sessions[session_id]
+                    scope = (session.tenant_id, session.user_id, session.workspace_id,
+                             session.metadata.get("workspace_generation"))
+                    if scope[:3] != _retiring[:3] or (desktop_scope.managed() and scope != _retiring):
+                        raise SessionOwnerConflict("workspace generation changed")
+                    if preflight.deleted(session_id):
+                        # A purge can stop after the journal commit but before SQL deletion.
+                        if session_id not in preflight.retired_ids(None, scope):
+                            raise SessionOwnerConflict("unverified session retirement")
+                        retired.add(session_id)
+                # 先把所有 Tombstone 可靠落盘，再删除查询投影。中途失败时仍
+                # 保留全部 SQLite 行，避免出现查询投影已清空但事件尚可复活。
+                for session_id in target_ids:
+                    session = cls._sessions.get(session_id)
+                    if session is None:
+                        continue
+                    if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
+                        from ..server.desktop_permissions import set_mode
 
-                    set_mode(session, "ask")
-                projection = SessionEventStore.project(session_id)
-                SessionEventStore.append(
-                    session_id=session_id,
-                    event_type="session.deleted",
-                    payload={"source": "session.clear"},
-                    owner={
-                        "tenant_id": session.tenant_id,
-                        "user_id": session.user_id,
-                        "workspace_id": session.workspace_id,
-                    },
-                    idempotency_key=(
-                        f"session.deleted:{session_id}:clear-after:"
-                        f"{int(projection.get('last_sequence', 0) or 0)}"
-                    ),
-                )
+                        set_mode(session, "ask")
+                    if session_id in retired:
+                        continue
+                    projection = SessionEventStore.project(session_id)
+                    SessionEventStore.append(
+                        session_id=session_id,
+                        event_type="session.deleted",
+                        payload={"source": "session.clear"},
+                        owner={
+                            "tenant_id": session.tenant_id,
+                            "user_id": session.user_id,
+                            "workspace_id": session.workspace_id,
+                        },
+                        idempotency_key=(
+                            f"session.deleted:{session_id}:clear-after:"
+                            f"{int(projection.get('last_sequence', 0) or 0)}"
+                        ),
+                    )
 
-            for session_id in target_ids:
-                session = cls._sessions.get(session_id)
-                if session is None:
-                    continue
-                cls._sessions.pop(session_id, None)
-                SessionSQLiteStore.delete(
-                    session_id,
-                    tenant_id=session.tenant_id,
-                    user_id=session.user_id,
-                    workspace_id=session.workspace_id,
-                )
+                for session_id in target_ids:
+                    session = cls._sessions.get(session_id)
+                    if session is None:
+                        continue
+                    SessionSQLiteStore.delete(
+                        session_id,
+                        tenant_id=session.tenant_id,
+                        user_id=session.user_id,
+                        workspace_id=session.workspace_id,
+                    )
+                    cls._sessions.pop(session_id, None)
+
+            await cls._run_locked_write(persist)
 
     @classmethod
     def get_all_sync(

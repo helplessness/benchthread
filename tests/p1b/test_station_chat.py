@@ -239,7 +239,7 @@ def test_exact_version_and_scope_only(monkeypatch):
             chat.selected_files("actor", invalid)
 
 
-@pytest.mark.parametrize("case", ["preflight", "different_request", "no_proof", "late_timeout"])
+@pytest.mark.parametrize("case", ["preflight", "busy", "different_request", "no_proof", "late_timeout"])
 def test_only_verified_preflight_rejection_can_report_not_sent(target, monkeypatch, case):
     monkeypatch.setattr(chat, "subject", lambda actor: ("site", "tenant", "subject"))
     actor = SimpleNamespace(check=lambda: True)
@@ -248,9 +248,9 @@ def test_only_verified_preflight_rejection_can_report_not_sent(target, monkeypat
     async def fail(_actor, request, *, session):
         if case == "late_timeout":
             raise TimeoutError()
-        error = chat.Rejected(503, "target_unavailable")
+        error = chat.Rejected(503, "session_busy" if case == "busy" else "target_unavailable")
         if case != "no_proof":
-            error.request_id = request.request_id if case == "preflight" else "other"
+            error.request_id = request.request_id if case in {"preflight", "busy"} else "other"
         raise error
 
     service = SimpleNamespace(targets=lambda _: {"targets": [target]}, submit=AsyncMock(side_effect=fail))
@@ -266,7 +266,7 @@ def test_only_verified_preflight_rejection_can_report_not_sent(target, monkeypat
         active_origin.reset(stamp)
     service.submit.assert_awaited_once()
     assert answer.metadata["should_end_turn"] and not answer.metadata.get("accepted_async")
-    if case == "preflight":
+    if case in {"preflight", "busy"}:
         assert answer.metadata["submission_state"] == "submission_not_sent" and "未提交" in answer.output
     else:
         assert "submission_state" not in answer.metadata and "请勿重复提交" in answer.output

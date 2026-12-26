@@ -203,13 +203,16 @@ def test_purge_waits_for_tracker_and_scheduler_and_respects_the_actual_owner(tmp
         return bool(scheduled)
     scheduler = SimpleNamespace(store=SimpleNamespace(has_running_workspace_task=running))
     monkeypatch.setattr(api, "get_scheduled_task_service", lambda: scheduler)
-    def tasks(*args, **kwargs):
+    folder = tmp_path / "workspace"
+    folder.mkdir()
+    sources = {}
+    def tasks(workdir, **kwargs):
         assert kwargs["include_deleted"] and kwargs["kind"] == "symphony_local_issue"
-        return tracked
+        return sources.get(workdir, tracked)
     monkeypatch.setattr(api.SharedTracker, "list_tasks", tasks)
 
     def idle():
-        return api._jobs_idle(tmp_path, OWNER, tmp_path, tmp_path / "quarantine")
+        return api._jobs_idle(tmp_path, OWNER, folder, tmp_path / "quarantine")
 
     assert idle()
     scheduled.append("run")
@@ -219,6 +222,10 @@ def test_purge_waits_for_tracker_and_scheduler_and_respects_the_actual_owner(tmp
     assert idle()
     tracked.append(dict(workspace=owner, status="running"))
     assert not idle()
+    for where in (folder, tmp_path):
+        sources[str(where)] = []
+        assert not idle()
+        sources.clear()
     tracked[-1].update(status="failed", metadata={"workspace_purge": {"remote_terminated": False}})
     assert not idle()
     tracked[-1]["metadata"]["workspace_purge"]["remote_terminated"] = True

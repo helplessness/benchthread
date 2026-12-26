@@ -1,6 +1,7 @@
 """Bind standard Job Protocol calls to the current site, principal, session and files."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -193,11 +194,11 @@ class Turn:
         ]
         return {f"mcp_{_SERVER}_{item['tool']}": item for item in tools}
 
-    def _inspect_job(self, data, method):
+    async def _inspect_job(self, data, method):
         from .sessions import session_link
         key = data.get("job_id")
         require(isinstance(key, str) and re.fullmatch("exec-[0-9a-f]{32}", key))
-        _, link = session_link(self.actor, self.origin["session_id"])
+        _, link = await asyncio.to_thread(session_link, self.actor, self.origin["session_id"])
         with self.service.store.open() as db:
             row = self.service.read(db, self.actor, key)
         require(json.loads(row["approved_spec_ref"]).get("session") == link, 404)
@@ -233,7 +234,7 @@ class Turn:
                 require(items, 403)
                 result = dict(ok=True, tools=items)
             elif method in {"get_job_status", "collect_job_result"}:
-                result = self._inspect_job(data, method)
+                result = await self._inspect_job(data, method)
             else:
                 require(method == "submit_job")
                 # submit_job is normalized and admitted by the common MCP proxy.
@@ -265,14 +266,17 @@ class Turn:
             log.warning("Site Job Protocol %s unavailable (%s)", method, type(error).__name__)
             if method != "submit_job":
                 return ToolResult(title="异步任务", output="", error="当前会话无法访问该工具或任务。")
-            # Only the read-only preflight can reject this exact attempt with proof
-            # that it never reserved a slot. A timeout during admission is ambiguous.
+            # Only an explicit, request-bound rejection before reservation can
+            # prove no submission. A generic timeout during admission is ambiguous.
             if dispatching and isinstance(error, Rejected) and error.code == "admission_paused":
                 return stop("该工具已暂停接收新任务，本次未提交。已提交的任务仍可查看。",
                             submission_state="submission_not_sent")
             if (dispatching and isinstance(error, Rejected) and error.status == 503
-                    and error.code == "target_unavailable"
+                    and error.code in {"target_unavailable", "session_busy"}
                     and getattr(error, "request_id", None) == request.request_id):
+                if error.code == "session_busy":
+                    return stop("会话正在保存，本次任务未提交。请稍后再试。",
+                                submission_state="submission_not_sent")
                 return stop("暂时无法连接本站计算服务，本次请求未提交。请稍后再试。",
                             submission_state="submission_not_sent")
             if not dispatching:

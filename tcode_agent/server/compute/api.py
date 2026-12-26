@@ -141,7 +141,7 @@ def failure(status, reason=None, *, request_id=None):
     elif status == 503 and reason == "recovery_required":
         code = "maintenance_restricted"
     body = dict(reason_code=code, next_action=action, retryable=False, trace_id=uuid4().hex)
-    if status == 503 and reason == "target_unavailable" and request_id:
+    if status == 503 and reason in {"target_unavailable", "session_busy"} and request_id:
         body.update(acceptance="rejected", request_id=request_id)
     if status == 202:
         body.update(acceptance="pending", handoff_state="unknown", request_id=request_id)

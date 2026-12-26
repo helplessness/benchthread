@@ -25,10 +25,7 @@ from ..scheduled_tasks import get_scheduled_task_service
 from ..session.manager import SessionManager
 from ..team.registry import WorkerRegistry
 from . import workdirs as workdir_utils
-from ._shared import (
-    _cancel_symphony_issues_for_session,
-    _terminate_session_processes,
-)
+from ._shared import _terminate_session_processes
 from .workspace_scope import (
     _create_user_workdir,
     _list_user_workdirs,
@@ -107,7 +104,7 @@ async def _quiesce_workspace_sessions(
 ) -> dict[str, Any]:
     owner = _session_owner_kwargs(workspace_context, include_workspace=True)
     server_workdir = ServerState.get_workdir()
-    persisted_sessions = SessionManager.get_all_sync()
+    persisted_sessions = await asyncio.to_thread(SessionManager.get_all_sync)
     matched_sessions = {
         session.id: session
         for session in persisted_sessions.values()
@@ -350,8 +347,11 @@ def _jobs_idle(root, context, target, quarantine):
     if get_scheduled_task_service().store.has_running_workspace_task(*key):
         return False
     folder = target if target.exists() else quarantine
-    if folder.exists():
-        tasks = SharedTracker.list_tasks(str(folder), kind="symphony_local_issue", include_deleted=True)
+    # The async board also reads the server tracker, even after quarantine.
+    for store in dict.fromkeys((Path(root), folder)):
+        if not store.exists():
+            continue
+        tasks = SharedTracker.list_tasks(str(store), kind="symphony_local_issue", include_deleted=True)
         for task in tasks:
             workspace = task.get("workspace") or {}
             if _record_owner_key(workspace) != key:
@@ -399,7 +399,6 @@ async def _purge_workspace_data(
     expected_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     server_workdir = ServerState.get_workdir()
-    owner = _session_owner_kwargs(workspace_context, include_workspace=True)
     key = _workspace_owner_key(workspace_context)
     target = workdir_utils.resolve_user_workdir_path(
         server_workdir,
@@ -429,11 +428,10 @@ async def _purge_workspace_data(
 
         try:
             checkpoint("fencing")
+            # Trash already stopped this project's sessions. The fenced,
+            # owner-checked inventory is authoritative here. Never cancel other
+            # jobs or re-scan every open journal to make deletion go through.
             session_rows = await require_purge_idle(workspace_context)
-            checkpoint("quiescing_sessions")
-            sessions = await _quiesce_workspace_sessions(workspace_context)
-            for session in session_rows:
-                await _cancel_symphony_issues_for_session(session.id)
 
             checkpoint("sandbox_cleanup")
             sandbox_cleanup: dict[str, Any] = {"status": "disabled"}
@@ -468,14 +466,6 @@ async def _purge_workspace_data(
                     raise RuntimeError(
                         "sandbox runner does not confirm purge_data support; upgrade runner before retrying"
                     )
-            if sessions["warnings"]:
-                raise RuntimeError(
-                    "; ".join(
-                        f"session {session_id}: {error}"
-                        for session_id, error in sessions["warnings"].items()
-                    )
-                )
-
             checkpoint("workspace_data_cleanup")
             from .job_protocol import retire_workspace_jobs
             from ..workspace.write_receipt import purge_workspace_receipts
@@ -524,13 +514,12 @@ async def _purge_workspace_data(
             checkpoint("metadata_cleanup")
             for session in session_rows:
                 await WorkerRegistry.delete(session.id)
-            # 必须为每条根/子 Session 的 canonical event log 写入墓碑。
-            # 仅清 SQLite 会在重启重放快照时复活；按实际 workdir 收集 ID
-            # 还能覆盖旧版本写错 owner metadata 的历史 Session。
+            # 先按已核验的归属和代次写入删除标记，再清除历史正文。
             from ..session.retirement import erase_deleted_history
             ids = [session.id for session in session_rows]
             if ids:
-                await SessionManager.clear(session_ids=ids)
+                # Normal list/get visibility intentionally hides this workspace.
+                await SessionManager.clear(session_ids=ids, _retiring=(*key, current["generation"] - 1))
             await asyncio.to_thread(
                 erase_deleted_history, server_workdir, workspace_context, current["generation"] - 1, ids,
             )
