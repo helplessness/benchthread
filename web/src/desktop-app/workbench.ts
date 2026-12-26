@@ -191,7 +191,7 @@ export function createWorkbench(openTaskBoard?: () => void) {
       if ((error as {retryable?:boolean}).retryable) interrupt(site);
       else {
         retire(site.id, error instanceof Error ? error.message : '请重新核对站点');
-        if ((error as {status?:number}).status === 401) void sync(site.id);
+        if ((error as {status?:number}).status === 401) void sync(site.id, site.binding);
       }
     }
   }
@@ -212,9 +212,9 @@ export function createWorkbench(openTaskBoard?: () => void) {
     refreshing.set(key, job);
     return job;
   }
-  async function sync(check?: string) {
+  async function sync(check?: string, rejectedBinding?: string) {
     const seq = ++lifecycle;
-    const result = await desktop?.siteAccount?.({ action: check ? 'check' : 'list', id: check, background: true }).catch(() => undefined);
+    const result = await desktop?.siteAccount?.({ action: check ? 'check' : 'list', id: check, background: true, binding: rejectedBinding }).catch(() => undefined);
     if (closed || lifecycle !== seq || !result?.sites) return;
     const list = result.sites;
     for (const prior of groups()) {
@@ -371,7 +371,7 @@ export function createWorkbench(openTaskBoard?: () => void) {
       const group = section(s.id);
       if (group && !group.recovery) interrupt(group.site);
     } else if (data.kind === 'retired') {
-      retire(s.id, '当前登录已失效，请重新连接。'); void sync(s.id);
+      retire(s.id, '当前登录已失效，请重新连接。'); void sync(s.id, s.binding);
     } else if (data.kind === 'opened' && pending?.frame === f && pending.seq === data.request) {
       const op = pending;
       clearTimeout(op.timer);

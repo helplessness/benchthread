@@ -63,9 +63,15 @@ describe('list-first services and tasks', () => {
     expect(html).not.toContain('取消时间');
   });
   it('keeps offline, limited, searched and truly empty scopes distinct', () => {
-    const sources = [{ value: 'site:a', name: 'A', offline: true }, { value: 'site:b', name: 'B' }];
+    const sources = [{ value: 'site:a', name: 'A', problem: '离线' as const }, { value: 'site:b', name: 'B' }];
     const flags = { busy: false, failed: false, partial: false, search: '' };
     expect(boardSummary(0, 'site:a', sources, flags).counter).toBe('离线');
+    const auth = [{ ...sources[0], problem: '需登录' as const }, sources[1]];
+    expect(boardSummary(0, 'site:a', auth, flags)).toMatchObject({counter:'需登录', action:'登录'});
+    expect(boardSummary(0, '', auth, flags).empty).not.toContain('自动更新');
+    expect(boardSummary(1, 'site:b', auth, flags)).toMatchObject({counter:'1 项', action:''});
+    expect(boardSummary(0, 'site:a', [{...auth[0],problem:'需核对'}], flags).action).toBe('核对服务器');
+    expect(boardSummary(0, 'site:a', [{...auth[0],problem:'暂不可用'}], flags).empty).not.toContain('离线');
     expect(boardSummary(0, '', sources, flags).empty).toContain('恢复连接');
     expect(boardSummary(2, '', sources, flags).counter).toBe('可见 2 项');
     for (const scope of ['site:b', 'local', 'external']) {

@@ -577,6 +577,22 @@ test('a recent workspace read avoids redundant probes, never an explicit revocat
   assert.equal((await f.act('check', a)).sites[0].status, 'reauth');
 });
 
+test('a rejected live binding checks immediately without probing another login', async t => {
+  const f = scenario(t);
+  const a = await f.login(A, false);
+  const b = await f.login(B, false);
+  const { sites } = await f.act('list');
+  const binding = id => sites.find(s => s.id === id).binding;
+  await f.act('workspace', a, { binding: binding(a) });
+  f.server(A).revoked = true;
+  const before = f.calls.length;
+  await f.act('check', a, { background: true, binding: binding(b) });
+  assert.equal(f.calls.length, before);
+  const after = await f.act('check', a, { background: true, binding: binding(a) });
+  assert.equal(after.sites.find(s => s.id === a).status, 'reauth');
+  assert.equal(after.sites.find(s => s.id === b).status, 'online');
+});
+
 test('P6 same-name origins, cross-site bindings and late replies after logout', async t => {
   const f = scenario(t);
   const a = await f.login(A, false), b = await f.login(B, false);

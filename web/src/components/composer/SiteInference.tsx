@@ -264,13 +264,14 @@ type Models = ReturnType<typeof createSiteModels>;
 
 export function siteNotice(label: string, status: Connection['status'] | undefined, group: Group | undefined,
     loaded: boolean, busy: boolean) {
-  if (busy || status === 'authorizing') return { message: '请在浏览器完成登录', action: '取消登录' };
+  if (busy || status === 'authorizing') return { message: '请完成站点登录', action: '取消登录' };
   if (status === 'review') return { message: label + ' 的身份已变化', action: '管理连接' };
   if (status === 'reauth') return { message: label + ' 需要登录', action: '登录' };
   if (status === 'checking' || !loaded) return { message: '正在连接 ' + label, action: '' };
-  if (status === 'offline' || group?.error === 'unavailable') return { message: label + ' 暂时离线', action: '重试' };
+  if (status === 'offline') return { message: label + ' 暂时离线', action: '重试' };
   if (!status || group?.error === 'credential_expired') return { message: '请核对 ' + label + ' 的连接', action: '管理连接' };
-  if (!group) return { message: '暂时无法获取模型', action: '重试' };
+  if (!group || group.error === 'unavailable') return { message: label + ' · 模型暂不可用', action: '重试' };
+  if (group.error === 'authorization_revoked') return { message: label + ' · 未授权使用此模型', action: '刷新' };
   return group.models.length ? { message: '请重新选择模型', action: '选择模型' }
     : { message: label + ' 暂无可用模型', action: '刷新' };
 }

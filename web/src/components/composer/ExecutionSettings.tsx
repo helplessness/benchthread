@@ -162,7 +162,7 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
             </Show>
             <For each={props.model.sites?.()}>{group =>
               <optgroup label={(group.models[0]?.official ? '官方云端' : '自建 · ' + group.label) + ' · ' + new URL(group.origin).host}>
-                <For each={group.models} fallback={<option disabled>{group.error ? '站点不可用' : '暂无授权模型'}</option>}>
+                <For each={group.models} fallback={<option disabled>{group.error ? '模型暂不可用' : '暂无授权模型'}</option>}>
                   {v => <option value={v.ref} title={v.id}>{v.name} · {group.models.filter(m => m.name === v.name).length > 1 ? v.id : group.label}</option>}
                 </For>
               </optgroup>

@@ -330,6 +330,18 @@ describe('installed Web selection', () => {
     h.command('navigate', 'mcp');
     expect(child.postMessage).toHaveBeenLastCalledWith({kind:'navigate', page:'mcp'}, url);
   });
+  it('checks the exact revoked binding even immediately after a healthy read', async () => {
+    const { h, event } = await opened();
+    station.mockClear().mockResolvedValue({sites:[{...site, status:'reauth', binding:undefined}]});
+    await event({kind:'retired'});
+    await Promise.resolve();
+    expect(station.mock.calls.map(([cmd]) => cmd)).toContainEqual({
+      action:'check', id:site.id, background:true, binding:site.binding
+    });
+    expect(h.section(site.id)?.site.status).toBe('reauth');
+    expect(h.frames()).toHaveLength(0);
+  });
+
   it('retires content on account change and ignores late page events', async () => {
     const {h,event} = await opened();
     station.mockResolvedValueOnce({ sites: [{ ...site, binding: 'b' }] });

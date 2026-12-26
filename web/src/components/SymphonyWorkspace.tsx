@@ -23,16 +23,27 @@ import WorkflowWorkspacePanel from './WorkflowWorkspacePanel';
 
 export function boardSummary(count: number, source: string, sites: ReturnType<BoardOverview['sources']>,
   flags: { busy: boolean; failed: boolean; partial: boolean; search: string }) {
-  const offline = sites.some(s => s.offline && (!source || s.value === source));
-  const incomplete = offline || flags.failed;
+  const problems = sites.filter(s => s.problem && (!source || s.value === source));
+  const problem = source ? problems[0]?.problem : undefined;
+  const incomplete = problems.length > 0 || flags.failed;
   const counter = count || (!incomplete && !flags.busy)
     ? (incomplete ? '可见 ' : flags.partial ? '最近 ' : '') + count + ' 项'
-    : (offline ? (source ? '离线' : '部分离线') : flags.failed ? '暂不可用' : '读取中');
-  const empty = offline ? (source ? '站点暂时离线，恢复连接后会自动更新。' : '当前没有可见任务。离线站点恢复连接后会自动更新。')
+    : problem || (problems.length ? '部分不可用' : flags.failed ? '暂不可用' : '读取中');
+  const message = {
+    '需登录': '登录本站后即可查看任务。',
+    '需核对': '请先核对服务器身份。',
+    '连接中': '正在连接站点…',
+    '离线': '站点暂时离线，恢复连接后会自动更新。',
+    '暂不可用': '暂时无法读取本站任务，请稍后刷新。',
+  };
+  const empty = problem ? message[problem]
+    : problems.length ? (problems.every(s => s.problem === '离线')
+      ? '当前没有可见任务。离线站点恢复连接后会自动更新。' : '部分站点暂不可用，请选择对应站点查看原因。')
     : flags.failed ? '暂时无法读取任务，请稍后刷新。'
     : flags.busy ? '正在读取任务…'
     : flags.search.trim() ? '没有匹配的任务，请更换搜索词。' : '这个范围还没有任务，可切换上方范围查看。';
-  return { counter, empty };
+  const action = problem === '需登录' ? '登录' : problem === '需核对' ? '核对服务器' : '';
+  return { counter, empty, action };
 }
 
 // A previous acceptance proves identity only. A site awaiting reconciliation
@@ -1169,10 +1180,11 @@ export default function SymphonyWorkspace(props: {
               <Show when={props.overview}>{overview => <>
                 <div class="bench-job-filters">
                   <For each={[{value:'',name:'全部'}, {value:'local', name:'本机'}, ...overview().sources(),
-                    {value:'external', name:'第三方'}]}>
+                    {value:'external', name:'本机直连 MCP'}]}>
                     {choice => <button type="button" aria-pressed={source() === choice.value}
-                      onClick={() => filterSource(choice.value)} title={choice.name}>
-                      {choice.name}{'offline' in choice && choice.offline ? ' · 离线' : ''}
+                      onClick={() => filterSource(choice.value)}
+                      title={choice.value === 'external' ? '本机单独配置的远程 MCP。外部应用提交到站点的任务请在对应站点查看。' : choice.name}>
+                      {choice.name}{'problem' in choice && choice.problem ? ' · ' + choice.problem : ''}
                     </button>}
                   </For>
                 </div>
@@ -1265,7 +1277,14 @@ export default function SymphonyWorkspace(props: {
             </div>
 
             <div class="tcode-scrollbar bench-queue-body">
-              <Show when={issues().length} fallback={<p class="bench-queue-empty" role="status">{boardText().empty}</p>}>
+              <Show when={issues().length} fallback={
+                <div class="bench-queue-empty">
+                  <p role="status">{boardText().empty}</p>
+                  <Show when={props.overview?.reconnect && boardText().action}>
+                    <button type="button" class="bench-action mt-2" onClick={() => props.overview?.reconnect?.(source())}>{boardText().action}</button>
+                  </Show>
+                </div>
+              }>
               <div class="bench-queue-columns">
                 <For each={ISSUE_KANBAN_COLUMNS}>
                   {(column) => (

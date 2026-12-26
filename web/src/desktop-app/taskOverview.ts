@@ -4,8 +4,9 @@ import { onResultSaved } from '../api/computeFiles';
 import type { SymphonyLocalIssue } from '../api/symphony';
 import { desktop } from './bridge';
 import { completionBanner, LOCAL_BATCH } from './notifications';
+import { loginAgain } from './SiteConnections';
 import { marker, taskHistory, type TaskCursor } from './taskHistory';
-import { host, request, usable, where, type Selection, type Site, type Workbench } from './workbench';
+import { host, manage, request, usable, where, type Selection, type Site, type Workbench } from './workbench';
 
 // A site supplies display facts. Only the shell adds routing and navigation.
 export type TaskSummary = {
@@ -23,7 +24,16 @@ type LocalRef = {
 };
 type Snapshot = { site: Site; jobs: TaskSummary[]; error?: boolean };
 type JobPage = { jobs: TaskSummary[]; next: number | null };
-type Source = { value: string; name: string; offline?: boolean };
+type Source = { value: string; name: string; problem?: '需登录' | '需核对' | '连接中' | '离线' | '暂不可用' };
+
+export function sourceProblem(group: ReturnType<Workbench['groups']>[number], readFailed: boolean): Source['problem'] {
+  const { site } = group;
+  if (site.status === 'reauth') return '需登录';
+  if (site.status === 'review') return '需核对';
+  if (site.status === 'checking' || site.status === 'authorizing') return '连接中';
+  if (group.recovery || group.locked || site.status === 'offline') return '离线';
+  if (!usable(site) || group.error || readFailed) return '暂不可用';
+}
 export type BoardRow = {
   key: string; issue: SymphonyLocalIssue; source: string; route: string;
   later?: boolean; unresolved?: boolean; status?: string; delivery: string; open?: () => void; origin?: () => void;
@@ -33,6 +43,7 @@ export type BoardOverview = {
   busy: () => boolean; error: () => string; close: () => void;
   verifiedAt?: (source: string) => number;
   focusSource?: () => { value: string } | undefined;
+  reconnect?: (value: string) => void;
 };
 
 const scope = (s: Site) => [s.origin, s.instance, s.subject.tenant, s.subject.userId];
@@ -292,7 +303,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
       ix.focus = undefined;
       if ([401, 403].includes((err as {status?: number})?.status || 0)) {
         retire(ix, true);
-        void hub.sync(ix.site.id);
+        void hub.sync(ix.site.id, ix.site.binding);
       }
     } finally {
       ix.running = false;
@@ -406,9 +417,16 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
       window.removeEventListener(LOCAL_BATCH, localBatch);
     });
   });
+  const reconnect = (value: string) => {
+    const site = hub.groups().find(g => location(g.site as Site) === value)?.site;
+    if (!visible() || !site || !['reauth', 'review'].includes(site.status)) return;
+    close();
+    if (site.status === 'review') manage();
+    else void loginAgain(site.id, site.origin).then(opened => { if (!opened) manage(); });
+  };
   const choices = createMemo(() => hub.groups().map(g => ({
     value: location(g.site as Site), name: name(g.site as Site),
-    offline: !usable(g.site) || !valid(g.site) || !!pages().get(g.site.id)?.error,
+    problem: sourceProblem(g, !!pages().get(g.site.id)?.error),
   })), [], { equals: same });
   const rows = createMemo(() => {
     const names = new Map(choices().map(c => [c.value, c.name]));
@@ -419,6 +437,6 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
   });
   return {
     visible, display: () => { show(true); tick(true); },
-    board: { rows, sources: choices, verifiedAt: (source: string) => verified().get(source) || 0, focusSource, refresh: () => tick(true), busy: listing, error: problem, close } satisfies BoardOverview,
+    board: { rows, sources: choices, reconnect, verifiedAt: (source: string) => verified().get(source) || 0, focusSource, refresh: () => tick(true), busy: listing, error: problem, close } satisfies BoardOverview,
   };
 }

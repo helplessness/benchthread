@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { deliveryLabel, mergeTasks, readTaskPages, reconcileTasks, type TaskSummary } from './taskOverview';
+import { sourceProblem, deliveryLabel, mergeTasks, readTaskPages, reconcileTasks, type TaskSummary } from './taskOverview';
 import { marker, taskHistory } from './taskHistory';
 import { type Site, where } from './workbench';
 
@@ -8,6 +8,15 @@ const a: Site = {
   status: 'online', subject: {userId:'owner1', email:'me@example.test', tenant:'lab'},
   registration: 'invite', official:false, remember:true, warning:false,
 };
+it('separates login, certificate review, disconnection and a failed board read', () => {
+  expect(sourceProblem({site:a},false)).toBeUndefined();
+  expect(sourceProblem({site:a},true)).toBe('暂不可用');
+  expect(sourceProblem({site:a, recovery:{due:0,attempt:1,fallbackExpiry:1}},false)).toBe('离线');
+  expect(sourceProblem({site:{...a,status:'reauth'}},true)).toBe('需登录');
+  expect(sourceProblem({site:{...a,status:'review'}},true)).toBe('需核对');
+  expect(sourceProblem({site:{...a,status:'checking'}},false)).toBe('连接中');
+});
+
 const b = {...a, origin:'https://two.test', id:'id2', instance:'s2', binding:'bound2'};
 const c = {...a, origin:'https://office.test', id:'id3', instance:'o', binding:'bound3', official:true};
 const job: TaskSummary = {

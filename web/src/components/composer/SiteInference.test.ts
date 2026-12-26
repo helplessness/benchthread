@@ -99,7 +99,13 @@ it('offers a single relevant next action while disconnected and never treats a c
   const state = (status: Parameters<typeof siteNotice>[1]) => siteNotice('实验室', status, undefined, true, false);
   expect(state('reauth')).toEqual({ message: '实验室 需要登录', action: '登录' });
   expect(state('review').action).toBe('管理连接');
-  expect(state('offline').action).toBe('重试');
+  expect(state('offline')).toEqual({ message: '实验室 暂时离线', action: '重试' });
+  const group = { site: 's', label: '实验室', origin: 'https://lab.test', models: [], error: 'unavailable' };
+  expect(siteNotice('实验室', 'online', group, true, false)).toEqual({ message: '实验室 · 模型暂不可用', action: '重试' });
+  expect(siteNotice('实验室', 'reauth', group, true, false)).toEqual(state('reauth'));
+  expect(siteNotice('实验室', 'offline', group, true, false)).toEqual(state('offline'));
+  expect(siteNotice('实验室', 'online', { ...group, error: 'authorization_revoked' }, true, false).message).toContain('未授权');
+  expect(state('authorizing').message).not.toContain('浏览器');
   expect(state('authorizing').action).toBe('取消登录');
   expect(siteNotice('实验室', 'reauth', undefined, true, true).action).toBe('取消登录');
   expect(state('checking').action).toBe('');

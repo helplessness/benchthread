@@ -418,8 +418,11 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
       // and explicitly retries. Do not erase the saved binding on denial.
       if (id && !payload.background && selected[0]?.sealed && !selected[0].live && vaultReady === false) vaultReady = undefined;
       await Promise.all(selected.map(item => {
+        // A denial from the bound page takes precedence over a recent successful read.
+        // It must never probe a replacement login or unlock a sealed credential.
+        if (payload.binding && (!id || !item.live || payload.binding !== inference.binding(item))) return;
         const age = clock() - workspaceSeen.get(item);
-        if (payload.background && !item.offline && !item.pendingSave && item.live?.expires > clock() + REFRESH_WINDOW &&
+        if (payload.background && !payload.binding && !item.offline && !item.pendingSave && item.live?.expires > clock() + REFRESH_WINDOW &&
             age >= 0 && age < 30) return;
         return check(item);
       }));
