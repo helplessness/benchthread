@@ -34,6 +34,7 @@ import ArtifactDirectoryCard, { directoryFromTool, withoutDirectoryEcho } from '
 import { publishedFileAliases } from '../utils/inlineFiles';
 
 interface ChatViewProps {
+  workspaceLabel: string;
   places: SessionPlaceStore;
   turns: PresentedChatTurn[];
   onStartConversation?: () => void;
@@ -754,7 +755,7 @@ export default function ChatView(props: ChatViewProps) {
               <Show when={(sessionStore.currentSession()?.metadata?.harness?.runtime_id || 'tcode-native') === 'tcode-native'}>
                 <span>{agentDisplayLabel(sessionStore.selectedAgentName())}</span>
               </Show>
-              <Show when={sessionStore.currentSession()?.workdir_name}>{name =>
+              <Show when={props.workspaceLabel}>{name =>
                 <span title={name()}><StudioGlyph name="assets" size={13}/>{name()}</span>
               }</Show>
             </small>

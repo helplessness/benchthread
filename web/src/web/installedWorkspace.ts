@@ -11,6 +11,7 @@ import type { createSessionNavigator } from '../stores/sessionNavigation';
 // neither local sessions nor data to be submitted to a model.
 export function bindWorkspace(props: {
   ready: () => boolean; navigation: ReturnType<typeof createSessionNavigator>;
+  refreshDirectory: () => Promise<unknown>;
   navigate: (page: StudioPage) => void; history: () => void; skills: () => void;
   focusJob: (job: { id: string; account: boolean; workspaceId?: string; sessionId?: string }, pending?: JobRead) => void;
 }) {
@@ -48,6 +49,11 @@ export function bindWorkspace(props: {
       return;
     }
     if (!props.ready()) return;
+    if (data.kind === 'directory-changed') {
+      // Use the site's own authenticated directory, never a path or label supplied by the host.
+      void props.refreshDirectory().catch(() => undefined);
+      return;
+    }
     if (data.kind === 'restore-input' && selected && !opening) {
       window.dispatchEvent(new Event('tcode:restore-input'));
       return;

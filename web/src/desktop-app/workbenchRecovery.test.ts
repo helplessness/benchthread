@@ -446,6 +446,29 @@ describe('installed Web selection', () => {
     h.command('history');
     expect(child.postMessage.mock.calls.slice(-1)[0]?.[0].kind).toBe('history');
   });
+  it('refreshes the installed directory only for workspace changes, without reloading the editor', async () => {
+    const { h, child } = await opened();
+    const frame = h.frames()[0];
+    child.postMessage.mockClear();
+    const row = { ...index.projects[0], name: '站内实验', folder: { alias: '', pinned: false, rank: 2 } };
+    const another = { ...row, workspace_id: 'other', name: '另一个项目', sessions: [] };
+    async function publish(...projects: (typeof row)[]) {
+      station.mockResolvedValueOnce({ ...response, workspace: { projects } });
+      await h.refresh(site.id, true);
+    }
+    await publish(row, another);
+    const renamed = { ...row, folder: { ...row.folder, alias: '实验书签' } };
+    await publish(renamed, another);
+    expect(h.view()?.project.folder?.alias).toBe('实验书签');
+    await publish(another, { ...renamed, folder: { ...renamed.folder, pinned: true, rank: 0 },
+      sessions: [{ ...item, updated: 12 }] });
+    expect(child.postMessage).toHaveBeenCalledTimes(2);
+    await publish(renamed, { ...another, generation: 2 });
+    await publish(renamed);
+    expect(child.postMessage.mock.calls).toEqual(Array.from({ length: 4 }, () => [{kind:'directory-changed'}, url]));
+    expect(h.frames()[0]).toBe(frame);
+    expect(h.view()?.detail.session_id).toBe('one');
+  });
   it('keeps the editor mounted during repeated checks and three real changes to access expiry', async () => {
     const {h,child} = await opened();
     const previous = [h.view(), h.groups(), h.frames()];

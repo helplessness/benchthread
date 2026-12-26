@@ -444,7 +444,9 @@ export default function App(props: AppProps) {
   };
   createEffect(on(identity, () => { void refreshDirectory().catch(() => undefined); }));
   const workdirs = () => directory()?.owner === identity() ? directory()!.rows : [];
-  const workspaceLabels = createMemo(() => new Map(workdirs().map(row => [row.name, row.project_name || row.display_name || row.name])));
+  const workspaceLabels = createMemo(() => new Map(workdirs().map(row => [
+    row.name, (namedSite && row.folder?.alias) || row.project_name || row.display_name || row.name,
+  ])));
   const workspaceLabel = (id: string) => workspaceDisplayLabel(id, workspaceLabels().get(id));
   const seenScheduledNotificationIds = new Set<string>();
 
@@ -1175,7 +1177,7 @@ export default function App(props: AppProps) {
     if (firstLine) {
       return firstLine.slice(0, 78);
     }
-    if (session?.workdir_name) return session.workdir_name;
+    if (session?.workdir_name) return workspaceLabel(currentWorkspaceId());
     return '欢迎来到 Tcode 编排工作台';
   });
   const currentGoalLabel = createMemo(() => {
@@ -1203,7 +1205,7 @@ export default function App(props: AppProps) {
       return sessionStore.status() || '编排任务正在执行中。';
     }
     if (currentSession()?.workdir_name) {
-      return `工作目录：${currentSession()?.workdir_name}`;
+      return `工作目录：${workspaceLabel(currentWorkspaceId())}`;
     }
     if (sessionStore.currentSessionId() && sessionStore.messages().length > 0) {
       return '会话历史已恢复，正在同步工作目录与流程信息。';
@@ -1314,7 +1316,7 @@ export default function App(props: AppProps) {
     } catch (error) { await showFeedback(error instanceof Error ? error.message : '无法打开搜索结果，请重试'); }
   };
   const stationCommand = bindWorkspace({ ready: () => workspaceInitState() === 'ready', navigation, navigate,
-    history: openHistoryModal, skills: openSkillCenter, focusJob });
+    history: openHistoryModal, skills: openSkillCenter, focusJob, refreshDirectory });
   const handleStartConversation = () => {
     if (sessionStore.currentSessionId()) window.dispatchEvent(new CustomEvent('tcode-focus-composer'));
     else openSessionLauncher();
@@ -1535,7 +1537,7 @@ export default function App(props: AppProps) {
                     <div class="studio-chat-body min-h-0 flex flex-1 flex-col">
                       <Suspense fallback={<LazyPanelFallback label="正在加载对话..." />}>
                         <ChatView
-                          turns={chatTurns()} places={places}
+                          turns={chatTurns()} places={places} workspaceLabel={workspaceLabel(currentWorkspaceId())}
                           onStartConversation={handleStartConversation}
                           onInitializeWorkspace={openSessionLauncher}
                           activeTab={researchSessionTab()}

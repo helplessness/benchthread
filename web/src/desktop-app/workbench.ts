@@ -10,6 +10,18 @@ export type Summary = Selection & { title: string; updated: number; running: boo
 export type Project = ProjectRef & { name: string; folder?: FolderView; sessions: Summary[] };
 export type DeletedProject = ProjectRef & { name: string; folder?: FolderView; confirmation_token: string };
 type Index = { projects: Project[]; deleted?: DeletedProject[] };
+
+// The installed Web directory is loaded once. A new folder or renamed alias
+// needs a refresh, but opening a task or changing session order must not.
+function directoryChanged(before: Index, after: Index) {
+  if (before.projects.length !== after.projects.length) return true;
+  const prior = new Map(before.projects.map(project => [project.workspace_id, project]));
+  return after.projects.some(project => {
+    const row = prior.get(project.workspace_id);
+    return !row || row.generation !== project.generation || row.name !== project.name ||
+      row.folder?.alias !== project.folder?.alias;
+  });
+}
 export type Site = Connection & { binding: string; instance: string; subject: NonNullable<Connection['subject']> };
 type Group = { site: Connection; data?: Index; error?: string; loading?: boolean; locked?: boolean; recovery?: { due: number; attempt: number; fallbackExpiry: number } };
 type View = { site: Site; project: Project; detail: Summary };
@@ -161,8 +173,12 @@ export function createWorkbench(openTaskBoard?: () => void) {
       if (!bound(site)) return;
       const previous = section(site.id)!;
       checked.set(site.binding, Date.now());
-      if (previous.loading || previous.recovery || previous.error || JSON.stringify(previous.data) !== JSON.stringify(data))
+      const changed = JSON.stringify(previous.data) !== JSON.stringify(data);
+      if (previous.loading || previous.recovery || previous.error || changed)
         patch(site, { data, loading: false, error: '', locked: false, recovery: undefined });
+      const installed = frameFor(site);
+      if (changed && installed?.ready && previous.data && directoryChanged(previous.data, data))
+        post(installed, { kind: 'directory-changed' });
       const v = view();
       const project = v?.site.binding === site.binding ? locate(data, v.detail) : undefined;
       if (v && project) {
@@ -175,8 +191,9 @@ export function createWorkbench(openTaskBoard?: () => void) {
           }
         }
         const item = project.sessions.find(session => session.session_id === v.detail.session_id)!;
-        if (item.title !== v.detail.title) {
+        if (item.title !== v.detail.title || project.name !== v.project.name || project.folder?.alias !== v.project.folder?.alias)
           setView({ site, project, detail: item });
+        if (item.title !== v.detail.title) {
           const frame = frameFor(site);
           if (frame) post(frame, { kind: 'title', ...target(item), title: item.title });
         }
