@@ -1,5 +1,5 @@
 import { setSwitchingSession, type StationCommand } from '../components/sessionSources';
-import { createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js';
+import { batch, createEffect, createMemo, createSignal, on, onCleanup } from 'solid-js';
 import { installedOwner, resumeInstalledPage, siteUser, pageAvailable, tellShell } from '../siteSession';
 import { isStudioPage, studioPages, type StudioPage } from '../utils/studioLayout';
 import { sessionStore } from '../stores/session';
@@ -12,6 +12,7 @@ import type { createSessionNavigator } from '../stores/sessionNavigation';
 export function bindWorkspace(props: {
   ready: () => boolean; navigation: ReturnType<typeof createSessionNavigator>;
   refreshDirectory: () => Promise<unknown>;
+  forgetWorkspace: (workspace: string, generation: number) => void;
   navigate: (page: StudioPage) => void; history: () => void; skills: () => void;
   focusJob: (job: { id: string; account: boolean; workspaceId?: string; sessionId?: string }, pending?: JobRead) => void;
 }) {
@@ -52,7 +53,25 @@ export function bindWorkspace(props: {
     if (data.kind === 'drafts-retired' && typeof data.workspace_id === 'string') {
       const ids = data.session_ids;
       if (ids !== undefined && (!Array.isArray(ids) || !ids.every(id => typeof id === 'string'))) return;
-      composerDrafts.retireWorkspace(data.workspace_id, data.generation, ids && new Set<string>(ids));
+      if (!data.workspace_id || !Number.isSafeInteger(data.generation) || data.generation < 1) return;
+      const cleared = ids && new Set<string>(ids);
+      // The site can be in the background when the user confirms in the shell.
+      // Retire its exact selection without opening a different conversation.
+      const removed = sessionStore.sessions().filter(row =>
+        (row.workspace_id || row.workdir_name) === data.workspace_id &&
+        row.metadata?.workspace_generation === data.generation &&
+        (!cleared || cleared.has(row.session_id))).map(row => row.session_id);
+      batch(() => {
+        if (removed.includes(sessionStore.currentSessionId() || '')) {
+          selected = false;
+          receipt = undefined;
+          deliver();
+          sessionStore.clearCurrentSession();
+        }
+        sessionStore.deleteSessions(removed);
+        if (cleared) composerDrafts.retireWorkspace(data.workspace_id, data.generation, cleared);
+        else props.forgetWorkspace(data.workspace_id, data.generation);
+      });
       return;
     }
     if (data.kind === 'directory-changed') {

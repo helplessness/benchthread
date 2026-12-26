@@ -35,7 +35,7 @@ import RunDirectory from './components/RunDirectory';
 import { presentChatTurns } from './utils/chatPresentation';
 import { isCollaborationPage, studioPageFromHash, studioPages, type StudioPage } from './utils/studioLayout';
 import type { ResearchFocus } from './utils/wikiNavigation';
-import { includeCompanion, isMessagePreview, isSideChatView, parseCompanionState, restoreSideChatTabs, workspaceCompanions, type CompanionView } from './utils/companionState';
+import { companionKey, includeCompanion, isMessagePreview, isSideChatView, parseCompanionState, restoreSideChatTabs, workspaceCompanions, type CompanionView } from './utils/companionState';
 import type { CollaborationTab } from './components/CollaborationPanel';
 import { addSmartReference, composerDrafts, composerKey } from './stores/composer';
 import { readSideChatSelection, saveSideChatSelection, sideChatDraftKey } from './utils/sideChat';
@@ -318,15 +318,22 @@ export default function App(props: AppProps) {
     if (view?.startsWith('browser:')) browserTabs?.reopen();
     else if (view) openCompanion(view);
   };
-  const companionStorageKey = () => {
-    const owner = identity();
-    const workspace = currentWorkspaceId();
-    if (!owner || !workspace) return '';
-    return `tcode-companion-tabs-v1:${owner}:${workspace}`;
+  const currentGeneration = () => currentSession()?.metadata?.workspace_generation
+    ?? workdirs().find(row => row.name === currentWorkspaceId())?.generation;
+  const companionStorageKey = () => companionKey(identity(), currentWorkspaceId(), currentGeneration());
+  const forgetWorkspace = (workspace: string, generation: number) => {
+    const key = companionKey(identity(), workspace, generation);
+    if (!key) return;
+    composerDrafts.retireWorkspace(workspace, generation);
+    workspaceStorage().removeItem(key);
   };
+  createEffect(() => {
+    const session = currentSession();
+    if (session) composerDrafts.track(session.session_id, currentWorkspaceId(), currentGeneration());
+  });
   createEffect(on(companionStorageKey, key => {
-    if (!key || key === restoredCompanionScope) return;
-    const saved = parseCompanionState(workspaceStorage().getItem(key), page => page !== 'settings');
+    if (key === restoredCompanionScope) return;
+    const saved = parseCompanionState(key ? workspaceStorage().getItem(key) : null, page => page !== 'settings');
     const unrelated = workspaceCompanions(saved);
     restoredCompanionScope = key;
     setCompanionTabs(unrelated.tabs); setCompanionView(unrelated.active); setClosedCompanionTabs(unrelated.closed);
@@ -1316,7 +1323,7 @@ export default function App(props: AppProps) {
     } catch (error) { await showFeedback(error instanceof Error ? error.message : '无法打开搜索结果，请重试'); }
   };
   const stationCommand = bindWorkspace({ ready: () => workspaceInitState() === 'ready', navigation, navigate,
-    history: openHistoryModal, skills: openSkillCenter, focusJob, refreshDirectory });
+    history: openHistoryModal, skills: openSkillCenter, focusJob, refreshDirectory, forgetWorkspace });
   const handleStartConversation = () => {
     if (sessionStore.currentSessionId()) window.dispatchEvent(new CustomEvent('tcode-focus-composer'));
     else openSessionLauncher();
@@ -1412,7 +1419,7 @@ export default function App(props: AppProps) {
           }
           actions={props.accountMenu}
           sidebar={<Suspense fallback={<LazyPanelFallback label="正在加载会话列表..." />}>
-            <SessionList embedded navigation={navigation} stationCommand={stationCommand?.()} onSelect={() => setSidebarCloseRequest(value => value + 1)} width={280} workspaceLabel={workspaceLabel} workdirs={workdirs} refreshDirectory={refreshDirectory} openCreateRequest={sessionLauncherRequest()}
+            <SessionList embedded forgetWorkspace={forgetWorkspace} navigation={navigation} stationCommand={stationCommand?.()} onSelect={() => setSidebarCloseRequest(value => value + 1)} width={280} workspaceLabel={workspaceLabel} workdirs={workdirs} refreshDirectory={refreshDirectory} openCreateRequest={sessionLauncherRequest()}
               reviewNotices={sidebarReviews()} onOpenReview={openRuntimeNotice}
               onOpenInteraction={(id, kind) => {
                 setResearchSessionTab('task');

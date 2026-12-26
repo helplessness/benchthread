@@ -4,6 +4,14 @@ import { isSettingsSection, type SettingsSection } from './settingsSections';
 export type CompanionView = `plugin:${string}:${string}` | `browser:${string}` | `sidechat:${string}` | 'collaboration' | 'assets' | 'changes' | 'structure' | 'evidence' | `page:${StudioPage}` | `preview:${string}` | `paper:${string}`;
 export type CompanionState = { tabs: CompanionView[]; active: CompanionView; closed: CompanionView[]; settingsSection?: SettingsSection };
 
+// A restored workspace keeps its generation. A reused name must not revive
+// tabs (including closed tabs) from an earlier one. Never guess while loading.
+export function companionKey(owner: string, workspace: string, generation: number | undefined) {
+  if (!owner || !workspace || !generation || !Number.isSafeInteger(generation) || generation < 1) return '';
+  return generation === 1 ? `tcode-companion-tabs-v1:${owner}:${workspace}`
+    : 'tcode-companion-tabs-v2:' + JSON.stringify([owner, workspace, generation]);
+}
+
 /** Keep each path as its own tab, including when restoring a conversation. */
 export function includeCompanion(tabs: CompanionView[], view: CompanionView) {
   return tabs.includes(view) ? tabs : [...tabs, view];

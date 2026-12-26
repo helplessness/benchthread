@@ -1,7 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { includeCompanion, isCompanionView, parseCompanionState, restoreSideChatTabs, settingsOnlyCompanionState, workspaceCompanions } from './companionState';
+import { companionKey, includeCompanion, isCompanionView, parseCompanionState, restoreSideChatTabs, settingsOnlyCompanionState, workspaceCompanions } from './companionState';
 
 describe('companion tab state', () => {
+  it('keeps tabs on restore and never reopens a retired generation in a same-name project', () => {
+    const state = JSON.stringify({tabs:['preview:ester.sdf'], active:'preview:ester.sdf', closed:['preview:report.xml']});
+    const stored = new Map([[companionKey('owner', 'lab', 3), state]]);
+    const restored = (g: number) => parseCompanionState(stored.get(companionKey('owner', 'lab', g)) ?? null);
+    expect(restored(3)).toMatchObject({ active:'preview:ester.sdf', closed:['preview:report.xml'] });
+    expect(restored(4)).toEqual({tabs:['collaboration'], active:'collaboration', closed:[]});
+    expect(companionKey('owner', 'lab', undefined)).toBe('');
+    expect(companionKey('owner', 'lab', 1)).toBe('tcode-companion-tabs-v1:owner:lab');
+    expect(companionKey('owner', 'lab', 3)).not.toBe(companionKey('other', 'lab', 3));
+  });
   it('scopes message previews to the original chat without dropping project files or unrelated tabs', () => {
     const message = 'preview:ester.sdf#' + encodeURIComponent(JSON.stringify({message_id:'m1'}));
     const shared = 'preview:ester.sdf#' + encodeURIComponent(JSON.stringify({ref:{version:'one'}}));

@@ -78,6 +78,7 @@ function ActivityMenuIcon(props: { state?: SessionActivity }) {
 
 interface SessionListProps {
   navigation: SessionNavigator;
+  forgetWorkspace: (workspace: string, generation: number) => void;
   stationCommand?: StationCommand;
   workspaceLabel?: (id: string) => string;
   workdirs: () => WorkdirItem[];
@@ -103,12 +104,6 @@ export default function SessionList(props: SessionListProps) {
   const [batchOpen, setBatchOpen] = createSignal(false);
   const [manageWorkdirs, setManageWorkdirs] = createSignal(false);
   const workdirs = () => props.workdirs();
-  createEffect(() => {
-    const row = sessionStore.currentSession();
-    const workspace = row?.workspace_id || row?.workdir_name;
-    if (row && workspace) composerDrafts.track(row.session_id, workspace,
-      row.metadata?.workspace_generation ?? workdirs().find(dir => dir.name === workspace)?.generation);
-  });
   const [deletedWorkdirs, setDeletedWorkdirs] = createSignal<DeletedWorkdirItem[]>([]);
   const [selectedWorkdirName, setSelectedWorkdirName] = createSignal('');
   const [creatingSession, setCreatingSession] = createSignal(false);
@@ -553,7 +548,7 @@ export default function SessionList(props: SessionListProps) {
           label, item.list_alias, item.status === 'purged') || !current()) return;
       if (namedSite) {
         await siteWorkspacePurge(item, token);
-        if (current() && item.status === 'deleted') composerDrafts.retireWorkspace(name, item.generation);
+        if (current() && item.status === 'deleted' && item.generation) props.forgetWorkspace(name, item.generation);
         if (current()) await refreshDeleted();
         if (current() && deletedWorkdirs().some(d => d.workspace_id === name && d.status === 'purging')) {
           await new Promise(resolve => setTimeout(resolve, 650));
@@ -562,8 +557,8 @@ export default function SessionList(props: SessionListProps) {
         return;
       }
       const accepted = await purgeWorkdir(name, item.updated_at);
-      if (current() && item.status === 'deleted' && accepted.status === 'purging')
-        composerDrafts.retireWorkspace(name, item.generation);
+      if (current() && item.status === 'deleted' && accepted.status === 'purging' && item.generation)
+        props.forgetWorkspace(name, item.generation);
       for (let attempt = 0; attempt < 600 && current(); attempt++) {
         await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 350 : 1000));
         if (!current()) return;
