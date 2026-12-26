@@ -34,8 +34,11 @@ export function knownSite(id: string, origin: string) {
 
 // Only open the trusted local account sheet, never send saved input automatically.
 export async function loginAgain(id: string, origin: string) {
-  const site = knownSite(id, origin);
-  if (!site || !['reauth', 'review'].includes(site.status)) return false;
+  // A workspace can detect revocation before the periodic connection monitor.
+  // Read the current main-process snapshot locally before opening the sheet.
+  const snapshot = await desktop?.siteAccount?.({ action: 'list' }).catch(() => undefined);
+  const site = snapshot?.sites?.find(item => item.id === id && item.origin === origin);
+  if (snapshot?.error || site?.status !== 'reauth') return false;
   window.dispatchEvent(new CustomEvent('tcode:manage-sites', { detail: { origin } }));
   return true;
 }

@@ -1,6 +1,7 @@
 import { createRoot } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWorkbench } from './workbench';
+import { loginAgain } from './SiteConnections';
 import { switchingSession } from '../components/sessionSources';
 
 const station = vi.hoisted(() => vi.fn());
@@ -38,6 +39,26 @@ describe('installed Web selection', () => {
     station.mockReset().mockResolvedValue(response);
   });
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it('opens the exact revoked site directly without waiting for the next monitor tick', async () => {
+    const dispatch = vi.fn();
+    vi.stubGlobal('dispatchEvent', dispatch);
+    const loggedOut = { ...site, status: 'reauth', binding: undefined };
+    station.mockResolvedValueOnce({ sites: [loggedOut] });
+    expect(await loginAgain(site.id, site.origin)).toBe(true);
+    expect(station.mock.calls).toEqual([[{ action: 'list' }]]);
+    expect(dispatch.mock.calls[0][0].type).toBe('tcode:manage-sites');
+    expect(dispatch.mock.calls[0][0].detail).toEqual({ origin: site.origin });
+
+    for (const snapshot of [site, { ...loggedOut, status: 'review' },
+      { ...loggedOut, id: 'other' }, { ...loggedOut, origin: 'https://other.test' }]) {
+      station.mockResolvedValueOnce({ sites: [snapshot] });
+      expect(await loginAgain(site.id, site.origin)).toBe(false);
+    }
+    station.mockRejectedValueOnce(new Error('closed'));
+    expect(await loginAgain(site.id, site.origin)).toBe(false);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
 
   it('loads the first verified index on a cold reconnect without opening a session', async () => {
     const h = createRoot(() => createWorkbench());
