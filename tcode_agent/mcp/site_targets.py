@@ -65,6 +65,8 @@ def standalone(name="", url=""):
 # A server-admitted turn can supply job-protocol definitions. Never persist
 # these in a workspace's MCP settings, cached clients or global tool registry.
 turn_catalog = ContextVar("site_turn_catalog", default=None)
+# Bound only for one ordered assistant proposal. Its identity is never a request ID.
+submit_proposal = ContextVar("site_submit_proposal", default=None)
 
 
 def current_catalog():

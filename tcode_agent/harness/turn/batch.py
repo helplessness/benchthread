@@ -79,6 +79,7 @@ async def run(batch: ToolBatch) -> AsyncIterator[Message]:
         for message in await run_wave(batch, gui):
             yield message
         return
+    proposal = object()
     for tool_index, tool_call in enumerate(assistant_msg.tool_calls):
         guidance = await turn.pending(
             GuidanceSafePoint.BEFORE_NEXT_TOOL if tool_index else GuidanceSafePoint.BEFORE_FIRST_TOOL,
@@ -92,7 +93,16 @@ async def run(batch: ToolBatch) -> AsyncIterator[Message]:
             turn.progress.gui_rounds = GuiRounds()
             return
 
-        receipt = await execute(batch, tool_index, tool_call)
+        if tool_call.tool_name == "mcp_job-protocol-mcp_submit_job":
+            from ...mcp.site_targets import submit_proposal
+
+            token = submit_proposal.set(proposal)
+            try:
+                receipt = await execute(batch, tool_index, tool_call)
+            finally:
+                submit_proposal.reset(token)
+        else:
+            receipt = await execute(batch, tool_index, tool_call)
         if not isinstance(receipt, Receipt):
             yield receipt
             continue

@@ -113,6 +113,9 @@ class Turn:
         self.actor, self.origin = actor, origin
         self.selected, self.service = selected, service
         self.stamp = turn_stamp(actor, origin["session_id"], origin["request_id"])
+        self._proposal = None
+        self._accepted: dict[str, str] = {}
+        self._replay_only = False
         self.choices = {}
         for spec in service.targets(actor)["targets"]:
             assignment = file_choices(spec, selected)
@@ -120,6 +123,23 @@ class Turn:
                 choice = Choice(spec, *assignment)
                 require(choice.route not in self.choices, 409, "contract_changed")
                 self.choices[choice.route] = choice
+
+    def _submission_id(self, request, proposal):
+        # Use the same normalized input for explicit/implicit file selection.
+        # The original single-submit key stays stable. Only a distinct sibling
+        # in the ordered proposal may take the next index, never a later replan.
+        fingerprint = request.checksum(subject(self.actor))
+        if fingerprint in self._accepted:
+            return fingerprint, self._accepted[fingerprint]
+        if not self._accepted:
+            return fingerprint, request.request_id
+        require(proposal is not None and proposal is self._proposal, 409, "different_proposal")
+        slot = digest(["site-chat-sibling-v1", self.stamp, len(self._accepted)])[7:]
+        key = "chat-" + slot
+        if self._replay_only:
+            # A replay can query existing siblings but cannot grow the batch.
+            self.service.job(self.actor, key, request=True)
+        return fingerprint, key
 
     def definitions(self):
         if not self.choices:
@@ -154,6 +174,7 @@ class Turn:
                         "缺少附件时按 missing 提示补充，输入路径或粘贴正文无法代替附件。"
                         + labels, route, [], stamp),
             _definition("submit_job", "通过 Job Protocol 提交一次异步任务，仅在用户明确要求时执行。"
+                        "若用户明确要求多个独立任务，在同一批分别提交不同的参数，每组只调用一次。"
                         "先核对工具及参数，缺少必要信息时询问用户。本站自动填入已匹配的附件，"
                         "文件或目录由本站匹配，勿传路径、文件内容或猜测参数。"
                         + labels, fields, required, stamp),
@@ -177,7 +198,7 @@ class Turn:
         return dict(job_id=key, **{k: job[k] for k in keys if k in job})
 
     async def call(self, tool, args, context):
-        from ...mcp.site_targets import current_catalog
+        from ...mcp.site_targets import current_catalog, submit_proposal
 
         def stop(text, **metadata):
             return ToolResult(title="异步任务", output=text, metadata=dict(should_end_turn=True, **metadata))
@@ -212,9 +233,16 @@ class Turn:
                 if choice.question:
                     return stop(choice.question, submission_state="submission_not_sent")
                 request = choice.submission(args["target_args"], self.selected, self.stamp)
+                proposal = submit_proposal.get()
+                fingerprint, request_id = self._submission_id(request, proposal)
+                request = request.model_copy(update={"request_id": request_id})
                 dispatching = True
-                receipt, _ = await self.service.submit(self.actor, request, session=context.session_id)
+                receipt, code = await self.service.submit(self.actor, request, session=context.session_id)
                 key = receipt["execution_id"]
+                if not self._accepted:
+                    self._proposal = proposal
+                    self._replay_only = code != 201
+                self._accepted[fingerprint] = request_id
                 return stop(f"{choice.spec['label']}已提交，完成后会在这个会话中提醒你。可在“远程计算”查看进度。",
                             accepted_async=True, execution_id=key, target_server=pair[0], target_tool=pair[1],
                             identifier_kind="site_execution_id", tracker="station",

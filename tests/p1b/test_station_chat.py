@@ -332,3 +332,66 @@ def test_site_catalog_only_while_current_and_no_cross_session_or_implicit_grants
         assert current_catalog() is None
 
     asyncio.run(run())
+
+
+def test_ordered_proposal_has_stable_slots_for_distinct_site_jobs(monkeypatch):
+    from tcode_agent.mcp.site_targets import submit_proposal
+
+    monkeypatch.setattr(chat, "subject", lambda _: ("site", "lab", "member"))
+    actor = SimpleNamespace(check=lambda: True)
+    origin = dict(session_id="s", request_id="r")
+    target = dict(target_id="sample", tool="numbers", label="整数", target_version="v1",
+                  contract_digest="sha256:" + "c" * 64, files=[], output={"contract": "json"},
+                  input_schema={"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]})
+    seen = {}
+
+    async def accept(_actor, req, *, session):
+        assert session == "s"
+        if req.request_id in seen:
+            if seen[req.request_id] != req:
+                raise chat.Rejected(409, "idempotency_conflict")
+            code = 200
+        else:
+            seen[req.request_id], code = req, 201
+        return {"execution_id": "exec-" + req.request_id[-32:]}, code
+
+    def lookup(_actor, key, *, request):
+        assert request
+        if key not in seen:
+            raise chat.Rejected(404, "not_found")
+        return seen[key]
+
+    service = SimpleNamespace(targets=lambda _: {"targets": [target]}, submit=accept, job=lookup)
+
+    def run(values):
+        turn = chat.Turn(actor, origin, {}, service)
+        desc = turn.definitions()["mcp_job-protocol-mcp_submit_job"]
+        tool = MCPTool(desc["server"], desc["tool"], desc["description"], desc["inputSchema"], desc["_meta"])
+        stamp, token = active_origin.set(origin), turn_catalog.set(turn)
+        statuses = []
+        try:
+            for group in values:
+                proposal = submit_proposal.set(object())
+                try:
+                    for value in group:
+                        args = dict(target_server="sample", target_tool="numbers", target_args={"a": value})
+                        res = asyncio.run(turn.call(tool, args, ToolContext("s", "m", "build", None)))
+                        statuses.append(res.metadata.get("execution_id"))
+                finally:
+                    submit_proposal.reset(proposal)
+        finally:
+            turn_catalog.reset(token)
+            active_origin.reset(stamp)
+        assert submit_proposal.get() is None
+        return statuses
+
+    first, second, repeated, next_step = run([[1, 2, 1], [3]])
+    assert first and second and first != second and repeated == first and next_step is None
+    assert len(seen) == 2
+    stamp = chat.turn_stamp(actor, "s", "r")
+    assert list(seen)[0] == "chat-" + stamp and {t.origin_ref for t in seen.values()} == {"src-" + stamp}
+    assert run([[1, 2]]) == [first, second]
+    assert run([[1, 2, 3]]) == [first, second, None]
+    assert run([[1, 3]]) == [first, None]
+    assert run([[2, 1]])[0] is None
+    assert len(seen) == 2
