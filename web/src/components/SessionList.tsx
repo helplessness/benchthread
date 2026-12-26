@@ -278,6 +278,9 @@ export default function SessionList(props: SessionListProps) {
 
   // A review can close without a new chat turn. Reconcile its active count
   // with the queue and coalesce decisions and replies arriving together.
+  // Row timestamps often stay unchanged across polls. Keep relative labels
+  // current without reloading sessions or adding a timer per row.
+  const [displayNow, setDisplayNow] = createSignal(Date.now());
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   const scheduleSummaryRefresh = () => {
     clearTimeout(refreshTimer);
@@ -302,7 +305,12 @@ export default function SessionList(props: SessionListProps) {
     reviewDecisions.addEventListener('resolved', scheduleSummaryRefresh);
     if (!namedSite) void poll('mcp', loadMCPStatus);
     const mcpInterval = namedSite ? undefined : setInterval(() => void poll('mcp', loadMCPStatus), 30000);
+    const updateClock = () => {
+      if (!document.hidden) setDisplayNow(Date.now());
+    };
+    document.addEventListener('visibilitychange', updateClock);
     const runtimeInterval = setInterval(() => {
+      updateClock();
       void poll('runtime', refreshTaskRuntimeSummaries);
       // Workspace labels can change without a session event (even on empty
       // projects). Update only the index. A draft must never be rehydrated.
@@ -341,6 +349,7 @@ export default function SessionList(props: SessionListProps) {
       clearTimeout(refreshTimer);
       clearInterval(mcpInterval);
       clearInterval(runtimeInterval);
+      document.removeEventListener('visibilitychange', updateClock);
       clearInterval(usageInterval);
       document.removeEventListener('pointerdown', closeContextMenu);
       document.removeEventListener('keydown', closeContextMenuOnKey);
@@ -357,8 +366,7 @@ export default function SessionList(props: SessionListProps) {
 
   const formatTime = (timestamp: number) => {
     const date = new Date(timestamp);
-    const now = new Date();
-    const diffMs = now.getTime() - date.getTime();
+    const diffMs = displayNow() - date.getTime();
     const diffMins = Math.floor(diffMs / 60000);
     const diffHours = Math.floor(diffMs / 3600000);
     const diffDays = Math.floor(diffMs / 86400000);
