@@ -219,14 +219,25 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
   };
   const launch = async (site: Site, job: TaskSummary) => {
     const ix = sources.get(site.id);
-    if (!visible() || !ix || !valid(site)) return;
+    if (!visible() || !ix || ix.site.binding !== site.binding || !current(ix)) return;
+    const live = () => pages().get(site.id)?.jobs.find(entry =>
+      entry.execution_id === job.execution_id && entry.attempt === job.attempt);
+    const activeJob = live();
+    if (!activeJob) return;
     const attempt = ++opening;
-    const data = await hub.refresh(site.id, true, true);
-    if (attempt !== opening || !current(ix)) return;
-    if (!data) { setProblem('站点暂时不可用，请重试'); return; }
-    const link = job.session;
-    const target = link && data.projects.find(p => p.workspace_id === link.workspace_id &&
-      p.generation === link.generation)?.sessions.find(item => item.session_id === link.session_id);
+    const link = activeJob.session;
+    // The Web frame checks the exact session and job again. A standalone job
+    // or an exact, current directory hit needs no second round trip here.
+    const locate = () => link && hub.section(site.id)?.data?.projects.find(p =>
+      p.workspace_id === link.workspace_id && p.generation === link.generation)
+      ?.sessions.find(item => item.session_id === link.session_id);
+    let target = locate();
+    if (link && !target && !activeJob.detached) {
+      const data = await hub.refresh(site.id, true);
+      if (attempt !== opening || !current(ix) || !live()) return;
+      if (!data) { setProblem('站点暂时不可用，请重试'); return; }
+      target = locate();
+    }
     close();
     await hub.open(site.id, target || undefined, undefined, job.execution_id);
   };
@@ -427,10 +438,13 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     if (site.status === 'review') manage();
     else void loginAgain(site.id, site.origin).then(opened => { if (!opened) manage(); });
   };
-  const choices = createMemo(() => hub.groups().map(g => ({
-    value: location(g.site as Site), name: name(g.site as Site),
-    problem: sourceProblem(g, !!pages().get(g.site.id)?.error),
-  })), [], { equals: same });
+  const choices = createMemo(() => hub.groups().map(g => {
+    const page = pages().get(g.site.id);
+    const problem = sourceProblem(g, !!page?.error);
+    const pending = !page || page.site.binding !== g.site.binding;
+    return { value: location(g.site as Site), name: name(g.site as Site),
+      problem: problem ?? (pending ? '连接中' as const : undefined) };
+  }), [], { equals: same });
   const rows = createMemo(() => {
     const names = new Map(choices().map(c => [c.value, c.name]));
     return mergeTasks(authorized(), links(), copies(), site => names.get(location(site))!, launch, link => {

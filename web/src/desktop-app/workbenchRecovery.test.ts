@@ -323,6 +323,30 @@ describe('installed Web selection', () => {
     expect(switchingSession()).toBe(false);
   });
 
+  it('gives a slow verified page a separate session-list window without opening it early', async () => {
+    const {h, child, event, confirm} = await opening();
+    await vi.advanceTimersByTimeAsync(27000);
+    await event({kind:'context-ready'});
+    await vi.advanceTimersByTimeAsync(26000);
+    expect(h.frames()).toHaveLength(1);
+    expect(h.frames()[0].ready).toBe(false);
+    expect(child.postMessage).not.toHaveBeenCalled();
+    await event(hello);
+    await confirm();
+    expect(h.view()?.detail.session_id).toBe('one');
+  });
+
+  it('cannot extend bootstrap indefinitely with duplicate phase signals', async () => {
+    const {h, event} = await opening();
+    await vi.advanceTimersByTimeAsync(26000);
+    await event({kind:'context-ready'});
+    await vi.advanceTimersByTimeAsync(20000);
+    await event({kind:'context-ready'});
+    await vi.advanceTimersByTimeAsync(26000);
+    expect(h.frames()).toHaveLength(0);
+    expect(h.navigating()).toBe('');
+  });
+
   it.each(['timeout','startup-failed'])('allows a clean retry after %s without dropping the tree', async reason => {
     const { h, event } = await opening();
     if (reason === 'timeout') await vi.advanceTimersByTimeAsync(46000);

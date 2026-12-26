@@ -66,7 +66,7 @@ export function createWorkbench(openTaskBoard?: () => void) {
   const checked = new Map<string, number>();
   const [pending, setPending] = createSignal<{
     seq: number; frame: Frame; item?: Summary; action?: SessionCommand; job?: string;
-    timer: number; sent: boolean;
+    timer: number; sent: boolean; contextReady?: boolean;
   }>();
   let lifecycle = 0, navigation = 0, closed = false, dark = false;
   const section = (id: string) => groups().find(g => g.site.id === id);
@@ -386,7 +386,13 @@ export function createWorkbench(openTaskBoard?: () => void) {
       setDownload({ site: s, job: data.job, member: data.member, version: data.version, url: data.url });
       return;
     }
-    if (data.kind === 'ready') {
+    if (data.kind === 'context-ready' && !f.ready && op?.frame === f && !op.sent && !op.contextReady) {
+      // One progress marker from the exact pending frame. A slow context
+      // check must not consume the separate 35s session-list read window.
+      op.contextReady = true;
+      clearTimeout(op.timer);
+      op.timer = openTimeout(op.seq, false);
+    } else if (data.kind === 'ready') {
       if (s.subject.userId !== data.user || s.subject.tenant !== data.tenant || s.instance !== data.instance || !Array.isArray(data.pages)) {
         retire(s.id, '站点身份已变化，请重新连接。'); return;
       }

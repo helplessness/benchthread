@@ -56,6 +56,56 @@ describe('task notification recovery', () => {
   });
   afterEach(() => { dispose?.(); vi.unstubAllGlobals(); });
 
+  it('distinguishes a pending first read or rebind from a verified empty board', async () => {
+    let finish!: (r: ReturnType<typeof page>) => void;
+    bridge.siteAccount.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const state = app();
+    await wait(() => !!finish);
+    expect(state.board.sources()[0].problem).toBe('连接中');
+    finish(page(a.id));
+    await wait(() => !state.board.sources()[0].problem);
+    expect(state.board.rows()).toEqual([]);
+    bridge.siteAccount.mockImplementationOnce(() => new Promise(() => {}));
+    state.update([{...a,binding:'new'}]);
+    expect(state.board.sources()[0].problem).toBe('连接中');
+  });
+
+  it('opens the current exact session without another directory read, never a different generation', async () => {
+    const link = { workspace_id:'project', generation:1, session_id:'same' };
+    const target = {...link, title:'old',updated:5,running:false};
+    const index = {site:a, data:{projects:[{...link, name:'project',sessions:[target]}]}};
+    results.set(a.id,[{...done,session:link}]);
+    const state = app();
+    vi.spyOn(state.hub, 'section').mockReturnValue(index);
+    state.display();
+    await wait(()=>state.board.rows().length === 1);
+    await state.board.rows()[0].open!();
+    expect(state.hub.open).toHaveBeenCalledWith(a.id,target,undefined,done.execution_id);
+    expect(state.hub.refresh).not.toHaveBeenCalled();
+    index.data.projects[0].generation++;
+    state.display(); await idle(state);
+    await state.board.rows()[0].open!();
+    expect(state.hub.refresh).toHaveBeenCalledTimes(1);
+    expect(state.hub.open).toHaveBeenLastCalledWith(a.id,undefined,undefined,done.execution_id);
+  });
+
+  it('opens standalone results directly and ignores clicks on cards removed by a refresh', async () => {
+    results.set(a.id,[done]);
+    const state = app(); state.display();
+    await wait(()=>state.board.rows().length === 1);
+    const card=state.board.rows()[0];
+    results.set(a.id,[]);
+    state.board.refresh(); await idle(state);
+    await card.open!();
+    expect(state.hub.open).not.toHaveBeenCalled();
+    results.set(a.id,[done]);
+    state.board.refresh(); await idle(state);
+    await state.board.rows()[0].open!();
+    expect(state.hub.open).toHaveBeenCalledWith(a.id,undefined,undefined,done.execution_id);
+    expect(state.hub.refresh).not.toHaveBeenCalled();
+  });
+
+
   it('recovers all newly settled jobs on cold open, clicks a private batch safely and never replays it',async()=>{
     results.set(a.id,[run]); results.set(b.id,[run]);
     let state = app([a,b]);

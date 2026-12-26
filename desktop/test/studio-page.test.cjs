@@ -127,6 +127,62 @@ test('only a negotiated viewer response passes gzip to the installed page', asyn
   assert.deepEqual(observed,['gzip',undefined,undefined,'gzip']);
 });
 
+test('a timed-out page connection retries one safe read only while the binding is live', async t => {
+  const { PassThrough } = require('node:stream');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-connect-'));
+  t.after(() => fs.rm(root, {recursive:true,force:true}));
+  const station = 'https://10.20.30.40:18663';
+  await fs.writeFile(path.join(root,'site-trust.json'), JSON.stringify({
+    version:1,sites:[{origin:station,purpose:'account',networks:['10.20.30.40/32'],ca:require('node:tls').rootCertificates[0]}]
+  }), {mode:0o600});
+  let guard, live = true, stalls = 1, calls = 0;
+  const original = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    if (ms !== 24000) return original(ms);
+    guard = new AbortController();
+    return guard.signal;
+  });
+  t.mock.method(require('node:https'), 'request', options => {
+    calls++;
+    const call = new PassThrough();
+    call.setTimeout = () => {};
+    call.resume();
+    call.once('finish', () => {
+      if (stalls) {
+        if (stalls < 0) live = false;
+        stalls--;
+        guard.abort();
+        assert.equal(options.connectGuard.aborted, true);
+        call.emit('error', new Error('aborted'));
+        return;
+      }
+      const reply = new PassThrough();
+      reply.headers = {'content-type':'application/json'};
+      reply.statusCode = 200;
+      call.emit('response', reply);
+      reply.end('{}');
+    });
+    return call;
+  });
+  const page = await createPage({root,owner:'http://127.0.0.1:9345',assets:root,station,binding:'mine',
+    authorize:async ()=>'current',valid:()=>live});
+  t.after(()=>page.close());
+  const get = () => fetch(page.origin+'/api/auth/context',{headers:{'X-TCode-Installed-Page':page.gate}});
+  assert.equal((await get()).status,200);
+  assert.equal(calls,2);
+  stalls=2;
+  assert.equal((await get()).status,503);
+  assert.equal(calls,4);
+  stalls=1;
+  const write = await fetch(page.origin+'/api/sessions',{method:'POST',
+    headers:{'X-TCode-Installed-Page':page.gate,Origin:page.origin},body:'{}'});
+  assert.equal(write.status,503);
+  assert.equal(calls,5);
+  stalls=-1;
+  assert.notEqual((await get()).status,200);
+  assert.equal(calls,6);
+});
+
 test('late denial after rotation keeps the Web page, retries one read and no writes', async t => {
   const { PassThrough } = require('node:stream');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-rotation-'));

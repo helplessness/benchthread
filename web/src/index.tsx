@@ -9,6 +9,7 @@ import AppErrorBoundary from './components/AppErrorBoundary';
 const root = document.getElementById('root');
 if (root) {
   void startSite().then(() => {
+    tellShell({ kind: 'context-ready' });
     render(() => <AppErrorBoundary><WebApp /></AppErrorBoundary>, root);
   }).catch(() => {
     tellShell({ kind: 'startup-failed' });

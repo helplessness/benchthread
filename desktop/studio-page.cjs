@@ -155,7 +155,10 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
       () => call.destroy(Object.assign(new Error('station timeout'), { code: 'ETIMEDOUT' })));
     call.once('error', error => {
       if (received || signal.aborted) return;
-      if (read && !retried && alive() && ['ECONNRESET','ETIMEDOUT','EPIPE'].includes(error.code)) {
+      // The TLS connection guard closes a stalled socket with 'aborted'
+      // before it can supply a response. A closed frame was handled above.
+      if (read && !retried && alive() &&
+          (guard.aborted || ['ECONNRESET','ETIMEDOUT','EPIPE'].includes(error.code))) {
         void retry();
       } else problem(out, 503);
     });
