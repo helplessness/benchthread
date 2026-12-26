@@ -605,8 +605,8 @@ def resolve_user_workdir_path(
     if not safe_name:
         raise HTTPException(400, "invalid workdir name")
     target = (root / safe_name).resolve()
-    from .server_discovery import configured
-    if configured() and target != root / safe_name:
+    from .. import desktop_scope
+    if desktop_scope.managed() and target != root / safe_name:
         raise HTTPException(403, "无效的工作目录")
     try:
         target.relative_to(root)
@@ -621,14 +621,31 @@ def verified_site_path(tenant, user, workspace):
     ctx = WorkspaceContext(tenant, user, workspace)
     state = workspace_state(root, ctx)
     path = resolve_user_workdir_path(root, workspace, tenant_id=tenant, user_id=user)
-    if (not state or state["status"] != "active" or not path.is_dir() or workspace != path.name):
-        raise HTTPException(403, "工作区不可用")
+    _verify_project_directory(path, state)
+    return path
+
+
+def _verify_project_directory(path, state):
     from .. import desktop_scope
+    if (not state or state["status"] != "active" or state["workspace_id"] != path.name
+            or path.is_symlink() or not path.is_dir()):
+        raise HTTPException(403, "工作区不可用")
     try:
         desktop_scope.verify_marker(path, state)
     except desktop_scope.Unavailable as exc:
         raise HTTPException(403, "工作区不可用") from exc
-    return path
+
+
+def assert_selectable_workspace(server_workdir: str, context: WorkspaceContext) -> None:
+    """A worker's default scope may have storage without being a chat project."""
+    from .. import desktop_scope
+    state = workspace_state(server_workdir, context)
+    assert_workspace_state_active(state)
+    if desktop_scope.managed():
+        path = resolve_user_workdir_path(
+            server_workdir, context.workspace_id, tenant_id=context.tenant_id, user_id=context.user_id,
+        )
+        _verify_project_directory(path, state)
 
 
 def workdir_name_from_path(
@@ -729,7 +746,14 @@ def list_user_workdirs(
     safe_user_id = sanitize_owner_id(user_id, default_user_id())
     rows: list[dict[str, Any]] = []
     entries = list_user_workdir_entries(server_workdir, tenant_id=safe_tenant_id, user_id=safe_user_id)
+    from .. import desktop_scope
+    managed = desktop_scope.managed()
     for entry, state in entries:
+        if managed:
+            try:
+                _verify_project_directory(entry, state)
+            except (HTTPException, OSError):
+                continue
         try:
             stat = entry.stat()
             created_at, updated_at = float(stat.st_ctime), float(stat.st_mtime)
@@ -900,7 +924,7 @@ def resolve_workdir_from_name_or_path(
         )
         if not target.is_dir():
             raise HTTPException(404, "workdir not found")
-        assert_workspace_active(
+        assert_selectable_workspace(
             server_workdir,
             resolve_workspace_context(
                 tenant_id=safe_tenant_id,
@@ -923,7 +947,7 @@ def resolve_workdir_from_name_or_path(
             raise HTTPException(403, "workdir is outside user root")
         if not resolved.is_dir():
             raise HTTPException(404, "workdir not found")
-        assert_workspace_active(
+        assert_selectable_workspace(
             server_workdir,
             resolve_workspace_context(
                 tenant_id=safe_tenant_id,
@@ -976,7 +1000,7 @@ def resolve_requested_workdir_for_session(
         except Exception:
             return existing_text
         if existing_path.is_dir():
-            assert_workspace_active(
+            assert_selectable_workspace(
                 server_workdir,
                 resolve_workspace_context(
                     tenant_id=tenant_id,

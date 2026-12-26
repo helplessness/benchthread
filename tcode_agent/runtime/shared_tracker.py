@@ -2634,6 +2634,10 @@ class SharedTracker:
         lease_until = (now + timedelta(seconds=max(10, int(lease_seconds or 30)))).isoformat()
 
         with _LOCK:
+            # Workers also poll their default scope before a project exists.
+            # Only the producer may create that scope's tracker.
+            if not cls.db_path(workdir).is_file():
+                return None
             conn = cls._connect(workdir)
             try:
                 conn.execute("BEGIN IMMEDIATE")

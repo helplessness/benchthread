@@ -244,7 +244,9 @@ function startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecut
         resolve();
       };
       // Kill only this launch's process group, never processes selected by name.
-      const timer = setTimeout(() => { signalGroup('SIGKILL'); finish(); }, 10000);
+      // Sending SIGKILL is not an exit acknowledgement. A restart must wait
+      // for the owned launcher to release its runtime and be reaped.
+      const timer = setTimeout(() => signalGroup('SIGKILL'), 10000);
       child.once('exit', finish);
       signalGroup('SIGTERM');
       if (child.exitCode !== null || child.signalCode !== null || !child.pid) finish();

@@ -1580,8 +1580,14 @@ async def get_session(session_id: str, request: Request):
         else:
             raise HTTPException(404, "Session not found")
 
+    from .. import desktop_scope
+    if desktop_scope.local() and _record_targets_hidden_workspace(
+        session, server_workdir=ServerState.get_workdir(),
+    ):
+        raise HTTPException(404, "工作区不可用")
+
     persisted_messages = list(getattr(session, "messages", []) or [])
-    
+
     # Smart message selection:
     # 1. If session is actively running, prefer runtime (it may have uncommitted new messages)
     # 2. If runtime is empty/shorter, always use persisted (never regress message history)

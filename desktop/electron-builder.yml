@@ -34,6 +34,7 @@ files:
   - computer-dispatch.cjs
   - navigation-feedback.cjs
   - task-cursors.cjs
+  - task-notifications.cjs
   - capture-privacy.cjs
   - browser.cjs
   - browser-loading.cjs

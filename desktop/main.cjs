@@ -12,6 +12,7 @@ const { ComputerBroker, McpDriverAdapter, approvalPresentation, resolvedApproval
 const { createTrayPanel } = require('./tray-panel.cjs');
 const { createComputerPreview } = require('./computer-preview.cjs');
 const { TaskCursors } = require('./task-cursors.cjs');
+const { createTaskNotifications } = require('./task-notifications.cjs');
 const { DesktopBrowser } = require('./browser.cjs');
 const { createTestInstance, credentialStorage } = require('./test-instance.cjs');
 const { installProjectCreationHandlers } = require('./project-create.cjs');
@@ -96,9 +97,7 @@ let backend;
 let origin;
 let quitting = false;
 let starting = false;
-const notified = new Set();
-const notifications = new Set();
-const taskNotifications = new Map();
+const taskNotifications = createTaskNotifications(Notification);
 let shortcutEnabled = false;
 let recovery;
 let computer;
@@ -512,26 +511,18 @@ function installNativeHandlers() {
   ipcMain.handle('desktop:dismiss-task-notice', (event, id) => {
     assertSender(event, window, origin);
     if (typeof id === 'string' && /^site-task:[a-f0-9]{64}$/.test(id)) {
-      taskNotifications.get(id)?.close();
-      taskNotifications.delete(id);
+      taskNotifications.dismiss(id);
     }
   });
   ipcMain.handle('desktop:notify', (event, value) => {
     assertSender(event, window, origin);
-    if (!value || typeof value.id !== 'string' || value.id.length > 256 || typeof value.title !== 'string' || typeof value.body !== 'string') throw new Error('无效通知');
-    if (backgroundTest || !Notification.isSupported() || notified.has(value.id)) return false;
-    notified.add(value.id);
-    if (notified.size > 1000) notified.delete(notified.values().next().value);
-    const notification = new Notification({ title: value.title.slice(0, 100), body: value.body.slice(0, 300) });
-    notifications.add(notification);
-    notification.on('click', () => { showWindow(); window.webContents.send('desktop:notification-click', value.id); });
-    if (/^site-task:[a-f0-9]{64}$/.test(value.id)) taskNotifications.set(value.id, notification);
-    notification.on('close', () => {
-      notifications.delete(notification);
-      taskNotifications.delete(value.id);
+    if (backgroundTest) return false;
+    const sender = event.sender;
+    return taskNotifications.show(value, () => {
+      if (sender.isDestroyed() || window?.isDestroyed() || window?.webContents !== sender) return;
+      showWindow();
+      sender.send('desktop:notification-click', value.id);
     });
-    notification.show();
-    return true;
   });
   ipcMain.handle('desktop:computer-preview', event => {
     assertSender(event, window, origin);

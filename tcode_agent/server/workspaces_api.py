@@ -224,7 +224,17 @@ def _record_targets_hidden_workspace(
 
     if visibility_cache is not None and actual_context in visibility_cache:
         return visibility_cache[actual_context]
-    hidden = workdir_utils.workspace_is_hidden(server_workdir, actual_context)
+    # The session list also derives groups from historical rows. Never let
+    # one such row reintroduce an unregistered tracker directory as a project.
+    from .. import desktop_scope
+    if desktop_scope.local():
+        try:
+            workdir_utils.assert_selectable_workspace(server_workdir, actual_context)
+            hidden = False
+        except (HTTPException, OSError):
+            hidden = True
+    else:
+        hidden = workdir_utils.workspace_is_hidden(server_workdir, actual_context)
     if visibility_cache is not None:
         visibility_cache[actual_context] = hidden
     return hidden

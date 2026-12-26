@@ -4,10 +4,13 @@ import os
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
 from tcode_agent.maintenance.paths import Blocked
 from tcode_agent.mcp.route_permissions import get_agent_allowed_routed_servers
 from tcode_agent.plugins.async_targets import save_binding
+from tcode_agent.runtime.shared_tracker import SharedTracker
+from tcode_agent.server import workdirs
 from tcode_agent.server.desktop_config import prepare_services
 
 
@@ -198,3 +201,60 @@ def test_actions_keep_worker_fields_internal(monkeypatch):
         assert "not-public" not in json.dumps(result)
     assert calls == ["retry", "resume"]
     assert ref["job_token"] == "not-public"
+
+
+@pytest.mark.parametrize("channel", ["bridge", "symphony"])
+def test_empty_claim_never_materializes_an_unregistered_project(desktop, channel):
+    with desktop() as (root, owner, _):
+        identity = dict(tenant_id=owner.tenant_id, user_id=owner.user_id)
+        path = workdirs.resolve_user_workdir_path(str(root), "workspace-1", **identity)
+        assert not path.exists()
+        assert SharedTracker.claim_next(worker_id="probe", channel=channel, lease_seconds=15,
+                                        allowed_servers=[], workdir=str(path)) is None
+        assert not path.exists()
+
+
+def test_tracker_directory_does_not_become_a_chat_workspace(desktop):
+    with desktop() as (root, owner, _):
+        identity = dict(tenant_id=owner.tenant_id, user_id=owner.user_id)
+        path = workdirs.resolve_user_workdir_path(str(root), "workspace-1", **identity)
+        # An old, empty claim left a real tracker behind. Keep its contents
+        # intact, even when the same project name is explicitly requested.
+        store = SharedTracker.ensure_initialized(str(path))
+        before = store.read_bytes()
+
+        def names():
+            return [r["workspace_id"] for r in workdirs.list_user_workdirs(str(root), **identity)]
+
+        assert names() == [owner.workspace_id]
+        for selection in ({"workdir_name": path.name}, {"workdir_path": str(path)}):
+            with pytest.raises(HTTPException, match="工作区不可用"):
+                workdirs.resolve_workdir_from_name_or_path(str(root), **identity, **selection)
+        assert store.read_bytes() == before
+        # A real project with a default-looking name must remain usable.
+        workdirs.create_user_workdir(str(root), "workspace-2", **identity)
+        assert sorted(names()) == sorted([owner.workspace_id, "workspace-2"])
+        assert workdirs.resolve_workdir_from_name_or_path(
+            str(root), workdir_name="workspace-2", **identity).endswith("/workspace-2")
+
+
+def test_unbound_session_cannot_resurrect_a_tracker_only_folder(desktop):
+    from tcode_agent.server.workspaces_api import _record_targets_hidden_workspace
+
+    with desktop() as (root, owner, _):
+        identity = dict(tenant_id=owner.tenant_id, user_id=owner.user_id)
+        cache = {}
+
+        def visible(workspace):
+            folder = workdirs.resolve_user_workdir_path(str(root), workspace, **identity)
+            return not _record_targets_hidden_workspace(
+                {**identity, "workspace_id": workspace, "workdir": str(folder)},
+                server_workdir=str(root), visibility_cache=cache,
+            )
+
+        path = workdirs.resolve_user_workdir_path(str(root), "workspace-1", **identity)
+        old = SharedTracker.ensure_initialized(str(path))
+        assert visible(owner.workspace_id)
+        assert not visible(path.name)
+        assert not visible(path.name)
+        assert old.is_file()

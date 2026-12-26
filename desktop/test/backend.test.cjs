@@ -67,6 +67,33 @@ test('backend readiness and shutdown work with a real owned process', async () =
   }
 });
 
+test('forced shutdown resolves only after the owned process exits', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-stop-'));
+  fs.mkdirSync(path.join(root, 'desktop'));
+  fs.writeFileSync(path.join(root, 'desktop/backend.sh'), `#!/bin/bash
+trap '' TERM
+printf '{"type":"identity","protocol":2,"instance":"12345678123456781234567812345678","background":true,"root":"%s"}\\n' "$(pwd -P)" >&3
+read -r payload
+printf '{"type":"ready","protocol":1,"port":54321}\\n' >&3
+exec sleep 60
+`);
+  const backend = startBackend({ projectRoot: root, runtimeRoot: root, logPath: path.join(root, 'backend.log'), python: '/unused' });
+  try {
+    await backend.ready;
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const first = backend.stop();
+    assert.equal(backend.stop(), first);
+    t.mock.timers.tick(10000);
+    await first;
+    assert.equal(backend.child.signalCode, 'SIGKILL');
+    assert.throws(() => process.kill(backend.child.pid, 0), { code: 'ESRCH' });
+  } finally {
+    t.mock.timers.reset();
+    await backend.stop();
+    fs.rmSync(root, { recursive: true });
+  }
+});
+
 test('a backend that exits before ready fails promptly', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-desktop-test-'));
   fs.mkdirSync(path.join(root, 'desktop'));

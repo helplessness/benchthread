@@ -311,7 +311,7 @@ async def _resolve_session_workdir(
         return persisted_workdir
 
     if context is not None:
-        workdir_utils.assert_workspace_active(ServerState.get_workdir(), context)
+        workdir_utils.assert_selectable_workspace(ServerState.get_workdir(), context)
     default_target = _resolve_user_workdir_path(
         (context.workspace_id if context else _DEFAULT_USER_WORKDIRS[0]),
         context,
