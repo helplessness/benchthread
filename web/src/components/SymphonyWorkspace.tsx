@@ -103,35 +103,30 @@ type CompletionNotice = {
 const ISSUE_KANBAN_COLUMNS: Array<{
   status: IssueKanbanStatus;
   label: string;
-  description: string;
   accent: string;
   dot: string;
 }> = [
   {
     status: 'todo',
     label: '待处理',
-    description: '等待领取或审核',
     accent: 'text-[#ffe1b3]',
     dot: 'bg-[#f1a02b]',
   },
   {
     status: 'in_progress',
     label: '进行中',
-    description: '正在执行',
     accent: 'text-[#8ed5ff]',
     dot: 'bg-[#38bdf8]',
   },
   {
     status: 'done',
     label: '已完成',
-    description: '已完成',
     accent: 'text-[#9ee6bb]',
     dot: 'bg-[#38b46a]',
   },
   {
     status: 'failed',
     label: '失败或取消',
-    description: '失败或取消',
     accent: 'text-[#ffb6b0]',
     dot: 'bg-[#da3633]',
   },
@@ -1311,12 +1306,9 @@ export default function SymphonyWorkspace(props: {
                     <section class="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-[#2a3136] bg-[#13191d]"
                       data-empty={!issuesByKanbanStatus().get(column.status)?.length}>
                       <div class="flex items-center justify-between border-b border-[#2a3136] bg-[#10161a] px-3.5 py-3">
-                        <div>
-                          <div class={`flex items-center gap-2 text-sm font-semibold ${column.accent}`}>
-                            <span class={`h-2.5 w-2.5 rounded-full ${column.dot}`} />
-                            {column.label}
-                          </div>
-                          <div class="mt-1 text-[10px] text-[#6f7d87]">{column.description}</div>
+                        <div class={`flex items-center gap-2 text-sm font-semibold ${column.accent}`}>
+                          <span class={`h-2.5 w-2.5 rounded-full ${column.dot}`} />
+                          {column.label}
                         </div>
                         <span class="rounded-full border border-[#3e484f] bg-[#171c20] px-2.5 py-0.5 text-[11px] text-[#9faeb7]">
                           {issuesByKanbanStatus().get(column.status)?.length || 0}

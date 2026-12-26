@@ -1,3 +1,4 @@
+import { queueExpiryLabel } from '../api/compute';
 import type { JobWorkspace } from '../api/jobs';
 import type { SymphonyLocalIssue } from '../api/symphony';
 
@@ -15,8 +16,11 @@ export function isFinalIssueState(state?: string) {
 // An accepted execution can remain "running" in the ledger until a worker
 // proves it stopped. Cards and detail views must agree on what's confirmed.
 export function stationProgress(workspace?: JobWorkspace, state?: string) {
-  if (workspace?.job_ref?.broker !== 'tcode-site' ||
-    isFinalIssueState(state || workspace.lifecycle_status || workspace.status || workspace.issue_state)) return;
+  if (workspace?.job_ref?.broker !== 'tcode-site') return;
+  const status = state || workspace.lifecycle_status || workspace.status || workspace.issue_state;
+  if (status === 'failed' && workspace.reason_code === 'expired_before_send')
+    return { label: queueExpiryLabel, review: false };
+  if (isFinalIssueState(status)) return;
   if (workspace.transfer_state === 'publication_held') return { label: '结果待核实', review: true };
   if (workspace.transfer_state === 'publishing') return { label: '结果保存中', review: false };
   const proof = activeStationProof(workspace);
@@ -58,6 +62,7 @@ export const issueListSignature = (items: SymphonyLocalIssue[]) => JSON.stringif
       cancellation: issue.workspace.cancellation,
       recovery: issue.workspace.recovery,
       transfer_state: issue.workspace.transfer_state,
+      reason_code: issue.workspace.reason_code,
       execution_location: issue.workspace.execution_location,
       workspace_generation: issue.workspace.workspace_generation,
       site_execution: issue.workspace.site_execution,

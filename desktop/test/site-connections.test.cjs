@@ -876,6 +876,13 @@ test('P7-B task pages are bounded and reduced to a single verified principal', a
   assert.equal(f.calls.length, count);
   page({ artifact: { files: ['secret'] }, instruction: 'secret', receipt: 'foreign', result: 'secret' });
   assert.deepEqual((await get()).workspace, { jobs: [original], next: 9 });
+  const expired = { execution_state: 'failed', publication_state: 'none', reason_code: 'expired_before_send' };
+  page(expired);
+  assert.equal((await get()).workspace.jobs[0].reason_code, 'expired_before_send');
+  for (const change of [{ execution_state:'running' }, { check_state:'unknown' }, { reason_code:'internal' }]) {
+    page({ ...expired, ...change });
+    assert.equal((await get()).workspace.jobs[0].reason_code, undefined);
+  }
   const handoff = { instance_id:f.server(A).instance, execution_id:original.execution_id, attempt:1,
     acceptance:'accepted', revision:4, request_key:'sha256:' + 'a'.repeat(64), handoff_state:'independent',
     time_limits:{queue_deadline_ms:1000,total_deadline_ms:9000},run_deadline_ms:5000 };

@@ -48,6 +48,15 @@ def _stamp(ms):
     return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat()
 
 
+def _queue_outcome(job):
+    # Only an authoritative pre-dispatch expiry proves there was no execution.
+    # Do not expose diagnostic details or infer this from a client timeout.
+    if (job["execution_state"] == "failed" and job["check_state"] == "known"
+            and job.get("reason_code") == "expired_before_send"):
+        return {"reason_code": "expired_before_send"}
+    return {}
+
+
 def _issue(job, link):
     """Use the board's existing wire format. Never enqueue a second tracker issue."""
     key = job["execution_id"]
@@ -67,6 +76,7 @@ def _issue(job, link):
         submitted_at=job["accepted_at"], execution_channel="job-protocol",
         action_policy=dict(cancel="cancel" in job["allowed_actions"], delete=job.get("board_delete", False)),
     )
+    workspace.update(_queue_outcome(job))
     if not link:
         workspace["site_execution"] = dict(attempt=job["attempt"], revision=job["revision"],
                                            timeline=job.get("timeline", []))
@@ -141,6 +151,7 @@ def job_summaries(actor, after, limit):
             "allowed_actions",
         )}
         row["stopping"] = bool(job["stop_origin"])
+        row.update(_queue_outcome(job))
         if job["execution_state"] in ("queued", "dispatching", "running"):
             # Bind to this exact read without exporting the caller's request ID.
             row["handoff"] = dict(

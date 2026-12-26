@@ -305,6 +305,91 @@ def test_unsuccessful_job_is_a_notification_without_continuation(rig, state):
                                       key, "bad", station_actor=principal(owner))
 
 
+def test_provider_tool_calls_use_only_the_owning_station_session_and_budget(rig):
+    """P4-B-4 adapter check. Synthetic provider responses, real site admission and ledger."""
+    import httpx
+
+    from test_compute import call, config, data
+    from tcode_agent.mcp.agent_integration import MCPTool
+    from tcode_agent.mcp.manager_auto import MCPManager
+    from tcode_agent.mcp.site_targets import turn_catalog
+    from tcode_agent.providers.base import ChatMessage, ToolDefinition
+    from tcode_agent.providers.openai import OpenAIProvider
+    from tcode_agent.server.compute import chat
+    from tcode_agent.tools.base import ToolContext
+
+    async def submit(user, sid, provider, values):
+        context = ToolContext(sid, "turn", "build", None)
+        origin = dict(session_id=sid, request_id="same-turn-id")
+        turn = chat.catalog(principal(user), origin, [])
+        active = async_resume.active_origin.set(origin)
+        token = turn_catalog.set(turn)
+        try:
+            tools = await MCPManager.get_tools()
+
+            def adapter(method):
+                definition = tools["mcp_job-protocol-mcp_" + method]
+                return MCPTool(definition["server"], definition["tool"], definition["description"],
+                               definition["inputSchema"], definition["_meta"])
+
+            info = await adapter("describe_target_tool").execute({"input": {}}, context)
+            [target] = json.loads(info.output)["tools"]
+            tool = adapter("submit_job")
+            definition = ToolDefinition(tool.id, "submit", tools[tool.id]["inputSchema"])
+            key = f"test-only-{provider}"
+
+            def fixture(request):
+                assert request.url.host == f"{provider}.test"
+                assert request.headers["authorization"] == "Bearer " + key
+                assert json.loads(request.content)["tools"][0]["function"]["name"] == tool.id
+                args = {k: target[k] for k in ("target_server", "target_tool")}
+                fn = dict(name=tool.id, arguments=json.dumps({"input": dict(args, numbers=values)}))
+                reply = dict(role="assistant", content="", tool_calls=[dict(id="call", type="function", function=fn)])
+                return httpx.Response(200, json=dict(id="reply", object="chat.completion", model="same", created=1,
+                    choices=[dict(index=0, message=reply, finish_reason="tool_calls")]))
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(fixture), trust_env=False) as client:
+                model = OpenAIProvider(key, f"https://{provider}.test/v1", "same", http_client=client,
+                                       max_retries=0, use_env_key=False)
+                response = await model.chat([ChatMessage("user", json.dumps(values))], tools=[definition])
+            [action] = response.tool_calls
+            assert action["function"]["name"] == tool.id
+            args = json.loads(action["function"]["arguments"])
+            result = await tool.execute(args, context)
+            assert result.metadata.get("accepted_async"), result.output
+            again = await tool.execute(args, context)
+            assert again.metadata["execution_id"] == result.metadata["execution_id"]
+            return result.metadata["execution_id"]
+        finally:
+            turn_catalog.reset(token)
+            async_resume.active_origin.reset(active)
+
+    rig.cfg = config(rig.home, per_user=1)
+    rig.setup()
+    rig.remote = "completed"
+    with rig.server() as s:
+        owner = s.owner()
+        owner.create("peer@example.test")
+        peer = s.web("peer@example.test")
+        accepted = []
+        for user, provider, values in [(owner, "private", [7, 4]), (peer, "station", [19, 3])]:
+            _, sid = start(s, user)
+            with signed(user):
+                job = s.client().portal.call(submit, user, sid, provider, values)
+            assert call(user, "jobs", data(user, "extra"), 429)["reason_code"] == "capacity_exceeded"
+            accepted.append(job)
+        assert accepted[0] != accepted[1] and rig.held() == 2
+        rig.tick(12)
+        assert rig.count("submitTool") == len(rig.jobs()) == len(rig.usage()) == 2
+        assert rig.held() == 0
+        for user, execution, other, total in [(owner, *accepted, 11), (peer, *reversed(accepted), 22)]:
+            result = call(user, "jobs/" + execution)
+            assert result["target_id"] == "numbers" and result["result"] == {"sum": total}
+            call(user, "jobs/" + other, status=404)
+        assert "test-only-" not in json.dumps(rig.jobs())
+        rig.trace("two-provider-adapters")
+
+
 def test_real_submit_tool_and_job_in_same_session_keep_one_station_timeline(rig):
     from tcode_agent.runtime.task_runtime import TaskRuntimeStore
 

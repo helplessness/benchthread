@@ -721,7 +721,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
           <Show when={stationProgress(effectiveWorkspace())?.expired}>
             <div>已到期限，任务是否停止仍待核实。请勿重复提交。</div>
           </Show>
-          <Show when={!props.hideQuestion && !loadingWorkspace()}>
+          <Show when={!props.hideQuestion && !loadingWorkspace() && !accountExecution()}>
             <ExecutionQuestionButton question={taskQuestion({
               ...props.questionContext, workspace: effectiveWorkspace(), runtime: runtimeJob(),
             })} onAttached={props.onQuestionAttached}/>

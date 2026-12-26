@@ -120,6 +120,14 @@ describe('list-first services and tasks', () => {
     workspace.job_ref.broker = 'other';
     expect(render()).toContain('运行中');
   });
+  it('distinguishes a verified queue timeout from a failed or unconfirmed execution', () => {
+    const workspace = { lifecycle_status: 'failed', job_ref: { broker: 'tcode-site', job_id: 'job' },
+      reason_code: 'expired_before_send' } as const;
+    expect(issueStateLabel('failed', { workspace } as any)).toBe('排队超时，未执行');
+    expect(renderToString(() => <JobWorkspacePanel workspace={workspace}/>)).toContain('排队超时，未执行');
+    expect(issueStateLabel('running', { workspace } as any)).not.toContain('未执行');
+    expect(issueStateLabel('failed', { workspace: { ...workspace, job_ref: null } } as any)).toBe('失败');
+  });
   it('shows the recovery hint only while awaiting retry', () => {
     for (const workspace of [{ recovery: { state: 'retry_wait', error: '访问被拒绝' } }, { transfer_state: 'retry_wait' }]) {
       expect(issueStateLabel('running', { workspace } as any)).toBe('状态待核对');

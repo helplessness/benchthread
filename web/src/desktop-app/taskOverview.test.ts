@@ -123,6 +123,13 @@ describe('P7-B execution identity, routing and delivery', () => {
     }
   });
 
+  it('carries a confirmed pre-dispatch timeout through to the shared card without inventing a result', () => {
+    const expired: TaskSummary = { ...siteJob, execution_state: 'failed', publication_state: 'none',
+      reason_code: 'expired_before_send', allowed_actions: [] };
+    const [row] = mergeTasks([{site:a, jobs:[expired]}], [], new Map(), where, open, origin);
+    expect(row.issue.workspace?.reason_code).toBe('expired_before_send');
+    expect(row.delivery).toBe('');
+  });
   it('distinguishes terminal, cancel pending, unknown, cloud only and partially delivered on one board', () => {
     const done: TaskSummary = {...job, execution_state:'succeeded', publication_state:'published', delivery:{count:2,version:'v1'}};
     const snapshots = [{site:a, jobs:[done, {...siteJob,stopping:true},

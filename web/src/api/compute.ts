@@ -118,12 +118,14 @@ export async function cancelStationExecution(id: string, attempt: number, revisi
   if (!response.ok) throw Error(response.status === 409 ? '任务状态已更新，请核对后再操作。' : '取消未确认，请核对原任务。');
 }
 
+export const queueExpiryLabel = '排队超时，未执行';
+
 export function jobStatus(job: Job) {
   if (job.execution_state === 'succeeded')
     return job.publication_state === 'pending' ? '已算完，待发布' : '已完成';
   if (job.execution_state === 'cancelled') return job.stop_origin === 'deadline' ? '到期已停止' : '已取消';
   if (job.execution_state === 'failed')
-    return job.reason_code === 'expired_before_send' ? '排队超时，未执行' : '执行失败';
+    return job.reason_code === 'expired_before_send' && job.check_state === 'known' ? queueExpiryLabel : '执行失败';
   if (job.stop_origin) return job.stop_origin === 'deadline' ? '到期待核实' : '取消待确认';
   if (job.check_state !== 'known') return '待核实';
   if (job.execution_state === 'dispatching' && job.handoff_state === 'verifying') return '正在交接';

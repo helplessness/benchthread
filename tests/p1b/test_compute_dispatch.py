@@ -344,6 +344,16 @@ def test_deadline_gaps(rig, gap):
         if gap == "not_started":
             assert not rig.jobs() and not rig.usage() and not rig.held()
             assert rig.rows()[0]["reason_code"] == "expired_before_send"
+            from test_workspace_page import signed_in
+
+            desktop = signed_in(s, a)
+            page = desktop.client.post("/api/v1/workbench", headers=desktop.auth,
+                                       json=dict(action="jobs", limit=10, after=0))
+            [row] = page.json()["result"]["jobs"]
+            [detail] = a.get("symphony/local-issues?account=true")["issues"]
+            assert row["execution_id"] == detail["id"]
+            assert row["reason_code"] == detail["workspace"]["reason_code"] == "expired_before_send"
+            assert not rig.jobs() and not rig.usage() and not rig.held()
             return
         rig.timeout = "statusTool" if gap == "status_lost" else None
         rig.t = 34000 if gap != "old_time" else 20000

@@ -227,6 +227,63 @@ def test_k04_union_live_collections_filtered_search_and_final_revoke(sites):
             reader.get(api+endpoint+sel, 404)
         assert "visible sample" not in json.dumps(reader.get(api+"search-accessible?q=sample&workspace_id=demo"))
 
+
+@pytest.mark.parametrize("change", ["revoke", "remove_member"])
+def test_inflight_shared_page_cannot_outlive_its_grant_or_reader(sites, monkeypatch, change):
+    """K03/K04: the bytes have been read, but have not reached the browser."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from tcode_agent.server import site_wiki
+
+    with sites(TCODE_SITE_WIKI="1") as lab:
+        owner = lab.owner()
+        owner.create("reader@example.test")
+        reader = lab.web("reader@example.test")
+        work = prepare(lab, owner)
+        api = "paper-wiki/"
+        grants = {}
+        for name in ("revocable", "retained"):
+            with signed(owner):
+                wiki(work).save_page(dict(page_id=name, title=name, content=name + " sample"), actor=owner.uid)
+            grants[name] = owner.call(api + "shares", workspace_id="demo", grantee_user_ids=[reader.uid],
+                                      target_type="page", target_id=name)["shares"][0]["share_id"]
+        scope = reader.get(api + "shared-sources")["sources"][0]
+        page = api + "pages/revocable?source_id=" + scope["source_id"]
+        entered, release = Event(), Event()
+        original = site_wiki.read
+
+        def paused(*args, **kwargs):
+            result = original(*args, **kwargs)
+            assert result["content"] == "revocable sample"
+            entered.set()
+            assert release.wait(10)
+            return result
+
+        with monkeypatch.context() as m, ThreadPoolExecutor(1) as pool:
+            m.setattr(site_wiki, "read", paused)
+            response = pool.submit(reader.client.get, "/api/" + page, headers=reader.headers)
+            try:
+                assert entered.wait(10)
+                if change == "revoke":
+                    owner.call(api + "shares/" + grants["revocable"] + "?workspace_id=demo", "DELETE")
+                else:
+                    owner.call(f"tenants/{owner.tid}/members/{reader.uid}", "DELETE")
+            finally:
+                release.set()
+            late = response.result(timeout=10)
+        assert late.status_code == (409 if change == "revoke" else 401)
+        assert b"revocable sample" not in late.content
+        if change == "revoke":
+            for browser in (reader, lab.web("reader@example.test")):
+                browser.get(page, 404)
+                assert browser.get(page.replace("revocable", "retained"))["content"] == "retained sample"
+        else:
+            reader.get("auth/me", 401)
+        with signed(owner):
+            assert wiki(work).get_page("revocable")["content"] == "revocable sample"
+
+
 def test_ontology_sources_change_only_current_workspace_not_schema_or_another_account(lab):
     a = lab.owner()
     a.create("researcher@lab.test")

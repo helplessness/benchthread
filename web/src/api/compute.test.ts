@@ -74,6 +74,11 @@ describe('P4-A-12 站点接管与本机条件', () => {
       '正在交接'
     );
   });
+  it('只在站点已确认排队到期时显示未执行', () => {
+    const expired = { ...current, execution_state: 'failed', reason_code: 'expired_before_send' };
+    expect(jobStatus(expired)).toBe('排队超时，未执行');
+    expect(jobStatus({ ...expired, check_state: 'unknown' })).not.toContain('未执行');
+  });
   it('计算完成、发布和取回分开显示', () => {
     expect(jobStatus({ ...current, execution_state: 'succeeded', publication_state: 'pending' })).toBe(
       '已算完，待发布'

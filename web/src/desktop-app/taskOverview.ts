@@ -14,6 +14,7 @@ export type TaskSummary = {
   execution_id: string; target_label: string; source: 'site' | 'desktop' | 'integration';
   execution_state: 'queued' | 'dispatching' | 'running' | 'succeeded' | 'failed' | 'cancelled';
   check_state: 'unknown' | 'known'; stopping: boolean; revision: number; attempt: number;
+  reason_code?: 'expired_before_send';
   accepted_ms: number; updated_ms: number; publication_state: 'pending' | 'none' | 'published';
   handoff?: Omit<Handoff, 'execution_state' | 'check_state' | 'stop_origin'> & {request_key: string};
   file_required: boolean; delivery?: { version: string; count: number };
@@ -120,7 +121,8 @@ export function mergeTasks(snapshots: (Snapshot & {projects?: Project[]})[], lin
           stop_origin: job.stopping ? 'pending' : undefined } : undefined;
     const issue: SymphonyLocalIssue = { id, identifier: id, title: job.target_label, state,
       created_at: iso(job.accepted_ms), updated_at: iso(job.updated_ms),
-      workspace: { handoff, transfer_state: saving ? (needsCheck(job) ? 'publication_held' : 'publishing') : undefined,
+      workspace: { handoff, reason_code: job.reason_code,
+        transfer_state: saving ? (needsCheck(job) ? 'publication_held' : 'publishing') : undefined,
         recovery: needsCheck(job) && active(job) && !job.stopping ? { state: 'retry_wait' } : undefined,
         cancellation: active(job) && job.stopping ? { state: 'pending' } : undefined,
         workspace_id: job.session?.workspace_id, job_ref: {broker: 'tcode-site', job_id: id} } };
