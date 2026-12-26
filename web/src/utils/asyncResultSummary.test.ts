@@ -4,6 +4,39 @@ import { asyncFinalForIssue } from './asyncResultSummary';
 import { chatTechnicalDetails, completionHeading, formatAsyncCompletionNotice, formatAsyncResultSummary, hasRemoteCatalogOnly, hideTargetId, parseAsyncResultSummary, returnedFilePreview } from './asyncResultSummary';
 
 describe('async result summary', () => {
+  it('displays standalone site numbers without inventing validation status or copying arbitrary data', () => {
+    const raw = '{"sum":394}';
+    expect(formatAsyncResultSummary(raw)).toMatchObject({text:'合计 394', chatText:'合计 394', raw});
+    expect(formatAsyncCompletionNotice({status:'completed', result_summary:raw}).body).toContain('合计 394');
+    expect(formatAsyncCompletionNotice({status:'failed', result_summary:raw}).body).not.toContain('394');
+    expect(formatAsyncResultSummary('{"count":0,"mean":-1.5}').text).toBe('数量 0 · 平均值 -1.5');
+    for (const invalid of ['{"sum":"394"}', '{"sum":394,"secret":"test"}', 'prefix '+raw, raw+' extra',
+      '{"sum":394,"status":"failed"}', '{"sum":394,"validated":false}', '{"sum":394,"count":"2"}']) {
+      expect(formatAsyncResultSummary(invalid).metrics).toBeFalsy();
+    }
+  });
+
+  it('shows verified scalar results in the board, message and notification without raw fields', () => {
+    const raw = JSON.stringify({status: 'completed', validated: true, result_type: 'generic',
+      target_result: {sum: 1164, min: 0, max: 'missing', value: {sum: 45}, secret: 'no'}});
+    const formatted = formatAsyncResultSummary(raw);
+    const notice = formatAsyncCompletionNotice({status: 'completed', result_summary: raw});
+    for (const message of [formatted.text, formatted.chatText, notice.body, notice.summary]) {
+      expect(message).toContain('合计 1164');
+      expect(message).toContain('最小值 0');
+      expect(message).not.toMatch(/missing|secret|45/);
+    }
+    expect(formatAsyncCompletionNotice({status: 'failed', result_summary: raw}).body).not.toContain('1164');
+  });
+
+  it('does not claim numeric results on failed, unverified, unsafe or domain-specific responses', () => {
+    const valid = {status: 'completed', validated: true, result_type: 'generic', target_result: {sum: 1164}};
+    for (const patch of [{status: 'failed'}, {validated: false}, {validated: undefined}, {result_type: 'custom'},
+      {target_result: {sum: '1164'}}, {target_result: {sum: 2 ** 54}}, {target_result: {status: 'failed', sum: 1164}}]) {
+      expect(formatAsyncResultSummary(JSON.stringify({...valid, ...patch})).text).not.toContain('合计');
+    }
+  });
+
   it('never attaches an adjacent workflow or another job to a completion card', () => {
     const role = 'assistant' as const;
     const messages = [
@@ -45,7 +78,7 @@ describe('async result summary', () => {
       result_summary: '{"validated":true}'}).body).toContain('尚未自动下载');
     expect(returnedFilePreview(header + catalog)).toEqual([]);
     expect(hasRemoteCatalogOnly(legacy + '\n结果摘要: ' + catalog)).toBe(false);
-    expect(hideTargetId(title)).toBe('远程工具 异步任务已完成。');
+    expect(hideTargetId(title)).toBe('计算工具 异步任务已完成。');
     const notice = formatAsyncCompletionNotice({ status: 'completed', target_server: id, result_summary: id });
     expect(JSON.stringify(notice)).not.toContain(id);
   });

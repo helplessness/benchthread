@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sqlite3
 import threading
 import uuid
@@ -298,6 +299,13 @@ def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any]:
     if row is None:
         return {}
     return {key: row[key] for key in row.keys()}
+
+
+def mcp_task_title(server: str, tool: str) -> str:
+    name = server.removesuffix("-mcp")
+    if not name or re.fullmatch(r"plugin-[0-9a-fA-F]{32}", name):
+        name = "异步计算"
+    return f"{name} · {tool.replace('_', ' ')}" if tool else name
 
 
 def task_orchestration(task: dict[str, Any]) -> dict[str, Any]:
@@ -879,10 +887,20 @@ class SharedTracker:
         workspace["claim_owner"] = str(row.get("claim_owner", "") or workspace.get("claim_owner", "") or "")
         workspace["job_ref"] = job_ref if isinstance(job_ref, dict) else {}
         workspace["tracker_status"] = str(row.get("status", "") or "")
+        title = str(row.get("title", "") or "")
+        # Older auto-generated titles contained the internal registration ID.
+        # Only rewrite the exact placeholder for this issue, never free text.
+        if title.startswith("SMOKE: submit_job via "):
+            server = str(workspace.get("tool") or "")
+            tool = str(workspace.get("task_type") or "")
+            if server and tool and title in {
+                f"SMOKE: submit_job via {channel} - {server}.{tool}" for channel in ("Bridge", "Symphony")
+            }:
+                title = mcp_task_title(server, tool)
         issue = {
             "id": str(row.get("task_id", "") or ""),
             "identifier": str(row.get("identifier", "") or ""),
-            "title": str(row.get("title", "") or ""),
+            "title": title,
             "description": str(row.get("description", "") or ""),
             "state": tracker_status_to_issue_state(row.get("status")),
             "tracker_status": str(row.get("status", "") or ""),
@@ -2480,14 +2498,28 @@ class SharedTracker:
                     if isinstance(existing.get("workspace"), dict)
                     else {}
                 )
-                if isinstance(workspace_patch, dict) and workspace_patch:
-                    workspace = _merge_workspace(workspace, workspace_patch)
-
                 existing_job_ref = (
                     dict(existing.get("job_ref"))
                     if isinstance(existing.get("job_ref"), dict)
                     else {}
                 )
+                previous_id = existing_job_ref.get("job_id") or workspace.get("job_id")
+                incoming_id = job_ref.get("job_id") if isinstance(job_ref, dict) else None
+                if not incoming_id and isinstance(workspace_patch, dict):
+                    incoming_id = workspace_patch.get("job_id")
+                same_terminal = (
+                    current_status in _TASK_TERMINAL_STATUSES and current_status == next_status
+                    and not (previous_id and incoming_id and previous_id != incoming_id)
+                )
+                if isinstance(workspace_patch, dict) and workspace_patch:
+                    # Reopening a desktop can deliver the result minutes after
+                    # the worker finished. Enrichment must not retime the job.
+                    if same_terminal:
+                        workspace_patch = {key: value for key, value in workspace_patch.items()
+                                           if key not in ("completed_at", "cancelled_at", "failed_at")
+                                           or not workspace.get(key)}
+                    workspace = _merge_workspace(workspace, workspace_patch)
+
                 if isinstance(job_ref, dict) and job_ref:
                     next_job_ref = {**existing_job_ref, **job_ref}
                 else:
@@ -2546,12 +2578,11 @@ class SharedTracker:
                         str(existing.get("task_id", "") or ""),
                     ),
                 )
-                event_kind = {
-                    "completed": "completed",
-                    "failed": "failed",
-                    "cancelled": "cancelled",
-                    "duplicate": "duplicate",
-                }.get(next_status, "updated")
+                # Preserve reconciliation evidence without generating a
+                # second terminal transition, notification or timeline entry.
+                event_kind = (
+                    next_status if next_status in _TASK_TERMINAL_STATUSES and not same_terminal else "updated"
+                )
                 cls._append_event_conn(
                     conn,
                     task_id=str(existing.get("task_id", "") or ""),

@@ -13,7 +13,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Optional
 
-from ..runtime.shared_tracker import SharedTracker, task_orchestration
+from ..runtime.shared_tracker import SharedTracker, mcp_task_title, task_orchestration
 from ..task.orchestration import OrchestrationManager, build_action_policy
 from ..tools.base import ToolContext
 from ..workspace_lifecycle import managed_workspace_generation_for_path
@@ -780,7 +780,7 @@ async def enqueue_symphony_local_issue(
     issue_record = {
         "id": issue_id,
         "identifier": identifier,
-        "title": f"SMOKE: submit_job via {orchestration_text} - {server_name}.{tool_name}",
+        "title": mcp_task_title(server_name, tool_name),
         "description": issue_description,
         "tool_server": server_name,
         "tool_name": tool_name,

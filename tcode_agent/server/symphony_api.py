@@ -36,6 +36,7 @@ from .linear_client import (
     _linear_project_slug,
 )
 from .job_workspace import (
+    board_data,
     TrackerIssue,
     _build_issue_workspace_summary,
     _build_job_timeline,
@@ -190,7 +191,7 @@ async def list_symphony_local_issues(
             "session_ids": session_filters,
             "workspace_id": str(workspace_id or "").strip(),
         },
-        "issues": enriched,
+        "issues": board_data(enriched),
     }
 
 
@@ -310,8 +311,8 @@ async def update_symphony_local_issue(
     return {
         "status": "updated",
         "refresh_triggered": refresh_ok,
-        "issue": target_issue,
-        "cancellation": cancellation_result,
+        "issue": board_data(target_issue),
+        "cancellation": board_data(cancellation_result),
     }
 
 
@@ -392,7 +393,7 @@ async def _delete_symphony_local_issue_for_owner(
             )
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        return {"status": "deleted", "issue": removed, "cancellation": None, "local_only": True}
+        return {"status": "deleted", "issue": board_data(removed), "cancellation": None, "local_only": True}
     if not _is_terminal_issue_state(current_state):
         if not cancel_active:
             raise HTTPException(
@@ -419,8 +420,8 @@ async def _delete_symphony_local_issue_for_owner(
 
     return {
         "status": "deleted",
-        "issue": removed,
-        "cancellation": cancellation_result,
+        "issue": board_data(removed),
+        "cancellation": board_data(cancellation_result),
     }
 
 

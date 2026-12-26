@@ -19,6 +19,7 @@ export type AsyncResultSummaryView = {
   raw: string;
   structured: boolean;
   chatText?: string;
+  metrics?: string;
   technicalDetails?: string;
   reportedOutputPath?: string;
 };
@@ -26,7 +27,7 @@ export type AsyncResultSummaryView = {
 type JsonRecord = Record<string, any>;
 
 // Only opaque registration IDs, not human-readable plugin or software names.
-export const hideTargetId = (text: string) => text.replace(/\bplugin-[0-9a-f]{32}\b(?:\.[\w-]+)?/gi, '远程工具');
+export const hideTargetId = (text: string) => text.replace(/\bplugin-[0-9a-f]{32}\b(?:\.[\w-]+)?/gi, '计算工具');
 
 const completionHeader = /^\[Symphony:[\w-]+\]\r?\n[^\n]+异步任务已完成。\r?\n任务编号: [^\n]+\n任务状态: [^\n]+\n/;
 
@@ -128,6 +129,21 @@ const compactText = (value: string, limit = 600) => {
   return text.length > limit ? `${text.slice(0, limit)}…` : text;
 };
 
+const labels = {sum: '合计', count: '数量', mean: '平均值', min: '最小值', max: '最大值', total: '总计'};
+const displayableNumber = (value: unknown) =>
+  Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value));
+
+const numericSummary = (data: JsonRecord) => Object.entries(labels).flatMap(([key, label]) =>
+  displayableNumber(data[key]) ? [label + ' ' + data[key]] : []
+).slice(0, 4).join(' · ');
+
+const validatedMetrics = (result: JsonRecord, target: JsonRecord) => {
+  if (result.result_type !== 'generic' || result.status !== 'completed' || result.validated !== true
+    || result.isError || target.isError || target.validated === false || target.result_code === false
+    || (target.status && !['completed', 'done'].includes(target.status))) return '';
+  return numericSummary(target);
+};
+
 export const formatAsyncResultSummary = (
   value?: string,
   fallback?: string,
@@ -141,6 +157,15 @@ export const formatAsyncResultSummary = (
       return { text: '结果详情未能解析，请打开原会话查看。', raw, structured: false };
     }
     return { text: compactText(raw), raw, structured: false };
+  }
+
+  // Station JSON receipts are the data itself. Display a standalone, all-numeric
+  // record as reported, without inferring validation or interpreting MCP fields.
+  if (raw.startsWith('{') && raw.endsWith('}') && Object.keys(source).length
+    && Object.entries(source).every(([key, v]) =>
+      Object.prototype.hasOwnProperty.call(labels, key) && displayableNumber(v))) {
+    const metrics = numericSummary(source);
+    return { text: metrics, chatText: metrics, metrics, raw, structured: true };
   }
 
   const parsed = unwrapResult(source);
@@ -183,12 +208,13 @@ export const formatAsyncResultSummary = (
   const rejectedCount = Number(summary.rejected_count || 0);
   const outputPath = String(parsed.output_path || structured.output_path || '').trim();
 
+  const metrics = validatedMetrics(parsed, target);
   const headline = [
     status ? `状态：${status}` : '',
     validated === true ? '结果校验通过' : validated === false ? '结果校验未通过' : '',
   ].filter(Boolean).join(' · ');
   const lines = [
-    headline,
+    headline, metrics,
     jobId ? `Job：${jobId}` : '',
     runId ? `Run：${runId}` : '',
     bundleId
@@ -203,7 +229,8 @@ export const formatAsyncResultSummary = (
   ].filter(Boolean);
 
   return {
-    chatText: [headline, totalFiles > 0 ? `输出：${totalFiles} 个文件${totalSize ? ` · ${totalSize}` : ''}` : '',
+    metrics,
+    chatText: [headline, metrics, totalFiles > 0 ? `输出：${totalFiles} 个文件${totalSize ? ` · ${totalSize}` : ''}` : '',
       lines.find(line => line.startsWith('产物校验：'))].filter(Boolean).join('\n') || '结果详情已回传。',
     technicalDetails: [jobId && `Job：${jobId}`, runId && `Run：${runId}`,
       bundleId && `输出包：${bundleId}`].filter(Boolean).join('\n'),
@@ -285,6 +312,8 @@ export const formatAsyncCompletionNotice = (event: CompletionNoticeEvent, sessio
       ? '任务已取消，可打开原会话查看记录。'
       : event.status === 'completed' && hasRemoteCatalogOnly(event.message || '')
         ? '已登记远端文件清单，文件尚未自动下载到工作区。'
+      : event.status === 'completed' && formatted.metrics
+        ? formatted.metrics
       : formatted.text.includes('结果校验未通过')
         ? '计算已结束，但返回产物校验未通过，请查看原会话。'
         : formatted.text.includes('结果校验通过')

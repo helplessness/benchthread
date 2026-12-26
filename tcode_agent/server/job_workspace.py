@@ -16,7 +16,7 @@ import stat
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import lru_cache
 from itertools import chain
 from pathlib import Path
@@ -1250,7 +1250,7 @@ def _build_resubmission_input(
 ) -> dict[str, Any]:
     payload = dict(submit_input or {})
     base_run_id = str(payload.get("run_id", "") or source_workspace.get("run_id", "") or "job")
-    new_run_id = f"{base_run_id}_{lineage_key}_{datetime.utcnow().strftime('%H%M%S%f')}"
+    new_run_id = f"{base_run_id}_{lineage_key}_{datetime.now(timezone.utc).strftime('%H%M%S%f')}"
     original_workdir = str(payload.get("workdir", "") or source_workspace.get("workdir", "") or "").strip()
     new_workdir = ""
     if original_workdir:
@@ -1337,6 +1337,22 @@ def _normalize_lifecycle_status(
     return "queued"
 
 
+_WORKER_ONLY_FIELDS = frozenset({
+    "job_token", "claim_token", "auto_resume_token", "worker_token", "refresh_token",
+    "access_token", "authorization", "api_key", "password", "cookie", "token", "secret",
+})
+
+
+def board_data(value: Any) -> Any:
+    """Copy a board response, keeping execution credentials on the worker side."""
+    if isinstance(value, dict):
+        return {key: board_data(item) for key, item in value.items()
+                if str(key).lower() not in _WORKER_ONLY_FIELDS}
+    if isinstance(value, (list, tuple)):
+        return [board_data(item) for item in value]
+    return value
+
+
 def _append_timeline_event(
     events: list[dict[str, Any]],
     *,
@@ -1360,6 +1376,38 @@ def _append_timeline_event(
             "metadata": metadata or {},
         }
     )
+
+
+def _merge_terminal_receipts(
+    job_id: str, status: str, workspace: dict[str, Any], tracker_events: Iterable[dict[str, Any]],
+) -> Iterable[dict[str, Any]]:
+    """Fold duplicate worker/recovery receipts into one event in this read model only."""
+    if not job_id or status not in ("completed", "failed", "cancelled"):
+        return tracker_events
+
+    def instant(value: Any) -> datetime:
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return datetime.max.replace(tzinfo=timezone.utc)
+
+    field = "cancelled_at" if status == "cancelled" else "completed_at"
+    original = workspace.get(field) or (workspace.get("failed_at") if status == "failed" else None)
+    first = instant(original)
+    others = []
+    for row in tracker_events:
+        payload = row.get("payload")
+        ref = payload.get("job_ref") if isinstance(payload, dict) else None
+        if row.get("kind") != status or not isinstance(ref, dict) or ref.get("job_id") != job_id:
+            others.append(row)
+            continue
+        at = instant(row.get("created_at"))
+        if at < first:
+            first, original = at, row["created_at"]
+    if original:
+        workspace[field] = original
+    return others
 
 
 def _build_job_timeline(
@@ -1477,6 +1525,8 @@ def _build_job_timeline(
             ),
         )
 
+    lifecycle_status = _normalize_lifecycle_status(workspace, issue_obj, reviews)
+    tracker_events = _merge_terminal_receipts(job_id, lifecycle_status, workspace, tracker_events)
     cancelled_at = str(
         workspace.get("cancelled_at")
         or (issue_obj.get("cancelled_at") if issue_obj else "")
@@ -1498,7 +1548,6 @@ def _build_job_timeline(
             ),
         )
 
-    lifecycle_status = _normalize_lifecycle_status(workspace, issue_obj, reviews)
     if lifecycle_status == "completed":
         _append_timeline_event(
             events,

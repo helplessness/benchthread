@@ -30,6 +30,7 @@ from .workspace_scope import (
     _workspace_context_from_request,
 )
 from .job_workspace import (
+    board_data,
     _normalize_preview_ports_local,
     _preview_cookie_path,
     _preview_entry_kind_for_path,
@@ -121,7 +122,7 @@ async def get_job_workspace(job_id: str, request: Request):
 
     return {
         "job_id": job_id,
-        "workspace": workspace,
+        "workspace": board_data(workspace),
     }
 
 
@@ -132,7 +133,7 @@ async def get_job_timeline(job_id: str, request: Request):
     return {
         "job_id": job_id,
         "lifecycle_status": workspace["lifecycle_status"],
-        "timeline": workspace["timeline"],
+        "timeline": board_data(workspace["timeline"]),
     }
 
 
@@ -165,9 +166,9 @@ async def get_job_submission(job_id: str, request: Request):
 
     return {
         "job_id": job_id,
-        "submit_input": submit_input,
-        "retry_input": retry_input,
-        "resume_input": resume_input,
+        "submit_input": board_data(submit_input),
+        "retry_input": board_data(retry_input),
+        "resume_input": board_data(resume_input),
         "resume_supported": bool(resume_input),
     }
 
@@ -175,25 +176,27 @@ async def get_job_submission(job_id: str, request: Request):
 @router.post("/api/jobs/{job_id}/retry")
 async def retry_job(job_id: str, payload: JobActionRequest, request: Request):
     source = await _load_job_for_request(job_id, request)
-    return await _submit_job_action(
+    result = await _submit_job_action(
         job_id=job_id,
         action="retry",
         reuse_issue=bool(payload.reuse_issue if payload.reuse_issue is not None else True),
         reason=str(payload.reason or "").strip(),
         source=source,
     )
+    return board_data(result)
 
 
 @router.post("/api/jobs/{job_id}/resume")
 async def resume_job(job_id: str, payload: JobActionRequest, request: Request):
     source = await _load_job_for_request(job_id, request)
-    return await _submit_job_action(
+    result = await _submit_job_action(
         job_id=job_id,
         action="resume",
         reuse_issue=bool(payload.reuse_issue if payload.reuse_issue is not None else True),
         reason=str(payload.reason or "").strip(),
         source=source,
     )
+    return board_data(result)
 
 
 async def _read_upstream_prefix(upstream: aiohttp.ClientResponse, limit: int) -> bytes:

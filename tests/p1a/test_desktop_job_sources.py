@@ -80,3 +80,121 @@ def test_enabled_desktop_services_are_literal_and_do_not_override_policy(desktop
         assert get_agent_allowed_routed_servers(context) == {"all", "sum"}
         (work / "mcp_agent_config.json").write_text('{"agents":{"build":{"allowed_routed_servers":[]}}}')
         assert get_agent_allowed_routed_servers(context) == set()
+
+
+@pytest.mark.parametrize("state", ["completed", "failed", "cancelled"])
+def test_reconciliation_does_not_finish_the_same_job_twice(home, state):
+    from tcode_agent.runtime.shared_tracker import SharedTracker as tracker
+
+    root = str(home / "state")
+    tracker.upsert_issue({"id": "task", "identifier": "LOCAL-task", "title": "任务", "state": "Todo"}, root)
+    ref = {"job_id": "job-A", "broker": "tcode-local", "job_token": "not-for-ui"}
+    field = f"{state}_at"
+    tracker.record_result(task_id="task", status=state, job_ref=ref, source="worker", workdir=root,
+                          workspace_patch={field: "2026-01-02T08:14:00Z"})
+    for source in ("recovery", "async_watcher"):
+        row = tracker.record_result(task_id="task", status=state, source=source, workdir=root,
+                                    workspace_patch={field: "2026-01-02T08:18:00Z", "result_summary": "ready"})
+        assert row["workspace"][field] == "2026-01-02T08:14:00Z"
+        assert row["workspace"]["result_summary"] == "ready"
+        assert row["workspace"]["job_ref"] == ref
+    assert [e["kind"] for e in tracker.list_task_events("task", root)].count(state) == 1
+
+
+def test_issue_presentation_redacts_worker_fields_without_mutating_or_truncating():
+    from tcode_agent.server.job_workspace import board_data
+
+    raw = {"workspace": {"job_ref": {"broker": "tcode-local", "job_id": "A", "job_token": "private"}},
+           "timeline": [{"metadata": {"claim_token": "private", "process_id": "p"}}],
+           "auto_resume_token": "private", "rows": list(range(300))}
+    data = board_data(raw)
+    assert "private" not in json.dumps(data)
+    assert data["workspace"]["job_ref"] == {"broker": "tcode-local", "job_id": "A"}
+    assert data["timeline"] == [{"metadata": {"process_id": "p"}}]
+    assert data["rows"] == list(range(300))
+    assert raw["workspace"]["job_ref"]["job_token"] == "private"
+
+
+@pytest.mark.parametrize("state", ["completed", "failed", "cancelled"])
+def test_legacy_timeline_uses_first_receipt_for_this_job_only(monkeypatch, state):
+    from tcode_agent.server import job_workspace
+
+    monkeypatch.setattr(job_workspace, "_find_matching_reviews_for_workspace", lambda *a, **k: [])
+    earlier = "2026-01-02T08:14:00+00:00"
+    late = "2026-01-02T08:15:11Z"
+    field = "cancelled_at" if state == "cancelled" else "completed_at"
+    workspace = {"status": state, field: late}
+
+    def receipt(source, job, at):
+        return {"kind": state, "source": source, "created_at": at, "payload": {"job_ref": {"job_id": job}}}
+
+    history = [receipt("async_watcher", "A", late), receipt("worker", "B", "2026-01-02T08:10:00Z"),
+               receipt("worker", "A", earlier), receipt("recovery", "A", late)]
+    status, events = job_workspace._build_job_timeline("A", workspace, tracker_events=iter(history))
+    assert status == state
+    assert workspace[field] == earlier
+    assert [e["at"] for e in events if e["kind"] == state] == ["2026-01-02T08:10:00Z", earlier]
+    assert len(history) == 4
+    # An authoritative, earlier finish must not move forward to the time of collection.
+    workspace[field] = "2026-01-02T16:13:59+08:00"
+    job_workspace._build_job_timeline("A", workspace, tracker_events=history)
+    assert workspace[field] == "2026-01-02T16:13:59+08:00"
+
+
+def test_readable_generated_titles_preserve_user_titles():
+    from tcode_agent.runtime.shared_tracker import SharedTracker, mcp_task_title
+
+    plugin = "plugin-" + "9" * 32
+    generated = mcp_task_title(plugin, "check_rows")
+    assert generated == "异步计算 · check rows"
+    assert mcp_task_title("named-mcp", "check_rows") == "named · check rows"
+    for method in ("Bridge", "Symphony"):
+        row = {"title": f"SMOKE: submit_job via {method} - {plugin}.check_rows",
+               "workspace_json": json.dumps({"tool": plugin, "task_type": "check_rows"})}
+        assert SharedTracker._task_row_to_issue(row)["title"] == generated
+        row["title"] += " 手动备注"
+        assert SharedTracker._task_row_to_issue(row)["title"] == row["title"]
+
+
+def test_new_attempt_finishes_with_its_own_time(home):
+    from tcode_agent.runtime.shared_tracker import SharedTracker as tracker
+
+    root = str(home / "attempts")
+    tracker.upsert_issue({"id": "task", "identifier": "LOCAL-task", "title": "retry", "state": "Todo"}, root)
+    for job, at in (("job-A", "2026-01-02T08:00:00Z"), ("job-B", "2026-01-02T09:00:00Z")):
+        task = tracker.record_result(task_id="task", workdir=root, source="worker", status="completed",
+                                     workspace_patch={"completed_at": at}, job_ref={"job_id": job})
+        assert task["workspace"]["completed_at"] == at
+    assert [e["kind"] for e in tracker.list_task_events("task", root)].count("completed") == 2
+
+
+def test_actions_keep_worker_fields_internal(monkeypatch):
+    import asyncio
+    from tcode_agent.server import job_artifacts_api as api
+    from tcode_agent.server.schemas import JobActionRequest
+
+    ref = {"job_id": "A", "job_token": "not-public"}
+    workspace = {"job_ref": ref, "resume_supported": True, "task_id": "task"}
+    job = {"submission": {"workspace": workspace, "tool": "demo"}}
+    calls = []
+
+    async def load(*args, **kwargs):
+        return job, workspace
+
+    async def action(**kwargs):
+        assert kwargs["source"][1]["job_ref"] == ref
+        calls.append(kwargs["action"])
+        return {"workspace": workspace, "issue": {"auto_resume_token": "not-public"}, "job_id": "B"}
+
+    monkeypatch.setattr(api, "_load_job_for_request", load)
+    monkeypatch.setattr(api, "_find_related_symphony_issue", lambda *_: None)
+    monkeypatch.setattr(api, "_submit_job_action", action)
+    result = asyncio.run(api.get_job_submission("A", None))
+    assert result["submit_input"]["workspace"]["job_ref"] == {"job_id": "A"}
+    assert "not-public" not in json.dumps(result)
+    for handler in (api.retry_job, api.resume_job):
+        result = asyncio.run(handler("A", JobActionRequest(), None))
+        assert result["job_id"] == "B"
+        assert "not-public" not in json.dumps(result)
+    assert calls == ["retry", "resume"]
+    assert ref["job_token"] == "not-public"
