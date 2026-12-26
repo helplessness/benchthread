@@ -1021,15 +1021,27 @@ async def read_async_completion(event_id: str, request: Request):
     return {"status": "ok", "event_id": event_id, "changed": changed}
 
 
+async def _completion_session(session_id: str, owner: dict[str, str]) -> Session:
+    from .. import desktop_scope
+
+    if desktop_scope.local():
+        try:
+            await asyncio.to_thread(desktop_scope.session_record, session_id, **owner)
+        except desktop_scope.Unavailable as exc:
+            raise HTTPException(404, "Session not found") from exc
+    session = await SessionManager.get(session_id, **owner)
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    return session
+
+
 @router.post("/api/sessions/{session_id}/async-completions/read")
 async def read_session_async_completions(session_id: str, request: Request):
     from ..runtime.async_completion import mark_completion_read
 
     workspace_context = _workspace_context_from_request(request)
     owner = _session_owner_kwargs(workspace_context)
-    session = await SessionManager.get(session_id, **owner)
-    if session is None:
-        raise HTTPException(404, "Session not found")
+    await _completion_session(session_id, owner)
     changed = await mark_completion_read(
         session_id=session_id,
         **owner,
@@ -1049,9 +1061,7 @@ async def continue_session_async_completion(
 
     workspace_context = _workspace_context_from_request(request)
     owner = _session_owner_kwargs(workspace_context)
-    session = await SessionManager.get(session_id, **owner)
-    if session is None:
-        raise HTTPException(404, "Session not found")
+    session = await _completion_session(session_id, owner)
     event = next((event for event in session_completion_events(session)
                   if event.get("identifier") == identifier), None)
     if event is None:

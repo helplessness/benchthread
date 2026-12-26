@@ -14,6 +14,7 @@ import re
 import secrets
 import socket
 import sqlite3
+import stat
 import sys
 import time
 from urllib.parse import urlsplit
@@ -24,6 +25,7 @@ from starlette.responses import JSONResponse
 from ..artifact_transport import find_output_bundle
 from ..mcp.dynamic_headers import context_schema, render, validate_rules
 from ..runtime.output_budget import bounded_json_size
+from ..workspace_lifecycle import workspace_lifecycle_for_owner
 from .managed_job_protocol import LOCAL_TOKEN, WORKER_HEADER, WORKER_TOKEN, configured_async_targets, read_config
 
 TERMINAL = {"completed", "failed", "cancelled", "timed_out"}
@@ -169,6 +171,46 @@ def _input(input, input_config, payload):
 
 class ComputeAccessDenied(ValueError):
     """The remote service answered the authorization probe but did not grant access."""
+
+
+def retire_workspace_jobs(server_workdir, context):
+    """Retire completed local receipts at permanent purge, never on ordinary delete.
+
+    The station gateway owns its own rows in this DB. Keep only the opaque
+    idempotency key for ordinary jobs so delayed saves/retries cannot revive them.
+    """
+    root = Path(server_workdir).resolve()
+    path = root / ".tcode/job-protocol/tcode-jobs.sqlite3"
+    if path.resolve() != path:
+        raise RuntimeError("本机任务库路径异常")
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            info = path.with_name(path.name + suffix).lstat()
+        except FileNotFoundError:
+            if not suffix:
+                return 0
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError("本机任务库文件异常")
+
+    scope = (context.tenant_id, context.user_id, context.workspace_id)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        state = workspace_lifecycle_for_owner(root, scope)
+        if not all(scope) or not state or state["status"] != "purging":
+            raise RuntimeError("工作区未进入永久删除流程")
+        rows = db.execute("""
+            SELECT id, json_extract(data,'$.status') FROM jobs
+            WHERE coalesce(json_extract(data,'$.managed'),0)=0
+              AND json_array_length(data,'$.scope')=3
+              AND json_extract(data,'$.scope[0]')=?
+              AND json_extract(data,'$.scope[1]')=?
+              AND json_extract(data,'$.scope[2]')=?
+        """, scope).fetchall()
+        if any(status not in TERMINAL for _, status in rows):
+            raise RuntimeError("仍有本机任务尚未确认结束，请核实任务状态后重试")
+        db.executemany("UPDATE jobs SET data=? WHERE id=?", (('{"purged":true}', key) for key, _ in rows))
+        return len(rows)
 
 
 class JobProtocol:
@@ -460,16 +502,19 @@ class JobProtocol:
     def load(self, db, job_id):
         row = db.execute("SELECT data FROM jobs WHERE id=?", (job_id,)).fetchone()
         job = json.loads(row[0]) if row else None
+        if job and job.get("purged"):
+            raise ValueError("任务所属工作区已永久删除")
         if job and job.get("managed"):
             raise ValueError("本站受管任务请使用站点任务接口")
         return job
 
     def save(self, db, job):
-        if job.get("managed") or not db.execute(
+        if job.get("managed") or job.get("purged") or not db.execute(
             "INSERT INTO jobs(id,data) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data "
-            "WHERE coalesce(json_extract(jobs.data,'$.managed'),0)=0", (job["job_id"], _json(job))
+            "WHERE coalesce(json_extract(jobs.data,'$.managed'),0)=0 "
+            "AND coalesce(json_extract(jobs.data,'$.purged'),0)=0", (job["job_id"], _json(job))
         ).rowcount:
-            raise ValueError("站点任务不能由普通连接改写")
+            raise ValueError("站点任务或已清理的任务不能由普通连接改写")
 
     @staticmethod
     def receipt(job):
@@ -510,6 +555,16 @@ class JobProtocol:
 
         def existing(db):
             job = self.load(db, job_id)
+            # Recheck under the same write lock as retirement, after tool
+            # discovery. A delayed first submission may have no row to retire.
+            workspace = data.get("workspace")
+            if isinstance(workspace, dict) and workspace.get("job_protocol_backend") == "tcode-local" and all(scope):
+                # managed_job_protocol stores this broker in <runtime>/.tcode/job-protocol.
+                state = workspace_lifecycle_for_owner(self.path.absolute().parents[2], tuple(scope))
+                generation = workspace.get("workspace_generation", 1)
+                if (not state or state["status"] != "active" or type(generation) is not int
+                        or generation != state["generation"]):
+                    raise ValueError("工作区已失效，请重新打开后提交")
             if job and (job.get("managed") or job["digest"] != digest):
                 raise ValueError("同一任务标识不可改动获批参数")
             return job

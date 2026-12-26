@@ -41,3 +41,14 @@ export const issueListSignature = (items: SymphonyLocalIssue[]) => JSON.stringif
     timeline: issue.timeline,
   })),
 );
+
+/** A list read may only update the detail that was open when it started. */
+export function reconcileOpenIssue(
+  atRequest: SymphonyLocalIssue | null,
+  current: SymphonyLocalIssue | null,
+  matching: SymphonyLocalIssue | undefined,
+  canConfirmRemoval: boolean,
+): SymphonyLocalIssue | null {
+  if (!current || current !== atRequest) return current;
+  return matching ?? (canConfirmRemoval ? null : current);
+}

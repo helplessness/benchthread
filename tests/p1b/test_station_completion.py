@@ -362,6 +362,34 @@ def test_revocation_prevents_resume_and_result_commit(rig):
         assert event["continuation_status"] != "continued"
 
 
+@pytest.mark.parametrize("cold", [False, True])
+def test_hidden_workspace_receipts_wait_for_restore_even_after_read_all(rig, monkeypatch, cold):
+    from tcode_agent.server import workdirs
+
+    rig.remote = "completed"
+    with rig.server() as s:
+        owner = s.owner()
+        key, sid = bind(s, owner, rig)
+        s.client().portal.call(completions.deliver, rig.svc, key)
+        [event] = owner.get("async-completions?unread_only=true")["events"]
+        ctx = workdirs.WorkspaceContext(owner.tid, owner.uid, "demo")
+        with monkeypatch.context() as m:
+            if cold:
+                m.setattr(SessionManager, "_loaded", False)
+            assert owner.get("async-completions")["events"][0]["id"] == event["id"]
+            workdirs.set_workspace_state(s.root, ctx, "deleted")
+            assert owner.get("async-completions") == {"events": [], "unread_count": 0}
+            assert not owner.get("async-completions?session_id=" + sid)["events"]
+            owner.call(f"async-completions/{event['id']}/read", status=404)
+            assert not owner.call("async-completions/read-all")["changed"]
+        owner.call(f"sessions/{sid}/async-completions/read", status=404)
+        owner.call(f"sessions/{sid}/async-completions/{key}/continued", status=404)
+        workdirs.set_workspace_state(s.root, ctx, "active")
+        [restored] = owner.get("async-completions?unread_only=true")["events"]
+        assert restored["id"] == event["id"]
+        assert owner.call("async-completions/read-all")["changed"] == 1
+
+
 def test_no_delivery_to_a_deleted_or_replaced_origin(rig):
     rig.remote = "completed"
     with rig.server() as s:

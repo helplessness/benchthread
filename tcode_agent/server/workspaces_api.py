@@ -566,7 +566,9 @@ async def _purge_workspace_data(
                 )
 
             checkpoint("workspace_data_cleanup")
+            from .job_protocol import retire_workspace_jobs
             from ..workspace.write_receipt import purge_workspace_receipts
+            retired_jobs = await asyncio.to_thread(retire_workspace_jobs, server_workdir, workspace_context)
             await asyncio.to_thread(purge_workspace_receipts, workspace_context)
             research_deleted: dict[str, Any] = {
                 "records": {},
@@ -676,6 +678,7 @@ async def _purge_workspace_data(
                 "scheduled_records_deleted": sum(scheduled_deleted.values()),
                 "tracker_records_deleted": sum(tracker_deleted.values()),
                 "tracker_job_cleanup": tracker_job_cleanup,
+                "local_job_receipts_retired": retired_jobs,
                 "hidden_kanban_records_deleted": hidden_kanban_deleted,
                 "wiki_share_records_deleted": sum(wiki_shares_deleted.values()),
                 "research_records_deleted": sum(

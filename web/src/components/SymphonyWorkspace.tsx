@@ -15,7 +15,7 @@ import {
 import { sessionStore } from '../stores/session';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
 import { asyncFinalForIssue, formatAsyncResultSummary } from '../utils/asyncResultSummary';
-import { issueListSignature } from '../utils/symphonyIssueSnapshot';
+import { issueListSignature, reconcileOpenIssue } from '../utils/symphonyIssueSnapshot';
 import { hasAcceptedSubmission, isDispatchingSubmission, isUnresolvedSubmission } from '../utils/unresolvedSubmission';
 import HumanReviewPanel from './HumanReviewPanel';
 import JobWorkspacePanel from './JobWorkspacePanel';
@@ -243,21 +243,32 @@ export default function SymphonyWorkspace(props: {
     setSelectedIssueModal(null);
   };
   createEffect(on(() => props.focusRequest, request => {
-    if (!request) {setSelectedIssueModal(null);return;}
+    setSelectedIssueModal(null);
+    if (!request) return;
+    let abandoned = false;
+    onCleanup(() => { abandoned = true; });
     const workspace = currentWorkspaceId();
     const account = namedSite && request.account === true;
-    if (namedSite) setIssueFilterMode(account ? 'all' : 'workspace');
+    const scope = account ? 'all' : 'workspace';
+    if (namedSite) setIssueFilterMode(scope);
+    const current = () => !abandoned && props.focusRequest?.key === request.key &&
+      currentWorkspaceId() === workspace && (!namedSite || issueFilterMode() === scope) && !selectedIssueModal();
     const receiptSessionId = account ? undefined : receiptSession(request.id);
     void getSymphonyLocalIssues(10, '', {
       workspaceId: account ? undefined : workspace, account, query: request.id, receiptSessionId,
     }).then(data => {
-      if (props.focusRequest?.key !== request.key || currentWorkspaceId() !== workspace) return;
+      if (!current()) return;
       if (data.unavailable) { void showFeedback('暂时无法读取原任务，请稍后重试。'); return; }
       const issue = data.issues.find(item => item.id === request.id || item.identifier === request.id);
       setSelectedIssueModal(issue ?? null);
+      // A direct link can arrive while the underlying site list is paused.
+      // Keep the exact, authorized read visible and refresh the list once.
+      if (issue && namedSite && !receiptSessionId && !localIssues().some(row => issueKey(row) === issueKey(issue))) {
+        void loadIssues({ silent: true });
+      }
       if (!issue) void showFeedback('当前工作区找不到这条任务记录，可能已被删除。');
     }).catch(() => {
-      if (props.focusRequest?.key === request.key && currentWorkspaceId() === workspace) void showFeedback('暂时无法读取原任务，请稍后重试。');
+      if (current()) void showFeedback('暂时无法读取原任务，请稍后重试。');
     });
   }));
   const [announcedIssueKeys, setAnnouncedIssueKeys] = createSignal<Set<string>>(loadAnnouncedIssueKeys());
@@ -729,6 +740,7 @@ export default function SymphonyWorkspace(props: {
 
   const loadIssues = async ({ silent = false, refreshSessions = false } = {}) => {
     if (!pageVisible()) return;
+    const selection = selectedIssueModal();
     const turn = ++listing;
     refreshing = true;
     const currentSessionId = sessionStore.currentSessionId() || '';
@@ -764,7 +776,7 @@ export default function SymphonyWorkspace(props: {
       }
       if (!current()) return;
       if (data.unavailable) {
-        if (data.denied) { setSelectedIssueModal(null); setIssues([]); setIssueSnapshot(''); setTotal(0); }
+        if (data.denied) { closeIssue(); setIssues([]); setIssueSnapshot(''); setTotal(0); }
         setReadError(true);
         setVerifiedAt(0);
         return;
@@ -780,6 +792,12 @@ export default function SymphonyWorkspace(props: {
       if (issuesChanged) {
         setIssues(nextIssues);
         setIssueSnapshot(nextSnapshot);
+      }
+      if (selection) {
+        const key = issueKey(selection);
+        const latest = localIssues().find(row => issueKey(row) === key);
+        const canRemove = namedSite && !partial() && !(props.focusRequest?.id === key && receiptSession(key));
+        setSelectedIssueModal(current => reconcileOpenIssue(selection, current, latest, canRemove));
       }
       const availableKeys = new Set(nextIssues.filter(canSelect).map(issueKey).filter(Boolean));
       setSelectedIssueKeys((current) => {
@@ -991,20 +1009,6 @@ export default function SymphonyWorkspace(props: {
       }
     }
   ));
-
-  createEffect(() => {
-    const selected = selectedIssueModal();
-    if (!selected) return;
-    const key = issueKey(selected);
-    if (!key) return;
-    const latest = localIssues().find((issue) => issueKey(issue) === key);
-    if (!latest && namedSite && !loading() && !partial()
-        && !(props.focusRequest?.id === key && receiptSession(key))) {
-      setSelectedIssueModal(null);
-    } else if (latest && latest !== selected) {
-      setSelectedIssueModal(latest);
-    }
-  });
 
   return (
     <div class={boardOnly ? 'contents' : 'h-full min-w-0 flex flex-col bg-[#171c20]/92'}>

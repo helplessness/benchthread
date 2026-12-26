@@ -16,6 +16,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
+from .. import desktop_scope
 from ..presentation.media import normalize_content_blocks
 from ..session.manager import Session, SessionManager
 from ..session.notification_reads import apply_reads, record_reads
@@ -75,26 +76,67 @@ def session_completion_events(session: Optional[Session]) -> list[dict[str, Any]
 
 
 async def _notification_sessions(session_id="", **owner):
-    # Snapshot only notification metadata on the event loop, without awaiting
-    # the task lock. No messages, checkpoint, or running-session writes.
+    # Never warm the full session store or wait for a running task's lock to
+    # poll the bell. Read-all must use the exact same visible set as the list.
+    def relevant(sid, metadata):
+        return (not session_id or sid == session_id) and (metadata or {}).get(ASYNC_COMPLETION_EVENTS_KEY)
+
+    def load():
+        path = SessionSQLiteStore.db_path()
+        if not path.exists():
+            return []
+        site = desktop_scope.managed() and not desktop_scope.local()
+        filters = {key: value for key, value in (
+            ("id", session_id), ("tenant_id", owner.get("tenant_id")),
+            ("user_id", owner.get("user_id")), ("workspace_id", owner.get("workspace_id")),
+        ) if value}
+        where = " AND ".join(f"{key}=?" for key in filters) or "1"
+        with closing(connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)) as connection:
+            rows = connection.execute(
+                "SELECT id, workspace_id, workdir, metadata_json FROM sessions WHERE " + where,
+                tuple(filters.values()),
+            )
+            sessions = []
+            for sid, workspace, directory, raw in rows:
+                if not relevant(sid, metadata := json.loads(raw)):
+                    continue
+                if site:
+                    # A metadata-only row cannot pass the station's privacy
+                    # checks. Use the existing read-only, revision-aware guard.
+                    try:
+                        _, _, metadata = desktop_scope.session_record(sid, **owner)
+                    except desktop_scope.Unavailable:
+                        continue
+                sessions.append(SimpleNamespace(id=sid, workdir=directory, workspace_id=workspace, metadata=metadata))
+            return sessions
+
     if SessionManager._loaded:
-        sessions = list(SessionManager._sessions.values())
+        sessions = [SimpleNamespace(id=s.id, workdir=s.workdir, workspace_id=s.workspace_id,
+                                    metadata=dict(s.metadata))
+                    for s in SessionManager._sessions.values() if relevant(s.id, s.metadata)
+                    and SessionManager._matches_owner(s, **owner)]
     else:
-        def load():
-            path = SessionSQLiteStore.db_path()
-            if not path.exists():
-                return []
-            with closing(connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)) as connection:
-                rows = connection.execute(
-                    "SELECT id, tenant_id, user_id, workspace_id, metadata_json FROM sessions"
-                )
-                return [SimpleNamespace(id=row[0], tenant_id=row[1], user_id=row[2],
-                                        workspace_id=row[3], metadata=json.loads(row[4]))
-                        for row in rows]
         sessions = await asyncio.to_thread(load)
-    return [SimpleNamespace(id=s.id, metadata=dict(s.metadata or {}))
-            for s in sessions if (not session_id or s.id == session_id)
-            and SessionManager._matches_owner(s, **owner)]
+
+    def visible_local():
+        folders = {}
+        visible = []
+        for session in sessions:
+            directory = session.workdir
+            if directory not in folders:
+                try:
+                    folders[directory] = desktop_scope.scope(directory)
+                except (ValueError, OSError):
+                    folders[directory] = None
+            scope = folders[directory]
+            if (scope and session.workspace_id == scope["workspace_id"]
+                    and session.metadata.get("workspace_generation") == scope["generation"]):
+                visible.append(session)
+        return visible
+
+    if sessions and desktop_scope.local():
+        return await asyncio.to_thread(visible_local)
+    return sessions
 
 
 def unread_completion_count(session: Optional[Session]) -> int:

@@ -1,5 +1,6 @@
 """C13. Positive results on the original desktop routes, with the watcher stopped."""
 
+import asyncio
 import hashlib
 import json
 import sqlite3
@@ -85,6 +86,52 @@ def test_job_protocol_location_uses_frozen_target_without_disclosing_url():
                           ("https://lab.test/private/path", "external")]:
         receipt = JobProtocol.receipt(dict(row, target={"url": url}))
         assert receipt == {**row, "execution_location": location}
+
+
+def test_desktop_unread_matches_visible_workspaces_with_and_without_loaded_sessions(desktop, monkeypatch):
+    from tcode_agent.runtime.async_completion import list_completion_events, mark_completion_read
+
+    with desktop() as (root, actor, _):
+        monkeypatch.setattr(ServerState, "_workdir", str(root))
+        monkeypatch.setattr(SessionManager, "_loaded", False)
+        monkeypatch.setattr(SessionManager, "_sessions", {})
+        owner = dict(tenant_id=actor.tenant_id, user_id=actor.user_id)
+        workdirs.create_user_workdir(str(root), "second", **owner)
+        for folder in ("demo", "second"):
+            path = workdirs.resolve_user_workdir_path(str(root), folder, **owner)
+            notice = dict(id=folder, session_id=folder, identifier=folder)
+            SessionSQLiteStore.upsert(dict(
+                id=folder, **owner, workdir=str(path), workspace_id=folder,
+                metadata={"workspace_generation": 1, ASYNC_COMPLETION_EVENTS_KEY: [notice]},
+            ), str(root))
+
+        def unread():
+            return {e["id"] for e in asyncio.run(list_completion_events(unread_only=True, **owner))}
+
+        assert unread() == {"demo", "second"}
+        workdirs.set_workspace_state(str(root), actor, "deleted")
+        assert unread() == {"second"}
+        workdirs.set_workspace_state(str(root), actor, "active")
+        assert asyncio.run(SessionManager.get("demo", **owner))
+        assert unread() == {"demo", "second"}
+        workdirs.set_workspace_state(str(root), actor, "deleted")
+        assert unread() == {"second"}
+        app = FastAPI()
+        app.include_router(sessions_api.router)
+        gate = DesktopGate(app, token=uuid4().hex, port=8181, local_user=desktop_local_user())
+        with TestClient(
+            gate, base_url=gate.origin,
+            headers={"origin": gate.origin, "cookie": "tcode_desktop_gate=" + gate.token},
+        ) as client:
+            assert client.post("/api/sessions/demo/async-completions/read").status_code == 404
+            assert client.post("/api/sessions/demo/async-completions/demo/continued").status_code == 404
+            assert client.post("/api/sessions/second/async-completions/second/continued").status_code == 409
+        assert asyncio.run(mark_completion_read(**owner)) == 1
+        workdirs.set_workspace_state(str(root), actor, "active")
+        assert unread() == {"demo"}
+        for status in ("purging", "purged", "active"):
+            workdirs.set_workspace_state(str(root), actor, status)
+            assert not unread()
 
 
 def test_list_done_without_advancing_running_job(desktop, monkeypatch):

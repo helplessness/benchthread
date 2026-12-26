@@ -106,6 +106,16 @@ def managed_workspace_lifecycle_for_path(
     server_root = _server_workdir(server_workdir)
     if owner is None or server_root is None:
         return None
+    try:
+        return workspace_lifecycle_for_owner(server_root, owner)
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def workspace_lifecycle_for_owner(
+    server_root: str | Path, owner: tuple[str, str, str],
+) -> dict[str, Any] | None:
+    """Look up a known scope without creating storage or masking database errors."""
     state_path = workspace_state_db_path(server_root)
     if not state_path.is_file():
         return None
@@ -113,20 +123,17 @@ def managed_workspace_lifecycle_for_path(
         SELECT status, {generation} FROM workspace_states
         WHERE tenant_id = ? AND user_id = ? AND workspace_id = ?
     """
-    try:
-        with closing(sqlite_connect(
-            f"{state_path.as_uri()}?mode=ro",
-            uri=True,
-            timeout=5,
-        )) as connection:
-            try:
-                row = connection.execute(query.format(generation="generation"), owner).fetchone()
-            except sqlite3.OperationalError as exc:
-                if str(exc) != "no such column: generation":
-                    raise
-                row = connection.execute(query.format(generation="1"), owner).fetchone()
-    except (OSError, sqlite3.Error):
-        return None
+    with closing(sqlite_connect(
+        f"{state_path.as_uri()}?mode=ro",
+        uri=True,
+        timeout=5,
+    )) as connection:
+        try:
+            row = connection.execute(query.format(generation="generation"), owner).fetchone()
+        except sqlite3.OperationalError as exc:
+            if str(exc) != "no such column: generation":
+                raise
+            row = connection.execute(query.format(generation="1"), owner).fetchone()
     if not row:
         return None
     status = str(row[0] or "").strip().lower()
