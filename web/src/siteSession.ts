@@ -208,7 +208,7 @@ export async function startSite() {
     if (ended || !version || changing?.stale) return;
     if (resuming && !installedOwner) shield('正在核对当前账号和空间…');
     if (resuming && installedOwner && !outage && Date.now() - verified < 10000) return;
-    if (document.hidden || checking) return;
+    if (document.hidden || checking) return checking;
     checking = (async () => {
       try {
         const response = await send('/api/auth/me', {
@@ -225,6 +225,7 @@ export async function startSite() {
         else if (!ended) shield('无法确认当前账号。请检查网络，恢复后会自动重试。');
       } finally { checking = undefined; }
     })();
+    return checking;
   }
   if (installedOwner) resumeInstalledPage = async () => {
     if (outage) await (checking || verify());

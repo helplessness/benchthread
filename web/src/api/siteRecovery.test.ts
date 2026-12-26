@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { getChatRuntimeStatus, hasActiveChatSocket, sendMessage } from './chat';
 import { sessionStore } from '../stores/session';
 import { FileNameConflict, fileSession, listSiteFiles, readSite, type Station } from './space';
+import { openFileView } from './computeFiles';
 
 vi.mock('../siteSession', async importOriginal => ({
   ...await importOriginal<typeof import('../siteSession')>(), namedSite: true, siteSocket: async () => [],
@@ -187,6 +188,59 @@ it.each(['deadline', 'closed'])('stops an in-flight station file list when %s', 
   } finally {
     timeout.mockRestore();
   }
+});
+
+it.each(['success','retry','refused','changed','closed','failed','list'])(
+  'opens the selected result without enumerating unrelated personal files (%s)', async mode => {
+    const ref = {kind:'artifact_bundle', space_id:'W', service_id:'lab', bundle_id:'test', version:'v1'};
+    const client = fileSession('project', {} as Station, false);
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url:string, init: RequestInit) => {
+      const op = url.split('/').pop()!;
+      calls.push(op);
+      if (op === 'open') return Response.json({binding:'verified'});
+      const args = JSON.parse(init.body as string);
+      expect(args.binding).toBe('verified');
+      if (op === 'list' && mode === 'list') return Response.json({entries:[]});
+      expect(op).toBe('stat');
+      expect(args.ref).toEqual(ref);
+      if ((mode === 'retry' && calls.length===2) || mode === 'failed') return new Response(null,{status:503});
+      if (mode === 'refused') return new Response(null,{status:403});
+      if (mode === 'closed') client.close();
+      return Response.json({ref:mode === 'changed' ? {...ref,version:'v2'} : ref});
+    }));
+    const request = openFileView(client, mode === 'list' ? undefined : ref);
+    if (mode === 'list') {
+      await expect(request).resolves.toMatchObject({page:{entries:[]}});
+      expect(calls).toEqual(['open','list']);
+    } else {
+      if (['refused','closed','changed','failed'].includes(mode)) await expect(request).rejects.toBeDefined();
+      else await expect(request).resolves.toMatchObject({bundle:{ref}});
+      expect(calls).toEqual(['retry','failed'].includes(mode) ? ['open','stat','stat'] : ['open','stat']);
+    }
+    client.close();
+  });
+
+it.each([503,403])('lists files on the active result binding without reopening and only retries transport failure (%i)', async status => {
+  const client = fileSession('project', {} as Station, false);
+  const calls: string[] = [];
+  const ref = {kind:'bundle',bundle_id:'bundle',version:'v1'};
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    const op = url.split('/').pop()!;
+    calls.push(op);
+    if (op === 'open') return Response.json({binding:'active'});
+    const args = JSON.parse(String(init.body));
+    expect(args.binding).toBe('active');
+    if (op === 'stat') return Response.json({ref});
+    expect(args.offset).toBe(0);
+    if (calls.length===3) return new Response(null,{status});
+    return Response.json({entries:[],next:null});
+  });
+  await openFileView(client,ref);
+  if (status===403) await expect(client.list()).rejects.toBeDefined();
+  else await expect(client.list()).resolves.toEqual({entries:[],next:null});
+  expect(calls).toEqual(['open','stat','list',...(status===503?['list']:[])]);
+  client.close();
 });
 
 it('drops a late file response after switching identities and does not retry refusals', async () => {

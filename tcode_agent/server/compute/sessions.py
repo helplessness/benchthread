@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sqlite3
@@ -402,7 +403,8 @@ class SessionJobs(TaskRuntimeJobProvider):
         await super()._assert_owner(record, owner)
         if (record.get("metadata") or {}).get("site_execution"):
             try:
-                self._station(record, owner)
+                # Session ownership rechecks the journal and station in fresh read scopes.
+                await asyncio.to_thread(self._station, record, owner)
             except Rejected as error:
                 raise JobAccessError("invalid link") from error
 

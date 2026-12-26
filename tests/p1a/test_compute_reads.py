@@ -4,9 +4,11 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+from threading import Lock
 from contextlib import closing
 from uuid import uuid4
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -19,6 +21,46 @@ from tcode_agent.server.desktop_launcher import DesktopGate
 from tcode_agent.server.state import ServerState
 from tcode_agent.session.manager import SessionManager
 from tcode_agent.session.store_sqlite import SessionSQLiteStore
+
+
+@pytest.mark.parametrize("busy_phase", ["owner", "projection"])
+def test_station_job_read_waits_for_short_state_lock_without_blocking_loop(tmp_path, monkeypatch, busy_phase):
+    from tcode_agent.file_lock import state_thread_lock
+    from tcode_agent.runtime.jobs import JobAccessError, JobOwner
+    from tcode_agent.server.compute.sessions import SessionJobs
+
+    owner = JobOwner("org", "member", "demo")
+    provider = SessionJobs(str(tmp_path), "chat", None, None)
+    record = dict(session_id="chat", runtime_id="runtime", runtime_kind="mcp_job",
+                  metadata={**owner.to_dict(), "site_execution": "external"})
+    monkeypatch.setattr(provider, "_resolve_record", lambda job: record)
+    checked = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        def station(item, subject, *, detail=False):
+            phase = "projection" if detail else "owner"
+            checked.append(phase)
+            assert item is record and subject == owner
+            if phase == busy_phase:
+                # A concurrent state reader can release only after the loop yields.
+                gate = Lock()
+                gate.acquire()
+                loop.call_soon_threadsafe(gate.release)
+                with state_thread_lock(gate):
+                    pass
+            return dict(allowed_actions=[], execution_state="succeeded", attempt=1, revision=3,
+                        stop_origin="", timeline=[])
+
+        monkeypatch.setattr(provider, "_station", station)
+        view = await provider.read("external", owner)
+        assert view.status == "completed" and view.owner == owner and view.revision == 3
+        with pytest.raises(JobAccessError):
+            await provider.read("external", JobOwner("org", "other", "demo"))
+        assert checked == ["owner", "projection"]
+
+    asyncio.run(run())
 
 
 def records(workspace):

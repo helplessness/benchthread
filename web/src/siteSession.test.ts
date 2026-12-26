@@ -30,6 +30,52 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('waits for a single identity check when two readers resume after a missed heartbeat', async () => {
+  const { resumeInstalledPage, response } = await page(true);
+  response.mockRejectedValueOnce(new TypeError('offline'));
+  await vi.advanceTimersByTimeAsync(25_000);
+  let finish!: (r: Response) => void;
+  response.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+  const results: boolean[] = [];
+  const first = resumeInstalledPage().then(ok => results.push(ok));
+  const second = resumeInstalledPage().then(ok => results.push(ok));
+  await vi.advanceTimersByTimeAsync(10);
+  expect(results).toEqual([]);
+  finish(Response.json({user:{context_version:'before'}}));
+  await Promise.all([first, second]);
+  expect(results).toEqual([true,true]);
+  expect(response.mock.calls.map(([url])=>url)).toEqual(['/api/auth/context','/api/auth/me','/api/auth/me']);
+});
+
+it.each([false, true])('a read-only manifest resumes only under the same installed identity (rotated=%s)', async changed => {
+  const { response, post, reload } = await page(true);
+  const { fileSession } = await import('./api/space');
+  vi.stubGlobal('fetch', window.fetch);
+  const client = fileSession('project',{site:'',binding:'',label:'lab',account:'a',tenant:'t',origin:'https://lab.test'}, false);
+  response.mockResolvedValueOnce(Response.json({binding:'B'}));
+  await client.open();
+  response.mockRejectedValueOnce(new TypeError('offline'));
+  await vi.advanceTimersByTimeAsync(25_000);
+  expect(post).toHaveBeenCalledWith({kind:'unreachable'},'http://127.0.0.1:30101');
+  await expect(client.remove({version:'v'})).rejects.toMatchObject({name:'NetworkError'});
+  response.mockResolvedValueOnce(Response.json({user:{context_version:changed?'other':'before'}}));
+  const ref = {bundle_id:'bundle',version:'v'};
+  response.mockResolvedValueOnce(Response.json({ref}));
+  const lookup = client.info(ref);
+  if (changed) {
+    await expect(lookup).rejects.toBeDefined();
+    expect(post).toHaveBeenLastCalledWith({kind:'retired'},'http://127.0.0.1:30101');
+  } else {
+    await expect(lookup).resolves.toEqual({ref});
+    const last = response.mock.calls[response.mock.calls.length-1][1]!;
+    expect(JSON.parse(String(last.body))).toEqual({ref,binding:'B'});
+  }
+  expect(response.mock.calls.map(([p])=>p)).toEqual(['/api/auth/context','/api/v1/space/open',
+    '/api/auth/me','/api/auth/me',...(changed?[]:['/api/v1/space/stat'])]);
+  expect(reload).not.toHaveBeenCalled();
+  client.close();
+});
+
 it('renews an old anonymous form before a single login attempt without reloading on rejection', async () => {
   const { changeSiteSession, response, reload } = await page(false, true);
   response.mockResolvedValueOnce(Response.json({site: true, instance_id: 'lab', csrf_token: 'new'}));

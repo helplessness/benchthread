@@ -1,5 +1,5 @@
 import type { Target } from './compute';
-import type { Entry, Station } from './space';
+import type { Entry, Station, fileSession } from './space';
 export const MAX_STATION_ATTACHMENTS = 64;
 export type Property = { items?: Property; 'x-file-extensions'?: string[]; title?: string; type?: string };
 
@@ -41,6 +41,18 @@ export function siteFileLabel(name: string, kind?: string) {
 export function sameSiteObject(a?: Record<string,string>, b?: Record<string,string>) {
   return !!a && !!b && a.kind === b.kind && a.service_id === b.service_id && a.space_id === b.space_id &&
     a.artifact_id === b.artifact_id && a.bundle_id === b.bundle_id && !!a.version && a.version === b.version;
+}
+
+// Opening a job reads only its pinned version. A failed result lookup must
+// never fall back to listing unrelated files or a same-name replacement.
+export async function openFileView(client: ReturnType<typeof fileSession>, ref?: Entry['ref']) {
+  const space = await client.open();
+  client.signal.throwIfAborted();
+  const bundle = ref ? await client.info(ref) : undefined;
+  const page = ref ? undefined : await client.list();
+  client.signal.throwIfAborted();
+  if (ref && !sameSiteObject(bundle?.ref, ref)) throw Error('结果版本已变化，请返回任务重新核对。');
+  return {space, bundle, page};
 }
 
 // Personal Files saves run in the trusted desktop renderer, outside the site's

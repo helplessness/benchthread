@@ -1,12 +1,12 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
-import { fileSession, type Entry, type Page, type Receipt, type Selection,
+import { fileSession, networkFailure, type Entry, type Page, type Receipt, type Selection,
   type Space, type Station, type Ticket } from '../api/space';
 import { accessLost, watchSiteView } from '../api/viewAccess';
 import { installedOwner, tellShell } from '../siteSession';
 import { StudioGlyph } from './StudioGlyph';
 import { isStructurePath } from '../structure/files';
 import { decodeSiteText, memberPreviewLabel } from '../api/sitePreview';
-import { noteResultSaved, sameSiteObject, siteFileLabel } from '../api/computeFiles';
+import { noteResultSaved, openFileView, sameSiteObject, siteFileLabel } from '../api/computeFiles';
 import StructurePreview from './StructurePreview';
 import './SiteFiles.css';
 
@@ -58,6 +58,7 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
   const [space, setSpace] = createSignal<Space>();
   const [page, setPage] = createSignal<Page>();
   const [bundle, setBundle] = createSignal<Receipt>();
+  const [requested, setRequested] = createSignal(props.stopped ? undefined : props.result);
   const [folder, setFolder] = createSignal<{ path: string; items: Item[]; root_labels?: Record<string, string> }>();
   const [review, setReview] = createSignal<Review>();
   const [preview, setPreview] = createSignal<{path: string; text: string; sha256: string; ref: Entry['ref']}>();
@@ -103,19 +104,22 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
       if (client.signal.aborted) return;
       const msg = e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
         ? e.message : '连接中断，刷新后可重试';
-      setError(msg);
+      if (networkFailure(e) && !bundle() && !page() && !review()) {
+        setError(requested() ? '暂时无法读取这项结果，请检查连接后重试。' : '暂时无法读取文件列表，请检查连接后重试。');
+      } else setError(msg);
     } finally { setBusy(false); setSending(false); }
   }
   async function refresh() {
     setPage();
     setSpace();
     setBundle();
-    setSpace(await client.open());
-    setPage(await client.list());
+    const view = await openFileView(client, requested());
+    setSpace(view.space);
+    setPage(view.page);
+    setBundle(view.bundle);
   }
   onMount(() => void run(async () => {
     await refresh();
-    if (props.result && !props.stopped) setBundle(await client.info(props.result));
     if (props.stopped) setNotice('已请求停止，请核对文件。未完成的上传可重新选择原文件继续。');
   }));
 
@@ -265,7 +269,11 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
         <Show when={review()} fallback={
           <Show when={folder()} fallback={
             <Show when={bundle()} fallback={
-              <>
+              <Show when={!requested()} fallback={
+                <Show when={!busy()}>
+                  <button type="button" class="bench-action" onClick={() => start(refresh)}>重新读取结果</button>
+                </Show>
+              }>
                 <div class="sf-line sf-tools">
                   <span>{page() ? (page()!.entries.length ? '仅显示清单，按需下载' : '仅自己可见') : busy() ? '正在连接…' : ''}</span>
                   <Show when={allowed('reserve')}>
@@ -281,7 +289,7 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
                     </button>
                   </Show>
                   <button type="button" aria-label="刷新个人文件" class="bench-action" disabled={busy()}
-                    onClick={() => start(refresh)}><StudioGlyph name="refresh" size={15}/></button>
+                    onClick={() => start(refresh)}><StudioGlyph name="refresh" size={15}/>{error() && !page() ? '重新加载列表' : ''}</button>
                 </div>
                 <Show when={page() && !page()!.entries.length}><p class="sf-note">暂无个人文件</p></Show>
                 <For each={page()?.entries}>{entry =>
@@ -309,9 +317,18 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
                     setPage({ ...next, entries: prior.entries.concat(next.entries) });
                   })}>加载更多</button>
                 </Show>
-              </>
+              </Show>
             }>{info => <>
-              <div class="sf-line sf-tools"><button class="bench-action" disabled={busy()} onClick={() => setBundle()}>返回</button>
+              <div class="sf-line sf-tools"><button type="button" class="bench-action" disabled={busy()} onClick={() => {
+                if (!requested()) return setBundle();
+                // The result already has a verified binding. Only read its
+                // directory when the user explicitly leaves the manifest.
+                start(async () => {
+                  setBundle();
+                  setRequested(undefined);
+                  setPage(await client.list());
+                });
+              }}>{requested() ? '全部文件' : '返回'}</button>
                 <strong title={info().name}>{siteFileLabel(info().name, info().ref.kind)}</strong><small>{info().count} 项</small>
               </div>
               <For each={info().manifest.files}>{(file, index) =>

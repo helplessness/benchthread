@@ -238,7 +238,9 @@ class TaskRuntimeJobProvider:
 
         record = await asyncio.to_thread(self._resolve_record, job_id)
         await self._assert_owner(record, owner)
-        return self._record_projection(record, owner)
+        # Station projections revalidate session visibility and load the timeline.
+        # A short state lock must not block the event loop or fail as a conflict.
+        return await asyncio.to_thread(self._record_projection, record, owner)
 
     async def events(
         self,

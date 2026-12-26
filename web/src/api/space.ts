@@ -1,4 +1,4 @@
-import { capabilities, siteName, siteOrigin, siteReadDeadline, siteUser } from '../siteSession';
+import { capabilities, installedOwner, resumeInstalledPage, siteName, siteOrigin, siteReadDeadline, siteUser } from '../siteSession';
 
 export type Station = {
   site: string; binding: string; label: string; account: string; tenant: string; origin: string;
@@ -120,6 +120,9 @@ export async function readSite<T>(signal: AbortSignal, read: (guard: AbortSignal
       return value;
     } catch (error) {
       if (signal.aborted || attempt || !networkFailure(error)) throw error;
+      // A heartbeat can interrupt a read-only POST. Join the identity check
+      // before its only retry. Never retry an upload, save or deletion here.
+      if (installedOwner && !await resumeInstalledPage()) throw error;
     }
   }
 }
@@ -183,7 +186,7 @@ export function fileSession(workspace: string, station: Station, desktop: boolea
   };
   const site = async <T>(op: string, values = {}): Promise<T> => {
     const data = op === 'open' ? values : { ...values, binding };
-    if (op === 'open' || op === 'receipt') {
+    if (op === 'open' || op === 'receipt' || op === 'stat' || op === 'list') {
       return readSite(signal, async guard => (await post(base + op, data, guard)).json());
     }
     return (await post(base + op, data, signal)).json();
