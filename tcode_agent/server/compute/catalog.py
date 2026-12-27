@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import stat
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -52,6 +55,30 @@ def _read(path):
     return decode(path.read_bytes())
 
 
+# Remember only successful checks of immutable declaration content. Never retain
+# credentials, policy, a live target, or schema objects handed out to callers.
+_checked = {}
+_checked_lock = threading.Lock()
+
+
+def _checked_tool(raw, plugin_target, name):
+    encoded = json.dumps(raw, separators=(",", ":"), allow_nan=False).encode()
+    key = (hashlib.sha256(encoded).digest(), plugin_target, name)
+    with _checked_lock:
+        known = key in _checked
+    if not known:
+        _async_target_validator().validate(raw)
+    (target,) = [t for t in raw["targets"] if t["id"] == plugin_target]
+    (tool,) = [t for t in target["tools"] if t["name"] == name]
+    if not known:
+        _schema(tool["inputSchema"])
+        with _checked_lock:
+            _checked[key] = None
+            if len(_checked) > 64:
+                _checked.pop(next(iter(_checked)))
+    return target, tool
+
+
 def _entry(entry, config=None, *, declaration=None, bearer=""):
     """Compile both static deployments and discovered MCPs through the same validator."""
     raw = declaration
@@ -60,12 +87,10 @@ def _entry(entry, config=None, *, declaration=None, bearer=""):
         if not path.is_absolute():
             path = config.parent / path
         raw = _read(path)
-    _async_target_validator().validate(raw)
-    (target,) = [t for t in raw["targets"] if t["id"] == entry["plugin_target"]]
+    target, tool = _checked_tool(raw, entry["plugin_target"], entry["tool"])
     execution = target["execution"]
     require(execution["mode"] == "remote-job")
-    (tool,) = [t for t in target["tools"] if t["name"] == entry["tool"]]
-    schema = _schema(tool["inputSchema"])
+    schema = tool["inputSchema"]
     files = tool["files"]
     require(isinstance(files, list) and tool.get("argumentStyle", "flat") == "flat")
     publishes = tool["output"]["contract"] == "artifact-bundle-v1"

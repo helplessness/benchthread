@@ -155,27 +155,41 @@ def checked(path):
     return path
 
 
-def session_record(sid, *, directory=None, user_id=None, tenant_id=None, workspace_id=None):
-    """Do not initialize, reconcile or even open the event store for mutation."""
-    from .session import preflight
-    root, instance = identity()
-    require(sid and preflight.visible(sid, str(root)), "session_unavailable")
-    subject = _subject(instance)
+def _read_snapshots(root, subject, sids):
+    """One short read transaction. Never acquire workspace locks while it is open."""
+    from .server import site_history
+    site = not local()
+    columns = "workdir,workspace_id,metadata_json,parent_id"
+    if site:
+        columns += ",display_messages_json,current_revision"
     path = checked(root / ".tcode/sessions.sqlite")
+    rows = {}
     try:
         with closing(sqlite_connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
             db.execute("BEGIN")
-            row = db.execute("SELECT workdir,workspace_id,metadata_json,parent_id FROM sessions"
-                             " WHERE id=? AND tenant_id=? AND user_id=?", (sid, *subject)).fetchone()
-            if row and not local():
-                from .server import site_history
-                snapshot = db.execute("SELECT display_messages_json,current_revision FROM sessions WHERE id=?", (sid,)).fetchone()
-                require(snapshot and not site_history.restricted({"display_messages_json": snapshot[0]})
-                        and not any(site_history.restricted({"message_json": msg[0]}) for msg in
-                            db.execute("SELECT message_json FROM messages WHERE session_id=? AND session_revision=?",
-                                       (sid, snapshot[1]))), "session_unavailable")
-        require(row and row[0] and (directory is None or Path(directory) == Path(row[0])), "session_unavailable")
-        owner = scope(row[0])
+            for sid in sids:
+                row = db.execute(f"SELECT {columns} FROM sessions WHERE id=? AND tenant_id=? AND user_id=?",
+                                 (sid, *subject)).fetchone()
+                if not row or not row[0]:
+                    continue
+                if site and (site_history.restricted({"display_messages_json": row[4]}) or any(
+                        site_history.restricted({"message_json": msg[0]}) for msg in db.execute(
+                            "SELECT message_json FROM messages WHERE session_id=? AND session_revision=?",
+                            (sid, row[5])))):
+                    continue
+                rows[sid] = row[:4]
+    except (OSError, sqlite3.Error) as exc:
+        raise Unavailable("session_unavailable") from exc
+    return rows
+
+
+def _check_record(root, instance, sid, row, owners, *, directory=None, user_id=None, tenant_id=None, workspace_id=None):
+    from .server import site_history
+    try:
+        require(row and (directory is None or Path(directory) == Path(row[0])), "session_unavailable")
+        if row[0] not in owners:
+            owners[row[0]] = scope(row[0])
+        owner = owners[row[0]]
         meta = json.loads(row[2])
         require(isinstance(meta, dict) and owner["workspace_id"] == row[1]
                 and (not user_id or owner["user_id"] == user_id)
@@ -194,6 +208,32 @@ def session_record(sid, *, directory=None, user_id=None, tenant_id=None, workspa
         return row[0], owner, meta
     except (OSError, sqlite3.Error, json.JSONDecodeError) as exc:
         raise Unavailable("session_unavailable") from exc
+
+
+def session_record(sid, *, directory=None, user_id=None, tenant_id=None, workspace_id=None):
+    """Do not initialize, reconcile or even open the event store for mutation."""
+    from .session import preflight
+    root, instance = identity()
+    require(sid and preflight.visible(sid, str(root)), "session_unavailable")
+    row = _read_snapshots(root, _subject(instance), [sid]).get(sid)
+    return _check_record(root, instance, sid, row, {}, directory=directory, user_id=user_id,
+                         tenant_id=tenant_id, workspace_id=workspace_id)
+
+
+def session_owners(sids, *, tenant_id, user_id):
+    """For one read-only page only. Mutations must call session_record afresh."""
+    from .session import preflight
+    root, instance = identity()
+    visible = [sid for sid in dict.fromkeys(sids) if sid and preflight.visible(sid, str(root))]
+    subject = _subject(instance)
+    require(subject == (tenant_id, user_id), "authorization_expired")
+    owners, result = {}, {}
+    for sid, row in _read_snapshots(root, subject, visible).items():
+        try:
+            _, result[sid], _ = _check_record(root, instance, sid, row, owners, tenant_id=tenant_id, user_id=user_id)
+        except Unavailable:
+            continue
+    return result
 
 
 def initialize(path, owner, generation):

@@ -30,14 +30,18 @@ from ...runtime.task_runtime import (
 from .catalog import Rejected, require
 
 
-def session_link(actor, sid):
+def _link_subject(actor, sids):
     if actor.device:
         from .. import auth
         with auth._connect() as db:
             require(db.execute("SELECT 1 FROM site_studio_access WHERE device=?", (actor.device,)).fetchone(),
                     403, "forbidden")
-    require(re.fullmatch(r"[\w.:-]{1,160}", sid), 403, "forbidden")
-    user = actor.check()
+    require(all(re.fullmatch(r"[\w.:-]{1,160}", sid) for sid in sids), 403, "forbidden")
+    return actor.check()
+
+
+def session_link(actor, sid):
+    user = _link_subject(actor, [sid])
     try:
         path, context, _ = desktop_scope.session_record(sid, tenant_id=user.tenant_id, user_id=user.user_id)
     except desktop_scope.Unavailable:
@@ -123,18 +127,23 @@ def _issue(job, link):
                 execution_channel="job-protocol", result_summary=summary, workspace=workspace)
 
 
-def _valid_link(actor, link, valid):
-    if not link:
-        return None
-    sid = link["session_id"]
-    if sid not in valid:
-        try:
-            valid[sid] = session_link(actor, sid)[1]
-        except Rejected as exc:
-            if exc.status != 404:
-                raise HTTPException(exc.status, "无法核对任务归属") from None
-            valid[sid] = None
-    return link if link == valid[sid] else None
+def _page_links(actor, jobs):
+    sids = {job["session"]["session_id"] for job in jobs if job["session"]}
+    if not sids:
+        return {}
+    try:
+        user = _link_subject(actor, sids)
+        owners = desktop_scope.session_owners(sids, tenant_id=user.tenant_id, user_id=user.user_id)
+    except Rejected as exc:
+        raise HTTPException(exc.status, "无法核对任务归属") from None
+    except desktop_scope.Unavailable:
+        raise HTTPException(503, "无法核对任务归属") from None
+    return {sid: dict(session_id=sid, workspace_id=owner["workspace_id"], generation=owner["generation"])
+            for sid, owner in owners.items()}
+
+
+def _valid_link(link, valid):
+    return link if link and link == valid.get(link["session_id"]) else None
 
 
 def job_summaries(actor, after, limit):
@@ -148,7 +157,7 @@ def job_summaries(actor, after, limit):
         page = service.jobs(actor, after=after, limit=limit, overview=True, summary=True)
     except Rejected as exc:
         raise HTTPException(exc.status, "无法读取当前账号的任务") from None
-    rows, valid = [], {}
+    rows, valid = [], _page_links(actor, page["jobs"])
     for job in page["jobs"]:
         row = {key: job[key] for key in (
             "execution_id", "source", "attempt", "revision", "execution_state", "check_state",
@@ -168,7 +177,7 @@ def job_summaries(actor, after, limit):
             )
         if job.get("delivery"):
             row["delivery"] = job["delivery"]
-        row["session"] = _valid_link(actor, job["session"], valid)
+        row["session"] = _valid_link(job["session"], valid)
         row["detached"] = bool(job["session"] and not row["session"])
         if job["source"] == "desktop":
             row["receipt"] = receipt_key(job["request_id"], job["request_digest"], job["origin_ref"],
@@ -209,9 +218,9 @@ def board_issues(actor, workspace, sessions, query, limit, account=False, after=
         except Rejected as exc:
             raise HTTPException(exc.status, "无法读取当前账号的任务") from None
         cursor = page.get("next")
-        valid = {}
+        valid = _page_links(actor, page["jobs"])
         for job in page["jobs"]:
-            link = _valid_link(actor, job["session"], valid)
+            link = _valid_link(job["session"], valid)
             if overview and not link:
                 try:
                     events = service.events(actor, job["execution_id"], max(0, job["revision"] - 100))

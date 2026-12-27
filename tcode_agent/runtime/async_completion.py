@@ -111,10 +111,14 @@ async def _notification_sessions(session_id="", **owner):
             return sessions
 
     if SessionManager._loaded:
+        rows = (s for s in SessionManager._sessions.values() if relevant(s.id, s.metadata))
+        if desktop_scope.managed() and not desktop_scope.local():
+            rows = await SessionManager.visible_rows(rows, **owner)
+        else:
+            rows = (s for s in rows if SessionManager._matches_owner(s, **owner))
         sessions = [SimpleNamespace(id=s.id, workdir=s.workdir, workspace_id=s.workspace_id,
                                     metadata=dict(s.metadata))
-                    for s in SessionManager._sessions.values() if relevant(s.id, s.metadata)
-                    and SessionManager._matches_owner(s, **owner)]
+                    for s in rows if relevant(s.id, s.metadata)]
     else:
         sessions = await asyncio.to_thread(load)
 

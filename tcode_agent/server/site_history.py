@@ -46,18 +46,23 @@ def restricted(value: Any, depth=0):
     return False
 
 
-def bound(session):
-    """Orphaned rows and rows imported without a site workspace are unavailable."""
-    if not session:
-        return False
+def _binding(directory):
     try:
-        owner = desktop_scope.scope(session.workdir)
-        metadata = session.metadata or {}
-        return (all(getattr(session, k) == owner[k] for k in ("tenant_id", "user_id", "workspace_id"))
+        return desktop_scope.scope(directory)
+    except (ValueError, OSError, TypeError):
+        return None
+
+
+def _bound_to(session, owner):
+    metadata = session.metadata or {}
+    return bool(owner and all(getattr(session, k) == owner[k] for k in ("tenant_id", "user_id", "workspace_id"))
                 and metadata.get("workspace_generation") == owner["generation"]
                 and metadata.get("private_site") == owner["instance"])
-    except (ValueError, OSError, TypeError):
-        return False
+
+
+def bound(session):
+    """Orphaned rows and rows imported without a site workspace are unavailable."""
+    return bool(session and _bound_to(session, _binding(session.workdir)))
 
 
 def mixed_messages(messages):
@@ -65,11 +70,23 @@ def mixed_messages(messages):
     return any(restricted(m if isinstance(m, dict) else SessionManager._message_to_dict(m)) for m in messages)
 
 
+def _personal(session, owner):
+    return (_bound_to(session, owner) and not restricted(session.metadata)
+            and not mixed_messages(session.messages) and not mixed_messages(session.display_messages))
+
+
 def private(session):
-    if not configured():
-        return True
-    return bool(bound(session) and not restricted(session.metadata)
-                and not mixed_messages(session.messages) and not mixed_messages(session.display_messages))
+    return not configured() or bool(session and _personal(session, _binding(session.workdir)))
+
+
+def read_bindings(directories):
+    """One synchronous read only. Do not retain permissions across polls or changes of principal."""
+    return {d: _binding(d) for d in set(directories)}
+
+
+def private_in_batch(session, bindings):
+    # Recheck the live row and all messages, even when the directory is shared.
+    return _personal(session, bindings.get(session.workdir))
 
 
 def basic_project_reads():

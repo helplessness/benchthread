@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import uuid
+from collections import defaultdict, deque
 from contextvars import ContextVar
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -594,7 +595,7 @@ class SessionManager:
         return session
 
     @classmethod
-    def _matches_owner(
+    def _matches_identity(
         cls,
         session: Optional[Session],
         *,
@@ -616,10 +617,41 @@ class SessionManager:
                 != str(workspace_id).strip()
             ):
                 return False
+        return True
+
+    @classmethod
+    def _matches_owner(cls, session, **owner) -> bool:
+        if not cls._matches_identity(session, **owner):
+            return False
         if os.environ.get("TCODE_SITE_ORIGIN"):
             from ..server import site_history
             return site_history.private(session)
         return True
+
+    @classmethod
+    async def visible_rows(cls, candidates, **owner):
+        """Filter a bounded in-memory selection without holding a permission cache.
+
+        Only immutable IDs and directories cross to the thread. The event loop
+        rechecks row identity, ownership and transcript visibility after the I/O.
+        """
+        rows = [(s.id, s.workdir, s) for s in candidates if cls._matches_identity(s, **owner)]
+        if not rows:
+            return []
+        site = bool(os.environ.get("TCODE_SITE_ORIGIN"))
+        if site:
+            from ..server import site_history
+        paths = {sid: directory for sid, directory, _ in rows}
+
+        def inspect():
+            visible = {sid for sid in paths if preflight.visible(sid)}
+            bindings = site_history.read_bindings(paths[s] for s in visible) if site else {}
+            return visible, bindings
+
+        visible, bindings = await asyncio.to_thread(inspect)
+        return [s for sid, directory, s in rows if sid in visible and cls._sessions.get(sid) is s
+                and s.id == sid and s.workdir == directory and cls._matches_identity(s, **owner)
+                and (not site or site_history.private_in_batch(s, bindings))]
 
     @classmethod
     def _load_from_disk(cls):
@@ -1589,33 +1621,15 @@ class SessionManager:
             # The first load replays canonical logs and can span gigabytes.
             # Keep the event loop responsive while holding the session lock.
             await asyncio.to_thread(cls._load_from_disk)
-            sessions = [
-                s
-                for s in cls._sessions.values()
-                if cls._matches_owner(
-                    s,
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    workspace_id=workspace_id,
-                )
-            ]
-            # Read all journal boundaries in one worker. A concurrently
-            # appending member can hold the store lock during this lookup.
-            ids = tuple(s.id for s in sessions)
-            visible = await asyncio.to_thread(
-                lambda: {sid for sid in ids if preflight.visible(sid)}
+            def selected(s):
+                return ((not status or s.status == status) and (not parent_id or s.parent_id == parent_id)
+                        and (include_archived is None or cls.is_archived_session(s) == include_archived))
+
+            sessions = await cls.visible_rows(
+                (s for s in cls._sessions.values() if selected(s)),
+                tenant_id=tenant_id, user_id=user_id, workspace_id=workspace_id,
             )
-            sessions = [s for s in sessions if s.id in visible]
-            if status:
-                sessions = [s for s in sessions if s.status == status]
-            if parent_id:
-                sessions = [s for s in sessions if s.parent_id == parent_id]
-            if include_archived is not None:
-                sessions = [
-                    s
-                    for s in sessions
-                    if cls.is_archived_session(s) == include_archived
-                ]
+            sessions = [s for s in sessions if selected(s)]
             return sorted(sessions, key=lambda x: x.created_at, reverse=True)
 
     @classmethod
@@ -1835,6 +1849,31 @@ class SessionManager:
                     cls._sessions.pop(session_id, None)
 
             await cls._run_locked_write(persist)
+
+    @classmethod
+    def descendant_ids_sync(cls, parent_id: str) -> list[str]:
+        """Inspect journals and permissions only along the requested chat's active tree."""
+        cls._load_from_disk()
+        children = defaultdict(list)
+        for s in tuple(cls._sessions.values()):
+            parent = str(s.parent_id or "").strip()
+            if parent and s.id and not (s.metadata or {}).get("side_question"):
+                children[parent].append(s)
+        pending = deque(children[parent_id])
+        seen = {parent_id}
+        result = []
+        while pending:
+            s = pending.popleft()
+            if s.id in seen:
+                continue
+            seen.add(s.id)
+            if not preflight.visible(s.id) or not cls._matches_owner(s):
+                continue
+            if cls._sessions.get(s.id) is not s or (s.metadata or {}).get("side_question"):
+                continue
+            result.append(s.id)
+            pending.extend(children.get(s.id, ()))
+        return result
 
     @classmethod
     def get_all_sync(

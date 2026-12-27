@@ -5013,34 +5013,9 @@ def _direct_session_turn_active(session_id: str) -> bool:
     return False
 
 
-def _descendant_session_ids_sync(parent_session_id: str) -> list[str]:
-    all_sessions = SessionManager.get_all_sync()
-    children_by_parent: dict[str, list[str]] = {}
-    for session in all_sessions.values():
-        if (getattr(session, "metadata", None) or {}).get("side_question"):
-            continue
-        child_id = str(getattr(session, "id", "") or "").strip()
-        parent_id = str(getattr(session, "parent_id", "") or "").strip()
-        if not child_id or not parent_id:
-            continue
-        children_by_parent.setdefault(parent_id, []).append(child_id)
-
-    seen: set[str] = set()
-    queue = list(children_by_parent.get(parent_session_id, []))
-    descendants: list[str] = []
-    while queue:
-        child_id = queue.pop(0)
-        if child_id in seen:
-            continue
-        seen.add(child_id)
-        descendants.append(child_id)
-        queue.extend(children_by_parent.get(child_id, []))
-    return descendants
-
-
 def _descendant_session_active(parent_session_id: str, descendant_ids: list[str] | None = None) -> bool:
     if descendant_ids is None:
-        descendant_ids = _descendant_session_ids_sync(parent_session_id)
+        descendant_ids = SessionManager.descendant_ids_sync(parent_session_id)
     for child_id in descendant_ids:
         if _direct_session_turn_active(child_id):
             return True
@@ -5070,7 +5045,7 @@ def _descendant_session_active(parent_session_id: str, descendant_ids: list[str]
 async def _chat_runtime_status_async(session_id: str, *, direct_running_override: Optional[bool] = None):
     # Only journal reads belong in a worker. Task handles and live flags are
     # inspected and reconciled on the owning event loop.
-    descendants = await asyncio.to_thread(_descendant_session_ids_sync, session_id)
+    descendants = await asyncio.to_thread(SessionManager.descendant_ids_sync, session_id)
     return _chat_runtime_status_payload(
         session_id, direct_running_override=direct_running_override, descendant_ids=descendants,
     )
