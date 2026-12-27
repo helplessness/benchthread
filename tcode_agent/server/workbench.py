@@ -67,6 +67,10 @@ class FromResult(Project):
     revision: int = Field(ge=1, lt=2**53)
 
 
+class DirectTools(Strict):
+    action: Literal["direct_tools"]
+
+
 class Jobs(Strict):
     action: Literal["jobs"]
     after: int = Field(ge=0, lt=2**53)
@@ -109,7 +113,7 @@ class Lookup(Selection):
     operation_id: Token
 
 
-Command = TypeAdapter(Annotated[Union[Draft, Save, Lookup, NewSession, NewProject, Jobs, Attachment, FromResult,
+Command = TypeAdapter(Annotated[Union[Draft, Save, Lookup, NewSession, NewProject, Jobs, DirectTools, Attachment, FromResult,
                                     ReviewProject, ChangeProject, Organize],
                                 Field(discriminator="action")])
 
@@ -319,6 +323,11 @@ def _organize(actor, cmd):
 
 async def _perform(request, actor, cmd):
     user = actor.user
+    if isinstance(cmd, DirectTools):
+        from .direct_mcp import definitions
+        tools = await asyncio.to_thread(definitions, actor, "listing")
+        return [dict(service=item["server"], name=item["tool"], title=item["title"],
+                     files=item["_meta"]["siteDirect"] == "pdf") for item in tools.values()]
     if isinstance(cmd, Organize):
         return await asyncio.to_thread(_organize, site_identity.check_workspace(request), cmd)
     if isinstance(cmd, (ReviewProject, ChangeProject)):

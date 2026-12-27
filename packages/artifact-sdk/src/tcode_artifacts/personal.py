@@ -48,6 +48,11 @@ class PersonalFiles:
         return {**self.bundle_metadata(ref['bundle_id']), 'ref': ref}
 
 
+def local_space_client(access):
+    """Open a local transfer using an existing, checked member grant."""
+    return _LocalWorker(access, None)
+
+
 class _LocalWorker(SpaceClient):
     """Same version, limits, offsets, hash and publication checks as the HTTP worker."""
     def __init__(self, access, resolve):
@@ -63,6 +68,7 @@ class _LocalWorker(SpaceClient):
         self.fallback = None
 
     def _replace_ticket(self, credential):
+        require(self._resolve is not None, 403, 'wrong_channel')
         self._access = self._resolve(credential)
         return self._access.invoke('open', {})
 

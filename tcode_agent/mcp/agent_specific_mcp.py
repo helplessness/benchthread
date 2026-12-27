@@ -64,13 +64,17 @@ class AgentSpecificMCPManager:
         # Routed compute services belong to the executor-side catalog.  They
         # must not appear as direct model tools even when a broad mcp.json is
         # loaded accidentally; the model submits them through job-protocol.
+        from .site_targets import current_catalog
+        direct = getattr(current_catalog(), "direct", {})
         all_tools = [
             tool
             for tool in all_tools
             if getattr(tool, "is_model_visible", True)
-            and MCPManager.get_server_route_info(
-                getattr(tool, "server_name", "")
-            ).get("user_callable", False)
+            and ((getattr(tool, "id", "") in direct
+                  and tool._metadata == direct[tool.id]["_meta"])
+                 or MCPManager.get_server_route_info(
+                     getattr(tool, "server_name", "")
+                 ).get("user_callable", False))
         ]
 
         agent_name = agent_info.name.lower()

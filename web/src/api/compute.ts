@@ -178,3 +178,15 @@ export async function siteTargets(signal: AbortSignal) {
   if (siteUser()?.instance_id !== site.instance || !Array.isArray(data.targets)) throw Error('站点连接已变化，请重新选择。');
   return data.targets as Target[];
 }
+
+export type DirectTool = {service: string; name: string; title: string; files: boolean};
+
+export async function siteDirectTools(signal: AbortSignal): Promise<DirectTool[]> {
+  const response = await fetch('/api/v1/workbench', {method:'POST', signal, cache:'no-store', redirect:'error',
+    headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'direct_tools'})});
+  if (!response.ok) throw Error('无法读取直连工具');
+  const data = await response.json();
+  signal.throwIfAborted();
+  if (!Array.isArray(data.result) || data.instance_id !== siteUser()?.instance_id) throw Error('站点连接已变化');
+  return data.result;
+}

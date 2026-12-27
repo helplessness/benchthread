@@ -185,8 +185,8 @@ async def list_mcp_config(request: Request):
     config = effective_config(_read())
     if station_mcp.registry():
         _require_admin(request)
-        config = {key: row for key, row in config.items() if not isinstance(row, dict)
-                  or "site_async" not in row or user.tenant_id in row["site_async"]["members"]}
+        config = {key: row for key, row in config.items() if not isinstance(row, dict) or all(
+            kind not in row or user.tenant_id in row[kind]["members"] for kind in ("site_async", "site_direct"))}
     return {
         "servers": [await _public_scoped(name, entry, request) for name, entry in sorted(config.items())
                     if not name.startswith("$") and isinstance(entry, dict) and allows_owner(entry, user.tenant_id, user.user_id)],
@@ -205,6 +205,10 @@ async def _transfer_scope(request):
 
 async def _public_scoped(name, entry, request):
     public = _public(name, entry)
+    if "site_direct" in entry and station_mcp.registry():
+        settings = entry["site_direct"]
+        public.update(site_direct=True, members=settings["members"].get(require_current_user(request).tenant_id, []),
+                      tools=[tool["name"] for tool in settings["tools"]], submit_via="")
     if "site_async" in entry and station_mcp.registry():
         user = require_current_user(request)
         settings = entry["site_async"]
@@ -240,7 +244,7 @@ async def discover_mcp_files(request: Request):
         raise HTTPException(400, "地址必须是有效的 HTTP(S) MCP URL")
     old = _read().get(str(payload.get("name") or ""), {})
     _check_binding(old, request)
-    if "site_async" in old:
+    if "site_async" in old or "site_direct" in old:
         raise HTTPException(403, "请使用站点 MCP 的连接测试")
     same_url = url == str(old.get("url") or "")
     if same_url and not personal_transport_allowed(old):
@@ -274,7 +278,7 @@ def _ordinary_edit():
     if station_mcp.registry():
         from .site_policy import isolated
         if not isolated():
-            raise HTTPException(403, "本站仅开放经验证的异步 MCP")
+            raise HTTPException(403, "请使用本站的直连或异步 MCP 接入方式")
 
 
 @router.post("/{name}/test")
@@ -287,6 +291,9 @@ async def test_mcp_service(name: str, request: Request):
     entry = effective_config(_read()).get(name)
     if name.startswith("$") or not isinstance(entry, dict):
         raise HTTPException(404, "未找到此 MCP 服务")
+    if "site_direct" in entry:
+        from . import direct_mcp
+        return await direct_mcp.check(name, entry, require_current_user(request))
     if "site_async" in entry:
         return await station_mcp.check(name, entry, require_current_user(request))
     _ordinary_edit()
@@ -366,6 +373,11 @@ async def _put_mcp_config(name: str, request: Request):
     if not isinstance(payload, dict):
         raise HTTPException(400, "MCP 设置格式错误")
     config = _read()
+    if "site_direct" in payload or "site_direct" in (config.get(name) or {}):
+        from . import direct_mcp
+        direct = await direct_mcp.prepare(name, payload, config, require_current_user(request))
+        direct_mcp.save(name, direct, config, request, _write)
+        return {"saved": True, "server": await _public_scoped(name, direct, request)}
     if "site_async" in payload or name in station_mcp.managed(config):
         row = await station_mcp.prepare(name, payload, config, require_current_user(request))
         station_mcp.save(name, row, config, request, _write)
@@ -482,6 +494,10 @@ async def _delete_mcp_config(name: str, request: Request):
     config = _read()
     if name not in config or name.startswith("$"):
         raise HTTPException(404, "MCP 服务不存在")
+    if isinstance(config[name], dict) and "site_direct" in config[name]:
+        from . import direct_mcp
+        direct_mcp.save(name, None, config, request, _write)
+        return {"deleted": True}
     if name in station_mcp.managed(config):
         station_mcp.save(name, None, config, request, _write)
         return {"deleted": True}

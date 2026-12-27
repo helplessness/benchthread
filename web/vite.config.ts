@@ -34,7 +34,12 @@ const enforceJavaScriptChunkBudget = (): Plugin => ({
 });
 
 export default defineConfig(({ mode }) => ({
-  resolve: { dedupe: ['@codemirror/state', '@codemirror/view'] },
+  resolve: {
+    dedupe: ['@codemirror/state', '@codemirror/view'],
+    // Only officePlugin is used from Open File Viewer. Its optional PDF
+    // plugin still references two builds. Keep one matching the site's worker.
+    alias: [{ find: /^pdfjs-dist\/legacy\/build\/pdf\.mjs$/, replacement: 'pdfjs-dist/build/pdf.mjs' }],
+  },
   optimizeDeps: { include: ['@codemirror/state', '@codemirror/view', '@codemirror/autocomplete', '@codemirror/commands', '@codemirror/language', '@codemirror/lang-markdown', '@codemirror/search'] },
   plugins: [
     solid({ ssr: mode === 'test' }),

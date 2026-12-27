@@ -84,6 +84,9 @@ def context(request: Request, response: Response):
             from ..maintenance.runtime import current
             if basic_project_reads():
                 capabilities["chat_guidance"] = True
+            from .direct_mcp import available as direct_available
+            if direct_available():
+                capabilities["site_direct"] = True
             if getattr(current(), "compute", None):
                 from .compute.mcp_config import available
                 capabilities["compute"] = True

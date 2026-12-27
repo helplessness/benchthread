@@ -107,18 +107,20 @@ def _definition(method, description, fields, required, stamp):
 
 
 class Turn:
-    """Scope the same four Job Protocol tools to this message, without a second task queue."""
+    """Bind direct tools and Job Protocol to one authenticated message."""
     active = True
 
     def __init__(self, actor, origin, selected, service):
         self.actor, self.origin = actor, origin
         self.selected, self.service = selected, service
         self.stamp = turn_stamp(actor, origin["session_id"], origin["request_id"])
+        from .. import direct_mcp
+        self.direct = direct_mcp.definitions(actor, self.stamp)
         self._proposal = None
         self._accepted: dict[str, str] = {}
         self._replay_only = False
         self.choices = {}
-        for spec in service.targets(actor)["targets"]:
+        for spec in service.targets(actor)["targets"] if service else ():
             assignment = file_choices(spec, selected)
             if assignment is not None:
                 choice = Choice(spec, *assignment)
@@ -144,7 +146,7 @@ class Turn:
 
     def definitions(self):
         if not self.choices:
-            return {}
+            return dict(self.direct)
         contract = digest([[*choice.route, choice.spec["contract_digest"]] for choice in self.choices.values()])
         stamp = digest([self.stamp, contract])
         choices = list(self.choices.values())
@@ -192,7 +194,7 @@ class Turn:
             _definition("get_job_status", "查询当前会话的任务进度，不重复提交。", jobs, ["job_id"], stamp),
             _definition("collect_job_result", "查询当前会话的结果，保留在本站。", jobs, ["job_id"], stamp),
         ]
-        return {f"mcp_{_SERVER}_{item['tool']}": item for item in tools}
+        return {**self.direct, **{f"mcp_{_SERVER}_{item['tool']}": item for item in tools}}
 
     async def _inspect_job(self, data, method):
         from .sessions import session_link
@@ -210,6 +212,9 @@ class Turn:
 
     async def call(self, tool, args, context):
         from ...mcp.site_targets import current_catalog, submit_proposal
+        if tool.server_name != _SERVER:
+            from .. import direct_mcp
+            return await direct_mcp.invoke(self, tool, args, context)
 
         def stop(text, **metadata):
             return ToolResult(title="异步任务", output=text, metadata=dict(should_end_turn=True, **metadata))
@@ -288,5 +293,8 @@ def catalog(actor, origin, refs):
     service = getattr(current(), "compute", None)
     if not service or not service.enabled:
         require(not refs, 403, "site_unavailable")
-        return None
+        from ..direct_mcp import available
+        if not available():
+            return None
+        service = None
     return Turn(actor, origin, selected_files(actor, refs), service)

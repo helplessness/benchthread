@@ -377,7 +377,7 @@ class MCPTool(Tool):
                 catalog = current_catalog()
                 if catalog is None:
                     return ToolResult(title="异步任务", output="", error="本轮工具授权已失效。")
-                if self._tool_name == "submit_job":
+                if self.server_name == "job-protocol-mcp" and self._tool_name == "submit_job":
                     return await self._proxy_submit_job(args, context)
                 return await catalog.call(self, args, context)
 
@@ -856,7 +856,7 @@ class MCPToolIntegrator:
         registered_tools = []
 
         for tool_info in mcp_tools_dict.values():
-            if not tool_is_visible_to_model(tool_info.get("_meta")):
+            if (tool_info.get("_meta") or {}).get("siteTurn") or not tool_is_visible_to_model(tool_info.get("_meta")):
                 continue
             mcp_tool = MCPTool(
                 server_name=tool_info["server"],

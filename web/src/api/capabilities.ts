@@ -45,13 +45,14 @@ export type SiteToolPolicy = {
   integrations: boolean;
   output_budget: { members: number; bytes: number } | null;
 };
-type SiteMcpSettings = {
-  site_async: true; url: string; enabled: boolean; members: string[]; token?: string; create_only?: boolean;
+type SiteMcpSettings = ({site_async: true} | {site_direct: true}) & {
+  url: string; enabled: boolean; members: string[]; token?: string; create_only?: boolean;
   policy_version?: string; tool_policies?: Record<string, SiteToolPolicy>;
 };
 
 export type MCPConfigServer = {
   site_async?: boolean;
+  site_direct?: boolean;
   policy_version?: string;
   tool_policies?: Record<string, SiteToolPolicy & { file_output: boolean }>;
   members?: string[];

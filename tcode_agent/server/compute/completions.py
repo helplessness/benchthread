@@ -226,6 +226,18 @@ def attachment(session, actor, message_id, name):
         return None
     try:
         refs = site_turns.attachments(session, user.id)
+        if message.role == "assistant":
+            # Resolve the exact output saved in this turn, never the most recent
+            # personal file with the same name or a path supplied by the model.
+            outputs = [(call.metadata or {}).get("site_direct_files") for m in messages
+                       if m.role == "assistant" and m.parent_id == user.id for call in (m.tool_calls or [])]
+            matches = [item["ref"] for item in outputs if isinstance(item, dict) and name in item.get("names", [])]
+            if matches:
+                require(name not in refs and all(ref == matches[0] for ref in matches), 409, "ambiguous_member")
+                info, = selected_files(actor, [matches[0]]).values()
+                index = _member_index(info["manifest"]["files"], name)
+                require(index is not None, 409)
+                return dict(ref=info["ref"], member=index, direct=True)
         if name in refs:
             info = selected_files(actor, [refs[name]]).get(name)
             require(info, 409)

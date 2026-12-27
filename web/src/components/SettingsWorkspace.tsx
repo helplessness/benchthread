@@ -1,5 +1,5 @@
 import { capabilities, namedSite, pageAvailable, siteUser } from '../siteSession';
-import { siteTargets, type Target } from '../api/compute';
+import { siteTargets, siteDirectTools, type DirectTool, type Target } from '../api/compute';
 import { inputTypes } from '../api/computeFiles';
 import { SettingsFormDialog, confirmAction } from './FeedbackDialog';
 import { verificationStageLabels, verificationStageStatus, verificationEffectiveLabel, type VerificationSettings } from '../utils/verificationSettings';
@@ -47,7 +47,7 @@ export default function SettingsWorkspace(props: {
   const ModelSettings = platform.ModelSettings;
   const InternetContentSettings = platform.InternetContentSettings;
   const [localSection, setLocalSection] = createSignal<SettingsSection>(props.initialSection || 'mcp');
-  const siteAdmin = () => Boolean(namedSite && siteUser()?.site_admin && capabilities()?.site_mcp);
+  const siteAdmin = () => Boolean(namedSite && siteUser()?.site_admin && (capabilities()?.site_mcp || capabilities()?.site_direct));
   const ordinaryMcp = () => !namedSite || Boolean(siteUser()?.site_admin && capabilities()?.execution);
   const manageMcp = () => siteAdmin() || ordinaryMcp();
   const permitted = (key: SettingsSection) => !namedSite || (key === 'mcp' ? pageAvailable(key) :
@@ -171,7 +171,8 @@ export default function SettingsWorkspace(props: {
   const [personalToken, setPersonalToken] = createSignal('');
   const [policySource, setPolicySource] = createSignal<MCPConfigServer>();
   const [toolEdits, setToolEdits] = createSignal<ToolEdits>({});
-  const [siteAsync, setSiteAsync] = createSignal(false);
+  const [connection, setConnection] = createSignal<'ordinary'|'async'|'direct'>('ordinary');
+  const stationMcp = () => connection() !== 'ordinary';
   const [siteToken, setSiteToken] = createSignal('');
   const [access, setAccess] = createSignal<string[]>(['*']);
   const [members, setMembers] = createSignal<TenantMember[]>();
@@ -200,7 +201,7 @@ export default function SettingsWorkspace(props: {
   const loadMcp = async () => {
     try {
       const data = await getMCPConfig(props.workspaceId);
-      setServers(data.servers.filter(row => ordinaryMcp() || row.site_async)); setCanEdit(data.can_edit); setConfigFile(data.config_file); setMcpListState('ready');
+      setServers(data.servers.filter(row => ordinaryMcp() || row.site_async || row.site_direct)); setCanEdit(data.can_edit); setConfigFile(data.config_file); setMcpListState('ready');
     } catch (error) { setMcpListState('failed'); setStatus(error instanceof Error ? error.message : 'MCP 配置加载失败'); }
   };
   onMount(() => {
@@ -398,11 +399,11 @@ export default function SettingsWorkspace(props: {
   };
   const resetEditor = () => {
     setPolicySource(undefined); setToolEdits({});
-    setAccess(['*']); setSiteToken(''); setSiteAsync(siteAdmin()); setMembers(undefined);
+    setAccess(['*']); setSiteToken(''); setConnection(!siteAdmin() ? 'ordinary' : capabilities()?.site_mcp ? 'async' : 'direct'); setMembers(undefined);
     setMemberError(false); setPersonalToken(''); setPersonalFiles(false); setEditing(null); setName(''); setUrl(''); setTransport('streamable-http'); setInvocationMode('direct'); setEnabled(true); setConnectTimeout(10000); setTimeout(30000); setHeaders([]); setDynamicHeaders({}); setFileTransfer(null); setExistingHeaders([]); };
   const mcpDraftState = () => JSON.stringify([
     name(), url(), transport(), invocationMode(), enabled(), connectTimeout(), timeout(),
-    siteAsync(), siteToken(), access(), toolEdits(),
+    connection(), siteToken(), access(), toolEdits(),
     headers().filter(row => row.name || row.value), dynamicHeaders(), fileTransfer(), personalFiles(), personalToken(),
   ]);
   const [initialMcpState, setInitialMcpState] = createSignal('');
@@ -419,10 +420,10 @@ export default function SettingsWorkspace(props: {
     setStatus('');
     if (!server) { resetEditor(); setInitialMcpState(mcpDraftState()); setEditing(''); return; }
     setPolicySource(server.site_async ? server : undefined); setToolEdits({});
-    setSiteAsync(Boolean(server.site_async));
+    setConnection(server.site_direct ? 'direct' : server.site_async ? 'async' : 'ordinary');
     setAccess(server.members || ['*']);
     setSiteToken('');
-    if (server.site_async && !access().includes('*')) void loadMembers();
+    if (stationMcp() && !access().includes('*')) void loadMembers();
     setPersonalFiles(Boolean(server.personal_artifact)); setPersonalToken('');
     setEditing(server.name); setName(server.name); setUrl(server.url); setTransport(server.transport); setInvocationMode(server.invocation_mode); setEnabled(server.enabled);
     setConnectTimeout(server.connect_timeout); setTimeout(server.timeout); setExistingHeaders(server.header_names); setHeaders([]); setFileTransfer(server.file_transfer || null); setDynamicHeaders(server.dynamic_headers || {});
@@ -433,14 +434,15 @@ export default function SettingsWorkspace(props: {
     if (busy()) return;
     const serverName = editing() || (gnina() ? 'gnina-mcp' : name().trim());
     if (!serverName || !url().trim()) { setStatus('请填写服务名称和地址'); return; }
-    setBusy(true); setStatus(siteAsync() && editing() ? '正在保存…' : '正在保存并连接…');
+    setBusy(true); setStatus(stationMcp() && editing() ? '正在保存…' : '正在保存并连接…');
     try {
-      if (siteAsync()) {
+      if (stationMcp()) {
         if (!access().length) { setStatus('请选择可使用的成员'); return; }
         await saveMCPConfig(serverName, {
-          site_async: true, url: url().trim(), enabled: enabled(), members: access(),
+          ...(connection() === 'direct' ? {site_direct: true as const} :
+            {site_async: true as const, ...toolChanges(policySource(), toolEdits())}),
+          url: url().trim(), enabled: enabled(), members: access(),
           token: siteToken().trim() || undefined, create_only: !editing(),
-          ...toolChanges(policySource(), toolEdits()),
         });
         resetEditor(); await loadMcp(); savedStatus('站点 MCP 已保存');
         return;
@@ -486,6 +488,8 @@ export default function SettingsWorkspace(props: {
 
   function SiteTools() {
     const [targets, setTargets] = createSignal<Target[]>();
+    const [direct, setDirect] = createSignal<DirectTool[]>([]);
+    const count = () => targets() && targets()!.length + direct().length;
     const [failed, setFailed] = createSignal(false);
     const [loading, setLoading] = createSignal(false);
     const controller = new AbortController();
@@ -495,8 +499,11 @@ export default function SettingsWorkspace(props: {
       setLoading(true);
       setFailed(false);
       try {
-        const next = await siteTargets(controller.signal);
-        if (!controller.signal.aborted) setTargets(next);
+        const [next, immediate] = await Promise.all([
+          capabilities()?.compute ? siteTargets(controller.signal) : [],
+          capabilities()?.site_direct ? siteDirectTools(controller.signal) : [],
+        ]);
+        if (!controller.signal.aborted) { setTargets(next); setDirect(immediate); }
       } catch {
         if (!controller.signal.aborted) {
           setTargets(undefined);
@@ -509,7 +516,7 @@ export default function SettingsWorkspace(props: {
     onMount(() => void load());
     return <>
       <div class="mcp-list-head">
-        <h3 class="service-list-title">本站可用工具 <span aria-live="polite">{targets()?.length}</span></h3>
+        <h3 class="service-list-title">本站可用工具 <span aria-live="polite">{count()}</span></h3>
         <button type="button" class="settings-link" disabled={loading()} aria-label="刷新工具列表"
           onClick={() => void load()}>{loading() ? '刷新中…' : failed() ? '重试' : '刷新'}</button>
       </div>
@@ -517,7 +524,14 @@ export default function SettingsWorkspace(props: {
         <Show when={targets()} fallback={<p class="service-empty" role="status">
           {failed() ? '暂时无法读取工具，请重试。' : '正在读取工具…'}
         </p>}>
-          <For each={targets()} fallback={<p class="service-empty">当前账号暂无可用工具。</p>}>{target =>
+          <Show when={count() === 0}><p class="service-empty">当前账号暂无可用工具。</p></Show>
+          <For each={direct()}>{tool =>
+            <article class="service-row"><div class="service-summary">
+              <h4>{tool.title}<small>{tool.files ? '直连 · 保存文件' : '直连'}</small></h4>
+              <p>{tool.service}</p>
+            </div></article>
+          }</For>
+          <For each={targets()}>{target =>
             <article class="service-row"><div class="service-summary">
               <h4>{target.label}</h4>
               <Show when={inputTypes([target]).join('、')}>{types => <p>支持附件 {types()}</p>}</Show>
@@ -525,7 +539,7 @@ export default function SettingsWorkspace(props: {
           }</For>
         </Show>
       </section>
-      <Show when={targets()?.length}><p class="settings-muted">在本站会话里描述需求，Agent 会选择工具。进度和结果可在「远程计算」查看。</p></Show>
+      <Show when={count()}><p class="settings-muted">在会话中描述需求，Agent 会选择工具。<Show when={targets()?.length}>异步任务进度可在「远程计算」查看。</Show></p></Show>
     </>;
   }
 
@@ -538,7 +552,7 @@ export default function SettingsWorkspace(props: {
       setTesting(true); setCheck(undefined);
       try {
         const result = await testMCPConnection(server.name);
-        const message = server.site_async ? '连接正常 · 已核对工具，未提交任务'
+        const message = server.site_direct ? '连接正常 · 已核对直连工具' : server.site_async ? '连接正常 · 已核对工具，未提交任务'
           : result.check === 'discovery_only' ? `已连接 · 发现 ${result.tools} 个公开工具`
           : result.check === 'published_jobs' ? '文件服务已连通 · 网关已识别后台工具 · 未提交任务'
           : result.check === 'job_protocol_contract' ? 'Job Protocol 已识别执行契约 · 未提交任务' : `连接正常 · 发现 ${result.tools} 个工具`;
@@ -552,7 +566,7 @@ export default function SettingsWorkspace(props: {
         <h4>{gninaService ? 'Gnina' : server.name}<small>{server.enabled ? '已启用' : '已停用'}</small></h4>
         <p>{server.managed_message || server.url}</p>
         <small>{server.editable === false ? '平台托管' : gninaService && server.invocation_mode !== 'async' ? '需改为异步执行' : server.invocation_mode === 'direct' ? '直接调用' : server.invocation_mode === 'async' ? '异步任务 · Job Protocol' : '自动判断'}</small>
-        <Show when={server.site_async}><p>{server.members?.includes('*') ? '本空间全部成员' : `已授权 ${server.members?.length ?? 0} 人`} · {server.tools?.map(tool => server.tool_policies?.[tool]?.paused ? tool + '（已暂停）' : tool).join('、')}</p></Show>
+        <Show when={server.site_async || server.site_direct}><p>{server.members?.includes('*') ? '本空间全部成员' : `已授权 ${server.members?.length ?? 0} 人`} · {server.tools?.map(tool => server.tool_policies?.[tool]?.paused ? tool + '（已暂停）' : tool).join('、')}</p></Show>
         <Show when={server.personal_artifact}><p>个人文件已绑定</p></Show>
         <Show when={server.file_transfer}><p>{server.file_transfer_status === 'adapter_required' ? '文件传输需要服务器适配器' : server.file_transfer_status === 'registered' ? '文件传输已注册，读取需授权' : server.file_transfer_status === 'disabled' ? '文件传输已停用' : '文件传输待启用，请编辑后保存'}</p></Show>
       </div>
@@ -734,7 +748,7 @@ export default function SettingsWorkspace(props: {
       </div></Show>
       <Show when={section()==='mcp'}><div class="settings-page settings-page-wide service-page">
         <div class="settings-title-row"><div><h2>MCP 服务</h2></div><Show when={canEdit()}><button class="settings-save service-add" onClick={()=>editServer()}>添加 MCP</button></Show></div>
-        <Show when={namedSite && capabilities()?.compute && !siteAdmin()}><SiteTools/></Show>
+        <Show when={namedSite && (capabilities()?.compute || capabilities()?.site_direct) && !siteAdmin()}><SiteTools/></Show>
         <Show when={manageMcp()}>
         <div class="mcp-list-head">
           <h3 class="service-list-title">已配置服务 <Show when={mcpListState()==='ready'}><span aria-live="polite">{serviceQuery().trim() ? matchingServices().length + ' / ' : ''}{servers().length}</span></Show></h3>
@@ -752,14 +766,17 @@ export default function SettingsWorkspace(props: {
           </Show>
         </section>
         <Show when={editing() !== null}><SettingsFormDialog title={editing() ? `编辑 ${editing()}` : '添加 MCP'} dirty={mcpDraftState() !== initialMcpState()} busy={busy()} onClose={resetEditor} onSave={() => void saveServer()}>{requestClose => <fieldset class="settings-form settings-editor-fields mcp-editor" disabled={busy()}>
-          <Show when={!editing() && siteAdmin() && ordinaryMcp()}>
-            <label>接入方式<select value={siteAsync() ? 'site' : 'ordinary'}
-              onChange={e => { setSiteAsync(e.currentTarget.value === 'site'); setSiteToken(''); }}>
-              <option value="site">站点异步任务</option><option value="ordinary">普通 MCP</option>
+          <Show when={!editing() && siteAdmin() && (ordinaryMcp() || capabilities()?.site_mcp && capabilities()?.site_direct)}>
+            <label>接入方式<select value={connection()}
+              onChange={e => { setConnection(e.currentTarget.value as ReturnType<typeof connection>); setSiteToken(''); }}>
+              <Show when={capabilities()?.site_mcp}><option value="async">站点异步任务</option></Show>
+              <Show when={capabilities()?.site_direct}><option value="direct">站点直连</option></Show>
+              <Show when={ordinaryMcp()}><option value="ordinary">普通 MCP</option></Show>
             </select></label>
           </Show>
-          <Show when={!siteAsync()} fallback={
+          <Show when={!stationMcp()} fallback={
             <>
+              <Show when={connection() === 'direct'}><p class="settings-muted">结果直接回到对话，文件保存在当前成员的本站文件中。</p></Show>
               <details class="site-connection" open={!editing()}>
                 <summary>连接与成员 <Show when={editing()}><small>{access().includes('*') ? '全部成员' : '指定成员'}</small></Show></summary>
                 <label>服务名称<input value={name()} disabled={Boolean(editing())} onInput={e=>setName(e.currentTarget.value)} placeholder="MCP 发布的名称"/></label>
@@ -786,7 +803,7 @@ export default function SettingsWorkspace(props: {
                   </div>
                 </Show>
               </details>
-              <Show when={editing()}>{toggle('启用此 MCP','停用后应用授权失效。仅暂停新任务请展开下方工具。',enabled(),setEnabled)}</Show>
+              <Show when={editing()}>{toggle('启用此 MCP',connection() === 'direct' ? '停用后成员将无法再调用。' : '停用后应用授权失效。仅暂停新任务请展开下方工具。',enabled(),setEnabled)}</Show>
               <Show when={policySource()}>{server =>
                 <SiteToolSettings server={server()} edits={toolEdits()} onEdit={setToolEdits} />
               }</Show>
@@ -804,7 +821,7 @@ export default function SettingsWorkspace(props: {
               <p class="settings-muted">保存时验证同一地址下的文件服务。聊天中可按服务名称列出和下载自己的文件。</p></Show>
           </Show>{toggle('启用此 MCP','关闭后保留配置，但不会连接或暴露工具。',enabled(),setEnabled)}<details><summary>高级设置</summary><div class="mcp-form-grid"><label>连接超时（毫秒）<input type="number" value={connectTimeout()} onInput={e=>setConnectTimeout(Number(e.currentTarget.value))}/></label><label>调用超时（毫秒）<input type="number" value={timeout()} onInput={e=>setTimeout(Number(e.currentTarget.value))}/></label></div><Show when={existingHeaders().length}><p class="settings-muted">已保存的请求头：{existingHeaders().join('、')}。留空会保留原值。</p></Show><For each={headers()}>{(row,index)=><div class="mcp-header-row"><input aria-label={`请求头名称 ${index()+1}`} value={row.name} onInput={e=>updateHeader(index(),'name',e.currentTarget.value)} placeholder="Header 名称"/><input type="password" aria-label={`请求头值 ${index()+1}`} autocomplete="new-password" value={row.value} onInput={e=>updateHeader(index(),'value',e.currentTarget.value)} placeholder="值（保存后不回显）"/><button onClick={()=>setHeaders(rows=>rows.filter((_,i)=>i!==index()))}>移除</button></div>}</For><p class="settings-muted">固定值直接填写；环境变量使用 <code>{'${ENV_NAME}'}</code>，可与 Bearer 前缀组合，凭据不提供给 Agent。</p><button class="settings-link" onClick={addHeader}>添加固定值／环境变量请求头</button><DynamicHeadersEditor value={dynamicHeaders()} onChange={setDynamicHeaders} disabled={busy()}/></details>
           </Show>
-          <Show when={status()}><p role="status">{status()}</p></Show><footer class="feedback-dialog-actions"><Show when={editing()}>{serverName=><button class="service-remove" disabled={busy()} onClick={()=>void removeServer(serverName())}>删除服务</button>}</Show><button type="button" disabled={busy()} onClick={requestClose}>取消</button><button type="button" class="feedback-primary" disabled={busy()} onClick={()=>void saveServer()}>{siteAsync() && editing() ? '保存设置' : '保存并连接'}</button></footer></fieldset>}</SettingsFormDialog></Show>
+          <Show when={status()}><p role="status">{status()}</p></Show><footer class="feedback-dialog-actions"><Show when={editing()}>{serverName=><button class="service-remove" disabled={busy()} onClick={()=>void removeServer(serverName())}>删除服务</button>}</Show><button type="button" disabled={busy()} onClick={requestClose}>取消</button><button type="button" class="feedback-primary" disabled={busy()} onClick={()=>void saveServer()}>{stationMcp() && editing() ? '保存设置' : '保存并连接'}</button></footer></fieldset>}</SettingsFormDialog></Show>
         <Show when={ordinaryMcp()}><PluginAsyncTargetsSettings workspaceId={props.workspaceId}/><details class="settings-service-details"><summary>高级：配置文件与重新加载</summary><div class="settings-config-path" title={configFile()}>MCP 配置文件：{configFile() || '读取中…'} <Show when={canEdit()}><button onClick={()=>void reloadMCPConfig().then(()=>setStatus('MCP 连接已重新加载')).catch(error=>setStatus(error.message))}>重新加载</button></Show></div></details><details class="settings-service-details"><summary>高级：连接诊断与代理路由</summary><div class="settings-embedded-panel"><MCPAndSkillsPanel embedded width={640}/></div></details></Show>
         </Show>
       </div></Show>

@@ -101,14 +101,15 @@ def permit(path, method, user):
     if path.startswith(("/api/config/web-models", "/api/config/websearch", "/api/mcp/config",
                         "/api/config/internet-content", "/api/artifact-services/config", "/api/artifact-services/test")):
         if path.endswith(("/test", "/check", "/discover")) or path.startswith("/api/mcp/config") and not read:
-            # On-host async MCP registration does not expose a shell or a raw
+            # On-host MCP registration does not expose a shell or a raw
             # client. The route still checks the administrator and row type.
             if not isolated():
                 from .compute.mcp_config import available
+                from .direct_mcp import available as direct_available
                 prefix = r"/api/mcp/config/[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
                 allowed = (method in {"DELETE", "PUT"} and re.fullmatch(prefix, path)
                            or method == "POST" and re.fullmatch(prefix + "/test", path))
-                _require_capability(allowed and available())
+                _require_capability(allowed and (available() or direct_available()))
         return
     if path.startswith(("/api/scheduled-tasks", "/api/notifications")):
         _require_capability(schedules_enabled())

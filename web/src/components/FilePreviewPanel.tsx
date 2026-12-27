@@ -9,6 +9,7 @@ import { siteFileLabel } from '../api/computeFiles';
 import { displayWorkspacePath, isHtmlFile, isImageFile, isOfficeFile, isPdfFile, isZipFile } from '../utils/filePreview';
 import { ZoomableImage } from './ImageLightbox';
 import OfficeFilePreview from './OfficeFilePreview';
+import SitePdfPreview from './SitePdfPreview';
 import TextFilePreview from './TextFilePreview';
 import StructurePreview from './StructurePreview';
 import { isStructurePath, readStructure } from '../structure/files';
@@ -173,6 +174,7 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
           </li>}</For></ul>
         </>}</Show>
         <Show when={item().note}><p class="p-3 text-sm">{item().note}</p></Show>
+        <Show keyed when={item().pdf}>{file => <SitePdfPreview file={file}/>}</Show>
         <Show when={item().image}>{url => <ZoomableImage src={url()} alt={path()} downloadName={path()} class="mx-auto max-h-[calc(100vh-10rem)] max-w-full rounded" />}</Show>
         <Show when={item().text !== undefined && !isStructurePath(path())}><TextFilePreview path={path()} content={item().text || ''} /></Show>
       </>}</Show>

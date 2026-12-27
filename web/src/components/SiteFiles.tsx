@@ -6,6 +6,7 @@ import { installedOwner, tellShell } from '../siteSession';
 import { StudioGlyph } from './StudioGlyph';
 import { isStructurePath } from '../structure/files';
 import { decodeSiteText, memberPreviewLabel } from '../api/sitePreview';
+import SitePdfPreview from './SitePdfPreview';
 import { noteResultSaved, openFileView, sameSiteObject, siteFileLabel } from '../api/computeFiles';
 import StructurePreview from './StructurePreview';
 import './SiteFiles.css';
@@ -61,7 +62,7 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
   const [requested, setRequested] = createSignal(props.stopped ? undefined : props.result);
   const [folder, setFolder] = createSignal<{ path: string; items: Item[]; root_labels?: Record<string, string> }>();
   const [review, setReview] = createSignal<Review>();
-  const [preview, setPreview] = createSignal<{path: string; text: string; sha256: string; ref: Entry['ref']}>();
+  const [preview, setPreview] = createSignal<{path: string; text: string; pdf?: Blob; sha256: string; ref: Entry['ref']}>();
   const [ticket, setTicket] = createSignal<Ticket>();
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal('');
@@ -173,10 +174,11 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
     if (!item || item.relative_path !== expected || !sameSiteObject(info.ref, entry.ref) ||
         !previewLabel(item.relative_path, item.size)) throw new Error('文件已变化，请刷新后重新选择。');
     const bytes = await client.readBlob(info, index, () => {});
-    const text = await decodeSiteText(bytes);
+    const pdf = /\.pdf$/i.test(expected) ? bytes : undefined;
+    const text = pdf ? '' : await decodeSiteText(bytes);
     if (text === undefined) throw new Error('文件不是 UTF-8 文本，请下载后查看。');
     client.signal.throwIfAborted();
-    setPreview({path: expected, text, sha256: item.sha256, ref: info.ref});
+    setPreview({path: expected, text, pdf, sha256: item.sha256, ref: info.ref});
     panel.scrollTop = 0;
   }
   async function pick(entry: Entry, index = 0, remove = false) {
@@ -260,9 +262,11 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
             <button class="bench-action" onClick={() => setPreview()}>返回清单</button>
             <strong>{file.path}</strong>
           </div>
-          <Show when={isStructurePath(file.path)} fallback={<pre class="sf-report" tabIndex={0}>{file.text}</pre>}>
-            <div class="sf-structure"><StructurePreview {...file}/></div>
-          </Show>
+          <Show when={file.pdf} keyed fallback={
+            <Show when={isStructurePath(file.path)} fallback={<pre class="sf-report" tabIndex={0}>{file.text}</pre>}>
+              <div class="sf-structure"><StructurePreview {...file}/></div>
+            </Show>
+          }>{pdf => <SitePdfPreview file={pdf}/>}</Show>
         </>}</Show>
         <Show when={!preview() && busy() && !review()}><span role="status" class="sf-note">正在读取…</span></Show>
         <Show when={!preview()}>

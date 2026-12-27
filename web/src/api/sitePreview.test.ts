@@ -12,6 +12,8 @@ it('previews reports as text only and keeps structures on their own viewer', asy
   for (const name of ['report.txt','a/report.xml','scores.JSON','a.yaml'])
     expect(memberPreviewLabel(name, 12)).toBe('预览');
   for (const name of ['model.cif','file.sdf']) expect(memberPreviewLabel(name,12)).toBe('三维查看');
+  expect(memberPreviewLabel('file.PDF', 24 * 1024 ** 2)).toBe('预览');
+  expect(memberPreviewLabel('file.pdf', 24 * 1024 ** 2 + 1)).toBe('');
   for (const name of ['bad.html','program.js','image.svg']) expect(memberPreviewLabel(name,12)).toBe('');
   expect(memberPreviewLabel('large.txt',textPreviewBytes + 1)).toBe('');
   const xml = '<script>no</script>';
@@ -42,7 +44,8 @@ async function setup(result:unknown, status=200, body='original', folder=false, 
     expect(data.binding).toBe('channel');
     expect(data.ref).toEqual(folder ? bundle : ref);
     if (folder && url.endsWith('/stat')) return Response.json({ref:bundle,name:'result',manifest:{files:[
-      {relative_path:'a/example.sdf',sha256:hash,size:8},{relative_path:'b/example.sdf',sha256:hash,size:8}]}});
+      {relative_path:'a/example.sdf',sha256:hash,size:8},
+      {relative_path:name === 'article.pdf' ? name : 'b/example.sdf',sha256:hash,size:8}]}});
     if (folder && url.endsWith('/read')) expect(data.index).toBe(1);
     if (url.endsWith('/stat')) return Response.json({ref,manifest:{files:[
       {relative_path:'example.sdf',sha256:hash,size:8}]}});
@@ -55,6 +58,19 @@ async function setup(result:unknown, status=200, body='original', folder=false, 
 
 const read = (item:Parameters<typeof readSitePreview>[0]) =>
   readSitePreview(item,context,'example.sdf',new AbortController().signal);
+
+it('opens the selected PDF in a direct result bundle, only after verifying its exact bytes', async () => {
+  const target = {ref:bundle, member:1, direct:true};
+  const load = () => readSitePreview(source, context, 'article.pdf', new AbortController().signal);
+  const calls = await setup(target, 200, 'original', true, 'article.pdf');
+  const preview = await load();
+  expect(preview?.members).toBeUndefined();
+  expect(preview?.text).toBeUndefined();
+  expect(await preview?.pdf?.text()).toBe('original');
+  expect(calls.filter(url => url.endsWith('/verify'))).toHaveLength(1);
+  await setup(target, 200, 'tampered', true, 'article.pdf');
+  await expect(load()).rejects.toThrow();
+});
 
 it('uses the same verified station file before sending and after reopening a reply',async()=>{
   const urls=await setup({ref,member:0});

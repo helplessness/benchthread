@@ -30,7 +30,8 @@ def available():
 
 
 def managed(config):
-    return {name: row for name, row in config.items() if isinstance(row, dict) and "site_async" in row}
+    return {name: row for name, row in config.items() if isinstance(row, dict)
+            and ("site_async" in row or "site_direct" in row)}
 
 
 def read(path):
@@ -106,7 +107,15 @@ def _by_id(name, row):
 
 def entries(path):
     for name, row in managed(read(path)).items():
-        yield from _readers(name, row)
+        if "site_async" in row:
+            yield from _readers(name, row)
+
+
+def station_url(url):
+    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})/mcp", url)
+    if not match or not 1024 <= int(match[1]) <= 65535:
+        raise HTTPException(400, "请输入服务器上的 MCP 地址，如 http://127.0.0.1:8000/mcp")
+    return url
 
 
 async def _discover(name, row):
@@ -114,10 +123,7 @@ async def _discover(name, row):
     from .gateway import verify_methods
 
     # This is the same on-host, authenticated transport as job dispatch.
-    url = row["url"]
-    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})/mcp", url)
-    if not match or not 1024 <= int(match[1]) <= 65535:
-        raise HTTPException(400, "请输入服务器上的 MCP 地址，如 http://127.0.0.1:8000/mcp")
+    url = station_url(row["url"])
     try:
         async with asyncio.timeout(12):
             async with _client(dict(url=url, token=_token(row)), timeout=10, station=True) as client:

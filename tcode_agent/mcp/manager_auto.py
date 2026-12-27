@@ -547,7 +547,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             name: cfg
             for name, cfg in mcp_config.items()
             if isinstance(name, str) and not name.startswith("$") and isinstance(cfg, dict)
-            and "site_async" not in cfg and allows_workspace(cfg)
+            and "site_async" not in cfg and "site_direct" not in cfg and allows_workspace(cfg)
         }
 
         cls._console_log(f"Found {len(configured_servers)} MCP server(s) in mcp.json")

@@ -5,7 +5,9 @@ import { isStructurePath, maxStructureBytes } from '../structure/files';
 import { fileSession, stations, type Entry } from './space';
 
 export const textPreviewBytes = 8 * 1024 ** 2;
+const pdfBytes = 24 * 1024 ** 2;
 export function memberPreviewLabel(name: string, size: number) {
+  if (/\.pdf$/i.test(name)) return size <= pdfBytes ? '预览' : '';
   if (isStructurePath(name)) return size <= maxStructureBytes ? '三维查看' : '';
   return size <= textPreviewBytes && /\.(txt|tsv|csv|md|json|xml|ya?ml|log)$/i.test(name) ? '预览' : '';
 }
@@ -19,13 +21,14 @@ export async function decodeSiteText(blob: Blob) {
 }
 
 export type SiteFileSource = {message_id: string} | {ref: Entry['ref']};
-type Target = {ref: Entry['ref']; member: number; execution?: string};
+type Target = {ref: Entry['ref']; member: number; execution?: string; direct?: boolean};
 export type BundleMember = {version: string; index: number; path: string};
 type Context = {session_id: string; workspace_id: string; generation: number};
 export type SitePreview = {
   version: string;
   text?: string;
   image?: string;
+  pdf?: Blob;
   note?: string;
   members?: string[];
   visible: ViewCheck;
@@ -55,7 +58,7 @@ async function resolve(source: SiteFileSource, context: Context, name: string, s
 export async function readSitePreview(source: SiteFileSource, context: Context, name: string,
                                       signal: AbortSignal, member?: BundleMember): Promise<SitePreview | null> {
   const target = await resolve(source, context, name, signal);
-  const folder = target?.ref.kind === 'artifact_bundle' && !target.execution;
+  const folder = target?.ref.kind === 'artifact_bundle' && !target.execution && !target.direct;
   if (member && (!folder || target?.ref.version !== member.version || !Number.isSafeInteger(member.index) || member.index < 0))
     throw Error('原文件夹已变化，请重新打开。');
   if (!target) return null;
@@ -97,11 +100,13 @@ export async function readSitePreview(source: SiteFileSource, context: Context, 
         version:entry.ref.version, member:index,url});
     });
   }};
-  if (item.size > (isStructurePath(filename) ? maxStructureBytes : textPreviewBytes))
+  const pdf = /\.pdf$/i.test(filename);
+  if (item.size > (pdf ? pdfBytes : isStructurePath(filename) ? maxStructureBytes : textPreviewBytes))
     return {...result,note:'文件较大，请下载后查看。'};
-  if (/\.(zip|gz|tar|pdf|docx?|pptx?|xlsx?)$/i.test(filename)) return {...result,note:'该格式可下载后查看。'};
+  if (/\.(zip|gz|tar|docx?|pptx?|xlsx?)$/i.test(filename)) return {...result,note:'该格式可下载后查看。'};
   const blob = await client.readBlob(entry, index, () => {});
   signal.throwIfAborted();
+  if (pdf) return {...result,pdf:blob};
   const raster = /\.(png|jpe?g|gif|webp)$/i.exec(filename);
   if (raster) {
     const type = 'image/' + raster[1].toLowerCase().replace(/^jpg$/, 'jpeg');

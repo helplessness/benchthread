@@ -17,7 +17,7 @@ export const tellShell = (event: Record<string, unknown>) => {
 };
 type Site = {
   site: true; display_name: string; registration: 'admin' | 'invite'; instance_id: string;
-  user?: AuthUser; csrf_token: string; capabilities?: { execution: boolean; chat_guidance?: boolean; schedules: boolean; wiki: boolean; files?: boolean; compute?: boolean; site_mcp?: boolean };
+  user?: AuthUser; csrf_token: string; capabilities?: { execution: boolean; chat_guidance?: boolean; schedules: boolean; wiki: boolean; files?: boolean; compute?: boolean; site_mcp?: boolean; site_direct?: boolean };
 };
 let current: Site | undefined;
 // Display only. Fetch and socket destinations always use this page's own origin.
@@ -33,7 +33,7 @@ export function pageAvailable(page: string) {
   switch (page) {
     case 'wiki': return !!capabilities()?.wiki;
     case 'scheduled': return !!capabilities()?.schedules;
-    case 'mcp': return !!capabilities()?.compute || (!!siteUser()?.site_admin && !!capabilities()?.execution);
+    case 'mcp': return !!(capabilities()?.compute || capabilities()?.site_direct) || (!!siteUser()?.site_admin && !!capabilities()?.execution);
     default: return ['console', 'jobs', 'structure', 'assets', 'changes', 'research',
       'evidence-library', 'ontology', 'workflow', 'runtime-workflow', 'settings'].includes(page);
   }
