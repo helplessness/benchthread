@@ -19,7 +19,7 @@ from typing import Any, Callable, Optional
 from .. import desktop_scope
 from ..presentation.media import normalize_content_blocks
 from ..session.manager import Session, SessionManager
-from ..session.notification_reads import apply_reads, record_reads
+from ..session.notification_reads import apply_reads, read_receipts, record_reads
 from ..session.store_sqlite import SessionSQLiteStore
 from ..sqlite_runtime import connect
 from ..types import Message
@@ -67,12 +67,12 @@ def _event_id(
     return "async-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
-def session_completion_events(session: Optional[Session]) -> list[dict[str, Any]]:
+def session_completion_events(session: Optional[Session], *, receipts=None) -> list[dict[str, Any]]:
     metadata = dict(getattr(session, "metadata", {}) or {}) if session else {}
     raw = metadata.get(ASYNC_COMPLETION_EVENTS_KEY)
     if not isinstance(raw, list):
         return []
-    return apply_reads(session.id, [dict(item) for item in raw if isinstance(item, dict)])
+    return apply_reads(session.id, [dict(item) for item in raw if isinstance(item, dict)], receipts=receipts)
 
 
 async def _notification_sessions(session_id="", **owner):
@@ -627,11 +627,14 @@ async def list_completion_events(
     }
     target_session_id = str(session_id or "").strip()
     sessions = await _notification_sessions(target_session_id, **owner)
+    if not sessions:
+        return []
+    receipts = await asyncio.to_thread(read_receipts, [s.id for s in sessions])
     events: list[dict[str, Any]] = []
     for session in sessions:
         if not target_session_id and SessionManager.is_archived_session(session):
             continue
-        for event in session_completion_events(session):
+        for event in session_completion_events(session, receipts=receipts):
             if unread_only and str(event.get("read_at") or "").strip():
                 continue
             # The source capsule is server-owned restoration data, not a

@@ -7592,6 +7592,11 @@ def uvicorn_log_config(*, desktop: bool = False) -> dict[str, Any]:
     config.setdefault("filters", {})[filter_name] = {"()": TrackerClaimAccessFilter}
     access_handler = config.setdefault("handlers", {}).get("access")
     if isinstance(access_handler, dict):
+        from .server_discovery import configured
+        if not desktop and configured() and access_handler.get("class") == "logging.StreamHandler":
+            from .access_log import SiteAccessHandler
+            del access_handler["class"]
+            access_handler["()"] = SiteAccessHandler
         handler_filters = list(access_handler.get("filters") or [])
         if filter_name not in handler_filters:
             handler_filters.append(filter_name)

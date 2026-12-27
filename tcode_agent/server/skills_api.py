@@ -3,6 +3,7 @@
 Routes retain their original paths and are registered by app.py.
 """
 
+import asyncio
 import os
 from pathlib import Path
 from typing import Any
@@ -213,16 +214,19 @@ def _skill_package_files(skill) -> list[dict[str, Any]]:
 async def list_skills(request: Request, workspace_id: str = Query(default="")):
     from ..runtime.workspace_registry import registry_workspace
 
-    workdir = _skill_workdir(request, workspace_id)
+    site = named_site()
+    workdir = (await asyncio.to_thread(_skill_workdir, request, workspace_id)
+               if site else _skill_workdir(request, workspace_id))
     with registry_workspace(workdir):
-        if not named_site():
+        if not site:
             await wait_for_plugin_warmup(workdir, timeout=plugin_request_wait_seconds())
         await SkillManager.load(workdir=workdir)
         agents = _skill_catalog_agents()
+        skills = await asyncio.to_thread(site_catalog.approved, workdir) if site else SkillManager.all()
         return {
             "skills": [
                 _serialize_skill_summary(skill, agents, workdir)
-                for skill in (site_catalog.approved(workdir) if named_site() else SkillManager.all())
+                for skill in skills
             ],
             "agents": agents,
             "activation": SkillActivationStore.snapshot(workdir),

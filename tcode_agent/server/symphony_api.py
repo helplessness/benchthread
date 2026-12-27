@@ -166,10 +166,11 @@ async def list_symphony_local_issues(
         from .compute.sessions import board_issues
         from .site_identity import actor
 
-        return await asyncio.to_thread(
-            board_issues, actor(request), workspace_id.strip(), session_filters, q.strip(), limit,
-            account, after, receipt_session_id.strip(),
-        )
+        def read_board():
+            return board_issues(actor(request), workspace_id.strip(), session_filters, q.strip(), limit,
+                                account, after, receipt_session_id.strip())
+
+        return await asyncio.to_thread(read_board)
     context = _workspace_context_from_request(request, workspace_id=workspace_id)
     if account and not session_id and not session_filters and not workspace_id:
         if not getattr(request.state, "desktop_gate", None):

@@ -208,26 +208,38 @@ def _index(actor, sessions, include_deleted):
 
 @router.get(ROOT, include_in_schema=False)
 async def index(request: Request):
-    actor = _access(request)
+    actor = await asyncio.to_thread(_access, request)
     user = actor.user
     sessions = await SessionManager.list(tenant_id=user.tenant_id, user_id=user.user_id)
-    allowed = False
-    if actor.device:
-        from . import auth
-        with auth._connect() as db:
-            allowed = site_identity.workspace_granted(db, actor.device)
-    projects, deleted = await asyncio.to_thread(_index, actor, sessions, allowed)
-    return dict(**_identity(actor), projects=projects, deleted=deleted)
+
+    def snapshot():
+        projects, deleted = _index(actor, sessions, _workspace_granted(actor))
+        return dict(**_identity(actor), projects=projects, deleted=deleted)
+
+    return await asyncio.to_thread(snapshot)
+
+
+def _workspace_granted(actor):
+    if not actor.device:
+        return False
+    from . import auth
+    with auth._connect() as db:
+        return site_identity.workspace_granted(db, actor.device)
 
 
 async def _session(actor, selected):
-    user = actor.check()
-    owner = _verify(user, selected)
-    require(selected.session_id not in _SESSION_DELETE_PENDING and
-            await asyncio.to_thread(preflight.visible, selected.session_id), 404)
+    def verify():
+        owner = _verify(actor.check(), selected)
+        require(preflight.visible(selected.session_id), 404)
+        return owner
+
+    owner = await asyncio.to_thread(verify)
+    require(selected.session_id not in _SESSION_DELETE_PENDING, 404)
+    # _session_for_start -> SessionManager.get verifies the current journal,
+    # owner, generation and private history together, including a live row check.
     session = await _session_for_start(selected.session_id, owner, include_workspace=True)
-    require(session and not session.parent_id and not SessionManager.is_archived_session(session)
-            and site_history.private(session), 404)
+    require(session and session.id not in _SESSION_DELETE_PENDING and not session.parent_id
+            and not SessionManager.is_archived_session(session), 404)
     require(session.metadata["workspace_generation"] == selected.generation, 409)
     return session
 
@@ -335,11 +347,11 @@ async def _perform(request, actor, cmd):
     if isinstance(cmd, Jobs):
         from .compute.sessions import job_summaries
 
-        if actor.device:
-            from . import auth
-            with auth._connect() as db:
-                require(site_identity.workspace_granted(db, actor.device), 403)
-        return await asyncio.to_thread(job_summaries, actor, cmd.after, cmd.limit)
+        def page():
+            require(not actor.device or _workspace_granted(actor), 403)
+            return job_summaries(actor, cmd.after, cmd.limit)
+
+        return await asyncio.to_thread(page)
     if isinstance(cmd, NewProject):
         from .schemas import WorkdirCreateRequest
         from .workspaces_api import create_workdir
@@ -382,7 +394,7 @@ async def _perform(request, actor, cmd):
 
 @router.post(ROOT, include_in_schema=False)
 async def command(request: Request):
-    actor = _access(request)
+    actor = await asyncio.to_thread(_access, request)
     require(request.headers.get("content-type", "").split(";")[0] == "application/json", 415)
     try:
         cmd = Command.validate_python(decode(await request.body()))
@@ -396,4 +408,5 @@ async def command(request: Request):
         result = await _perform(request, actor, cmd)
     except site_turns.Conflict as exc:
         raise HTTPException(409, exc.code) from None
-    return dict(**_identity(actor), result=result)
+    identity = await asyncio.to_thread(_identity, actor)
+    return dict(**identity, result=result)
