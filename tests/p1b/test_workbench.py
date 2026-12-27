@@ -89,13 +89,44 @@ def test_new_grant_only_and_same_name_account_boundary(lab):
     assert do(two)
 
 
-def test_folder_v1_migration_preserves_identity_and_drops_preferences_on_generation_change(tmp_path, monkeypatch):
+def test_site_board_workspace_reads_use_current_wal_without_opening_writers(tmp_path, monkeypatch):
+    from contextlib import closing
+    from tcode_agent.server import workdirs
+
+    monkeypatch.setenv("TCODE_SITE_ORIGIN", "https://test.example")
+    monkeypatch.delenv("TCODE_DESKTOP_MANAGED", raising=False)
+    monkeypatch.delenv("TCODE_WORKSPACE_STATE_DB", raising=False)
+    root = str(tmp_path)
+    ctx = workdirs.WorkspaceContext("lab", "a", "test")
+    assert workdirs.workspace_state(root, ctx) is None
+    saved = workdirs.set_workspace_state(root, ctx, "active")
+    with closing(workdirs._workspace_state_connection(root)) as writer:
+        writer.execute("UPDATE workspace_states SET status='deleted', generation=generation+1")
+        writer.commit()
+        opened = []
+        connect = workdirs.sqlite_connect
+
+        def record(path, **kwargs):
+            opened.append((str(path), kwargs.get("uri")))
+            return connect(path, **kwargs)
+
+        monkeypatch.setattr(workdirs, "sqlite_connect", record)
+        assert workdirs.workspace_is_hidden(root, ctx)
+        assert workdirs.workspace_generation(root, ctx) == saved["generation"] + 1
+        assert workdirs.list_workspace_states(root, tenant_id="lab", user_id="a", statuses={"active"}) == []
+        assert len(opened) == 3 and all(uri and path.endswith("?mode=ro") for path, uri in opened)
+
+
+@pytest.mark.parametrize("station", [False, True])
+def test_folder_v1_migration_preserves_identity_and_drops_preferences_on_generation_change(tmp_path, monkeypatch, station):
     from types import SimpleNamespace
     from contextlib import closing
     from tcode_agent.server import workdirs
 
     root = str(tmp_path)
     monkeypatch.delenv("TCODE_WORKSPACE_STATE_DB", raising=False)
+    monkeypatch.delenv("TCODE_DESKTOP_MANAGED", raising=False)
+    monkeypatch.setenv("TCODE_SITE_ORIGIN", "https://test.example" if station else "")
     ctx = workdirs.WorkspaceContext(tenant_id="lab", user_id="a", workspace_id="demo")
     before = workdirs.set_workspace_state(root, ctx, "active", display_name="原项目")
     with closing(workdirs._workspace_state_connection(root)) as db, db:

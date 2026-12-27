@@ -150,8 +150,28 @@ def _read_workspace_state(
     return dict(row) if row is not None else None
 
 
+@contextmanager
+def _workspace_state_reader(server_workdir: str) -> Iterator[sqlite3.Connection]:
+    from .server_discovery import configured
+
+    with _WORKSPACE_STATE_LOCK:
+        if configured():
+            # Last-close cleanup on a writable connection repeatedly unlinks and
+            # recreates WAL sidecars during station polling. Read the live WAL
+            # (never immutable) and leave creation/migration to the normal writer.
+            path = workspace_state_db_path(server_workdir)
+            if path.is_file():
+                with closing(sqlite_connect(path.as_uri() + "?mode=ro", uri=True, timeout=_SQLITE_TIMEOUT)) as db:
+                    db.row_factory = sqlite3.Row
+                    if _workspace_schema_version(db) >= _WORKSPACE_SCHEMA_VERSION:
+                        yield db
+                        return
+        with closing(_workspace_state_connection(server_workdir)) as db:
+            yield db
+
+
 def workspace_state(server_workdir: str, context: WorkspaceContext) -> dict[str, Any] | None:
-    with _WORKSPACE_STATE_LOCK, closing(_workspace_state_connection(server_workdir)) as connection:
+    with _workspace_state_reader(server_workdir) as connection:
         return _read_workspace_state(connection, context)
 
 
@@ -293,9 +313,7 @@ def list_workspace_states(
         placeholders = ",".join("?" for _ in normalized_statuses)
         clauses.append(f"status IN ({placeholders})")
         params.extend(sorted(normalized_statuses))
-    with _WORKSPACE_STATE_LOCK, closing(
-        _workspace_state_connection(server_workdir)
-    ) as connection:
+    with _workspace_state_reader(server_workdir) as connection:
         rows = connection.execute(
             f"""
             SELECT tenant_id, user_id, workspace_id, display_name, status, generation, list_alias, list_pinned, list_rank,
