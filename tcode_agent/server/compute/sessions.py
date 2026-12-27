@@ -49,7 +49,7 @@ def _stamp(ms):
     return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat()
 
 
-def _queue_outcome(job):
+def queue_outcome(job):
     # Only an authoritative pre-dispatch expiry proves there was no execution.
     # Do not expose diagnostic details or infer this from a client timeout.
     if (job["execution_state"] == "failed" and job["check_state"] == "known"
@@ -81,7 +81,7 @@ def _issue(job, link):
         submitted_at=job["accepted_at"], execution_channel="job-protocol",
         action_policy=dict(cancel="cancel" in job["allowed_actions"], delete=job.get("board_delete", False)),
     )
-    workspace.update(_queue_outcome(job))
+    workspace.update(queue_outcome(job))
     if not link:
         workspace["site_execution"] = dict(attempt=job["attempt"], revision=job["revision"],
                                            timeline=job.get("timeline", []))
@@ -156,7 +156,7 @@ def job_summaries(actor, after, limit):
             "allowed_actions",
         )}
         row["stopping"] = bool(job["stop_origin"])
-        row.update(_queue_outcome(job))
+        row.update(queue_outcome(job))
         if job["execution_state"] in ("queued", "dispatching", "running"):
             # Bind to this exact read without exporting the caller's request ID.
             row["handoff"] = dict(

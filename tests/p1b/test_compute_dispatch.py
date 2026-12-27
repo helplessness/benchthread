@@ -2032,6 +2032,22 @@ def test_runtime_and_timeline_wait_for_publication(check, status, kind):
     assert _timeline([event])[0]["kind"] == "published"
 
 
+@pytest.mark.parametrize(("check", "reason", "expired"), [
+    ("known", "expired_before_send", True),
+    ("unknown", "expired_before_send", False),
+    ("known", "outcome_unknown", False),
+])
+def test_station_chat_only_confirms_non_execution_on_proven_queue_expiry(check, reason, expired):
+    from tcode_agent.server.compute.completions import _continuation
+
+    job = dict(execution_id="exec-" + "1" * 32, target_id="demo", execution_state="failed",
+               check_state=check, reason_code=reason)
+    spec = dict(target=dict(label="Demo", tool="summary"), session=dict(session_id="test"))
+    event = _continuation(job, spec, None)
+    assert ("排队超时，未执行" in event["error_summary"]) == expired
+    assert event["can_continue"] is False
+
+
 def test_index_after_acceptance_waits_out_a_short_session_lock_off_loop(rig, monkeypatch):
     from threading import Lock
 
