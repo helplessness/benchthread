@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from tcode_agent.mcp.agent_integration import MCPTool
 from tcode_agent.mcp.manager_auto import MCPManager
 from tcode_agent.mcp.site_targets import current_catalog, turn_catalog
-from tcode_agent.protocol.compute import valid_inputs
+from tcode_agent.protocol.compute import file_fields, valid_inputs
 from tcode_agent.runtime.async_resume import active_origin
 from tcode_agent.server.compute import chat
 from tcode_agent.tools.base import ToolContext
@@ -207,6 +207,30 @@ def test_exclusive_file_or_list_preserves_order_and_pins_every_input(target):
                 choice.submission({"index": list(reversed(selected))}, selected, "b" * 64)
     assert chat.file_choices(target, [f"{i}.csv" for i in range(65)])[1]
     assert chat.file_choices(target, ["wrong.bin"])[1]
+
+
+def test_declared_list_limit_shared_by_preflight_picker_and_admission(target):
+    target["files"] = target["files"][:1]
+    schema = target["input_schema"]
+    prop = dict(type="array", items=schema["properties"]["source"], minItems=2, maxItems=3)
+    schema.update(required=["source"], properties={"source": prop})
+    file_fields(target["files"], schema)
+    for count in (0, 1, 2, 3, 4, 64, 65):
+        selected = {f"{i}.csv": item(f"{i}.csv", f"id-{i}") for i in range(count)}
+        choice = chat.Choice(target, *chat.file_choices(target, selected))
+        if count not in (2, 3):
+            assert choice.question
+            continue
+        assert not choice.question
+        task = choice.submission({}, selected, "b" * 64)
+        assert valid_inputs(target["files"], schema, task)
+        prop["maxItems"] = 1
+        assert not valid_inputs(target["files"], schema, task)
+        prop["maxItems"] = 3
+    for extra in ({"minItems": 65}, {"maxItems": 0}, {"prefixItems": [prop["items"]]}):
+        schema["properties"]["source"] = dict(prop, **extra)
+        with pytest.raises(ValueError, match="unsupported file list"):
+            file_fields(target["files"], schema)
 
 
 def test_optional_role_must_match_and_context_is_not_a_tool_argument(target):

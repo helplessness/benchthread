@@ -5,9 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-from ...protocol.compute import file_branches
-
-MAX_SELECTION = 64  # protocol.compute.Submission.inputs
+from ...protocol.compute import MAX_INPUTS as MAX_SELECTION, file_branches, file_count_bounds
 
 
 @dataclass(frozen=True)
@@ -56,9 +54,7 @@ def _slot(field, props):
         raise ValueError("invalid extension hint")
     title = prop.get("title") or {"input_file": "文件", "input_directory": "文件夹"}.get(key, key)
     return Slot(key, str(title)[:72], field["kind"],
-                tuple(x.lower() for x in ext or ()), repeated,
-                max(1, prop.get("minItems", 1)) if repeated else 1,
-                min(MAX_SELECTION, prop.get("maxItems", MAX_SELECTION)) if repeated else 1)
+                tuple(x.lower() for x in ext or ()), repeated, *file_count_bounds(prop))
 
 
 def file_choices(target, selected):

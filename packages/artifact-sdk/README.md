@@ -1,6 +1,6 @@
 # BenchThread Artifact Python SDK
 
-同仓库维护、可独立安装的文件客户端，可选安装 Artifact 服务端。发行包名 `tcode-artifact-sdk`，导入名 `tcode_artifacts`。当前版本 0.3.2，仅提供源码／wheel 安装，**尚未发布到 PyPI**。
+同仓库维护、可独立安装的文件客户端，可选安装 Artifact 服务端。发行包名 `tcode-artifact-sdk`，导入名 `tcode_artifacts`。当前版本 0.3.3，仅提供源码／wheel 安装，**尚未发布到 PyPI**。
 
 [个人模式最小示例](#最小-fastmcp-示例) · [桌面怎么连](#桌面-https-接入) · [后台任务怎么写](#异步工具) · [原有共享模式](#共享模式示例) · [只用文件服务](../../docs/RUNNING.md#不绑定-mcp-使用-artifact)
 
@@ -296,7 +296,7 @@ python -m pip install './packages/artifact-sdk[test,example]'
 python -m pip install build
 python -m build packages/artifact-sdk
 # 将生成的 wheel 交付到远端，在远端自己的虚拟环境安装
-python -m pip install /path/to/tcode_artifact_sdk-0.3.2-py3-none-any.whl
+python -m pip install /path/to/tcode_artifact_sdk-0.3.3-py3-none-any.whl
 ```
 
 SDK 的最小依赖只有 httpx；运行 MCP 示例还需安装 `fastmcp>=3.2,<4`。无需安装整个 BenchThread。复制示例到远端时一并交付 wheel；SDK 不要求远端访问 BenchThread 的源码路径。
@@ -544,6 +544,10 @@ python -m pytest -c packages/artifact-sdk/pyproject.toml packages/artifact-sdk/e
 ```
 
 测试使用合成数据、MockTransport 和临时回环 HTTP 服务，不连接正式服务，不提交专业计算。包内测试不依赖 BenchThread／TMCP，验证现有 API 路径、multipart、文件／目录往返、服务凭据隔离、无自动重试／重定向及文件安全边界。宿主既有文件传输、审批和异步恢复测试仍单独运行；契约测试不等价于任意真实服务器的鉴权和业务验收。
+
+### 执行端复用输入顺序
+
+0.3.3 在 `tcode_artifacts.workspace` 增加 `input_layout(fields, arguments)`，返回按首次出现排列的引用和各字段使用的位置。执行端的 `prepare` 和读取旧工作目录的结果查看器可以共用它。函数只校验顶层文件声明和引用种类，不读文件、不申请授权。相同版本只准备一次，列表保留原顺序，目录占一个位置。调用方仍需按原任务核验权限、清单、参数类型和版本。文件协议、个人服务地址与已有回执格式不变。
 
 ### 独立应用访问具名站点
 

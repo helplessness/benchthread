@@ -50,6 +50,9 @@ class BusinessContext(Strict):
     values: dict[str, str]
 
 
+MAX_INPUTS = 64
+
+
 class Submission(Strict):
     request_id: Key
     target_id: Key
@@ -58,7 +61,7 @@ class Submission(Strict):
     digest_profile: Literal["jcs-v1"]
     output_contract: Literal["json", "artifact-bundle-v1"]
     parameters: dict
-    inputs: list[FileInput] = Field(max_length=64)
+    inputs: list[FileInput] = Field(max_length=MAX_INPUTS)
     origin_ref: Key
     time_limits: dict[TimeKey, Integer] | None = None
     call_context: BusinessContext | None = None
@@ -133,6 +136,17 @@ def file_branches(schema, fields):
     return branches
 
 
+def file_count_bounds(prop):
+    """The same non-empty list limits apply at registration, selection and admission."""
+    if prop.get("type") != "array":
+        return 1, 1
+    low, high = prop.get("minItems", 1), prop.get("maxItems", MAX_INPUTS)
+    if (type(low) is not int or type(high) is not int or low < 0
+            or max(1, low) > min(MAX_INPUTS, high) or "prefixItems" in prop):
+        raise ValueError("unsupported file list bounds")
+    return max(1, low), min(MAX_INPUTS, high)
+
+
 def file_fields(files, schema):
     """Only declared flat fields. A list expands to /field/0, /field/1, ... in order."""
     shapes = {}
@@ -144,6 +158,7 @@ def file_fields(files, schema):
         prop = schema["properties"][pointer[1:]]
         repeated = prop.get("type") == "array"
         if repeated:
+            file_count_bounds(prop)
             prop = prop["items"]
         variants = prop["oneOf"] if kind == "file_or_directory" else [prop]
         if not isinstance(variants, list) or len(variants) != len(_KINDS[kind]):
@@ -164,7 +179,7 @@ def valid_inputs(files, schema, task, *, files_only=False):
             return False
         if files_only and set(task.parameters) - {p[1:] for p in shapes}:
             return False
-        if len(task.inputs) > 64:
+        if len(task.inputs) > MAX_INPUTS:
             return False
         if files_only:
             # Check only the supported, finite picker choices. The site owns
@@ -182,12 +197,9 @@ def valid_inputs(files, schema, task, *, files_only=False):
                 continue
             value = task.parameters[pointer[1:]]
             values = value if repeated else [value]
-            if not isinstance(values, list) or not 1 <= len(values) <= 64:
+            minimum, maximum = file_count_bounds(schema["properties"][pointer[1:]])
+            if not isinstance(values, list) or not minimum <= len(values) <= maximum:
                 return False
-            if repeated:
-                spec = schema["properties"][pointer[1:]]
-                if not spec.get("minItems", 1) <= len(values) <= spec.get("maxItems", 64):
-                    return False
             for index, placeholder in enumerate(values):
                 item = task.inputs[n]
                 n += 1

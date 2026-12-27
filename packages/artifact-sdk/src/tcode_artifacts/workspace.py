@@ -10,40 +10,61 @@ from .space import MAX_BYTES, MAX_MEMBERS, SEGMENT, fingerprint, name, require
 from .transfers import describe, staged_file
 
 
+_KINDS = {'file': ('artifact',), 'directory': ('artifact_bundle',),
+          'file_or_directory': ('artifact', 'artifact_bundle')}
+
+
+def input_layout(fields, arguments):
+    """Validate all bindings before I/O. Return first-use refs and scalar/list slot indices.
+
+    Workspaces and read-only result views must agree on item-N, including
+    across absent optional fields, duplicate versions and ordered lists.
+    """
+    unique, positions, slots = [], {}, {}
+    seen = set()
+    for field in fields:
+        pointer = field.get('pointer')
+        allowed = _KINDS.get(field.get('kind'))
+        require(isinstance(pointer, str) and pointer.startswith('/') and len(pointer) > 1
+                and '/' not in pointer[1:] and pointer not in seen and allowed
+                and field.get('transport', 'artifact') == 'artifact', 400, 'wrong_input_field')
+        seen.add(pointer)
+        key = pointer[1:]
+        value = arguments.get(key)
+        if value is None:
+            continue
+        indices = []
+        for ref in value if isinstance(value, list) else (value,):
+            require(isinstance(ref, dict) and ref.get('kind') in allowed, 400, 'wrong_input_type')
+            identity = fingerprint(ref)
+            if identity not in positions:
+                positions[identity] = len(unique)
+                unique.append(ref)
+            indices.append(positions[identity])
+        slots[key] = indices if isinstance(value, list) else indices[0]
+    return unique, slots
+
+
 def prepare(files, fields, arguments, root):
     """Only explicit references, including ordered lists. Repeated versions are read once."""
+    refs, slots = input_layout(fields, arguments)
     root = Path(root)
     root.mkdir(mode=0o700)
-    ready = dict(arguments)
-    resolved = {}
-
-    def fetch(ref, kind):
-        allowed = {'file': ('artifact',), 'directory': ('artifact_bundle',),
-                   'file_or_directory': ('artifact', 'artifact_bundle')}
-        require(isinstance(ref, dict) and ref.get('kind') in allowed[kind], 400, 'wrong_input_type')
-        identity = fingerprint(ref)
-        if identity not in resolved:
-            receipt = files.stat(ref)
-            leaf = name(receipt['manifest']['name'], leaf=True)
-            dest = root / f'item-{len(resolved)}' / leaf
-            files.materialize(ref, dest)
-            if ref['kind'] == 'artifact_bundle':
-                for member in receipt['manifest']['files']:
-                    (dest / member['relative_path']).chmod(0o400)
-            else:
-                dest.chmod(0o400)
-            resolved[identity] = str(dest)
-        return resolved[identity]
-
-    for field in fields:
-        key = field['pointer'][1:]
-        if key not in ready or ready[key] is None:
-            continue
-        value = ready[key]
-        if isinstance(value, list):
-            ready[key] = [fetch(v, field['kind']) for v in value]
+    paths = []
+    for index, ref in enumerate(refs):
+        receipt = files.stat(ref)
+        leaf = name(receipt['manifest']['name'], leaf=True)
+        dest = root / f'item-{index}' / leaf
+        files.materialize(ref, dest)
+        if ref['kind'] == 'artifact_bundle':
+            for member in receipt['manifest']['files']:
+                (dest / member['relative_path']).chmod(0o400)
         else:
-            ready[key] = fetch(value, field['kind'])
+            dest.chmod(0o400)
+        paths.append(str(dest))
+    ready = dict(arguments)
+    for key, slot in slots.items():
+        ready[key] = [paths[i] for i in slot] if isinstance(slot, list) else paths[slot]
     return ready
 
 
