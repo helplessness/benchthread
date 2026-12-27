@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import threading
 from contextlib import closing
+from contextvars import ContextVar
 from pathlib import Path
 
 from ..file_lock import StateLockBusy, state_thread_lock
@@ -23,6 +24,7 @@ _deleted: set[Path] = set()
 # Rebuilt by the existing startup verification. This is an index of IDs, never authority.
 _retired: dict[Path, tuple] = {}
 _guard = threading.RLock()
+_directory_scans: ContextVar[dict | None] = ContextVar("journal_directory_scans", default=None)
 
 
 def retirement_scope(events):
@@ -92,7 +94,7 @@ def _pending_names(directory: Path, scans):
         return ()
 
 
-def sidecars(path: Path, *, scans=None) -> None:
+def sidecars(path: Path) -> None:
     if path in _blocked:
         raise SessionEventIntegrityError(_blocked[path])
     if path.parent.is_symlink() or path.is_symlink():
@@ -100,7 +102,7 @@ def sidecars(path: Path, *, scans=None) -> None:
     journal = path.with_suffix(".jsonl.txn")
     if (os.path.lexists(journal) or os.path.lexists(path.with_suffix(".jsonl.tmp"))
             or any(n.startswith(journal.name + ".tmp") or (n.startswith(path.name + ".") and n.endswith(".tmp"))
-                   for n in _pending_names(path.parent, scans))):
+                   for n in _pending_names(path.parent, _directory_scans.get()))):
         _blocked[path] = "session_transaction_pending"
         raise SessionEventIntegrityError(_blocked[path])
 
@@ -192,13 +194,13 @@ def _validate_history(sid: str, events: list, workdir, prefix: int, stamp_before
     _checked[path] = (stamp, events[0].get("event_type") == "session.baseline")
 
 
-def check(sid: str, workdir=None, *, creating: bool = False, _scans=None) -> None:
+def check(sid: str, workdir=None, *, creating: bool = False) -> None:
     if not sid:
         return
     path = _path(sid, workdir)
     with state_thread_lock(_LOCK), _guard:
         try:
-            sidecars(path, scans=_scans)
+            sidecars(path)
             if path.exists():
                 if (_checked.get(path) != (_stamp(path), False)
                         or (path.parent / "archive" / path.stem).exists()):
@@ -216,22 +218,27 @@ def check(sid: str, workdir=None, *, creating: bool = False, _scans=None) -> Non
             raise SessionEventIntegrityError("deleted_session")
 
 
-def deleted(sid: str, workdir=None, *, _scans=None) -> bool:
-    check(sid, workdir, _scans=_scans)
+def deleted(sid: str, workdir=None) -> bool:
+    check(sid, workdir)
     return _path(sid, workdir) in _deleted
 
 
-def visible(sid: str, workdir=None, *, include_deleted: bool = False, _scans=None) -> bool:
+def visible(sid: str, workdir=None, *, include_deleted: bool = False) -> bool:
     try:
-        return not deleted(sid, workdir, _scans=_scans) or include_deleted
+        return not deleted(sid, workdir) or include_deleted
     except SessionEventIntegrityError:
         return False
 
 
 def visible_ids(sids, workdir=None) -> list[str]:
     """Check every file and deletion marker. No journal verdict survives the call."""
-    scans = {}
-    return [sid for sid in sids if visible(sid, workdir, _scans=scans)]
+    token = _directory_scans.set({})
+    try:
+        if workdir is None:
+            return [sid for sid in sids if visible(sid)]
+        return [sid for sid in sids if visible(sid, workdir)]
+    finally:
+        _directory_scans.reset(token)
 
 
 def candidates(workdir=None) -> set[str]:

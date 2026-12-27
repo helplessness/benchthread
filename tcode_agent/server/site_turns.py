@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import uuid
 from contextlib import closing
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ import re
 
 from ..protocol.inference import digest
 from ..session.manager import SessionManager
+from ..sqlite_runtime import connect as sqlite_connect
 from ..types import Message
 from ..session.store_sqlite import SessionSQLiteStore as Store
 from . import site_history
@@ -90,10 +92,18 @@ def _text(db, scope):
     return 0, ""
 
 
+def _reader():
+    # These lookups do not own WAL checkpointing or last-writer cleanup.
+    # A live read transaction must still see the latest committed turn.
+    db = sqlite_connect(Store.db_path().absolute().as_uri() + "?mode=ro", uri=True, timeout=30)
+    db.row_factory = sqlite3.Row
+    return db
+
+
 def draft(session, *, operation="", revision=None, text=None):
     """Only an explicit edit persists text. Reopening and receipt lookup never write."""
     scope = _scope(session)
-    with closing(Store._connect()) as db, db:
+    with closing(_reader() if text is None else Store._connect()) as db, db:
         if text is not None:
             _schema(db)
             db.execute("BEGIN IMMEDIATE")
@@ -133,7 +143,7 @@ def version(session, db=None):
     # old tabs, but allow an explicit new send after the user refreshes and
     # checks the original. Never delete the old number or retry it.
     if db is None:
-        with closing(Store._connect()) as connection:
+        with closing(_reader()) as connection:
             return version(session, connection)
     scope = _scope(session)
     latest = None
@@ -152,7 +162,7 @@ def _row(db, scope, request):
 
 def attachments(session, message_id):
     """Never derive a personal file reference from assistant Markdown or a filename."""
-    with closing(Store._connect()) as db:
+    with closing(_reader()) as db:
         if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='site_chat_attachments'").fetchone():
             return {}
         row = db.execute("""SELECT a.refs FROM site_chat_receipts r JOIN site_chat_attachments a USING(message)
@@ -162,7 +172,7 @@ def attachments(session, message_id):
 
 
 def receipt(session, request):
-    with closing(Store._connect()) as db:
+    with closing(_reader()) as db:
         row = _row(db, _scope(session), request)
     if row is None:
         return {"status": "not_found"}

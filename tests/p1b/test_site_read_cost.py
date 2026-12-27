@@ -34,7 +34,7 @@ def conversations(monkeypatch):
         reads.append((path, threading.get_ident()))
         return dict(marker)
 
-    def visible(sid, workdir=None, **kwargs):
+    def visible(sid):
         checks.append(sid)
         return sid != "deleted"
 
@@ -138,7 +138,7 @@ def test_page_reads_one_snapshot_and_rechecks_ownership(tmp_path, monkeypatch, c
     actor = SimpleNamespace(device=None, check=lambda: SimpleNamespace(tenant_id="ten", user_id="member"))
     monkeypatch.setattr(desktop_scope, "identity", lambda: (tmp_path, "lab"))
     monkeypatch.setattr(desktop_scope, "_subject", lambda instance: ("ten", "member"))
-    monkeypatch.setattr(preflight, "visible", lambda sid, root, **kwargs: sid != "deleted")
+    monkeypatch.setattr(preflight, "visible", lambda sid, root: sid != "deleted")
     path = tmp_path / ".tcode" / "sessions.sqlite"
     path.parent.mkdir()
     db = sqlite3.connect(path)
@@ -357,3 +357,71 @@ def test_page_directory_check_sees_new_transactions_and_quarantine(monkeypatch, 
     assert preflight.visible_ids(["interrupted", "editing", "pending", "last"], str(tmp_path)) == ["last"]
     assert preflight.visible_ids(["empty"], str(tmp_path / "missing")) == ["empty"]
     assert not (tmp_path / "missing").exists()
+
+
+def test_site_version_receipt_draft_and_attachment_use_live_wal_not_a_writer(tmp_path, monkeypatch, conversations):
+    from tcode_agent.server import site_turns
+
+    _, _, _, _, sessions = conversations
+    session = sessions["root"]
+    path = tmp_path / "history.sqlite"
+    monkeypatch.setattr(site_turns.Store, "db_path", lambda: path)
+    monkeypatch.setattr(site_turns.Store, "_connect", lambda: pytest.fail("read opened a writer"))
+    writer = sqlite3.connect(path)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE site_text_draft(scope PRIMARY KEY, sid, revision, text)")
+        version = site_turns.version(session)
+        assert site_turns.draft(session)["text"] == ""
+        assert site_turns.receipt(session, "unknown") == {"status": "not_found"}
+        assert not site_turns.attachments(session, "missing")
+        writer.execute("INSERT INTO site_text_draft(scope,sid,revision,text) VALUES (?, ?, 1, ?)",
+                       (site_turns._scope(session), session.id, "draft"))
+        writer.commit()
+        assert Path(str(path) + "-wal").stat().st_size
+        assert site_turns.draft(session)["text"] == "draft"
+        assert site_turns.version(session) == version
+    finally:
+        writer.close()
+
+
+def test_publication_page_rechecks_file_epoch_and_checks_every_grant(monkeypatch, tmp_path):
+    from fastapi import HTTPException
+    from tcode_agent.server import site_files as files
+    files.sdk()
+    from tcode_artifacts import space_http
+    from tcode_artifacts.space import fingerprint
+
+    epochs, reads = [], []
+    epoch = "a"
+    principal = SimpleNamespace(user=SimpleNamespace(tenant_id="ten", user_id="member"))
+
+    def authority(service, tenant, user, actor, *, observe):
+        assert observe and actor is principal and (tenant, user) == ("ten", "member")
+        epochs.append(epoch)
+        return "owner", epoch
+
+    monkeypatch.setattr(files, "_service", lambda: "store")
+    monkeypatch.setattr(files, "current", lambda: SimpleNamespace(root=tmp_path))
+    monkeypatch.setattr(files, "site", lambda: SimpleNamespace(origin="url", instance="lab"))
+    monkeypatch.setattr(files, "_authority", authority)
+    monkeypatch.setattr(space_http, "observed_publication", lambda *args: reads.append(args[-3:]))
+    grant = dict(service="store", scope=fingerprint("url", "lab", "ten", "member", "store"), authority=epoch)
+
+    with files.publication_page(principal) as inspect:
+        for n in range(25):
+            inspect(dict(grant, id=n), n)
+        for key in ("service", "scope", "authority"):
+            with pytest.raises(HTTPException) as stale:
+                inspect(dict(grant, id="bad", **{key: "wrong"}), 0)
+            assert stale.value.status_code == 403
+    assert epochs == ["a", "a"]
+    assert reads == [(i, "a", i) for i in range(25)]
+    with pytest.raises(HTTPException) as revoked:
+        with files.publication_page(principal) as inspect:
+            inspect(dict(grant, id="first"), 1)
+            epoch = "b"
+    assert revoked.value.status_code == 403
+    with pytest.raises(HTTPException):
+        files.inspect_output(principal, dict(grant, id="stale"), 2)
+    assert len(reads) == 26

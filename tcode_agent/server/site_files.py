@@ -7,6 +7,7 @@ import re
 import secrets
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -236,11 +237,9 @@ def background_task(tenant, user):
     return _resolve(None, scheduler=True, task_owner=(tenant, user))
 
 
-def inspect_output(principal, grant, publication, *, task_owner=None):
-    """Inspect a sealed receipt for the caller or the dispatcher's recorded owner."""
+def _output_binding(principal, task_owner=None):
     service = _service()
-    from tcode_artifacts.space import fingerprint, Problem
-    from tcode_artifacts.space_http import observed_publication
+    from tcode_artifacts.space import fingerprint
     issuer = site()
     if principal is None:
         require(task_owner is not None, 403)
@@ -248,16 +247,45 @@ def inspect_output(principal, grant, publication, *, task_owner=None):
     else:
         tenant, user = principal.user.tenant_id, principal.user.user_id
     mode, epoch = _authority(service, tenant, user, principal, observe=True)
+    require(mode == "owner", 403)
     scope = fingerprint(issuer.origin, issuer.instance, tenant, user, service)
-    require(service == grant["service"] and mode == "owner" and epoch == grant["authority"]
-            and scope == grant["scope"], 403)
     owner = fingerprint(issuer.instance, tenant, user)
     context = json.dumps([tenant, user], separators=(",", ":"))
+    return current().root / ".tcode/site-files", service, owner, context, scope, epoch
+
+
+def _inspect_output(binding, grant, publication):
+    from tcode_artifacts.space import Problem
+    from tcode_artifacts.space_http import observed_publication
+
+    root, service, owner, context, scope, epoch = binding
+    require(service == grant["service"] and epoch == grant["authority"] and scope == grant["scope"], 403)
     try:
-        return observed_publication(current().root / ".tcode/site-files", service, owner, context,
-                                    scope, grant["id"], epoch, publication)
+        return observed_publication(root, service, owner, context, scope, grant["id"], epoch, publication)
     except Problem:
         raise HTTPException(404) from None
+
+
+def inspect_output(principal, grant, publication, *, task_owner=None):
+    """Inspect a sealed receipt for the caller or the dispatcher's recorded owner."""
+    return _inspect_output(_output_binding(principal, task_owner), grant, publication)
+
+
+@contextmanager
+def publication_page(principal):
+    """Share identity work within one read, never grants, receipts or file contents."""
+    binding = None
+
+    def inspect(grant, publication):
+        nonlocal binding
+        if binding is None:
+            binding = _output_binding(principal)
+        return _inspect_output(binding, grant, publication)
+
+    yield inspect
+    # Discard the full page if access changed during receipt validation.
+    if binding is not None:
+        require(_output_binding(principal) == binding, 403)
 
 
 def published_output(principal, job):

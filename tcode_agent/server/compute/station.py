@@ -633,7 +633,7 @@ class Station:
             and target.info["contract_digest"] == row["contract_digest"]
         )
 
-    def view(self, row, actor, catalog=None, *, summary=False):
+    def view(self, row, actor, catalog=None, *, summary=False, inspect_publication=None):
         spec = json.loads(row["approved_spec_ref"])
         result = {
             k: row[k]
@@ -712,7 +712,10 @@ class Station:
                     # Reconstruct trusted facts on every read. Stale, forged or
                     # extra fields in a saved result never reach the caller.
                     require(row["publication_state"] == "published" and row["execution_state"] == "succeeded", 409)
-                    receipt = site_files.inspect_output(actor, spec["grant"], value["publication"])
+                    if inspect_publication is None:
+                        receipt = site_files.inspect_output(actor, spec["grant"], value["publication"])
+                    else:
+                        receipt = inspect_publication(spec["grant"], value["publication"])
                     registered = registered_output(receipt)
                     require(digest(registered) == digest(value), 409)
                     result.update(result_available=True, artifact=registered)
@@ -785,12 +788,14 @@ class Station:
         # Keep the sealed rows and cursor from one snapshot. Result validation
         # can visit other databases and must not hold up a dispatcher commit.
         jobs = []
-        for item in page:
-            job = self.view(dict(item), actor, registry, summary=summary)
-            if board is not None or overview:
-                job["session"] = json.loads(item["approved_spec_ref"]).get("session")
-                job["board_delete"] = self.can_dismiss(item)
-            jobs.append(job)
+        with site_files.publication_page(actor) as inspect:
+            for item in page:
+                job = self.view(dict(item), actor, registry, summary=summary,
+                                inspect_publication=inspect if len(page) > 1 else None)
+                if board is not None or overview:
+                    job["session"] = json.loads(item["approved_spec_ref"]).get("session")
+                    job["board_delete"] = self.can_dismiss(item)
+                jobs.append(job)
         self.store.guard()
         actor.check()
         return dict(jobs=jobs, next=cursor)
