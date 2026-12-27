@@ -16,6 +16,9 @@ describe('list-first services and tasks', () => {
     const events = selectJobTimeline(workspace, 'exec-a', sessionEvents, [], station);
     expect(events.map(row => row.title)).toEqual(['运行中', '已完成，结果已保存']);
     expect(events[1].at).toBe(station[1].at);
+    const receipt = { ...workspace, timeline: station };
+    expect(selectJobTimeline(receipt, 'exec-a', [], [])).toEqual(events);
+    expect(selectJobTimeline(receipt, 'exec-a', sessionEvents, [], [])).toEqual([]);
     expect(selectJobTimeline({}, 'local', sessionEvents, [], station)).toBe(sessionEvents);
     expect(issueStateLabel('running', { workspace } as any)).toBe('取消待确认');
   });

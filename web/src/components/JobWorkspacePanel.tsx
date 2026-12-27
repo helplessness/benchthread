@@ -99,13 +99,14 @@ export function selectJobTimeline(
   workspace: JobWorkspace, jobId: string, runtime: JobTimelineEntry[], legacy: JobTimelineEntry[],
   station?: JobTimelineEntry[],
 ) {
-  if (workspace.job_ref?.broker === 'tcode-site' && Array.isArray(station)) {
+  const siteTimeline = station ?? workspace.timeline;
+  if (workspace.job_ref?.broker === 'tcode-site' && Array.isArray(siteTimeline)) {
     // The runtime cursor covers session actions. The site owns the execution history.
     const labels: Record<string, string> = {
       dispatching: '正在提交', accepted: '执行端已接收', cancel_pending: '已请求取消',
       published: '已完成，结果已保存', unknown: '等待执行端确认',
     };
-    return station.map(({ kind, at }) => ({
+    return siteTimeline.map(({ kind, at }) => ({
       kind, at, title: labels[kind || ''] || jobStatusLabel(kind), source: '本站',
     }));
   }

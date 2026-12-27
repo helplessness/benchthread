@@ -1049,7 +1049,7 @@ def test_board_projection_releases_receipt_lock_before_result_io(rig, monkeypatc
             with closing(sqlite3.connect(rig.station, timeout=0)) as probe:
                 probe.execute("BEGIN EXCLUSIVE")
                 probe.rollback()
-            calls.append(row["execution_id"])
+            calls.append((row["execution_id"], kwargs.get("summary", False)))
             return original(row, *args, **kwargs)
 
         monkeypatch.setattr(rig.svc, "view", project)
@@ -1058,7 +1058,10 @@ def test_board_projection_releases_receipt_lock_before_result_io(rig, monkeypatc
             [row] = owner.get(board + query)["issues"]
             assert row["id"] == key and row["state"] == "completed"
         assert call(owner, "jobs/" + key)["execution_id"] == key
-        assert calls == [key, key, key]
+        assert calls == [(key, False)] * 3
+        calls.clear()
+        job = owner.get(f"runtime/jobs/{key}?session_id=one&workspace_id=demo")["job"]
+        assert job["metadata"]["site_timeline"] and calls and set(calls) == {(key, True)}
         assert before == records_digest(rig.station) and rig.count("submitTool") == 1
 
 
@@ -1428,6 +1431,9 @@ def test_board_delete_terminal_only_preserves_receipts_and_history(rig):
         [original_issue] = owner.get(receipt)["issues"]
         assert original_issue["id"] == second and original_issue["state"] == "completed"
         assert not original_issue["workspace"]["action_policy"]["delete"]
+        timeline = original_issue["workspace"]["timeline"]
+        assert timeline and all(set(item) == {"kind", "at"} for item in timeline)
+        assert all("timeline" not in item["workspace"] for item in owner.get(board)["issues"])
         assert peer.client.get("/api/" + receipt, headers=peer.headers).status_code == 404
         for changed in (receipt.replace("=one", "=different"), receipt.replace("=demo", "=other")):
             assert owner.client.get("/api/" + changed, headers=owner.headers).status_code == 404
@@ -1435,7 +1441,9 @@ def test_board_delete_terminal_only_preserves_receipts_and_history(rig):
         for filters in ("", "?workspace_id=demo", "?filter_session_ids=one", "?limit=2"):
             assert [row["id"] for row in owner.get(board + filters)["issues"]] == [active, first]
         assert original == call(owner, "jobs/" + second)
-        assert owner.get("runtime/jobs/" + second + "?workspace_id=demo&session_id=one")["job"]["external_id"] == second
+        original_runtime = owner.get("runtime/jobs/" + second + "?workspace_id=demo&session_id=one")["job"]
+        assert original_runtime["external_id"] == second
+        assert original_runtime["metadata"]["site_timeline"] == timeline
         assert gateway == records_digest(rig.gateway)
         assert [t for t, v in records_digest(rig.station).items() if before[t] != v] == ["station_board_dismissal"]
         assert submit_session_job(owner, "finished") == second and rig.count("submitTool") == 4

@@ -90,6 +90,10 @@ def _issue(job, link):
     if not link:
         workspace["site_execution"] = dict(attempt=job["attempt"], revision=job["revision"],
                                            timeline=job.get("timeline", []))
+    elif "timeline" in job:
+        # A single, session-bound receipt can render its station timeline
+        # immediately. Ordinary board pages stay compact.
+        workspace["timeline"] = job["timeline"]
     if pending:
         workspace["cancellation"] = dict(state="pending")
     if job["started_ms"] is not None:
@@ -210,8 +214,10 @@ def board_issues(actor, workspace, sessions, query, limit, account=False, after=
                     require(link and link["session_id"] == receipt_session and link["workspace_id"] == workspace
                             and row["execution_state"] in {"succeeded", "failed", "cancelled"}, 404)
                     hidden = db.execute("SELECT 1 FROM station_board_dismissal WHERE execution_id=?", (query,)).fetchone()
+                    events = service.event_page(db, row, max(0, row["revision"] - 100))
                 job = service.view(row, actor)
-                job.update(session=link, board_delete=not hidden and service.can_dismiss(row))
+                job.update(session=link, board_delete=not hidden and service.can_dismiss(row),
+                           timeline=_timeline(events))
                 page = dict(jobs=[job])
             else:
                 page = service.jobs(actor, q=query, limit=min(500, max(1, limit)), after=after,
@@ -452,7 +458,9 @@ class SessionJobs(TaskRuntimeJobProvider):
                     raise JobAccessError("invalid link")
             if detail:
                 events = self.service.event_page(db, row, max(0, row["revision"] - 100))
-        job = self.service.view(row, self.actor)
+        # The runtime projection needs status, actions and cursor only.
+        # Opening results still performs the full current file checks.
+        job = self.service.view(row, self.actor, summary=True)
         if detail:
             job["timeline"] = _timeline(events)
         self.service.store.guard()
