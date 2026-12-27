@@ -51,20 +51,27 @@ class GatewayRateLimiter:
         *,
         limit: int,
         window_seconds: int = 60,
+        start_on_first_use: bool = False,
     ) -> int:
         normalized_limit = max(1, int(limit))
         window = max(1, int(window_seconds))
-        now = int(time.time())
-        started = now - now % window
         with self._lock, closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
+            now = int(time.time())
+            started = now if start_on_first_use else now - now % window
+            earliest = now - window + 1 if start_on_first_use else started
+            # Viewer budgets start at the first request, not at the next UTC
+            # minute boundary. Serialize the lookup with the increment.
             row = connection.execute(
                 """
-                SELECT request_count FROM agui_rate_limits
-                WHERE identity_key=? AND action=? AND window_started=?
+                SELECT request_count, window_started FROM agui_rate_limits
+                WHERE identity_key=? AND action=? AND window_started BETWEEN ? AND ?
+                ORDER BY window_started DESC LIMIT 1
                 """,
-                (identity_key, action, started),
+                (identity_key, action, earliest, started),
             ).fetchone()
+            if row:
+                started = int(row[1])
             count = int(row[0]) if row else 0
             if count >= normalized_limit:
                 connection.rollback()
@@ -81,7 +88,7 @@ class GatewayRateLimiter:
             )
             connection.execute(
                 "DELETE FROM agui_rate_limits WHERE window_started < ?",
-                (started - window * 2,),
+                (started - max(120, window * 2),),
             )
             connection.commit()
             return normalized_limit - next_count

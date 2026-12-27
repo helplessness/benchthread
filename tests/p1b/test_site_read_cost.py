@@ -299,28 +299,25 @@ def test_http_reads_do_not_block_the_loop_or_send_revoked_content(monkeypatch, m
 
 def test_optional_app_budget_wait_is_off_loop_and_still_enforced(monkeypatch):
     from fastapi import HTTPException
-    from tcode_agent.server import mcp_apps_api as apps, server_discovery, site_identity
+    from tcode_agent.server import mcp_apps_api as apps, server_discovery
 
     main = threading.get_ident()
-    actor = SimpleNamespace(user=SimpleNamespace(tenant_id="ten", user_id="member"))
     calls = []
 
     async def owned(request, sid):
         return object()
 
-    def budget(bucket, *, limit):
-        calls.append((bucket, limit, threading.get_ident()))
+    def budget(request):
+        calls.append(threading.get_ident())
         raise HTTPException(429)
 
     monkeypatch.setattr(server_discovery, "configured", lambda: True)
     monkeypatch.setattr(apps, "_owned_session", owned)
-    monkeypatch.setattr(site_identity, "actor", lambda request: actor)
-    monkeypatch.setattr(site_identity, "throttle", budget)
+    monkeypatch.setattr(apps, "_station_viewer", budget)
     with pytest.raises(HTTPException) as error:
         asyncio.run(apps.access_job_app(apps.JobAppBody(session_id="sid", identifier="task", probe=True), object()))
     assert error.value.status_code == 429
-    assert len(calls) == 1 and calls[0][:2] == ("job-app:ten:member", 120)
-    assert calls[0][2] != main
+    assert len(calls) == 1 and calls[0] != main
 
 
 def test_page_directory_check_sees_new_transactions_and_quarantine(monkeypatch, tmp_path):

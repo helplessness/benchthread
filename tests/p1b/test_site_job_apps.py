@@ -23,6 +23,105 @@ URI = 'ui://station/report'
 KEY = 'exec-' + '1' * 32
 
 
+def test_viewer_probes_do_not_write_auth_and_share_existing_budget(rig, monkeypatch):
+    from contextlib import closing
+    from tcode_agent.server import auth, site_identity
+    from tcode_agent.sqlite_runtime import connect
+    rig.remote = 'completed'
+    with rig.server() as s:
+        owner = s.owner()
+        key, sid = bind(s, owner, rig)
+        device = signed_in(s, owner)
+        headers = context(device, page(device))
+        request = dict(identifier=key, session_id=sid)
+        bucket = site_identity.fingerprint("limit", f"job-app:{owner.tid}:{owner.uid}")
+        with site_identity.transaction() as db:
+            db.execute("INSERT INTO site_limits VALUES (?,118,?)", (bucket, site_identity.now() + 60))
+        calls = []
+
+        async def read(session, actor, body):
+            calls.append((actor.user.user_id, body.probe))
+            return {"read": True}
+
+        monkeypatch.setattr(completions, "view_result", read)
+        with closing(connect(auth._db_path().as_uri() + "?mode=ro", uri=True)) as db:
+            version = db.execute("PRAGMA data_version").fetchone()[0]
+            assert owner.call(PATH, **request, probe=True) == {"read": True}
+            assert device.client.post('/api/' + PATH, headers=headers, json=request).status_code == 200
+            owner.call(PATH, **request, status=429)
+            assert calls == [(owner.uid, True), (owner.uid, False)]
+            assert db.execute("PRAGMA data_version").fetchone()[0] == version
+            assert db.execute("SELECT attempts FROM site_limits WHERE bucket=?", (bucket,)).fetchone()[0] == 118
+
+
+def test_slow_viewer_charge_leaves_auth_readable_and_rechecks_before_call(rig, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from tcode_agent.server import mcp_apps_api as apps, site_identity
+    rig.remote = 'completed'
+    with rig.server() as s:
+        owner = s.owner()
+        key, sid = bind(s, owner, rig)
+        waiting, proceed = Event(), Event()
+        calls = []
+
+        limiter = apps.GatewayRateLimiter()
+        original = limiter._connect
+
+        def connect():
+            db = original()
+
+            def trace(sql):
+                if sql == "COMMIT":
+                    waiting.set()
+                    proceed.wait(10)
+
+            db.set_trace_callback(trace)
+            return db
+
+        async def read(*args):
+            calls.append(True)
+            return {}
+
+        monkeypatch.setattr(limiter, "_connect", connect)
+        monkeypatch.setattr(apps, "rate_limiter", limiter)
+        monkeypatch.setattr(completions, "view_result", read)
+        with ThreadPoolExecutor(2) as pool:
+            future = pool.submit(owner.call, PATH, identifier=key, session_id=sid, probe=True, status=401)
+            try:
+                assert waiting.wait(3)
+                request = pool.submit(owner.client.get, "/api/auth/me", headers=owner.headers)
+                assert request.result(3).status_code == 200
+                assert not future.done()
+                with site_identity.transaction() as db:
+                    db.execute("DELETE FROM auth_sessions WHERE user_id=?", (owner.uid,))
+            finally:
+                proceed.set()
+            future.result(3)
+        assert not calls
+
+
+def test_viewer_charge_window_survives_reopening_and_keeps_local_counters_separate(tmp_path, monkeypatch):
+    from tcode_agent.agui import rate_limit
+    clock = SimpleNamespace(time=lambda: 59)
+    monkeypatch.setattr(rate_limit, "time", clock)
+    db = tmp_path / "gateway.sqlite"
+    app = "station-job-app"
+    gate = rate_limit.GatewayRateLimiter(db)
+    assert gate.consume("a", app, limit=2, start_on_first_use=True) == 1
+    assert gate.consume("a", "local", limit=1) == 0
+    clock.time = lambda: 61
+    other = rate_limit.GatewayRateLimiter(db)
+    assert other.consume("a", app, limit=2, start_on_first_use=True) == 0
+    assert other.consume("a", "local", limit=1) == 0
+    assert other.consume("b", app, limit=2, start_on_first_use=True) == 1
+    clock.time = lambda: 118
+    with pytest.raises(rate_limit.RateLimitExceeded):
+        gate.consume("a", app, limit=2, start_on_first_use=True)
+    clock.time = lambda: 119
+    assert other.consume("a", app, limit=2, start_on_first_use=True) == 1
+
+
 def test_result_route_requires_owner_web_or_workspace_and_never_dispatches(rig, monkeypatch):
     rig.remote = 'completed'
     with rig.server() as s:

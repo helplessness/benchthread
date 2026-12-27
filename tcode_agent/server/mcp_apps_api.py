@@ -160,6 +160,29 @@ def _viewer_document(result: dict) -> Response:
                     headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
 
 
+def _station_viewer(request: Request):
+    """Charge discovery and interaction together without writing the login DB."""
+    from . import auth, site_identity
+    from .server_discovery import site
+
+    with auth._connect() as db:
+        actor = site_identity.actor(request, db)
+        tenant, member = actor.user.tenant_id, actor.user.user_id
+        # An upgrade must not reset the remainder of a live 60-second window.
+        prior = db.execute("SELECT attempts FROM site_limits WHERE bucket=? AND expires>?",
+                           (site_identity.fingerprint("limit", f"job-app:{tenant}:{member}"),
+                            site_identity.now())).fetchone()
+    remaining = 120 - (prior[0] if prior else 0)
+    site_identity.require(remaining > 0, 429, "尝试过于频繁，请稍后重试")
+    bucket = site_identity.fingerprint("site-job-app", json.dumps([site().instance, tenant, member]))
+    try:
+        rate_limiter.consume(bucket, "station-job-app", limit=remaining, start_on_first_use=True)
+    except RateLimitExceeded:
+        raise HTTPException(429, "尝试过于频繁，请稍后重试") from None
+    actor.check()
+    return actor
+
+
 @router.post("/job-result")
 async def access_job_app(payload: JobAppBody, request: Request):
     import httpx
@@ -171,12 +194,8 @@ async def access_job_app(payload: JobAppBody, request: Request):
     _enabled(site_result=station)
     session = await _owned_session(request, payload.session_id)
     if station:
-        from . import site_identity
         from .compute.completions import view_result
-        # The persistent budget can wait for a journal commit, even on an
-        # automatic capability probe. Preserve the charge before any MCP I/O.
-        actor = await asyncio.to_thread(site_identity.actor, request)
-        await asyncio.to_thread(site_identity.throttle, f"job-app:{actor.user.tenant_id}:{actor.user.user_id}", limit=120)
+        actor = await asyncio.to_thread(_station_viewer, request)
         try:
             result = await view_result(session, actor, payload)
             if (not payload.probe and payload.call is None and payload.resource_uri
