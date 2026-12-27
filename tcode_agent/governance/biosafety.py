@@ -723,7 +723,12 @@ def evaluate_tool_call(
         )
 
     action: BiosafetyAction = "allow" if decision and decision.decision == "ALLOW" else "block"
-    reason = decision.reason if decision else "Sensitive tool call requires a current risk-worker decision."
+    # A missing or expired assessment is a denial. No approval request was
+    # enqueued by this check, so the user has no pending button to click.
+    reason = decision.reason if decision else (
+        "本次操作缺少有效的风险评估，工具未执行。"
+        "本次拦截未发起人工审批，请联系管理员检查风险评估流程。"
+    )
     decision_id = decision.decision_id if decision else ""
     human_review: Optional[dict[str, Any]] = None
     if decision and decision.decision == "HUMAN_REVIEW_REQUIRED":
