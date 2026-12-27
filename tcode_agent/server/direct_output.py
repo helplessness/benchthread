@@ -44,6 +44,32 @@ def _decode(folder, files, blocks):
             handle.write(data)
 
 
+def _destination(client, source, label, active):
+    """Only reuse a sealed, readable version in this member's own space."""
+    from tcode_artifacts.space import Problem
+    from tcode_artifacts.transfers import describe
+
+    for attempt in range(2):
+        active()
+        entries = client.call("list", name=label)["entries"]
+        if not entries:
+            return label, None
+        entry, = entries
+        receipt = client.stat(entry["ref"])
+        expected = describe(source, title=label, limit=client.io.limit)
+        if receipt["manifest"] == expected:
+            # A catalog entry alone does not prove that the bytes are still readable.
+            with TemporaryDirectory(prefix="direct-verify-") as temp:
+                for i in range(len(expected["files"])):
+                    client.save_member(entry["ref"], i, Path(temp) / str(i), guard=active)
+            return label, receipt
+        if not attempt:
+            # Same filename, different document. Never overwrite a user's original.
+            version = sha256(json.dumps(expected["files"], sort_keys=True).encode()).hexdigest()[:12]
+            label = (f"{source.stem[:95]}-{version}.pdf" if source.is_file() else f"{label}-{version}")
+    raise Problem(409, "name_conflict")
+
+
 def _publish(access, files, blocks, guard, stopped):
     from tcode_artifacts.personal import local_space_client
 
@@ -65,9 +91,12 @@ def _publish(access, files, blocks, guard, stopped):
         source = folder / files[0]["name"] if len(files) == 1 else folder
         label = source.name if len(files) == 1 else "PDF-" + files[0]["sha256"][:12]
         with local_space_client(scoped) as client:
+            label, existing = _destination(client, source, label, active)
+            if existing:
+                return existing, True
             tid = secrets.token_hex(32)
             try:
-                return client.upload(source, title=label, transfer_id=tid, guard=active)
+                return client.upload(source, title=label, transfer_id=tid, guard=active), False
             except Exception:
                 # Cleanup remains subject to the ordinary file grant, even
                 # when this individual tool has just been disabled.
@@ -76,26 +105,57 @@ def _publish(access, files, blocks, guard, stopped):
                 raise
 
 
+def _missing(data):
+    # Report only known reasons for missing entries, not upstream URLs or errors.
+    rows = data.get("results")
+    if rows is None:
+        return []
+    _check(isinstance(rows, list) and len(rows) == data["total"])
+    reasons = {"source_timeout": "来源响应超时", "output_too_large": "文件超过大小限制",
+               "invalid_pdf": "文件未通过 PDF 校验"}
+    missing = []
+    for index, row in enumerate(rows, 1):
+        _check(isinstance(row, dict) and row.get("index") == index and type(row.get("ok")) is bool)
+        if not row["ok"]:
+            missing.append(dict(index=index, reason=reasons.get(row.get("reason"), "未取得公开 PDF")))
+    _check(len(missing) == data["total"] - data["downloaded"])
+    return missing
+
+
 async def store(access, reply, guard):
+    from tcode_artifacts.space import Problem
+
     data = reply.structured_content
     files = data["files"]
     _check(isinstance(files, list) and len(files) <= 5 and type(data["total"]) is int
            and type(data["downloaded"]) is int
            and 1 <= data["total"] <= 5 and len(files) <= data["total"]
            and len(files) == data["downloaded"] and data["ok"] == (len(files) == data["total"]))
+    missing = _missing(data)
     if not files:
         _check(all(b.type == "text" for b in reply.content))
-        return ToolResult("下载 PDF", "", error="未取得可保存的公开 PDF，请核对编号、文件大小或稍后再试。")
+        return ToolResult("未取得 PDF", json.dumps(dict(
+            ok=False, total=data["total"], downloaded=0, files=[], missing=missing,
+            message="未取得可保存的公开 PDF，未新增文件。请告知用户核对编号或稍后重试，不要自动重新下载。"
+        ), ensure_ascii=False))
     stopped = Event()
     try:
-        receipt = await asyncio.to_thread(_publish, access, files, reply.content, guard, stopped)
+        receipt, reused = await asyncio.to_thread(_publish, access, files, reply.content, guard, stopped)
+    except Problem as exc:
+        if str(exc) == "name_conflict":
+            return ToolResult("文件同名", "", error="本站有同名文件或正在保存，未覆盖文件。请在本站文件中核对。")
+        if str(exc) == "quota_exceeded":
+            return ToolResult("文件空间不足", "", error="本站文件空间不足。请先清理空间或联系管理员。")
+        raise
     finally:
         stopped.set()
     guard()
     names = [f["relative_path"] for f in receipt["manifest"]["files"]]
+    title = "本站已有相同文件" if reused else "已保存到本站文件"
     result = dict(ok=data["ok"], total=data["total"], downloaded=len(names), saved_to="本站文件",
-                  files=names, message="已保存，可直接点击文件名预览。请在答复中用反引号标出文件名。")
+                  files=names, reused=reused, message=title + "，可直接点击文件名预览。请在答复中用反引号标出文件名。")
     if not data["ok"]:
+        result["missing"] = missing
         result["message"] += "部分文件未取得，请告知用户成功数量，不要重复下载。"
-    return ToolResult("已保存到本站文件", json.dumps(result, ensure_ascii=False),
+    return ToolResult(title, json.dumps(result, ensure_ascii=False),
                       metadata={"site_direct_files": {"ref": receipt["ref"], "names": names}})

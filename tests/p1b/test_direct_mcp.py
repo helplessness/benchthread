@@ -29,11 +29,11 @@ def settings(**overrides):
                    enabled=True, members=["*"]), **overrides}
 
 
-def pdf_reply(*names):
-    digest = hashlib.sha256(PDF).hexdigest()
-    blocks = [Box(type="resource", resource=Box(mimeType="application/pdf", blob=base64.b64encode(PDF).decode(),
+def pdf_reply(*names, content=PDF):
+    digest = hashlib.sha256(content).hexdigest()
+    blocks = [Box(type="resource", resource=Box(mimeType="application/pdf", blob=base64.b64encode(content).decode(),
                   uri=f"tcode-output://pdf/{digest}/{i}")) for i, _ in enumerate(names)]
-    files = [dict(name=name, size=len(PDF), sha256=digest) for name in names]
+    files = [dict(name=name, size=len(content), sha256=digest) for name in names]
     return Box(is_error=False, structured_content=dict(ok=True, files=files, total=len(names),
                                                        downloaded=len(names)), content=blocks)
 
@@ -199,6 +199,74 @@ def test_direct_pdf_commits_one_verified_version_to_callers_space(sites, tmp_pat
         assert item["ref"] == info["ref"] and len(provider.calls) == 1
         access = site_files._resolve(actor(reader))
         assert access.invoke("read", dict(binding=access.binding, ref=info["ref"], index=0, offset=0)) == PDF
+
+
+@pytest.mark.parametrize("names", [("one.pdf",), ("one.pdf", "two.pdf")])
+def test_repeat_keeps_original_and_returns_clickable_version(sites, tmp_path, provider, names):
+    provider.meta["output"] = "pdf"
+    with sites(TCODE_MCP_CONFIG=str(tmp_path / "lab/mcp.json"), TCODE_SITE_FILES="lab") as lab:
+        admin = lab.owner()
+        admin.create("reader@example.test")
+        reader = lab.web("reader@example.test")
+        admin.call(PATH, "PUT", **settings())
+        changed = PDF.replace(b"1.7", b"1.6")
+        with active(reader) as call:
+            provider.reply = pdf_reply(*names)
+            original, repeated = call(), call()
+            assert not original.error and not repeated.error
+            assert json.loads(repeated.output)["reused"]
+            assert original.metadata == repeated.metadata and len(listed(reader)) == 1
+            provider.reply = pdf_reply(*names, content=changed)
+            new, again = call(), call()
+            assert not new.error and not again.error
+            assert not json.loads(new.output)["reused"] and json.loads(again.output)["reused"]
+            assert new.metadata == again.metadata and len(listed(reader)) == 2
+            if len(names) == 1:
+                new_name, = json.loads(new.output)["files"]
+                assert new_name.startswith("one-") and new_name.endswith(".pdf")
+        access = site_files._resolve(actor(reader))
+        for reply, data in [(original, PDF), (new, changed)]:
+            ref = reply.metadata["site_direct_files"]["ref"]
+            assert access.invoke("read", dict(binding=access.binding, ref=ref, index=0, offset=0)) == data
+        assert not listed(admin)
+        with active(admin) as call:
+            other = call()
+            assert not other.error and not json.loads(other.output)["reused"]
+            assert json.loads(other.output)["files"] == list(names)
+            assert other.metadata != new.metadata
+
+
+def test_unavailable_source_returns_an_explicit_empty_result(sites, tmp_path, provider):
+    provider.meta["output"] = "pdf"
+    provider.reply = pdf_reply()
+    provider.reply.structured_content.update(ok=False, total=1, results=[
+        dict(index=1, ok=False, reason="source_timeout", detail="/private/user/path")])
+    with sites(TCODE_MCP_CONFIG=str(tmp_path / "lab/mcp.json"), TCODE_SITE_FILES="lab") as lab:
+        user = lab.owner()
+        user.call(PATH, "PUT", **settings())
+        with active(user) as call:
+            reply = call()
+        data = json.loads(reply.output)
+        assert not data["ok"] and not data["files"] and data["downloaded"] == 0
+        assert data["missing"] == [dict(index=1, reason="来源响应超时")] and "/private" not in reply.output
+        assert not listed(user) and len(provider.calls) == 1
+
+
+def test_partial_batch_reports_only_the_missing_index_and_verified_file(sites, tmp_path, provider):
+    provider.meta["output"] = "pdf"
+    provider.reply = pdf_reply("kept.pdf")
+    provider.reply.structured_content.update(ok=False, total=2, results=[
+        dict(index=1, ok=False, reason="/untrusted/host"), dict(index=2, ok=True, name="ignored.pdf")])
+    with sites(TCODE_MCP_CONFIG=str(tmp_path / "lab/mcp.json"), TCODE_SITE_FILES="lab") as lab:
+        user = lab.owner()
+        user.call(PATH, "PUT", **settings())
+        with active(user) as call:
+            reply = call()
+        data = json.loads(reply.output)
+        assert data["files"] == ["kept.pdf"] and not data["ok"] and data["downloaded"] == 1
+        assert data["missing"] == [dict(index=1, reason="未取得公开 PDF")]
+        assert "ignored.pdf" not in reply.output and "/untrusted" not in reply.output
+        assert len(listed(user)) == len(provider.calls) == 1
 
 
 @pytest.mark.parametrize("fault", ["checksum", "uri", "path", "duplicate", "body", "mime", "revoke"])
