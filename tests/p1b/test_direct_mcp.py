@@ -49,6 +49,7 @@ def provider(monkeypatch):
     @asynccontextmanager
     async def connect(destination, *, station, timeout):
         assert station and destination["url"] == URL and destination["token"].startswith("station.")
+        state.last_timeout = timeout
 
         async def discover():
             state.checks += 1
@@ -102,6 +103,7 @@ def test_direct_registry_visibility_no_file_service_and_no_job_runner(sites, tmp
         assert payload["token"] not in repr([result, admin.get("mcp/config")])
         assert reserved(NAME) and reserved("alias", URL)
         assert admin.call(PATH + "/test")["tools"] == ["lookup"]
+        assert provider.last_timeout == 10
         assert not admin.call("v1/workbench", action="direct_tools")["result"]
         listed, = reader.call("v1/workbench", action="direct_tools")["result"]
         assert listed["name"] == "lookup" and not listed["files"] and "url" not in listed
@@ -110,6 +112,7 @@ def test_direct_registry_visibility_no_file_service_and_no_job_runner(sites, tmp
             assert not provider.calls
             reply = call()
             assert not reply.error and json.loads(reply.output)["answer"] == "yes"
+            assert provider.last_timeout == 40
             admin.call(PATH, "PUT", **settings(token="", enabled=False))
             assert call().error
         assert len(provider.calls) == 1 and reserved(NAME)
@@ -191,6 +194,7 @@ def test_direct_pdf_commits_one_verified_version_to_callers_space(sites, tmp_pat
         with active(reader) as call:
             reply = call()
         assert not reply.error
+        assert provider.last_timeout == 290
         assert json.loads(reply.output)["files"] == list(names)
         info = reply.metadata["site_direct_files"]
         assert info["names"] == list(names) and "tcode-output" not in reply.output

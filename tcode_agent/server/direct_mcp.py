@@ -205,9 +205,12 @@ async def invoke(turn, tool, args, context):
             from .site_files import _resolve
             access = await asyncio.to_thread(_resolve, turn.actor)
             require("reserve" in access.permissions, 403)
-        timeout = 70 if files else 40
+        # Stations allow up to 270 s for an actively streaming PDF batch.
+        # Leave time for the bounded MCP response, never for another call.
+        timeout = 290 if files else 40
         async with asyncio.timeout(timeout + 10), _client(row, timeout) as client:
-            require(await _methods(name, client) == row[KIND]["tools"], 409)
+            async with asyncio.timeout(12):
+                require(await _methods(name, client) == row[KIND]["tools"], 409)
             guard()
             reply = await client.call_tool(info["tool"], args, raise_on_error=False)
         guard()
