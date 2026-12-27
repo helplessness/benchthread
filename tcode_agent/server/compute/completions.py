@@ -210,8 +210,18 @@ async def view_result(session, actor, request):
     return result
 
 
+def _direct_attachment(actor, matches, name):
+    from .chat import selected_files
+
+    require(all(ref == matches[0] for ref in matches), 409, "ambiguous_member")
+    info, = selected_files(actor, [matches[0]]).values()
+    index = _member_index(info["manifest"]["files"], name)
+    require(index is not None, 409)
+    return dict(ref=info["ref"], member=index, direct=True)
+
+
 def attachment(session, actor, message_id, name):
-    """Resolve only a visible turn's selected versions, including pre-index job receipts."""
+    """Resolve exact versions in visible messages, including pre-index job receipts."""
     from .. import site_turns
     from ...protocol.compute import input_fact
     from .chat import selected_files
@@ -226,18 +236,25 @@ def attachment(session, actor, message_id, name):
         return None
     try:
         refs = site_turns.attachments(session, user.id)
-        if message.role == "assistant":
-            # Resolve the exact output saved in this turn, never the most recent
-            # personal file with the same name or a path supplied by the model.
-            outputs = [(call.metadata or {}).get("site_direct_files") for m in messages
-                       if m.role == "assistant" and m.parent_id == user.id for call in (m.tool_calls or [])]
-            matches = [item["ref"] for item in outputs if isinstance(item, dict) and name in item.get("names", [])]
+        earlier = []
+        if message.role == "assistant" and name.endswith(".pdf") and "/" not in name:
+            # The current turn takes precedence. Never bind a link to a later
+            # download, a hidden turn or an arbitrary name in personal storage.
+            matches, parents = [], set()
+            for m in messages:
+                if m.role == "user":
+                    parents.add(m.id)
+                elif m.role == "assistant" and m.parent_id in parents:
+                    for call in m.tool_calls or []:
+                        item = (call.metadata or {}).get("site_direct_files")
+                        if (call.state == ToolState.COMPLETED and isinstance(item, dict)
+                                and name in item.get("names", [])):
+                            (matches if m.parent_id == user.id else earlier).append(item["ref"])
+                if m.id == message.id:
+                    break
             if matches:
-                require(name not in refs and all(ref == matches[0] for ref in matches), 409, "ambiguous_member")
-                info, = selected_files(actor, [matches[0]]).values()
-                index = _member_index(info["manifest"]["files"], name)
-                require(index is not None, 409)
-                return dict(ref=info["ref"], member=index, direct=True)
+                require(name not in refs, 409, "ambiguous_member")
+                return _direct_attachment(actor, matches, name)
         if name in refs:
             info = selected_files(actor, [refs[name]]).get(name)
             require(info, 409)
@@ -273,6 +290,8 @@ def attachment(session, actor, message_id, name):
         # workspace file merely because the personal attachment had the same name.
         if '本站附件（文件名）' in user.content and json.dumps(name, ensure_ascii=False) in user.content:
             raise Rejected(409, "unverified_attachment")
+        if earlier and not key and name in (message.content or ""):
+            return _direct_attachment(actor, earlier, name)
         return None
     except (Rejected, HTTPException, ValueError, KeyError, TypeError, OSError, sqlite3.Error) as exc:
         if isinstance(exc, Rejected) and exc.code == "ambiguous_member":

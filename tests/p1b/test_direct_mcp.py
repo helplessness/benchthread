@@ -269,6 +269,60 @@ def test_partial_batch_reports_only_the_missing_index_and_verified_file(sites, t
         assert len(listed(user)) == len(provider.calls) == 1
 
 
+def test_followup_pdf_links_use_only_unique_visible_prior_versions(sites):
+    from test_site_files import operation, upload
+    from test_site_workflows import signed
+    from test_surface import start
+    from tcode_agent.session.manager import SessionManager
+    from tcode_agent.types import Message, ToolCall, ToolState
+
+    name = "paper.pdf"
+    with sites(TCODE_SITE_FILES="lab") as lab:
+        web = lab.owner()
+        web.create("peer@example.test")
+        peer = lab.web("peer@example.test")
+        ref = upload(web, PDF, name)
+        upload(peer, PDF, name)
+        _, sid = start(lab, web)
+
+        def append(*turns):
+            def update(current):
+                for tid, file_ref in turns:
+                    calls = []
+                    if file_ref:
+                        meta = dict(site_direct_files=dict(ref=file_ref, names=[name]))
+                        calls = [ToolCall(KEY, "call-" + tid, {}, state=ToolState.COMPLETED, metadata=meta)]
+                    current.messages.append(Message("user", "文献", id="u-" + tid))
+                    current.messages.append(Message("assistant", "请查看 `paper.pdf`", id=tid,
+                                                    parent_id="u-" + tid, tool_calls=calls))
+                return True
+            with signed(web):
+                assert asyncio.run(SessionManager.mutate(sid, update))
+                SessionManager.clear_projection_cache()
+                return asyncio.run(SessionManager.get(sid)).metadata["workspace_generation"]
+
+        generation = append(("before", None), ("download", ref), ("echo", None),
+                            ("same", ref), ("again", None))
+
+        def resolve(mid, account=web):
+            body = dict(action="attachment", message_id=mid, name=name, workspace_id="demo",
+                        generation=generation, session_id=sid)
+            return account.client.post("/api/v1/workbench", headers=account.headers, json=body)
+
+        assert resolve("before").json()["result"] is None
+        assert resolve("u-echo").json()["result"] is None
+        for mid in ("download", "echo", "again"):
+            assert resolve(mid).json()["result"] == dict(direct=True, ref=ref, member=0)
+        assert resolve("echo", peer).status_code in (403, 404, 409)
+        operation(web, "delete", binding=operation(web, "open")["binding"], ref=ref)
+        changed = upload(web, PDF + b"\n", name)
+        append(("newer", changed), ("ambiguous", None))
+        assert resolve("echo").status_code == 409
+        assert resolve("newer").json()["result"] == dict(direct=True, ref=changed, member=0)
+        assert resolve("ambiguous").status_code == 409
+        assert resolve("ambiguous").json()["detail"] == "ambiguous_member"
+
+
 @pytest.mark.parametrize("fault", ["checksum", "uri", "path", "duplicate", "body", "mime", "revoke"])
 def test_direct_bad_file_or_membership_change_does_not_publish(sites, tmp_path, provider, fault):
     provider.meta["output"] = "pdf"
