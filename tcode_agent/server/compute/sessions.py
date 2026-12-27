@@ -133,13 +133,13 @@ def _page_links(actor, jobs):
         return {}
     try:
         user = _link_subject(actor, sids)
-        owners = desktop_scope.session_owners(sids, tenant_id=user.tenant_id, user_id=user.user_id)
+        records = desktop_scope.session_records(sids, tenant_id=user.tenant_id, user_id=user.user_id)
     except Rejected as exc:
         raise HTTPException(exc.status, "无法核对任务归属") from None
     except desktop_scope.Unavailable:
         raise HTTPException(503, "无法核对任务归属") from None
     return {sid: dict(session_id=sid, workspace_id=owner["workspace_id"], generation=owner["generation"])
-            for sid, owner in owners.items()}
+            for sid, (_, owner, _) in records.items()}
 
 
 def _valid_link(link, valid):

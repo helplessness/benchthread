@@ -644,7 +644,7 @@ class SessionManager:
         paths = {sid: directory for sid, directory, _ in rows}
 
         def inspect():
-            visible = {sid for sid in paths if preflight.visible(sid)}
+            visible = set(preflight.visible_ids(paths))
             bindings = site_history.read_bindings(paths[s] for s in visible) if site else {}
             return visible, bindings
 
@@ -1189,15 +1189,18 @@ class SessionManager:
     ) -> Optional[Session]:
         """Get a session by ID"""
         cls._load_from_disk()
-        if await asyncio.to_thread(preflight.deleted, session_id):
-            return None
-        session = cls._sessions.get(session_id)
-        if not cls._matches_owner(
-            session,
-            tenant_id=tenant_id,
-            user_id=user_id,
-            workspace_id=workspace_id,
-        ):
+        owner = dict(tenant_id=tenant_id, user_id=user_id, workspace_id=workspace_id)
+        if os.environ.get("TCODE_SITE_ORIGIN"):
+            session = cls._sessions.get(session_id)
+            visible = session and await cls.visible_rows((session,), **owner)
+            if not visible and reject_foreign and await asyncio.to_thread(preflight.deleted, session_id):
+                return None
+        else:
+            if await asyncio.to_thread(preflight.deleted, session_id):
+                return None
+            session = cls._sessions.get(session_id)
+            visible = cls._matches_owner(session, **owner)
+        if not visible:
             if reject_foreign and session is not None:
                 raise SessionOwnerConflict("session id already belongs to another owner")
             return None

@@ -73,15 +73,34 @@ def isolate(sid: str, reason: str) -> None:
     _blocked[_path(sid, None)] = reason
 
 
-def sidecars(path: Path) -> None:
+def _pending_names(directory: Path, scans):
+    """Reuse a directory listing only within a single page and until the next change."""
+    try:
+        if scans is not None:
+            st = directory.lstat()
+            stamp = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+            known = scans.get(directory)
+            if known and known[0] == stamp:
+                return known[1]
+        with os.scandir(directory) as entries:
+            names = tuple(entry.name for entry in entries
+                          if entry.name.endswith(".tmp") or ".txn.tmp" in entry.name)
+        if scans is not None:
+            scans[directory] = (stamp, names)
+        return names
+    except FileNotFoundError:
+        return ()
+
+
+def sidecars(path: Path, *, scans=None) -> None:
     if path in _blocked:
         raise SessionEventIntegrityError(_blocked[path])
     if path.parent.is_symlink() or path.is_symlink():
         raise SessionEventIntegrityError("unsafe_session_file")
     journal = path.with_suffix(".jsonl.txn")
-    if (os.path.lexists(journal) or next(path.parent.glob(journal.name + ".tmp*"), None)
-            or next(path.parent.glob(path.name + ".*.tmp"), None)
-            or os.path.lexists(path.with_suffix(".jsonl.tmp"))):
+    if (os.path.lexists(journal) or os.path.lexists(path.with_suffix(".jsonl.tmp"))
+            or any(n.startswith(journal.name + ".tmp") or (n.startswith(path.name + ".") and n.endswith(".tmp"))
+                   for n in _pending_names(path.parent, scans))):
         _blocked[path] = "session_transaction_pending"
         raise SessionEventIntegrityError(_blocked[path])
 
@@ -173,13 +192,13 @@ def _validate_history(sid: str, events: list, workdir, prefix: int, stamp_before
     _checked[path] = (stamp, events[0].get("event_type") == "session.baseline")
 
 
-def check(sid: str, workdir=None, *, creating: bool = False) -> None:
+def check(sid: str, workdir=None, *, creating: bool = False, _scans=None) -> None:
     if not sid:
         return
     path = _path(sid, workdir)
     with state_thread_lock(_LOCK), _guard:
         try:
-            sidecars(path)
+            sidecars(path, scans=_scans)
             if path.exists():
                 if (_checked.get(path) != (_stamp(path), False)
                         or (path.parent / "archive" / path.stem).exists()):
@@ -197,16 +216,22 @@ def check(sid: str, workdir=None, *, creating: bool = False) -> None:
             raise SessionEventIntegrityError("deleted_session")
 
 
-def deleted(sid: str, workdir=None) -> bool:
-    check(sid, workdir)
+def deleted(sid: str, workdir=None, *, _scans=None) -> bool:
+    check(sid, workdir, _scans=_scans)
     return _path(sid, workdir) in _deleted
 
 
-def visible(sid: str, workdir=None, *, include_deleted: bool = False) -> bool:
+def visible(sid: str, workdir=None, *, include_deleted: bool = False, _scans=None) -> bool:
     try:
-        return not deleted(sid, workdir) or include_deleted
+        return not deleted(sid, workdir, _scans=_scans) or include_deleted
     except SessionEventIntegrityError:
         return False
+
+
+def visible_ids(sids, workdir=None) -> list[str]:
+    """Check every file and deletion marker. No journal verdict survives the call."""
+    scans = {}
+    return [sid for sid in sids if visible(sid, workdir, _scans=scans)]
 
 
 def candidates(workdir=None) -> set[str]:

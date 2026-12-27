@@ -34,7 +34,7 @@ def conversations(monkeypatch):
         reads.append((path, threading.get_ident()))
         return dict(marker)
 
-    def visible(sid):
+    def visible(sid, workdir=None, **kwargs):
         checks.append(sid)
         return sid != "deleted"
 
@@ -138,13 +138,16 @@ def test_page_reads_one_snapshot_and_rechecks_ownership(tmp_path, monkeypatch, c
     actor = SimpleNamespace(device=None, check=lambda: SimpleNamespace(tenant_id="ten", user_id="member"))
     monkeypatch.setattr(desktop_scope, "identity", lambda: (tmp_path, "lab"))
     monkeypatch.setattr(desktop_scope, "_subject", lambda instance: ("ten", "member"))
-    monkeypatch.setattr(preflight, "visible", lambda sid, root: sid != "deleted")
+    monkeypatch.setattr(preflight, "visible", lambda sid, root, **kwargs: sid != "deleted")
     path = tmp_path / ".tcode" / "sessions.sqlite"
     path.parent.mkdir()
     db = sqlite3.connect(path)
     db.execute("CREATE TABLE sessions(id PRIMARY KEY,workdir,workspace_id,metadata_json,parent_id,"
                "display_messages_json,current_revision,tenant_id,user_id)")
     db.execute("CREATE TABLE messages(session_id,session_revision,message_json)")
+    db.execute("CREATE TABLE session_display_messages(session_id,message_order,message_json)")
+    db.execute("INSERT INTO session_display_messages VALUES ('other3',0,?)",
+               (json.dumps({"metadata": {"source_access": "shared_read_only"}}),))
     for sid, row in sessions.items():
         db.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?)", (
             sid, row.workdir, row.workspace_id, json.dumps(row.metadata), row.parent_id,
@@ -167,11 +170,18 @@ def test_page_reads_one_snapshot_and_rechecks_ownership(tmp_path, monkeypatch, c
     links = _page_links(actor, jobs + jobs[:3] + [{"session": None}])
     assert len(opens) == len(reads) == 1
     assert links["other0"] == jobs[0]["session"]
-    assert not set(links).intersection({"other1", "other2", "foreign", "hidden", "deleted", "mixed",
+    assert not set(links).intersection({"other1", "other2", "other3", "foreign", "hidden", "deleted", "mixed",
                                        "previous", "imported"})
+    monkeypatch.setattr(SessionManager, "_loaded", False)
+    monkeypatch.setattr(async_completion.SessionSQLiteStore, "db_path", lambda: path)
+    bell = asyncio.run(async_completion._notification_sessions(tenant_id="ten", user_id="member", workspace_id="team"))
+    assert {s.id for s in bell} == set(links)
+    assert len(opens) == len(reads) == 2
+    with pytest.raises(desktop_scope.Unavailable):
+        desktop_scope.session_record("other3")
     marker["generation"] = 4
     assert not _page_links(actor, jobs)
-    assert len(opens) == len(reads) == 2
+    assert len(opens) == 4 and len(reads) == 3
     with pytest.raises(desktop_scope.Unavailable):
         desktop_scope.session_record("other0")
 
@@ -206,3 +216,144 @@ def test_repeat_validation_never_reuses_policy_token_or_mutable_schemas(monkeypa
         with pytest.raises(ValueError, match="内联"):
             catalog._entry(entry, declaration=raw)
     assert len(validations) == 3
+
+
+def test_site_get_rechecks_the_row_after_storage_wait(monkeypatch, conversations):
+    owner, _, reads, _, sessions = conversations
+    original = desktop_scope.scope
+    main = threading.get_ident()
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(directory):
+        assert threading.get_ident() != main
+        entered.set()
+        assert release.wait(timeout=2)
+        return original(directory)
+
+    monkeypatch.setattr(desktop_scope, "scope", slow)
+
+    async def exercise():
+        read = asyncio.create_task(SessionManager.get("child", **owner))
+        try:
+            assert await asyncio.to_thread(entered.wait, 1)
+            sessions["child"].metadata["share_id"] = "revoked"
+        finally:
+            release.set()
+        assert await read is None
+        assert reads
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_http_reads_do_not_block_the_loop_or_send_revoked_content(monkeypatch, method):
+    from tcode_agent.server import site_boundary as boundary, site_identity as identity
+    from tcode_agent.maintenance import runtime
+
+    main = threading.get_ident()
+    calls, sent = [], []
+
+    def admit(scope):
+        calls.append(("admit", threading.get_ident()))
+        return actor
+
+    def check():
+        assert identity.principal.get() is actor
+        calls.append(("start", threading.get_ident()))
+
+    def valid():
+        assert identity.principal.get() is actor
+        calls.append(("body", threading.get_ident()))
+        return False
+
+    actor = SimpleNamespace(user=object(), valid=valid, check=check)
+    monkeypatch.setattr(boundary, "configured", lambda: True)
+    monkeypatch.setattr(boundary, "_admit", admit)
+    control = SimpleNamespace(lease=True)
+    monkeypatch.setattr(runtime, "current", lambda: control)
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}"}
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"private"})
+
+    async def send(message):
+        sent.append(message["type"])
+
+    async def exercise():
+        scope = dict(type="http", method=method, path="/api/sessions", headers=[], state={})
+        before = identity.principal.get()
+        with pytest.raises(ConnectionAbortedError):
+            await boundary.SiteGate(app)(scope, receive, send)
+        assert identity.principal.get() is before
+        if method == "POST":
+            assert not control.site_mutations.locked()
+
+    asyncio.run(exercise())
+    assert sent == ["http.response.start"]
+    assert [phase for phase, _ in calls] == ["admit"] * (2 if method == "POST" else 1) + ["start", "body"]
+    assert all(thread != main for _, thread in calls)
+
+
+def test_optional_app_budget_wait_is_off_loop_and_still_enforced(monkeypatch):
+    from fastapi import HTTPException
+    from tcode_agent.server import mcp_apps_api as apps, server_discovery, site_identity
+
+    main = threading.get_ident()
+    actor = SimpleNamespace(user=SimpleNamespace(tenant_id="ten", user_id="member"))
+    calls = []
+
+    async def owned(request, sid):
+        return object()
+
+    def budget(bucket, *, limit):
+        calls.append((bucket, limit, threading.get_ident()))
+        raise HTTPException(429)
+
+    monkeypatch.setattr(server_discovery, "configured", lambda: True)
+    monkeypatch.setattr(apps, "_owned_session", owned)
+    monkeypatch.setattr(site_identity, "actor", lambda request: actor)
+    monkeypatch.setattr(site_identity, "throttle", budget)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(apps.access_job_app(apps.JobAppBody(session_id="sid", identifier="task", probe=True), object()))
+    assert error.value.status_code == 429
+    assert len(calls) == 1 and calls[0][:2] == ("job-app:ten:member", 120)
+    assert calls[0][2] != main
+
+
+def test_page_directory_check_sees_new_transactions_and_quarantine(monkeypatch, tmp_path):
+    from tcode_agent.session.events import SessionEventStore
+
+    path = SessionEventStore.path_for("row", str(tmp_path))
+    directory = path.parent
+    scans = []
+    scan = preflight.os.scandir
+
+    def count(location):
+        if Path(location) == directory:
+            scans.append(location)
+        return scan(location)
+
+    monkeypatch.setattr(preflight.os, "scandir", count)
+    ids = [f"item{i}" for i in range(50)]
+    assert preflight.visible_ids(ids, str(tmp_path)) == ids
+    assert len(scans) == 1
+
+    def during_read():
+        yield "first"
+        (directory / "interrupted.jsonl.txn.tmp-1").touch()
+        yield "interrupted"
+        (directory / "editing.jsonl.abcd.tmp").touch()
+        yield "editing"
+        (directory / "pending.jsonl.txn").touch()
+        yield "pending"
+        yield "last"
+
+    assert preflight.visible_ids(during_read(), str(tmp_path)) == ["first", "last"]
+    for p in directory.iterdir():
+        p.unlink()
+    assert preflight.visible_ids(["interrupted", "editing", "pending", "last"], str(tmp_path)) == ["last"]
+    assert preflight.visible_ids(["empty"], str(tmp_path / "missing")) == ["empty"]
+    assert not (tmp_path / "missing").exists()

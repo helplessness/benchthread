@@ -167,10 +167,18 @@ def _read_snapshots(root, subject, sids):
     try:
         with closing(sqlite_connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
             db.execute("BEGIN")
+            # A migrated display history may be split into rows while the
+            # original JSON projection still exists. Check both if present.
+            split_display = site and db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_display_messages'"
+            ).fetchone()
             for sid in sids:
                 row = db.execute(f"SELECT {columns} FROM sessions WHERE id=? AND tenant_id=? AND user_id=?",
                                  (sid, *subject)).fetchone()
                 if not row or not row[0]:
+                    continue
+                if split_display and any(site_history.restricted({"message_json": msg[0]}) for msg in db.execute(
+                        "SELECT message_json FROM session_display_messages WHERE session_id=?", (sid,))):
                     continue
                 if site and (site_history.restricted({"display_messages_json": row[4]}) or any(
                         site_history.restricted({"message_json": msg[0]}) for msg in db.execute(
@@ -220,17 +228,19 @@ def session_record(sid, *, directory=None, user_id=None, tenant_id=None, workspa
                          tenant_id=tenant_id, workspace_id=workspace_id)
 
 
-def session_owners(sids, *, tenant_id, user_id):
+def session_records(sids, *, tenant_id=None, user_id=None, workspace_id=None):
     """For one read-only page only. Mutations must call session_record afresh."""
     from .session import preflight
     root, instance = identity()
-    visible = [sid for sid in dict.fromkeys(sids) if sid and preflight.visible(sid, str(root))]
+    visible = preflight.visible_ids((sid for sid in dict.fromkeys(sids) if sid), str(root))
     subject = _subject(instance)
-    require(subject == (tenant_id, user_id), "authorization_expired")
+    require((not tenant_id or subject[0] == tenant_id) and (not user_id or subject[1] == user_id),
+            "authorization_expired")
     owners, result = {}, {}
     for sid, row in _read_snapshots(root, subject, visible).items():
         try:
-            _, result[sid], _ = _check_record(root, instance, sid, row, owners, tenant_id=tenant_id, user_id=user_id)
+            result[sid] = _check_record(root, instance, sid, row, owners, tenant_id=tenant_id, user_id=user_id,
+                                        workspace_id=workspace_id)
         except Unavailable:
             continue
     return result

@@ -305,7 +305,10 @@ class SiteGate:
         acquired = started = False
         marker = stream = None
         try:
-            value = _admit(scope)
+            # Do not let a blocked SQLite open/close stall the HTTP loop.
+            # Static reads need no DB. Keep single-use socket admission local.
+            public = not write and (path in PUBLIC or path.startswith(("/assets/", "/vendor/")))
+            value = _admit(scope) if public or socket else await asyncio.to_thread(_admit, scope)
             if write:
                 if path == site_files.ROOT + "part":
                     await asyncio.to_thread(site_files.preflight, scope, value)
@@ -322,7 +325,7 @@ class SiteGate:
                 await mutations.acquire()
                 acquired = True
                 # The browser may have switched while the body was in flight.
-                latest = _admit(scope)
+                latest = await asyncio.to_thread(_admit, scope)
                 require(value == latest, 409, "页面身份已变化")
                 from .site_policy import JOB_RESULT
                 if path == JOB_RESULT:
@@ -349,7 +352,7 @@ class SiteGate:
                 nonlocal acquired, started
                 if msg["type"] == "http.response.start":
                     if protected:
-                        value.check()
+                        await asyncio.to_thread(value.check)
                     if check_wiki:
                         require(current().scope.get("site_shares") == scope["state"].get("sharing_started", stamp),
                                 409, "分享授权已变化，请重新读取")
@@ -369,8 +372,9 @@ class SiteGate:
                     headers["x-frame-options"] = "SAMEORIGIN" if path == "/molstar.html" else "DENY"
                     if not path.startswith(("/assets/", "/vendor/")):
                         headers["cache-control"] = "private, no-store"
-                elif msg["type"] == "http.response.body" and protected and msg.get("body") and not value.valid():
-                    raise ConnectionAbortedError("authorization changed during response")
+                elif msg["type"] == "http.response.body" and protected and msg.get("body"):
+                    if not await asyncio.to_thread(value.valid):
+                        raise ConnectionAbortedError("authorization changed during response")
                 await send(msg)
 
             if protected and _compact_read(scope):

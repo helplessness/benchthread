@@ -173,8 +173,10 @@ async def access_job_app(payload: JobAppBody, request: Request):
     if station:
         from . import site_identity
         from .compute.completions import view_result
-        actor = site_identity.actor(request)
-        site_identity.throttle(f"job-app:{actor.user.tenant_id}:{actor.user.user_id}", limit=120)
+        # The persistent budget can wait for a journal commit, even on an
+        # automatic capability probe. Preserve the charge before any MCP I/O.
+        actor = await asyncio.to_thread(site_identity.actor, request)
+        await asyncio.to_thread(site_identity.throttle, f"job-app:{actor.user.tenant_id}:{actor.user.user_id}", limit=120)
         try:
             result = await view_result(session, actor, payload)
             if (not payload.probe and payload.call is None and payload.resource_uri

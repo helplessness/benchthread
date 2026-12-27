@@ -96,19 +96,26 @@ async def _notification_sessions(session_id="", **owner):
                 "SELECT id, workspace_id, workdir, metadata_json FROM sessions WHERE " + where,
                 tuple(filters.values()),
             )
-            sessions = []
+            sessions, candidates = [], []
             for sid, workspace, directory, raw in rows:
-                if not relevant(sid, metadata := json.loads(raw)):
-                    continue
                 if site:
-                    # A metadata-only row cannot pass the station's privacy
-                    # checks. Use the existing read-only, revision-aware guard.
                     try:
-                        _, _, metadata = desktop_scope.session_record(sid, **owner)
-                    except desktop_scope.Unavailable:
+                        metadata = json.loads(raw)
+                    except (ValueError, TypeError):
                         continue
-                sessions.append(SimpleNamespace(id=sid, workdir=directory, workspace_id=workspace, metadata=metadata))
-            return sessions
+                    if isinstance(metadata, dict) and relevant(sid, metadata):
+                        candidates.append(sid)
+                elif relevant(sid, metadata := json.loads(raw)):
+                    sessions.append(SimpleNamespace(id=sid, workdir=directory, workspace_id=workspace, metadata=metadata))
+        # Never project a site notification from metadata alone. Release the
+        # first cursor before checking the journals and the current revision.
+        if candidates:
+            records = desktop_scope.session_records(candidates, **owner)
+            for sid, (directory, scope, metadata) in records.items():
+                if relevant(sid, metadata):
+                    sessions.append(SimpleNamespace(id=sid, workdir=directory, workspace_id=scope["workspace_id"],
+                                                    metadata=metadata))
+        return sessions
 
     if SessionManager._loaded:
         rows = (s for s in SessionManager._sessions.values() if relevant(s.id, s.metadata))
