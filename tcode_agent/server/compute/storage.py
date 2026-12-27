@@ -19,6 +19,7 @@ STATION = ".tcode/site-compute.sqlite3"
 GATEWAY = ".tcode/job-protocol/tcode-jobs.sqlite3"
 PREFIX = "compute-v1:"
 TERMINAL = {"succeeded", "failed", "cancelled"}
+BOARD_BUSY_MS = 5000
 
 
 async def station_io(fn, /, *args, **kwargs):
@@ -259,6 +260,19 @@ class Store:
             yield db
             if write:
                 self.guard()
+
+    @contextmanager
+    def board_snapshot(self):
+        """Bound contention on a read-only projection without replaying any operation."""
+        try:
+            with self.open() as db:
+                # Connection-local only. Do not change write or dispatch timeouts.
+                db.execute(f"PRAGMA busy_timeout={BOARD_BUSY_MS}")
+                yield db
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise Rejected(503, "site_unavailable") from exc
+            raise
 
     def verify(self, db, key, *, observing=False):
         prior = self.expected.get(key)

@@ -194,15 +194,15 @@ def board_issues(actor, workspace, sessions, query, limit, account=False, after=
                 # Removing a row from the board does not erase the original chat receipt.
                 # Resolve only that single result, never change a board search or its totals.
                 require(not (account or sessions or after) and workspace and re.fullmatch(r"exec-[a-f0-9]{32}", query), 400)
-                with service.store.open() as db:
+                with service.store.board_snapshot() as db:
                     row = service.read(db, actor, query)
                     link = json.loads(row["approved_spec_ref"]).get("session")
                     require(link and link["session_id"] == receipt_session and link["workspace_id"] == workspace
                             and row["execution_state"] in {"succeeded", "failed", "cancelled"}, 404)
                     hidden = db.execute("SELECT 1 FROM station_board_dismissal WHERE execution_id=?", (query,)).fetchone()
-                    job = service.view(row, actor)
-                    job.update(session=link, board_delete=not hidden and service.can_dismiss(row))
-                    page = dict(jobs=[job])
+                job = service.view(row, actor)
+                job.update(session=link, board_delete=not hidden and service.can_dismiss(row))
+                page = dict(jobs=[job])
             else:
                 page = service.jobs(actor, q=query, limit=min(500, max(1, limit)), after=after,
                                     board=None if overview else (workspace, sessions), overview=overview)

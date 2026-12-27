@@ -768,25 +768,31 @@ class Station:
                   OR instr(json_extract(r.approved_spec_ref,'$.target.label'),?))
                 {extra} ORDER BY r.rowid DESC LIMIT ?"""
         )
-        with self.store.open() as db:
+        with self.store.board_snapshot() as db:
             rows = db.execute(
                 query, (*scope, authority(scope), *allowed, after, after, q, q, q, q, *params, limit + 1)
             ).fetchall()
-            jobs = []
-            for item in rows[:limit]:
+            page = rows[:limit]
+            for item in page:
                 self.store.verify(db, item["execution_id"])
-                job = self.view(dict(item), actor, registry, summary=summary)
-                if board is not None or overview:
-                    job["session"] = json.loads(item["approved_spec_ref"]).get("session")
-                    job["board_delete"] = self.can_dismiss(item)
-                jobs.append(job)
             cursor = (
                 db.execute(
-                    "SELECT rowid FROM station_request WHERE execution_id=?", (jobs[-1]["execution_id"],)
+                    "SELECT rowid FROM station_request WHERE execution_id=?", (page[-1]["execution_id"],)
                 ).fetchone()[0]
                 if len(rows) > limit
                 else None
             )
+        # Keep the sealed rows and cursor from one snapshot. Result validation
+        # can visit other databases and must not hold up a dispatcher commit.
+        jobs = []
+        for item in page:
+            job = self.view(dict(item), actor, registry, summary=summary)
+            if board is not None or overview:
+                job["session"] = json.loads(item["approved_spec_ref"]).get("session")
+                job["board_delete"] = self.can_dismiss(item)
+            jobs.append(job)
+        self.store.guard()
+        actor.check()
         return dict(jobs=jobs, next=cursor)
 
     @staticmethod
@@ -811,10 +817,11 @@ class Station:
         return records
 
     def events(self, actor, key, cursor):
-        with self.store.open() as db:
+        with self.store.board_snapshot() as db:
             row = self.read(db, actor, key)
             records = self.event_page(db, row, cursor)
-            return dict(events=records, event_cursor=cursor + len(records))
+        actor.check()
+        return dict(events=records, event_cursor=cursor + len(records))
 
     def action(self, actor, key, op, action: Action | None = None):
         with self.store.open() as db:

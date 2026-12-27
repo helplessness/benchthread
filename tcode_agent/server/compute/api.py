@@ -85,11 +85,11 @@ async def perform(service, actor, request, route):
         limit = int(query.pop("limit", "30"))
         q = query.pop("q", "")
         require(not query and 0 <= after < 2**53 and 0 < limit <= 100 and len(q) <= 128)
-        return service.jobs(actor, q=q, after=after, limit=limit), 200
+        return await asyncio.to_thread(service.jobs, actor, q=q, after=after, limit=limit), 200
     if parts[0] == "jobs" and parts[2:] == ["events"]:
         cursor = int(query.pop("after", "0"))
         require(cursor >= 0 and not query)
-        return service.events(actor, parts[1], cursor), 200
+        return await asyncio.to_thread(service.events, actor, parts[1], cursor), 200
     require(not query)
     if parts[0] == "targets":
         return service.targets(actor, parts[1] if len(parts) > 1 else None), 200

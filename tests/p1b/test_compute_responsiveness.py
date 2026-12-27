@@ -15,6 +15,30 @@ from tcode_agent.server.compute import completions, worker
 from tcode_agent.server.compute.dispatch import Dispatcher
 
 
+def test_board_queries_do_not_wait_for_sqlite_on_the_web_loop():
+    from starlette.datastructures import QueryParams
+
+    from tcode_agent.server.compute.api import perform
+
+    async def exercise():
+        main = threading.get_ident()
+        owner = ContextVar("reader")
+        actor = object()
+        owner.set(actor)
+
+        def read(who, *args, **kwargs):
+            assert threading.get_ident() != main
+            assert who is owner.get() is actor
+            return args, kwargs
+
+        service = SimpleNamespace(jobs=read, events=read)
+        request = SimpleNamespace(method="GET", query_params=QueryParams())
+        assert await perform(service, actor, request, "jobs") == (((), dict(q="", after=0, limit=30)), 200)
+        assert await perform(service, actor, request, "jobs/one/events") == ((("one", 0), {}), 200)
+
+    asyncio.run(exercise())
+
+
 def test_shutdown_drains_slow_claim_without_starting_another_job(monkeypatch):
     async def notices(_):
         await asyncio.Future()

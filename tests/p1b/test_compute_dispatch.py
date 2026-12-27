@@ -1027,6 +1027,61 @@ def submit_session_job(owner, request_id, sid="one"):
     return response.json()["execution_id"]
 
 
+def test_board_projection_releases_receipt_lock_before_result_io(rig, monkeypatch):
+    from contextlib import closing
+    from test_site_workflows import prepare
+
+    with rig.server() as s:
+        owner = s.owner()
+        prepare(s, owner)
+        key = submit_session_job(owner, "page-read")
+        rig.run()
+        rig.tick()
+        rig.remote = "completed"
+        rig.run(step=1000, only=key)
+        before = records_digest(rig.station)
+        calls = []
+        original = rig.svc.view
+
+        def project(row, *args, **kwargs):
+            # Result resolution can read a different database. A writer must
+            # be able to commit to the receipt database throughout this step.
+            with closing(sqlite3.connect(rig.station, timeout=0)) as probe:
+                probe.execute("BEGIN EXCLUSIVE")
+                probe.rollback()
+            calls.append(row["execution_id"])
+            return original(row, *args, **kwargs)
+
+        monkeypatch.setattr(rig.svc, "view", project)
+        board = "symphony/local-issues"
+        for query in ("?account=true", "?workspace_id=demo&receipt_session_id=one&q=" + key):
+            [row] = owner.get(board + query)["issues"]
+            assert row["id"] == key and row["state"] == "completed"
+        assert calls == [key, key]
+        assert before == records_digest(rig.station) and rig.count("submitTool") == 1
+
+
+def test_board_busy_is_temporary_without_progress_or_empty_success(rig, monkeypatch):
+    from contextlib import closing
+    from test_site_workflows import prepare
+
+    with rig.server() as s:
+        owner = s.owner()
+        prepare(s, owner)
+        key = submit_session_job(owner, "page-busy")
+        before = records_digest(rig.station)
+        board = "symphony/local-issues?workspace_id=demo"
+        # Shorten only the read wait. Use a real writer competing with the ASGI request.
+        monkeypatch.setattr(storage, "BOARD_BUSY_MS", 30)
+        with closing(sqlite3.connect(rig.station)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            assert owner.get(board, status=503)["detail"] == "无法读取当前账号的任务"
+            writer.rollback()
+        [row] = owner.get(board)["issues"]
+        assert row["id"] == key and row["state"] == "queued"
+        assert before == records_digest(rig.station) and not rig.sent
+
+
 def test_account_overview_is_paged_read_only_and_uses_station_authority(rig):
     from test_site_workflows import prepare
     from test_workspace_page import signed_in
