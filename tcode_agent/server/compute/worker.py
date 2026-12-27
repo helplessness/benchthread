@@ -6,6 +6,7 @@ import hmac
 import json
 import re
 import time
+from functools import lru_cache
 
 from fastapi import HTTPException
 
@@ -14,7 +15,7 @@ from ...protocol.inference import decode
 from ..site_identity import require
 from .catalog import Rejected
 from .station import file_access, invoke, ownership
-from .storage import find, station_io
+from .storage import Confirming, find, station_io
 
 
 def _active(execution, *, lookup=False):
@@ -45,7 +46,41 @@ def _active(execution, *, lookup=False):
     return row, spec["grant"], target.credential(), job
 
 
-def _confirmed(execution, *, lookup=False):
+class _GrantPending(Exception):
+    """Raised exclusively by the pre-operation worker credential check."""
+
+    def __init__(self, ready):
+        super().__init__()
+        self.ready = ready
+
+
+def _after_confirmation(read, *args, **kwargs):
+    deadline = time.monotonic() + 1.0
+    # A different checkpoint may start while we wait for the first one.
+    # Bound both the elapsed wait and the number of fresh snapshots.
+    for attempt in range(4):
+        try:
+            return read(*args, **kwargs)
+        except _GrantPending as pending:
+            remaining = deadline - time.monotonic()
+            if attempt == 3 or remaining <= 0 or not pending.ready.wait(remaining):
+                break
+    raise HTTPException(503, "receipt_pending")
+
+
+@lru_cache(maxsize=1)
+def worker_access(base):
+    # Load the SDK lazily. Access checks the worker before _run or any
+    # segment I/O. Unwind that file transaction before waiting, then check
+    # the credential, grant and owner again in a fresh transaction.
+    class WorkerAccess(base):
+        def invoke(self, *args, **kwargs):
+            return _after_confirmation(super().invoke, *args, **kwargs)
+
+    return WorkerAccess
+
+
+def _read_grant(execution, *, lookup=False):
     # A station or gateway proof can be between commit and confirmation.
     # Only re-read the proof and the current authority. Never replay a
     # segment, a rotation or a failed permission check.
@@ -54,17 +89,23 @@ def _confirmed(execution, *, lookup=False):
             time.sleep(delay)
         try:
             return _active(execution, lookup=lookup)
+        except Confirming as exc:
+            raise _GrantPending(exc.ready) from None
         except Rejected as exc:
             if exc.status != 503 or exc.code != "recovery_required":
                 raise HTTPException(503 if exc.status == 503 else 403) from None
     raise HTTPException(503, "receipt_pending")
 
 
+def _confirmed(execution, *, lookup=False):
+    return _after_confirmation(_read_grant, execution, lookup=lookup)
+
+
 def guard(scope, execution, job):
     # Earlier SDK jobs and personal-token deployments have no registered site receipt.
     if not re.fullmatch("exec-[0-9a-f]{32}", execution):
         return
-    row, grant, _, _ = _confirmed(execution)
+    row, grant, _, _ = _read_grant(execution)
     require(grant["id"] == job and ownership(row) == scope, 403)
 
 

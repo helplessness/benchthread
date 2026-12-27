@@ -6,7 +6,7 @@ import asyncio
 import json
 import shutil
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 import pytest
 from test_compute import (
@@ -1190,6 +1190,121 @@ def test_publishing_receipt_stays_visible_during_a_slow_checkpoint(rig, monkeypa
                 assert call(owner, f"jobs/{key}/events")["event_cursor"] == 1
             phase.result()
         assert not rig.sent and rig.held() == 1
+
+
+@pytest.mark.parametrize("side", ["station", "gateway"])
+def test_worker_observes_live_file_receipt_without_resubmitting(rig, monkeypatch, side):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tcode_agent.server.compute import worker
+
+    rig.cfg = config(rig.home, files=True)
+    set_target(rig.home, token_env="TCODE_COMPUTE_DEMO")
+    with rig.server(TCODE_SITE_FILES="lab", TCODE_COMPUTE_DEMO="isolated-test-secret") as s:
+        owner = s.owner()
+        key = call(owner, "jobs", filedata(owner), 201)["execution_id"]
+        rig.run()
+        row, grant, _, job = worker._confirmed(key)
+        assert job["send_phase"] == "ack" and grant
+        store, receipt = ((rig.svc.store, key) if side == "station"
+                          else (rig.svc.gateway.store, job["job_id"]))
+        entered = threading.Event()
+        confirm = store._confirm
+
+        def slow(entry):
+            entered.set()
+            time.sleep(.25)
+            confirm(entry)
+
+        def checkpoint():
+            with store.change(receipt):
+                pass
+
+        monkeypatch.setattr(store, "_confirm", slow)
+        with ThreadPoolExecutor(1) as pool:
+            committing = pool.submit(checkpoint)
+            assert entered.wait(4)
+            fresh, current, _, remote = worker._confirmed(key)
+            committing.result()
+        assert current == grant and row["authority_ref"] == fresh["authority_ref"]
+        assert remote == job and rig.count("submitTool") == 1
+
+
+@pytest.mark.parametrize("outcome", ["commit", "replace", "timeout", "interrupted"])
+def test_worker_wait_releases_file_writer_and_rechecks_grant(rig, monkeypatch, outcome):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from test_site_files import operation
+    from tcode_agent.server.compute import worker
+
+    rig.cfg = config(rig.home, files=True)
+    set_target(rig.home, token_env="TCODE_COMPUTE_DEMO")
+    with rig.server(TCODE_SITE_FILES="lab", TCODE_COMPUTE_DEMO="isolated-test-secret") as s:
+        owner = s.owner()
+        key = call(owner, "jobs", filedata(owner), 201)["execution_id"]
+        rig.run()
+        row, grant, _, _ = worker._confirmed(key)
+        access = worker.file_access(worker.ownership(row), expected=grant)
+        token = worker.invoke(access, "rotate", id=grant["id"])["credential"]
+        sender = SimpleNamespace(client=s.client(), headers={"X-Artifact-Token": token})
+        binding = operation(sender, "open")["binding"]
+        store = rig.svc.store
+        confirm = store._confirm
+        entered, waiting, release = (threading.Event() for _ in range(3))
+        operations = []
+        sdk_access = type(access)
+        run = sdk_access._run
+
+        def count(self, db, action, body, chunk):
+            if action == "revoke":
+                operations.append(action)
+            return run(self, db, action, body, chunk)
+
+        def slow(entry):
+            event = store._publishing[entry["checkpoint"]]
+            wait = event.wait
+
+            def notified(timeout):
+                waiting.set()
+                return wait(timeout)
+
+            monkeypatch.setattr(event, "wait", notified)
+            entered.set()
+            assert release.wait(5)
+            if outcome != "interrupted":
+                confirm(entry)
+
+        def checkpoint():
+            with store.change(key):
+                pass
+
+        monkeypatch.setattr(sdk_access, "_run", count)
+        monkeypatch.setattr(store, "_confirm", slow)
+        expected = {"commit": 200, "replace": 403, "timeout": 503, "interrupted": 503}[outcome]
+        with ThreadPoolExecutor(2) as pool:
+            committing = pool.submit(checkpoint)
+            try:
+                assert entered.wait(3)
+                request = pool.submit(operation, sender, "revoke", expected, binding=binding)
+                assert waiting.wait(3)
+                # Acquiring the same file writer would fail if the caller
+                # waited inside the SDK's initial BEGIN IMMEDIATE.
+                with closing(sqlite3.connect(access.store.db, timeout=.1)) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                if outcome == "replace":
+                    worker.invoke(access, "rotate", id=grant["id"])
+                if outcome == "timeout":
+                    request.result(3)
+            finally:
+                release.set()
+            committing.result()
+            request.result()
+        assert operations == (["revoke"] if outcome == "commit" else [])
+        assert not store._publishing and rig.count("submitTool") == 1
 
 
 def test_pending_checkpoint_does_not_block_another_request_or_owner(rig, monkeypatch):

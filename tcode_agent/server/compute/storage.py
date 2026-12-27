@@ -197,6 +197,14 @@ def receipts(actions, side):
     }
 
 
+class Confirming(Rejected):
+    """A matching writer is still publishing this exact durable receipt."""
+
+    def __init__(self, ready: threading.Event):
+        super().__init__(503, "recovery_required")
+        self.ready = ready
+
+
 class Store:
     """One supervised writer. Guard publication finishes before any dependent effect."""
 
@@ -308,6 +316,8 @@ class Store:
             error = Rejected(202, "protection_pending")
             error.request_id = request["request_id"]
             raise error
+        if not row["protected"] and (ready := self._publishing.get(row["checkpoint"])):
+            raise Confirming(ready)
         require(confirmed and row["protected"], 503, "recovery_required")
 
     def _confirm(self, entry):
@@ -360,11 +370,11 @@ class Store:
                 )
                 if self.side == "station":
                     db.execute("UPDATE station_request SET protected=0 WHERE execution_id=?", (key,))
-                    # Register before the first commit. Release readers on either
-                    # success or failure, after the separate proof transaction.
-                    ready = self._publishing[entry["checkpoint"]] = threading.Event()
-                    done.callback(ready.set)
-                    done.callback(self._publishing.pop, entry["checkpoint"])
+                # Both the station and gateway are read by the file authorization
+                # check. Signal completion (including failure), never permission.
+                ready = self._publishing[entry["checkpoint"]] = threading.Event()
+                done.callback(ready.set)
+                done.callback(self._publishing.pop, entry["checkpoint"])
             try:
                 self._confirm(entry)
             except (OSError, Blocked, sqlite3.Error):

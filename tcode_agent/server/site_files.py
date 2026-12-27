@@ -222,9 +222,16 @@ def _resolve(principal, token="", *, scheduler=False, task_owner=None, listing=F
                 raise Problem(403, "input_denied") from None
             raise Problem(404, "object_unavailable") from None
 
-    return Access(store, scope=scope, authority=auth_version, channel=channel, check=check,
-                  permissions=rights, worker=token, check_job=check_job if token else None,
-                  check_object=check_object if limit else None, check_publication=check_publication)
+    access_type = Access
+    if token:
+        from .compute.worker import worker_access
+
+        access_type = worker_access(Access)
+    return access_type(
+        store, scope=scope, authority=auth_version, channel=channel, check=check,
+        permissions=rights, worker=token, check_job=check_job if token else None,
+        check_object=check_object if limit else None, check_publication=check_publication,
+    )
 
 
 def local_task(principal):
