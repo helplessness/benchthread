@@ -152,8 +152,10 @@ async def store(access, reply, guard):
     guard()
     names = [f["relative_path"] for f in receipt["manifest"]["files"]]
     title = "本站已有相同文件" if reused else "已保存到本站文件"
+    # The MCP has already returned the bytes. Only the stored copy is reused.
+    message = "本次已重新取得并核对 PDF，本站复用已有文件，没有重复保存。" if reused else title + "。"
     result = dict(ok=data["ok"], total=data["total"], downloaded=len(names), saved_to="本站文件",
-                  files=names, reused=reused, message=title + "，可直接点击文件名预览。请在答复中用反引号标出文件名。")
+                  files=names, reused=reused, message=message + "可直接点击文件名预览。请在答复中用反引号标出文件名。")
     if not data["ok"]:
         result["missing"] = missing
         result["message"] += "部分文件未取得，请告知用户成功数量，不要重复下载。"

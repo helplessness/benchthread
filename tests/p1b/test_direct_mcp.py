@@ -218,7 +218,10 @@ def test_repeat_keeps_original_and_returns_clickable_version(sites, tmp_path, pr
             provider.reply = pdf_reply(*names)
             original, repeated = call(), call()
             assert not original.error and not repeated.error
-            assert json.loads(repeated.output)["reused"]
+            reuse = json.loads(repeated.output)
+            assert reuse["reused"] and reuse["downloaded"] == len(names)
+            assert "重新取得" in reuse["message"] and "没有重复保存" in reuse["message"]
+            assert "重新取得" not in json.loads(original.output)["message"]
             assert original.metadata == repeated.metadata and len(listed(reader)) == 1
             provider.reply = pdf_reply(*names, content=changed)
             new, again = call(), call()
