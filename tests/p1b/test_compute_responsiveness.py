@@ -31,10 +31,21 @@ def test_board_queries_do_not_wait_for_sqlite_on_the_web_loop():
             assert who is owner.get() is actor
             return args, kwargs
 
-        service = SimpleNamespace(jobs=read, events=read)
+        service = SimpleNamespace(jobs=read, events=read, job=read, action=read, targets=read)
         request = SimpleNamespace(method="GET", query_params=QueryParams())
         assert await perform(service, actor, request, "jobs") == (((), dict(q="", after=0, limit=30)), 200)
         assert await perform(service, actor, request, "jobs/one/events") == ((("one", 0), {}), 200)
+        assert await perform(service, actor, request, "jobs/one") == ((("one",), {}), 200)
+        assert await perform(service, actor, request, "requests/id") == ((("id",), {"request": True}), 200)
+        assert await perform(service, actor, request, "targets") == (((None,), {}), 200)
+        assert await perform(service, actor, request, "jobs/one/actions/test") == ((("one", "test"), {}), 200)
+
+        def artifact(who, key):
+            read(who)
+            return {"result_available": True, "artifact": key}
+
+        service.job = artifact
+        assert await perform(service, actor, request, "jobs/one/artifacts") == ("one", 200)
 
     asyncio.run(exercise())
 

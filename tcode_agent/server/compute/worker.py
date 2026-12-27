@@ -45,24 +45,27 @@ def _active(execution, *, lookup=False):
     return row, spec["grant"], target.credential(), job
 
 
-def guard(scope, execution, job):
-    # Earlier SDK jobs and personal-token deployments have no registered site receipt.
-    if not re.fullmatch("exec-[0-9a-f]{32}", execution):
-        return
-    # This hook runs in the file-service thread, before reading or crediting
-    # a segment. A concurrent acknowledgement may still be confirming its
-    # proof. Re-read only the proof and authority, never replay a file write.
+def _confirmed(execution, *, lookup=False):
+    # A station or gateway proof can be between commit and confirmation.
+    # Only re-read the proof and the current authority. Never replay a
+    # segment, a rotation or a failed permission check.
     for delay in (0, 0.005, 0.015, 0.035):
         if delay:
             time.sleep(delay)
         try:
-            row, grant, _, _ = _active(execution)
-            require(grant["id"] == job and ownership(row) == scope, 403)
-            return
+            return _active(execution, lookup=lookup)
         except Rejected as exc:
             if exc.status != 503 or exc.code != "recovery_required":
                 raise HTTPException(503 if exc.status == 503 else 403) from None
     raise HTTPException(503, "receipt_pending")
+
+
+def guard(scope, execution, job):
+    # Earlier SDK jobs and personal-token deployments have no registered site receipt.
+    if not re.fullmatch("exec-[0-9a-f]{32}", execution):
+        return
+    row, grant, _, _ = _confirmed(execution)
+    require(grant["id"] == job and ownership(row) == scope, 403)
 
 
 async def renew(request, signature):
@@ -91,9 +94,10 @@ def _renew(raw, signature):
             and abs(int(time.time()) - params["stamp"]) <= 30,
             403,
         )
-        row, grant, credential, job = _active(key, lookup=lookup)
+        row, grant, credential, job = _confirmed(key, lookup=lookup)
         require(
-            credential
+            abs(int(time.time()) - params["stamp"]) <= 30
+            and credential
             and job["job_id"] == params["gateway"]
             and hmac.compare_digest(signature, proof(credential, **params)),
             403,

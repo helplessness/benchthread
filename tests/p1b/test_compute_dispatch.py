@@ -182,7 +182,7 @@ def rig(sites, tmp_path, monkeypatch):
         if getattr(test, "live", False) or test.real_files and target.files:
             return await invoke(gateway, target, context, timeout, method, args, headers=headers, before=before)
         if before:
-            before()
+            await before()
         test.events.append((method, test.t, args, context, timeout))
         if method == "describe":
             return target.info
@@ -1057,8 +1057,201 @@ def test_board_projection_releases_receipt_lock_before_result_io(rig, monkeypatc
         for query in ("?account=true", "?workspace_id=demo&receipt_session_id=one&q=" + key):
             [row] = owner.get(board + query)["issues"]
             assert row["id"] == key and row["state"] == "completed"
-        assert calls == [key, key]
+        assert call(owner, "jobs/" + key)["execution_id"] == key
+        assert calls == [key, key, key]
         assert before == records_digest(rig.station) and rig.count("submitTool") == 1
+
+
+def test_dispatch_keeps_receipt_commits_off_the_web_loop(rig, monkeypatch):
+    import threading
+
+    rig.remote = "completed"
+    with rig.server() as s:
+        owner = s.owner()
+        call(owner, "jobs", data(owner), 201)
+        loop = s.client().portal.call(threading.get_ident)
+        commits = []
+        original = storage.Store._confirm
+
+        def record(store, entry):
+            commits.append((store.side, entry["kind"], threading.get_ident() == loop))
+            return original(store, entry)
+
+        monkeypatch.setattr(storage.Store, "_confirm", record)
+        rig.run()
+        rig.run(step=1000)
+        assert rig.count("submitTool") == 1 and rig.rows()[0]["execution_state"] == "succeeded"
+        assert {side for side, _, _ in commits} == {"station", "gateway"}
+        assert not [item for item in commits if item[2]]
+
+
+def test_shutdown_during_durable_intent_does_not_send_or_reissue(rig, monkeypatch):
+    import threading
+
+    with rig.server() as s:
+        owner = s.owner()
+        call(owner, "jobs", data(owner), 201)
+        svc = rig.svc
+        lease = svc.claim()
+        update = svc.gateway.update
+        release = threading.Event()
+
+        async def interrupt():
+            loop = asyncio.get_running_loop()
+            entered = asyncio.Event()
+
+            def slow(job, **changes):
+                result = update(job, **changes)
+                if changes.get("send_phase") == "intent":
+                    loop.call_soon_threadsafe(entered.set)
+                    assert release.wait(5)
+                return result
+
+            monkeypatch.setattr(svc.gateway, "update", slow)
+            task = asyncio.create_task(svc.work(lease))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
+            assert task.cancelled()
+
+        s.client().portal.call(interrupt)
+        assert not rig.sent and rig.jobs()[0]["send_phase"] == "intent"
+    with rig.server():
+        rig.tick(2)
+        assert not rig.sent and rig.count("lookupTool") >= 1
+        assert rig.held() == 1 and rig.rows()[0]["check_state"] == "unknown"
+
+
+def test_tracking_writes_less_often_without_moving_deadlines(rig):
+    with rig.server() as s:
+        owner = s.owner()
+        limits = dict(queue_ms=30000, run_ms=20000, total_ms=40000)
+        call(owner, "jobs", data(owner, time_limits=limits), 201)
+        rig.run()
+        rig.run(step=500)
+        rig.run(step=500)
+        fast = rig.rows()[0]
+        assert fast["next_ms"] == rig.t + 300
+        rig.t = 16000
+        rig.run()
+        stable = rig.rows()[0]
+        assert stable["next_ms"] == rig.t + 1000
+        assert not rig.run(step=500, required=False)
+        rig.t = 19500
+        rig.run()
+        near = rig.rows()[0]
+        assert near["next_ms"] == rig.t + 300
+        assert near["run_deadline_ms"] == stable["run_deadline_ms"] == fast["run_deadline_ms"] == 20000
+        assert rig.count("submitTool") == 1 and not rig.count("cancelTool")
+
+
+@pytest.mark.parametrize("route", ["receipt", "board", "events", "runtime"])
+def test_publishing_receipt_stays_visible_during_a_slow_checkpoint(rig, monkeypatch, route):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import time
+
+    from test_site_workflows import prepare
+
+    with rig.server() as s:
+        owner = s.owner()
+        prepare(s, owner)
+        key = submit_session_job(owner, "in-flight")
+        store = rig.svc.store
+        confirm = store._confirm
+        entered = threading.Event()
+
+        def slow(entry):
+            assert entry["kind"] == "dispatch"
+            entered.set()
+            time.sleep(.25)
+            confirm(entry)
+
+        monkeypatch.setattr(store, "_confirm", slow)
+        with ThreadPoolExecutor(1) as pool:
+            phase = pool.submit(rig.run, "handoff")
+            assert entered.wait(4)
+            if route == "receipt":
+                assert call(owner, "requests/in-flight")["execution_id"] == key
+            elif route == "board":
+                assert [issue["id"] for issue in owner.get("symphony/local-issues")["issues"]] == [key]
+            elif route == "runtime":
+                job = owner.get(f"runtime/jobs/{key}?session_id=one&workspace_id=demo")["job"]
+                assert job["external_id"] == key and job["metadata"]["site_timeline"]
+            else:
+                assert call(owner, f"jobs/{key}/events")["event_cursor"] == 1
+            phase.result()
+        assert not rig.sent and rig.held() == 1
+
+
+def test_pending_checkpoint_does_not_block_another_request_or_owner(rig, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    with rig.server() as s:
+        owner = s.owner()
+        owner.create("peer@example.test")
+        peer = s.web("peer@example.test")
+        first = call(owner, "jobs", data(owner, "first"), 201)
+        second = call(owner, "jobs", data(owner, "second"), 201)
+        entered, finish = threading.Event(), threading.Event()
+        confirm = rig.svc.store._confirm
+
+        def slow(entry):
+            entered.set()
+            assert finish.wait(5)
+            confirm(entry)
+
+        monkeypatch.setattr(rig.svc.store, "_confirm", slow)
+        monkeypatch.setattr(storage, "BOARD_BUSY_MS", 400)
+        with ThreadPoolExecutor(1) as pool:
+            phase = pool.submit(rig.run, "handoff", only=first["execution_id"])
+            try:
+                assert entered.wait(3)
+                assert not call(peer, "jobs")["jobs"]
+                assert call(owner, "requests/second") == second
+                call(owner, "jobs/" + first["execution_id"], status=503)
+            finally:
+                finish.set()
+            phase.result()
+        assert len(call(owner, "jobs")["jobs"]) == 2 and not rig.sent
+
+
+def test_two_clients_cancelling_while_the_same_decision_is_being_saved(rig, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import time
+
+    with rig.server() as s:
+        owner = s.owner()
+        device = Device(s, owner).connect()
+        row = call(device, "jobs", data(device), 201)
+        route = f"jobs/{row['execution_id']}/actions"
+        op = action(row)
+        entered = threading.Event()
+        change = rig.svc.store.change
+
+        @contextmanager
+        def slow(*args, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                time.sleep(.25)
+            with change(*args, **kwargs) as db:
+                yield db
+
+        monkeypatch.setattr(rig.svc.store, "change", slow)
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(call, owner, route, op)
+            assert entered.wait(4)
+            second = pool.submit(call, device, route, op)
+            assert first.result() == second.result()
+        assert len(select(rig.station, "SELECT * FROM station_action")) == 1
+        assert not rig.sent and not rig.held()
 
 
 def test_board_busy_is_temporary_without_progress_or_empty_success(rig, monkeypatch):
@@ -1289,6 +1482,44 @@ def test_busy_session_journal_does_not_lose_or_duplicate_station_job(rig, monkey
             else:
                 assert response.status_code == 409
             assert not rig.rows() and not rig.count("submitTool") and not rig.held()
+
+
+def test_slow_accept_allows_web_reads_but_fences_session_deletion(rig, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    from test_surface import start
+
+    with rig.server() as s:
+        owner = s.owner()
+        _, sid = start(s, owner)
+        svc = rig.svc
+        accept = svc._accept
+        loop = s.client().portal.call(threading.get_ident)
+        entered, release = threading.Event(), threading.Event()
+
+        def slow(*args):
+            assert threading.get_ident() != loop
+            entered.set()
+            assert release.wait(5)
+            return accept(*args)
+
+        monkeypatch.setattr(svc, "_accept", slow)
+        with ThreadPoolExecutor(3) as pool:
+            first = pool.submit(submit_session_job, owner, "original", sid)
+            try:
+                assert entered.wait(3)
+                assert owner.get("symphony/local-issues")["issues"] == []
+                owner.get("workdirs/demo/session-deletion", 423)
+                # Unlike a GET, a mutating request waits on SiteGate while
+                # the HTTP submission is pending. Never wait for it here.
+                delete = pool.submit(owner.call, "sessions/" + sid, "DELETE", 409)
+                replay = pool.submit(submit_session_job, owner, "original", sid)
+            finally:
+                release.set()
+            assert first.result() == replay.result()
+            assert "任务看板" in delete.result()["detail"]
+        assert len(rig.rows()) == rig.held() == 1 and not rig.sent
 
 
 def test_deletion_cannot_strand_a_job_in_admission(rig, monkeypatch):

@@ -1,6 +1,7 @@
 """Stateless Streamable HTTP for independent MCP clients, backed by the site Job Protocol."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -62,7 +63,7 @@ async def invoke(service, actor, name, arguments):
     require(name in methods(actor, service), 403, "forbidden")
     values = TOOLS[name][0].model_validate(arguments)
     if name == "describe_targets":
-        info = service.targets(actor, values.target_id)
+        info = await asyncio.to_thread(service.targets, actor, values.target_id)
         for item in info.get("targets", [info]):
             if "cancel" not in actor.permissions:
                 item["actions"] = []
@@ -73,10 +74,10 @@ async def invoke(service, actor, name, arguments):
     if name == "cancel_job":
         operation = values.operation
         require(operation.action == "cancel", 422, "unsupported_capability")
-        return service.action(actor, values.execution_id, operation.operation_id, operation)
+        return await service.request_action(actor, values.execution_id, operation)
     if name == "lookup_submission":
-        return service.job(actor, values.request_id, request=True)
-    return service.job(actor, values.execution_id)
+        return await asyncio.to_thread(service.job, actor, values.request_id, request=True)
+    return await asyncio.to_thread(service.job, actor, values.execution_id)
 
 
 def content(result, *, error=False):

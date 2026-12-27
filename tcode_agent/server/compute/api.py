@@ -79,17 +79,23 @@ async def perform(service, actor, request, route):
                 actor, Submission.model_validate(data), session=links[0] if links else None
             )
         action = Action.model_validate(data)
-        return service.action(actor, parts[1], action.operation_id, action), 200
+        return await service.request_action(actor, parts[1], action), 200
+    return await asyncio.to_thread(_read, service, actor, route, parts, query)
+
+
+def _read(service, actor, route, parts, query):
+    # Include single receipts and authorization probes. These can read a
+    # publication, the registry and the authentication DB as well as the job.
     if route == "jobs":
         after = int(query.pop("after", "0"))
         limit = int(query.pop("limit", "30"))
         q = query.pop("q", "")
         require(not query and 0 <= after < 2**53 and 0 < limit <= 100 and len(q) <= 128)
-        return await asyncio.to_thread(service.jobs, actor, q=q, after=after, limit=limit), 200
+        return service.jobs(actor, q=q, after=after, limit=limit), 200
     if parts[0] == "jobs" and parts[2:] == ["events"]:
         cursor = int(query.pop("after", "0"))
         require(cursor >= 0 and not query)
-        return await asyncio.to_thread(service.events, actor, parts[1], cursor), 200
+        return service.events(actor, parts[1], cursor), 200
     require(not query)
     if parts[0] == "targets":
         return service.targets(actor, parts[1] if len(parts) > 1 else None), 200

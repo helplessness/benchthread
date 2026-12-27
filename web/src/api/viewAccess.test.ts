@@ -40,3 +40,19 @@ it('ignores a late denial from a previously closed preview and does not overlap 
   expect(denied).not.toHaveBeenCalled();
   expect(probe).toHaveBeenCalledOnce();
 });
+
+it('consumes successful receipt metadata so the timeout does not abort an unread response', async () => {
+  const payload = new Response('{"ref":{}}', { status: 200 });
+  const denied = vi.fn();
+  const hit = vi.fn().mockResolvedValueOnce(payload).mockResolvedValueOnce(new Response(null, { status: 403 }));
+  vi.stubGlobal('fetch', hit);
+  const stop = watchSiteResult('exec-' + '1'.repeat(32), denied);
+  try {
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(payload.bodyUsed).toBe(true);
+    expect(denied).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(denied).toHaveBeenCalledOnce();
+    expect(hit).toHaveBeenCalledTimes(2);
+  } finally { stop(); }
+});

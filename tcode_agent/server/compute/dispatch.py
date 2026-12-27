@@ -283,8 +283,17 @@ class Dispatcher(Station):
                 proven = bool(original and original["send_phase"] == "prepared")
             dead = proven and reason not in WITHDRAWN and not row["stop_origin"]
             return self.block(row, reason, dead=dead, retries=tries)
-        upper = min(RETRY_CAP_MS, 250 * (2**tries))
-        delay = upper - secrets.randbelow(upper // 2 + 1) if uncertain else 300
+        delay = 300
+        if uncertain:
+            upper = min(RETRY_CAP_MS, 250 * (2**tries))
+            delay = upper - secrets.randbelow(upper // 2 + 1)
+        elif (row["execution_state"] == "running" and row["handoff_state"] == "independent"
+              and not row["stop_origin"] and row["started_ms"] is not None and now - row["started_ms"] >= 15000):
+            # A stable remote job needs no new receipt every 300 ms. Claim and
+            # release are durable writes. Keep the fast cadence near a deadline.
+            total = json.loads(row["approved_spec_ref"])["limits"]["total_deadline_ms"]
+            if min(total, row["run_deadline_ms"] or total) - now > 1000:
+                delay = 1000
         queue = dict(
             holder=None,
             lease_until_ms=None,
@@ -404,31 +413,33 @@ class Dispatcher(Station):
             await self.advance(lease)
         except (Rejected, HTTPException) as exc:
             try:
-                self.defer(lease, exc.code if isinstance(exc, Rejected) else "authorization_changed")
+                await station_io(self.defer, lease, exc.code if isinstance(exc, Rejected) else "authorization_changed")
             except Rejected:
                 pass
         except Exception as exc:
             log.warning("Site job %s held (%s)", key, type(exc).__name__)
             try:
-                self.defer(lease, "outcome_unknown")
+                await station_io(self.defer, lease, "outcome_unknown")
             except Exception:
                 log.warning("Cannot update held site job %s", key)
 
-    async def advance(self, lease):
+    def _prepare_handoff(self, lease):
+        """Record the handoff durably before allowing a first submit. No network I/O."""
         key = lease["execution_id"]
         self.before("leased", key)
         row = self.current(lease)
         spec = json.loads(row["approved_spec_ref"])
         ref = self.gateway.reference(row, spec)
         if row["downstream_ref"] is None:
-            target = self.check(row, spec, before_send=True)
+            self.check(row, spec, before_send=True)
             now = self.clock()
             if self.expired(spec, now):
-                return self.terminal(lease, "failed", "expired_before_send")
+                self.terminal(lease, "failed", "expired_before_send")
+                return None
             if row["check_state"] == "unknown":
                 # No handoff was recorded. Return to ready after an explicit recovery check.
                 with self.store.change(key) as db:
-                    return change_state(
+                    change_state(
                         db,
                         self.held(db, lease),
                         now,
@@ -438,6 +449,7 @@ class Dispatcher(Station):
                         next_ms=now,
                         reason_code=None,
                     )
+                return None
             with self.store.change(key, "dispatch") as db:
                 row = self.held(db, lease)
                 require(not row["stop_origin"] and not row["downstream_ref"], 409, "cancel_pending")
@@ -448,26 +460,35 @@ class Dispatcher(Station):
             self.before("handoff", key)
             row = self.current(lease)
             self.check(row, spec, before_send=True)
+            return spec, ref, True
+        require(json.loads(row["downstream_ref"]) == ref, 409, "receipt_mismatch")
+        return spec, ref, False
+
+    async def advance(self, lease):
+        prepared = await station_io(self._prepare_handoff, lease)
+        if prepared is None:
+            return
+        spec, ref, first = prepared
+        if first:
             # Same submit_job handler as the worker-only MCP. Replays always take lookup_submission.
             job = await job_protocol.submit_authorized(self.gateway, dict(mapping=ref, now=self.clock()))
-            self.before("prepared", key)
+            self.before("prepared", lease["execution_id"])
         else:
-            require(json.loads(row["downstream_ref"]) == ref, 409, "receipt_mismatch")
-            job = self.gateway.lookup_submission(ref)
+            job = await station_io(self.gateway.lookup_submission, ref)
         if not job or job.get("mapping") != ref:
-            return self.defer(lease, "handoff_unknown")
-        row = self.current(lease)
+            return await station_io(self.defer, lease, "handoff_unknown")
+        row = await station_io(self.current, lease)
         if job["status"] in FINAL:
-            return self.settle(lease, job, spec)
+            return await station_io(self.settle, lease, job, spec)
         if job["send_phase"] == "prepared":
             if row["stop_origin"] or self.expired(spec, self.clock()):
-                return self.not_sent(lease, job, row)
-            target = self.check(row, spec, before_send=True)
+                return await station_io(self.not_sent, lease, job, row)
+            target = await station_io(self.check, row, spec, before_send=True)
             if row["queue_state"] == "reconcile":
-                return self.track(lease, job, complete=True)
-            self.track(lease, job)
+                return await station_io(self.track, lease, job, complete=True)
+            await station_io(self.track, lease, job)
             return await self.send(lease, target, spec, job)
-        target = self.check(row, spec)
+        target = await station_io(self.check, row, spec)
         await self.follow(lease, target, spec, job)
 
     def not_sent(self, lease, job, row):
@@ -493,8 +514,7 @@ class Dispatcher(Station):
             headers = {"X-TCode-Output": row["execution_id"]}
         key = row["execution_id"]
 
-        def start():
-            nonlocal job
+        def record_intent():
             current = self.current(lease)
             self.check(current, spec, before_send=True)
             now = self.clock()
@@ -502,7 +522,7 @@ class Dispatcher(Station):
                 self.not_sent(lease, job, current)
                 raise Rejected(409, "not_sent")
             began = now if spec["limits"]["run_origin"] == "intent" else None
-            job = self.gateway.update(
+            return self.gateway.update(
                 job,
                 kind="dispatch",
                 send_phase="intent",
@@ -510,6 +530,12 @@ class Dispatcher(Station):
                 started_ms=began,
                 run_deadline_ms=began + spec["limits"]["run_ms"] if began is not None else None,
             )
+
+        async def start():
+            nonlocal job
+            job = await station_io(record_intent)
+            # No suspension between the final fence, authority and deadline
+            # checks and the MCP call. A cancelled write cannot trigger a send.
             self.before("intent", key)
             current = self.current(lease)
             self.check(current, spec, before_send=True)
@@ -532,13 +558,13 @@ class Dispatcher(Station):
             before=start,
         )
         self.before("responded", key)
-        self.current(lease)
+        await station_io(self.current, lease)
         require(job["send_phase"] == "intent", 409, "outcome_unknown")
-        job = self.ack(job, result, spec)
+        job = await station_io(self.ack, job, result, spec)
         self.before("ack", key)
         if job["status"] in FINAL:
-            return self.settle(lease, job, spec)
-        return self.track(lease, job, complete=True)
+            return await station_io(self.settle, lease, job, spec)
+        return await station_io(self.track, lease, job, complete=True)
 
     def ack(self, job, fact, spec):
         remote = fact.get("job_id")
@@ -558,6 +584,22 @@ class Dispatcher(Station):
         )
         return self.gateway.update(job, send_phase="ack", remote_id=remote, received_ms=self.clock())
 
+    def _deadline_stop(self, lease, now):
+        key = lease["execution_id"]
+        with self.store.change(key) as db:
+            row = self.held(db, lease)
+            require(not row["stop_origin"], 409, "cancel_pending")
+            decision = Action(
+                action="cancel",
+                attempt=1,
+                expected_revision=row["revision"],
+                operation_id="deadline-" + key,
+            )
+            cancel_record(db, row, decision, "deadline", now)
+            return change_state(
+                db, row, now, stop_origin="deadline", handoff_state="unknown", reason_code="cancel_pending"
+            )
+
     async def follow(self, lease, target, spec, job):
         key = lease["execution_id"]
         context = payload(lease, spec)["call_context"]
@@ -569,29 +611,17 @@ class Dispatcher(Station):
             )
             self.current(lease)
             require(fact.get("request_id") == job["job_id"], 409, "receipt_mismatch")
-            job = self.ack(job, fact, spec)
+            job = await station_io(self.ack, job, fact, spec)
         require(job["send_phase"] == "ack" and job["remote_id"], 409, "outcome_unknown")
-        row = self.current(lease)
+        row = await station_io(self.current, lease)
         now = self.clock()
         can_cancel = "cancel" in spec["target"]["actions"]
         if self.expired(spec, now, job) and not row["stop_origin"] and can_cancel:
-            with self.store.change(key) as db:
-                row = self.held(db, lease)
-                decision = Action(
-                    action="cancel",
-                    attempt=1,
-                    expected_revision=row["revision"],
-                    operation_id="deadline-" + key,
-                )
-                cancel_record(db, row, decision, "deadline", now)
-                row = change_state(
-                    db, row, now, stop_origin="deadline", handoff_state="unknown", reason_code="cancel_pending"
-                )
+            row = await station_io(self._deadline_stop, lease, now)
         params = dict(job_id=job["remote_id"])
         if row["stop_origin"] and job["stop_phase"] == "none":
 
-            def start():
-                nonlocal job
+            def record_stop():
                 fresh = self.current(lease)
                 self.check(fresh, spec)
                 require(fresh["stop_origin"] == row["stop_origin"], 409, "version_conflict")
@@ -600,7 +630,7 @@ class Dispatcher(Station):
                         "SELECT operation_id FROM station_action WHERE execution_id=?", (key,)
                     ).fetchone()
                 require(op, 409, "outcome_unknown")
-                job = self.gateway.update(
+                return self.gateway.update(
                     job,
                     kind="dispatch",
                     stop_phase="intent",
@@ -608,8 +638,14 @@ class Dispatcher(Station):
                     stop_operation=op[0],
                     stop_requested_ms=self.clock(),
                 )
+
+            async def start():
+                nonlocal job
+                job = await station_io(record_stop)
                 self.before("stop_intent", key)
-                self.current(lease)
+                fresh = self.current(lease)
+                self.check(fresh, spec)
+                require(fresh["stop_origin"] == job["stop_origin"], 409, "version_conflict")
 
             fact = await self.gateway.invoke(
                 target, context, network["cancel"], "cancelTool", params, before=start
@@ -617,13 +653,13 @@ class Dispatcher(Station):
             self.before("stop_responded", key)
         else:
             fact = await self.gateway.invoke(target, context, network["query"], "statusTool", params)
-        self.current(lease)
+        await station_io(self.current, lease)
         state = outcome(fact)
         require(fact.get("job_id") == job["remote_id"], 409, "receipt_mismatch")
         if state == "unknown":
             if job.get("observed") != "unknown":
-                self.gateway.update(job, observed="unknown")
-            return self.defer(lease, "cancel_pending" if row["stop_origin"] else "outcome_unknown")
+                await station_io(self.gateway.update, job, observed="unknown")
+            return await station_io(self.defer, lease, "cancel_pending" if row["stop_origin"] else "outcome_unknown")
         started = job["started_ms"]
         deadline = job["run_deadline_ms"]
         now = self.clock()
@@ -640,12 +676,12 @@ class Dispatcher(Station):
             deadline = started + spec["limits"]["run_ms"]
         if state in ("running", "dispatching"):
             if job["status"] == "running" and state == "dispatching":
-                return self.defer(lease, "outcome_unknown")
-            job = self.gateway.update(
-                job, status=state, observed=state, started_ms=started, run_deadline_ms=deadline
+                return await station_io(self.defer, lease, "outcome_unknown")
+            job = await station_io(
+                self.gateway.update, job, status=state, observed=state, started_ms=started, run_deadline_ms=deadline
             )
             if not can_cancel and self.expired(spec, now, job):
-                return self.defer(lease, "deadline_unconfirmed")
+                return await station_io(self.defer, lease, "deadline_unconfirmed")
             return await station_io(self.track, lease, job, complete=True)
 
         confirmation = dict(
@@ -677,9 +713,9 @@ class Dispatcher(Station):
                 "outcome_unknown",
             )
             confirmation["result"] = public_result(result)
-        job = self.gateway.update(job, status=state, **confirmation)
+        job = await station_io(self.gateway.update, job, status=state, **confirmation)
         self.before("terminal", key)
-        return self.settle(lease, job, spec)
+        return await station_io(self.settle, lease, job, spec)
 
     def settle(self, lease, job, spec):
         row = self.current(lease)

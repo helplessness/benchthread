@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager, closing
 from ...protocol.inference import canonical, digest
 from .. import job_protocol as protocol
 from .catalog import require
-from .storage import GATEWAY, Store, encoded
+from .storage import GATEWAY, Store, encoded, station_io
 
 FINAL = {"succeeded", "cancelled", "failed"}
 
@@ -226,7 +226,7 @@ class Gateway(protocol.JobProtocol):
 
     async def submit(self, data):
         # The caller holds the private dispatch lease. No request can supply this mapping.
-        return self._create(data["mapping"], data["now"])
+        return await station_io(self._create, data["mapping"], data["now"])
 
     def confirm_absent(self, ref, now, evidence, origin):
         require(isinstance(evidence, str) and re.fullmatch("sha256:[0-9a-f]{64}", evidence))
@@ -277,7 +277,7 @@ class Gateway(protocol.JobProtocol):
             if action == "describe":
                 return target.info
             if before:
-                before()
+                await before()
             raw = await client.call_tool(mapping["execution"][action], arguments, raise_on_error=False)
             return protocol._unwrap(raw)
 

@@ -23,7 +23,7 @@ from ..server_discovery import site
 from .catalog import Catalog, Rejected, require
 from .gateway import Gateway, public_result
 from .clients import Client
-from .storage import JOIN, STATION, TERMINAL, Store, encoded, find
+from .storage import JOIN, STATION, TERMINAL, Store, encoded, find, station_io
 
 
 def subject(actor):
@@ -334,6 +334,9 @@ class _BusyAtAdmission(Exception):
 class Station:
     def __init__(self, control):
         self.owner = control
+        self._admission_lock = asyncio.Lock()
+        self.action_lock = asyncio.Lock()
+        self.admitting_session = None
         self.clock = lambda: time.time_ns() // 1_000_000
         self.enabled = True
         self.before = lambda *_: None  # injectable crash boundary, no request/environment hooks
@@ -391,7 +394,7 @@ class Station:
 
     def admitted(self, actor, req, catalog):
         scope = subject(actor)
-        with self.store.open() as db:
+        with self.store.board_snapshot(actor, req.request_id, request=True) as db:
             previous = self._lookup(db, scope, req.request_id, catalog, actor, request=True)
         if previous:
             require(previous["request_digest"] == req.checksum(scope), 409, "idempotency_conflict")
@@ -425,10 +428,10 @@ class Station:
         return result, status
 
     async def _admit(self, actor, req, session):
-        catalog = Catalog()
-        previous, target = self.admitted(actor, req, catalog)
+        catalog = await asyncio.to_thread(Catalog)
+        previous, target = await asyncio.to_thread(self.admitted, actor, req, catalog)
         if previous:
-            return self.replay(actor, previous, session)
+            return await asyncio.to_thread(self.replay, actor, previous, session)
         if session is not None:
             from .sessions import session_link
 
@@ -463,7 +466,15 @@ class Station:
             if delay:
                 await asyncio.sleep(delay)
             try:
-                return self._accept(actor, req, session)
+                # Serialize the final idempotency check and commit as before.
+                # While the worker holds this slot, deletion must see the
+                # in-flight session even before its receipt becomes visible.
+                async with self._admission_lock:
+                    self.admitting_session = session
+                    try:
+                        return await station_io(self._accept, actor, req, session)
+                    finally:
+                        self.admitting_session = None
             except _BusyAtAdmission:
                 continue
         raise self._busy_rejection(req)
@@ -622,8 +633,13 @@ class Station:
                     404, "not_found")
 
     def job(self, actor, key, request=False):
-        with self.store.open() as db:
-            return self.view(self.read(db, actor, key, request), actor)
+        with self.store.board_snapshot(actor, key, request=request) as db:
+            row = dict(self.read(db, actor, key, request))
+        # Do not hold a station read lock during cross-database file checks.
+        result = self.view(row, actor)
+        self.store.guard()
+        actor.check()
+        return result
 
     def binding_active(self, row, spec, catalog=None):
         target = (catalog or Catalog()).entries.get(row["target_id"])
@@ -771,7 +787,7 @@ class Station:
                   OR instr(json_extract(r.approved_spec_ref,'$.target.label'),?))
                 {extra} ORDER BY r.rowid DESC LIMIT ?"""
         )
-        with self.store.board_snapshot() as db:
+        with self.store.board_snapshot(actor) as db:
             rows = db.execute(
                 query, (*scope, authority(scope), *allowed, after, after, q, q, q, q, *params, limit + 1)
             ).fetchall()
@@ -822,14 +838,18 @@ class Station:
         return records
 
     def events(self, actor, key, cursor):
-        with self.store.board_snapshot() as db:
+        with self.store.board_snapshot(actor, key) as db:
             row = self.read(db, actor, key)
             records = self.event_page(db, row, cursor)
         actor.check()
         return dict(events=records, event_cursor=cursor + len(records))
 
+    async def request_action(self, actor, key, action: Action):
+        async with self.action_lock:
+            return await station_io(self.action, actor, key, action.operation_id, action)
+
     def action(self, actor, key, op, action: Action | None = None):
-        with self.store.open() as db:
+        with self.store.board_snapshot(actor, key) as db:
             row = self.read(db, actor, key)
             prior = db.execute(
                 "SELECT * FROM station_action WHERE execution_id=? AND operation_id=?", (key, op)

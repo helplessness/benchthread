@@ -64,6 +64,27 @@ def test_list_and_single_choice_are_exclusive_scoped_and_ordered():
     assert not valid_inputs(files, schema, task, files_only=True)
 
 
+@pytest.mark.parametrize("lookup", [False, True])
+def test_renew_rereads_pending_proof_but_never_replays_rotation(monkeypatch, lookup):
+    import json
+    import time
+
+    key = "exec-" + "1" * 32
+    cmd = dict(execution=key, gateway="job", stamp=int(time.time()))
+    if lookup:
+        cmd["lookup"] = True
+    active = Mock(side_effect=[Rejected(503, "recovery_required"), HTTPException(403)])
+    rotate = Mock()
+    monkeypatch.setattr(worker, "_active", active)
+    monkeypatch.setattr(worker, "invoke", rotate)
+    with pytest.raises(HTTPException) as denied:
+        worker._renew(json.dumps(cmd).encode(), "invalid")
+    assert denied.value.status_code == 403
+    assert active.call_count == 2
+    assert all(c.args == (key,) and c.kwargs == {"lookup": lookup} for c in active.call_args_list)
+    rotate.assert_not_called()
+
+
 def test_receipt_confirmation_race_never_replays_or_widens_access(monkeypatch):
     key = "exec-" + "1"*32
     gate = Mock()

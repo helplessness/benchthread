@@ -6,7 +6,9 @@ import asyncio
 import json
 import os
 import sqlite3
-from contextlib import closing, contextmanager
+import threading
+import time
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -19,7 +21,9 @@ STATION = ".tcode/site-compute.sqlite3"
 GATEWAY = ".tcode/job-protocol/tcode-jobs.sqlite3"
 PREFIX = "compute-v1:"
 TERMINAL = {"succeeded", "failed", "cancelled"}
-BOARD_BUSY_MS = 5000
+# A storage flush can briefly block both clients. Only read-only projections
+# may wait through it. Never replay a statement or change the writer timeout.
+BOARD_BUSY_MS = 8000
 
 
 async def station_io(fn, /, *args, **kwargs):
@@ -210,6 +214,7 @@ class Store:
         st = self.path.stat()
         self.identity = (st.st_dev, st.st_ino)
         self.expected = receipts(control.actions(), side)
+        self._publishing: dict[str, threading.Event] = {}
         # Board visibility is a user preference, independent of sealed execution
         # receipts. Add it on normal station startup, never on a read or a repair.
         board = side == "station" and not getattr(control, "compute_review", False)
@@ -262,13 +267,30 @@ class Store:
                 self.guard()
 
     @contextmanager
-    def board_snapshot(self):
-        """Bound contention on a read-only projection without replaying any operation."""
+    def board_snapshot(self, actor, key=None, *, request=False):
+        """Wait outside SQLite for this owner's live checkpoint, never replay a write."""
+        deadline = time.monotonic() + BOARD_BUSY_MS / 1000
         try:
-            with self.open() as db:
-                # Connection-local only. Do not change write or dispatch timeouts.
-                db.execute(f"PRAGMA busy_timeout={BOARD_BUSY_MS}")
-                yield db
+            while True:
+                with self.open() as db:
+                    remaining = int((deadline - time.monotonic()) * 1000)
+                    require(remaining > 0, 503, "site_unavailable")
+                    db.execute(f"PRAGMA busy_timeout={remaining}")
+                    # Pin the read snapshot before inspecting the in-process writers.
+                    # An interrupted checkpoint has no waiter and stays pending.
+                    db.execute("SELECT 1 FROM compute_proof LIMIT 1").fetchone()
+                    for checkpoint, ready in self._publishing.copy().items():
+                        if db.execute(
+                            """SELECT 1 FROM compute_proof p JOIN station_request r ON r.execution_id=p.id
+                            WHERE p.checkpoint=? AND p.protected=0 AND r.tenant_id=? AND r.user_id=?
+                            AND (? IS NULL OR CASE WHEN ? THEN r.request_id ELSE p.id END=?)""",
+                            (checkpoint, actor.user.tenant_id, actor.user.user_id, key, request, key),
+                        ).fetchone():
+                            break
+                    else:
+                        yield db
+                        return
+                require(ready.wait(max(0, deadline - time.monotonic())), 503, "site_unavailable")
         except sqlite3.OperationalError as exc:
             if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 raise Rejected(503, "site_unavailable") from exc
@@ -318,30 +340,36 @@ class Store:
 
     @contextmanager
     def change(self, key, kind="decision", *, create=False):
-        # Caller owns the station's short critical section. No network I/O here.
-        with self.open(write=True) as db:
-            if not create:
-                self.verify(db, key)
-            else:
-                require(key not in self.expected, 503, "recovery_required")
-            yield db
-            previous = self.expected.get(key, (None,))[0]
-            entry = dict(
-                id=key, previous=previous, checkpoint=uuid4().hex, kind=kind, proof=proof(db, self.side, key)
-            )
-            db.execute(
-                """INSERT INTO compute_proof VALUES (:id,:previous,:checkpoint,:kind,:proof,0)
-                ON CONFLICT(id) DO UPDATE SET previous=excluded.previous, checkpoint=excluded.checkpoint,
-                kind=excluded.kind,proof=excluded.proof,protected=0""",
-                entry,
-            )
-            if self.side == "station":
-                db.execute("UPDATE station_request SET protected=0 WHERE execution_id=?", (key,))
-        try:
-            self._confirm(entry)
-        except (OSError, Blocked, sqlite3.Error):
-            # Only a durable, intact acceptance record permits a pending receipt.
-            if self.side == "station" and create:
-                with self.open() as db:
-                    self.verify(db, key, observing=True)
-            raise
+        with ExitStack() as done:
+            # Caller owns the station's short critical section. No network I/O here.
+            with self.open(write=True) as db:
+                if not create:
+                    self.verify(db, key)
+                else:
+                    require(key not in self.expected, 503, "recovery_required")
+                yield db
+                previous = self.expected.get(key, (None,))[0]
+                entry = dict(
+                    id=key, previous=previous, checkpoint=uuid4().hex, kind=kind, proof=proof(db, self.side, key)
+                )
+                db.execute(
+                    """INSERT INTO compute_proof VALUES (:id,:previous,:checkpoint,:kind,:proof,0)
+                    ON CONFLICT(id) DO UPDATE SET previous=excluded.previous, checkpoint=excluded.checkpoint,
+                    kind=excluded.kind,proof=excluded.proof,protected=0""",
+                    entry,
+                )
+                if self.side == "station":
+                    db.execute("UPDATE station_request SET protected=0 WHERE execution_id=?", (key,))
+                    # Register before the first commit. Release readers on either
+                    # success or failure, after the separate proof transaction.
+                    ready = self._publishing[entry["checkpoint"]] = threading.Event()
+                    done.callback(ready.set)
+                    done.callback(self._publishing.pop, entry["checkpoint"])
+            try:
+                self._confirm(entry)
+            except (OSError, Blocked, sqlite3.Error):
+                # Only a durable, intact acceptance record permits a pending receipt.
+                if self.side == "station" and create:
+                    with self.open() as db:
+                        self.verify(db, key, observing=True)
+                raise

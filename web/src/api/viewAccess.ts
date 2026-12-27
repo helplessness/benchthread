@@ -41,6 +41,10 @@ export function watchSiteResult(job: string, denied: () => void) {
     const response = await fetch('/api/v1/compute/jobs/' + job + '/artifacts', {
       signal, cache: 'no-store', redirect: 'error', credentials: 'same-origin',
     });
+    // Only small receipt metadata is returned here. Finish a successful
+    // probe before its timeout aborts the unread stream. A denial is final
+    // as soon as its headers arrive, even if its body never completes.
+    if (response.ok) await response.arrayBuffer();
     return response.status !== 403 && response.status !== 404;
   }, denied);
 }

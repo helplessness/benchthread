@@ -28,6 +28,7 @@ from ...runtime.task_runtime import (
     task_runtime_id_for_external_job,
 )
 from .catalog import Rejected, require
+from .storage import station_io
 
 
 def _link_subject(actor, sids):
@@ -203,7 +204,7 @@ def board_issues(actor, workspace, sessions, query, limit, account=False, after=
                 # Removing a row from the board does not erase the original chat receipt.
                 # Resolve only that single result, never change a board search or its totals.
                 require(not (account or sessions or after) and workspace and re.fullmatch(r"exec-[a-f0-9]{32}", query), 400)
-                with service.store.board_snapshot() as db:
+                with service.store.board_snapshot(actor, query) as db:
                     row = service.read(db, actor, query)
                     link = json.loads(row["approved_spec_ref"]).get("session")
                     require(link and link["session_id"] == receipt_session and link["workspace_id"] == workspace
@@ -261,6 +262,8 @@ def require_sessions_idle(tenant, user, session_ids, *, busy_status=409):
     service = getattr(current(), "compute", None)
     if not service:
         return
+    if getattr(service, "admitting_session", None) in session_ids:
+        raise HTTPException(busy_status, "会话正在提交计算，请在任务看板中确认状态后再删除")
     try:
         with service.store.open() as db:
             active = db.execute(
@@ -429,7 +432,7 @@ class SessionJobs(TaskRuntimeJobProvider):
             or (user.tenant_id, user.user_id) != (owner.tenant_id, owner.user_id)
         ):
             raise JobAccessError("invalid link")
-        with self.service.store.open() as db:
+        with self.service.store.board_snapshot(self.actor, key) as db:
             row = self.service.read(db, self.actor, key)
             spec = json.loads(row["approved_spec_ref"])
             if spec.get("session") != link:
@@ -447,11 +450,14 @@ class SessionJobs(TaskRuntimeJobProvider):
                     or info.get("origin_ref") != spec["request"]["origin_ref"]
                 ):
                     raise JobAccessError("invalid link")
-            job = self.service.view(row, self.actor)
             if detail:
                 events = self.service.event_page(db, row, max(0, row["revision"] - 100))
-                job["timeline"] = _timeline(events)
-            return job
+        job = self.service.view(row, self.actor)
+        if detail:
+            job["timeline"] = _timeline(events)
+        self.service.store.guard()
+        self.actor.check()
+        return job
 
     async def read(self, job_id, owner):
         try:
@@ -575,21 +581,27 @@ class SessionJobs(TaskRuntimeJobProvider):
         action = Action(
             action="cancel", operation_id=operation_id, expected_revision=expected_revision, attempt=attempt
         )
+        if not self.service:
+            raise JobAccessError("invalid link")
         try:
-            # No await between the committed decision and the sole station action on this event loop.
-            execution, prior = self._decide(job_id, owner, expected_cursor, action)
-            if prior:
-                try:
-                    self.service.action(self.actor, execution, operation_id)
-                    return await self.read(job_id, owner)
-                except Rejected as error:
-                    if error.code != "not_found":
-                        raise
-            # Whether first or recovering an unforwarded decision, station CAS uses the original
-            # operation and revision. No caller of this route can send an MCP command.
-            self.service.action(self.actor, execution, operation_id, action)
+            # No cancellation point between the journal decision and its
+            # one station action. HTTP and MCP share this serialization.
+            async with self.service.action_lock:
+                await station_io(self._cancel, job_id, owner, expected_cursor, action)
         except Rejected as error:
             if error.status in (403, 404):
                 raise JobAccessError("invalid link") from None
             raise JobCursorConflict(error.code) from None
         return await self.read(job_id, owner)
+
+    def _cancel(self, job_id, owner, expected_cursor, action):
+        execution, prior = self._decide(job_id, owner, expected_cursor, action)
+        if prior:
+            try:
+                return self.service.action(self.actor, execution, action.operation_id)
+            except Rejected as error:
+                if error.code != "not_found":
+                    raise
+        # A recovered decision retains its operation and revision. This
+        # route never sends an MCP command.
+        return self.service.action(self.actor, execution, action.operation_id, action)

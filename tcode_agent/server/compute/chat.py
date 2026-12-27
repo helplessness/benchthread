@@ -127,7 +127,7 @@ class Turn:
                 require(choice.route not in self.choices, 409, "contract_changed")
                 self.choices[choice.route] = choice
 
-    def _submission_id(self, request, proposal):
+    async def _submission_id(self, request, proposal):
         # Use the same normalized input for explicit/implicit file selection.
         # The original single-submit key stays stable. Only a distinct sibling
         # in the ordered proposal may take the next index, never a later replan.
@@ -141,7 +141,7 @@ class Turn:
         key = "chat-" + slot
         if self._replay_only:
             # A replay can query existing siblings but cannot grow the batch.
-            self.service.job(self.actor, key, request=True)
+            await asyncio.to_thread(self.service.job, self.actor, key, request=True)
         return fingerprint, key
 
     def definitions(self):
@@ -196,15 +196,17 @@ class Turn:
         ]
         return {**self.direct, **{f"mcp_{_SERVER}_{item['tool']}": item for item in tools}}
 
-    async def _inspect_job(self, data, method):
+    def _inspect_job(self, data, method):
         from .sessions import session_link
         key = data.get("job_id")
         require(isinstance(key, str) and re.fullmatch("exec-[0-9a-f]{32}", key))
-        _, link = await asyncio.to_thread(session_link, self.actor, self.origin["session_id"])
-        with self.service.store.open() as db:
+        _, link = session_link(self.actor, self.origin["session_id"])
+        with self.service.store.board_snapshot(self.actor, key) as db:
             row = self.service.read(db, self.actor, key)
         require(json.loads(row["approved_spec_ref"]).get("session") == link, 404)
         job = self.service.view(row, self.actor)
+        self.service.store.guard()
+        self.actor.check()
         keys = ["execution_state", "check_state", "publication_state", "result_available", "reason_code"]
         if method == "collect_job_result":
             keys.append("result")
@@ -239,7 +241,7 @@ class Turn:
                 require(items, 403)
                 result = dict(ok=True, tools=items)
             elif method in {"get_job_status", "collect_job_result"}:
-                result = await self._inspect_job(data, method)
+                result = await asyncio.to_thread(self._inspect_job, data, method)
             else:
                 require(method == "submit_job")
                 # submit_job is normalized and admitted by the common MCP proxy.
@@ -253,7 +255,7 @@ class Turn:
                                 submission_state="submission_not_sent")
                 request = choice.submission(args["target_args"], self.selected, self.stamp)
                 proposal = submit_proposal.get()
-                fingerprint, request_id = self._submission_id(request, proposal)
+                fingerprint, request_id = await self._submission_id(request, proposal)
                 request = request.model_copy(update={"request_id": request_id})
                 dispatching = True
                 receipt, code = await self.service.submit(self.actor, request, session=context.session_id)
