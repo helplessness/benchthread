@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   chatPollDelayMs,
+  createChatPoll,
   chatSocketCloseStatusText,
   classifyChatSocketClose,
   isForegroundChatRunning,
@@ -10,6 +11,50 @@ import {
 } from './chatSocketLifecycle';
 
 describe('chat socket lifecycle', () => {
+  it('uses an in-flight runtime check for a receipt that arrives before the snapshot starts', async () => {
+    const fresh: boolean[] = [];
+    const poll = createChatPoll(() => true, async takeReceipt => {
+      await Promise.resolve();
+      fresh.push(takeReceipt());
+    }, () => {});
+    const running = poll();
+    void poll(true);
+    await running;
+    await poll();
+    expect(fresh).toEqual([true, false]);
+  });
+
+  it('coalesces late receipts into one fresh read, without racing or creating a second timer', async () => {
+    const calls: string[] = [];
+    const poll = createChatPoll(() => true, async takeReceipt => {
+      calls.push(takeReceipt() ? 'fresh' : 'normal');
+      await Promise.resolve();
+      calls.push('done');
+    }, () => calls.push('schedule'));
+    const running = poll();
+    void poll(true);
+    void poll(true);
+    void poll();
+    await running;
+    expect(calls).toEqual(['normal', 'done', 'fresh', 'done', 'schedule']);
+  });
+
+  it('does not replay a late receipt after navigation or takeover by a live socket', async () => {
+    let owner = true;
+    const fresh: boolean[] = [];
+    const poll = createChatPoll(() => owner, async takeReceipt => {
+      fresh.push(takeReceipt());
+      await Promise.resolve();
+    }, () => {});
+    const running = poll();
+    void poll(true);
+    owner = false;
+    await running;
+    owner = true;
+    await poll();
+    expect(fresh).toEqual([false, false]);
+  });
+
   it('releases chat input while detached work is still running', () => {
     expect(isForegroundChatRunning({
       running: true, chat_running: false, child_session_active: true,

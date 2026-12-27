@@ -19,7 +19,7 @@ import MarkdownContent from './MarkdownContent';
 import { getChatRuntimeStatus, getSession, getSymphonyLocalIssues, hasActiveChatSocket } from '../api/client';
 import { collectProcessTools, isSubmissionReceipt, processElapsedLabel, type PresentedChatTurn } from '../utils/chatPresentation';
 import { hasNewVisibleReceipt, mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
-import { chatPollDelayMs } from '../utils/chatSocketLifecycle';
+import { chatPollDelayMs, createChatPoll } from '../utils/chatSocketLifecycle';
 import { followsChatBottom } from '../utils/scrollBoundary';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
 import { agentDisplayLabel } from './composer/executionLabels';
@@ -575,7 +575,7 @@ export default function ChatView(props: ChatViewProps) {
     let disposed = false;
     let timer: number | undefined;
     let consecutiveFailures = 0;
-    let polling = false;
+    let hasActiveAsyncIssue = false;
 
     // A response can outlive both the selected session and this effect (even
     // when the user switches away and back). A live socket owns newer turns.
@@ -593,7 +593,7 @@ export default function ChatView(props: ChatViewProps) {
         // flight. Its live socket owns foreground state until it finishes.
         if (!ownsSnapshot()) return true;
 
-        const hasActiveAsyncIssue = (Array.isArray(localIssuesData?.issues) ? localIssuesData.issues : [])
+        hasActiveAsyncIssue = (Array.isArray(localIssuesData?.issues) ? localIssuesData.issues : [])
           .some((issue) => isActiveAsyncIssueState(issue?.state));
 
         const waitingNextStep =
@@ -631,14 +631,15 @@ export default function ChatView(props: ChatViewProps) {
 
     const scheduleNextPoll = () => {
       if (disposed || !pageVisible()) return;
-      const delay = chatPollDelayMs(sessionStore.isRunning(), consecutiveFailures);
+      // A detached job can finish while the composer is idle, even if another
+      // client has already read the notification. Keep only its visible chat warm.
+      const delay = chatPollDelayMs(sessionStore.isRunning() || hasActiveAsyncIssue, consecutiveFailures);
       timer = window.setTimeout(() => void poll(), delay);
     };
 
-    const poll = async () => {
-      if (disposed || polling || !pageVisible()) return;
+    const poll = createChatPoll(ownsSnapshot, async takeReceipt => {
+      if (disposed || !pageVisible()) return;
       if (sessionStore.currentSessionId() !== sessionId) return;
-      polling = true;
       let pollSucceeded = true;
       try {
         const hasLiveSocket = hasActiveChatSocket(sessionId);
@@ -650,7 +651,7 @@ export default function ChatView(props: ChatViewProps) {
           const runtimeSynced = await syncRuntimeStatus();
           if (!ownsSnapshot()) return;
           const currentMessages = sessionStore.messages();
-          const latest = await getSession(sessionId);
+          const latest = await getSession(sessionId, { bustCache: takeReceipt() });
           if (!ownsSnapshot() || currentMessages !== sessionStore.messages()) return;
           const snapshotSynced = Boolean(latest?.session_id === sessionId && Array.isArray(latest.messages));
           pollSucceeded = runtimeSynced || snapshotSynced;
@@ -675,22 +676,21 @@ export default function ChatView(props: ChatViewProps) {
         pollSucceeded = false;
       } finally {
         consecutiveFailures = pollSucceeded ? 0 : consecutiveFailures + 1;
-        polling = false;
-        scheduleNextPoll();
       }
-    };
+    }, scheduleNextPoll);
 
-    const handleOnline = () => {
+    const wake = (receipt: boolean) => {
       consecutiveFailures = 0;
       if (timer !== undefined) window.clearTimeout(timer);
       timer = undefined;
-      void poll();
+      void poll(receipt);
     };
+    const handleOnline = () => wake(false);
 
     // Reuse the existing unread-notification poll. Only a new receipt for this
     // conversation wakes the idle view, without another timer or a page reload.
     createEffect(on(() => currentSession()?.async_completion_unread_count || 0, (count, previous) => {
-      if (count > (previous ?? 0) && !polling && ownsSnapshot()) handleOnline();
+      if (count > (previous ?? 0) && ownsSnapshot()) wake(true);
     }, {defer: true}));
 
     // Refresh immediately so page reload or a newly visible tab recovers state.

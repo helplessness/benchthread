@@ -67,6 +67,37 @@ export function chatSocketCloseStatusText(kind: ChatSocketCloseKind): string {
   return '';
 }
 
+/** A receipt is a request for a snapshot newer than the notification. If
+ * the read is already on the wire, coalesce notifications into one follow-up. */
+export function createChatPoll(
+  ownsSnapshot: () => boolean,
+  read: (takeReceipt: () => boolean) => Promise<void>,
+  schedule: () => void,
+) {
+  let busy = false;
+  let pending = false;
+  return async (receipt = false) => {
+    pending ||= receipt;
+    if (busy) return;
+    busy = true;
+    try {
+      do {
+        const requested = pending;
+        pending = false;
+        await read(() => {
+          const fresh = requested || pending;
+          pending = false;
+          return fresh;
+        });
+      } while (pending && ownsSnapshot());
+    } finally {
+      pending = false;
+      busy = false;
+      schedule();
+    }
+  };
+}
+
 export function chatPollDelayMs(
   running: boolean,
   consecutiveFailures: number,
