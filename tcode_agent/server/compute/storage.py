@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -18,6 +19,24 @@ STATION = ".tcode/site-compute.sqlite3"
 GATEWAY = ".tcode/job-protocol/tcode-jobs.sqlite3"
 PREFIX = "compute-v1:"
 TERMINAL = {"succeeded", "failed", "cancelled"}
+
+
+async def station_io(fn, /, *args, **kwargs):
+    """Run one durable station operation without blocking Web or releasing its lease early."""
+    task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # The heartbeat and shutdown can both cancel this coroutine. Neither can
+        # interrupt a thread in SQLite or start new work on a late claim.
+        drain = asyncio.gather(task, return_exceptions=True)
+        while not drain.done():
+            try:
+                await asyncio.shield(drain)
+            except asyncio.CancelledError:
+                continue
+        raise
+
 
 # The immutable request and the mutable handoff are different records. A lease
 # only controls work. It is deliberately absent from the user's revision.

@@ -28,7 +28,7 @@ from .station import (
     release,
     verify_grant,
 )
-from .storage import JOIN, encoded, find
+from .storage import JOIN, encoded, find, station_io
 
 log = logging.getLogger(__name__)
 # This queue retries reconciliation only. A missing receipt never licenses another submit.
@@ -204,7 +204,7 @@ class Dispatcher(Station):
         while True:
             await asyncio.sleep(delay)
             try:
-                self.renew(lease)
+                await station_io(self.renew, lease)
             except Exception:
                 task.cancel()
                 return
@@ -646,7 +646,7 @@ class Dispatcher(Station):
             )
             if not can_cancel and self.expired(spec, now, job):
                 return self.defer(lease, "deadline_unconfirmed")
-            return self.track(lease, job, complete=True)
+            return await station_io(self.track, lease, job, complete=True)
 
         confirmation = dict(
             started_ms=started,
@@ -717,8 +717,8 @@ class Dispatcher(Station):
             while self.enabled:
                 try:
                     while not self.paused and len(tasks) < 16:
-                        lease = self.claim()
-                        if not lease:
+                        lease = await station_io(self.claim)
+                        if not lease or not self.enabled or self.paused:
                             break
                         task = asyncio.create_task(self.work(lease))
                         tasks.add(task)

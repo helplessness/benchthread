@@ -14,7 +14,7 @@ from ...protocol.inference import decode
 from ..site_identity import require
 from .catalog import Rejected
 from .station import file_access, invoke, ownership
-from .storage import find
+from .storage import find, station_io
 
 
 def _active(execution, *, lookup=False):
@@ -66,6 +66,12 @@ def guard(scope, execution, job):
 
 
 async def renew(request, signature):
+    raw = await request.body()
+    require(len(raw) <= 512, 403)
+    return await station_io(_renew, raw, signature)
+
+
+def _renew(raw, signature):
     from ...artifact_sdk import sdk
 
     sdk()
@@ -74,8 +80,6 @@ async def renew(request, signature):
     from .gateway import payload
 
     try:
-        raw = await request.body()
-        require(len(raw) <= 512, 400)
         params = decode(raw)
         lookup = isinstance(params, dict) and params.get("lookup") is True
         keys = {"execution", "gateway", "stamp"} | ({"lookup"} if lookup else set())
