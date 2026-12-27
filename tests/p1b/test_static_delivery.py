@@ -4,6 +4,23 @@ from fastapi.testclient import TestClient
 from tcode_agent.server._shared import ImmutableStaticFiles
 
 
+def test_release_requires_lazy_worker_and_rejects_stale_assets(tmp_path, monkeypatch):
+    import pytest
+    from scripts import verify_release_artifacts as release
+
+    monkeypatch.setattr(release, "ROOT", tmp_path)
+    prefix = "tcode_agent/server/static/assets/"
+    (tmp_path / prefix).mkdir(parents=True)
+    app, worker = prefix + "app-A.js", prefix + "pdf.worker-A.mjs"
+    for name in (app, worker):
+        (tmp_path / name).write_bytes(b"test")
+    release._check_web_assets({app, worker, "LICENSE"}, "wheel")
+    with pytest.raises(release.ReleaseArtifactError, match="pdf.worker-A.mjs"):
+        release._check_web_assets({app}, "wheel")
+    with pytest.raises(release.ReleaseArtifactError, match="app-B.js"):
+        release._check_web_assets({app, worker, prefix + "app-B.js"}, "sdist")
+
+
 def test_large_hashed_assets_on_slow_connections(tmp_path):
     source = b"export const test = 35;\n" * 10000
     (tmp_path / "settings-A.js").write_bytes(source)

@@ -145,6 +145,20 @@ def _safe_names(names: set[str], *, label: str) -> None:
         )
 
 
+def _check_web_assets(names: set[str], label: str) -> None:
+    # Vite also emits lazy workers that do not appear directly in index.html.
+    prefix = "tcode_agent/server/static/assets/"
+    expected = {
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / prefix).rglob("*")
+        if path.is_file() and path.name != ".DS_Store"
+    }
+    _require(bool(expected), "missing reference Web build")
+    actual = {name for name in names if name.startswith(prefix)}
+    _require(actual == expected,
+             f"{label} Web asset mismatch: missing {sorted(expected - actual)}, extra {sorted(actual - expected)}")
+
+
 def verify_wheel(path: Path, expected_version: str) -> dict[str, object]:
     _require(path.is_file() and path.suffix == ".whl", f"wheel does not exist: {path}")
     with zipfile.ZipFile(path) as archive:
@@ -170,7 +184,7 @@ def verify_wheel(path: Path, expected_version: str) -> dict[str, object]:
     } | _molstar_files() | PLUGIN_CONTRACT_FILES | PAPER_PLUGIN_FILES
     missing = sorted(required - names)
     _require(not missing, f"wheel is missing required files: {missing}")
-    _require(any(name.startswith("tcode_agent/server/static/assets/") for name in names), "wheel has no built Web assets")
+    _check_web_assets(names, "wheel")
     _require(any(".dist-info/licenses/LICENSE" in name for name in names), "wheel license is missing")
     return {"path": str(path), "files": len(names)}
 
@@ -209,6 +223,7 @@ def verify_sdist(path: Path, expected_version: str) -> dict[str, object]:
     } | _molstar_files() | PLUGIN_CONTRACT_FILES | PAPER_PLUGIN_FILES
     missing = sorted(required - names)
     _require(not missing, f"sdist is missing required files: {missing}")
+    _check_web_assets(names, "sdist")
     return {"path": str(path), "files": len(raw_names)}
 
 
