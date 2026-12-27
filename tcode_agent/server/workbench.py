@@ -173,6 +173,10 @@ def _restore_token(actor, ref, state):
 def _index(actor, sessions, include_deleted):
     user = actor.user
     result, deleted = [], []
+    by_project = {}
+    for session in sessions:
+        if not session.parent_id:
+            by_project.setdefault(session.workspace_id, []).append(session)
     # One lifecycle snapshot. Never present the same project as both active and deleted.
     for path, state in workdirs.list_user_workdir_entries(
             str(current().root), tenant_id=user.tenant_id, user_id=user.user_id, include_hidden=include_deleted):
@@ -197,9 +201,13 @@ def _index(actor, sessions, include_deleted):
             _verify(user, Project(workspace_id=path.name, generation=generation))
         except (ValueError, OSError, HTTPException, KeyError):
             continue
-        rows = [_item(s) for s in sessions if s.workspace_id == path.name and not s.parent_id
-                and s.id not in _SESSION_DELETE_PENDING and not SessionManager.is_archived_session(s) and site_history.private(s)
-                and s.metadata["workspace_generation"] == generation]
+        # Recheck bindings after project verification. Only share the filesystem
+        # lookup in this projection, never a visibility decision or a prior poll.
+        candidates = by_project.get(path.name, ())
+        bindings = site_history.read_bindings(s.workdir for s in candidates)
+        rows = [_item(s) for s in candidates if s.workspace_id == path.name and not s.parent_id
+                and s.id not in _SESSION_DELETE_PENDING and not SessionManager.is_archived_session(s)
+                and site_history.private_in_batch(s, bindings) and s.metadata["workspace_generation"] == generation]
         rows.sort(key=lambda item: (-item["updated"], item["session_id"]))
         result.append(dict(workspace_id=path.name, name=state.get("display_name") or path.name,
                            generation=generation, sessions=rows, folder=workdirs.folder_view(state)))

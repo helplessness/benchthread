@@ -63,6 +63,42 @@ def conversations(monkeypatch):
     return owner, marker, reads, checks, sessions
 
 
+def test_workbench_rechecks_one_binding_per_directory_not_per_chat(conversations, monkeypatch):
+    from tcode_agent.server import workbench
+
+    owner, marker, reads, _, sessions = conversations
+    actor = SimpleNamespace(user=SimpleNamespace(**owner))
+    state = {"status": "active", "generation": 3}
+    monkeypatch.setattr(workbench, "current", lambda: SimpleNamespace(root="/test"))
+    monkeypatch.setattr(workbench, "_verify", lambda user, selected: None)
+    monkeypatch.setattr(workbench.workdirs, "list_user_workdir_entries",
+                        lambda *args, **kwargs: [(Path("/test/team"), state)])
+    rows = [s for s in sessions.values() if not s.parent_id]
+    for name in ("mixed", "previous", "imported", "foreign"):
+        sessions[name].parent_id = None
+        rows.append(sessions[name])
+
+    def project():
+        (item,), deleted = workbench._index(actor, rows, False)
+        assert not deleted
+        return {s["session_id"] for s in item["sessions"]}
+
+    expected = {"root"} | {f"other{i}" for i in range(50)}
+    assert project() == expected
+    assert len(reads) == 1
+    sessions["other7"].metadata["source_grants"] = ["revoked"]
+    assert project() == expected - {"other7"}
+    # A second path that claims the same project cannot borrow its marker.
+    scope = desktop_scope.scope
+    sessions["other9"].workdir = "/test/moved"
+    monkeypatch.setattr(desktop_scope, "scope", lambda path: dict(
+        scope(path), generation=0 if path == "/test/moved" else marker["generation"]))
+    assert project() == expected - {"other7", "other9"}
+    marker["generation"] += 1
+    assert project() == set()
+    assert len(reads) == 6
+
+
 def test_chat_status_only_visits_reachable_children(conversations):
     _, _, reads, checks, sessions = conversations
     sessions["root"].parent_id = "leaf"
