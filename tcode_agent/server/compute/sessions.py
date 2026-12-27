@@ -19,6 +19,7 @@ from ...runtime.jobs import (
     JobAccessError,
     JobCancellationUnsupported,
     JobCursorConflict,
+    JobRecord,
     TaskRuntimeJobProvider,
 )
 from ...runtime.task_runtime import (
@@ -57,17 +58,21 @@ def _queue_outcome(job):
     return {}
 
 
+def _job_status(job):
+    """A worker exit is not final while its outputs still await publication."""
+    if job["execution_state"] == "succeeded" and job.get("publication_state") == "pending":
+        return "running" if job["check_state"] == "known" else "pending"
+    return {"succeeded": "completed", "dispatching": "queued"}.get(
+        job["execution_state"], job["execution_state"]
+    )
+
+
 def _issue(job, link):
     """Use the board's existing wire format. Never enqueue a second tracker issue."""
     key = job["execution_id"]
-    status = {"succeeded": "completed", "dispatching": "queued"}.get(
-        job["execution_state"], job["execution_state"]
-    )
+    status = _job_status(job)
     pending = bool(job["stop_origin"]) and status not in TASK_RUNTIME_TERMINAL_STATUSES
-    saving = status == "completed" and job["publication_state"] == "pending"
-    if saving:
-        # A sealed result, not the worker exit, finishes a file-producing task.
-        status = "running" if job["check_state"] == "known" else "pending"
+    saving = job["execution_state"] == "succeeded" and job["publication_state"] == "pending"
     workspace = dict(
         workspace_id=link["workspace_id"] if link else "", session_id=link["session_id"] if link else "",
         tool=job["target_server"], task_type=job["target_tool"], job_id=key,
@@ -360,7 +365,10 @@ def _timeline(events):
     for event in events:
         state = event["execution_state"]
         if state == "succeeded":
-            state = "published" if event["publication_state"] == "published" else "completed"
+            if event["publication_state"] == "pending":
+                state = "running" if event["check_state"] == "known" else "unknown"
+            else:
+                state = "published" if event["publication_state"] == "published" else "completed"
         elif state not in TASK_RUNTIME_TERMINAL_STATUSES:
             if event["stop_origin"]:
                 state = "cancel_pending"
@@ -371,6 +379,10 @@ def _timeline(events):
         if not entries or entries[-1]["kind"] != state:
             entries.append(dict(kind=state, at=_stamp(event["updated_ms"])))
     return entries
+
+
+class _MissingStationIndex(JobAccessError):
+    """Only a read of the original execution may use its authenticated receipt."""
 
 
 class SessionJobs(TaskRuntimeJobProvider):
@@ -388,40 +400,68 @@ class SessionJobs(TaskRuntimeJobProvider):
         # indexed job can be used, and _station still checks its original owner.
         key = task_runtime_id_for_external_job(job_id)
         record = TaskRuntimeStore.get(key, workdir=self.workdir)
-        if not record or (record.get("metadata") or {}).get("site_execution") != job_id:
+        if record is None:
+            raise _MissingStationIndex("missing index")
+        if (record.get("metadata") or {}).get("site_execution") != job_id:
             raise JobAccessError("invalid link")
         return record
 
     def _station(self, record, owner, *, detail=False):
-        info = record["metadata"]
-        key = info["site_execution"]
+        return self._bound_job(record["metadata"]["site_execution"], owner, record, detail=detail)
+
+    def _bound_job(self, key, owner, record, *, detail):
         path, link = session_link(self.actor, self._session_id)
         user = self.actor.check()
         if (
             not self.service
             or not self.service.enabled
-            or record["runtime_kind"] != "mcp_job"
             or path != self.workdir
-            or record["session_id"] != self._session_id
-            or self.service.instance != info.get("instance_id")
-            or record.get("external_id") != key
-            or record["runtime_id"] != task_runtime_id_for_external_job(key)
-            or info.get("workspace_generation") != link["generation"]
             or link["workspace_id"] != owner.workspace_id
-            or index.owner_from_metadata(info) != owner.to_dict()
             or (user.tenant_id, user.user_id) != (owner.tenant_id, owner.user_id)
         ):
             raise JobAccessError("invalid link")
         with self.service.store.open() as db:
             row = self.service.read(db, self.actor, key)
             spec = json.loads(row["approved_spec_ref"])
-            if spec.get("session") != link or info.get("origin_ref") != spec["request"]["origin_ref"]:
+            if spec.get("session") != link:
                 raise JobAccessError("invalid link")
+            if record is not None:
+                info = record["metadata"]
+                if (
+                    record["runtime_kind"] != "mcp_job"
+                    or record["session_id"] != self._session_id
+                    or self.service.instance != info.get("instance_id")
+                    or record.get("external_id") != key
+                    or record["runtime_id"] != task_runtime_id_for_external_job(key)
+                    or info.get("workspace_generation") != link["generation"]
+                    or index.owner_from_metadata(info) != owner.to_dict()
+                    or info.get("origin_ref") != spec["request"]["origin_ref"]
+                ):
+                    raise JobAccessError("invalid link")
             job = self.service.view(row, self.actor)
             if detail:
                 events = self.service.event_page(db, row, max(0, row["revision"] - 100))
                 job["timeline"] = _timeline(events)
             return job
+
+    async def read(self, job_id, owner):
+        try:
+            return await super().read(job_id, owner)
+        except _MissingStationIndex:
+            # Never infer ownership from a tool alias, recreate a missing event
+            # stream on GET, or turn a station revision into a cancellation cursor.
+            try:
+                row = await asyncio.to_thread(self._bound_job, job_id, owner, None, detail=True)
+            except Rejected as error:
+                raise JobAccessError("invalid link") from error
+            return JobRecord(
+                job_id=task_runtime_id_for_external_job(job_id), provider="mcp_job",
+                owner=owner, session_id=self._session_id, external_id=job_id,
+                status=_job_status(row), phase=row["execution_state"], cursor=0,
+                created_at=row["accepted_ms"] / 1000, updated_at=row["updated_ms"] / 1000,
+                cancellation_supported=False, attempt=row["attempt"], revision=row["revision"],
+                metadata=dict(site_execution=job_id, link_pending=True, site_timeline=row["timeline"]),
+            )
 
     async def _assert_owner(self, record, owner):
         await super()._assert_owner(record, owner)
@@ -463,7 +503,7 @@ class SessionJobs(TaskRuntimeJobProvider):
         )
         return replace(
             view,
-            status={"succeeded": "completed"}.get(state, state),
+            status=_job_status(row),
             phase="cancel_pending" if pending else state,
             attempt=row["attempt"],
             revision=row["revision"],

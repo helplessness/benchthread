@@ -2018,18 +2018,77 @@ def test_missing_optional_compute_dependency_only_disables_compute(rig, monkeypa
             assert not rig.sent and rig.held() == 1
 
 
+@pytest.mark.parametrize("check, status, kind", [
+    ("known", "running", "running"), ("unknown", "pending", "unknown"),
+])
+def test_runtime_and_timeline_wait_for_publication(check, status, kind):
+    from tcode_agent.server.compute.sessions import _job_status, _timeline
+
+    event = dict(execution_state="succeeded", publication_state="pending", check_state=check, updated_ms=1000)
+    assert _job_status(event) == status
+    assert _timeline([event])[0]["kind"] == kind
+    event.update(publication_state="published", check_state="known")
+    assert _job_status(event) == "completed"
+    assert _timeline([event])[0]["kind"] == "published"
+
+
+def test_index_after_acceptance_waits_out_a_short_session_lock_off_loop(rig, monkeypatch):
+    from threading import Lock
+
+    from test_site_workflows import prepare
+
+    from tcode_agent.file_lock import state_thread_lock
+    from tcode_agent.protocol.compute import ROOT
+    from tcode_agent.server.compute import sessions
+
+    with rig.server() as s:
+        user = s.owner()
+        prepare(s, user)
+        original = sessions.index_receipt
+        loop = s.client().portal.call(asyncio.get_running_loop)
+        calls = []
+
+        def contended(actor, link, result):
+            calls.append(result["execution_id"])
+            gate = Lock()
+            gate.acquire()
+            loop.call_soon_threadsafe(gate.release)
+            with state_thread_lock(gate):
+                return original(actor, link, result)
+
+        monkeypatch.setattr(sessions, "index_receipt", contended)
+        body = data(user)
+        for expected in (201, 200):
+            response = user.client.post(
+                ROOT + "/jobs", json=body, headers={**user.headers, "x-tcode-session": "one"}
+            )
+            assert response.status_code == expected
+            assert not response.json().get("link_pending")
+        key = response.json()["execution_id"]
+        assert calls == [key, key] and len(rig.rows()) == 1
+        assert user.get(f"runtime/jobs/{key}?session_id=one&workspace_id=demo")["job"]["cursor"] == 1
+
+
 def test_same_session_post_can_finish_an_interrupted_link_without_reassigning(rig, monkeypatch):
     from test_site_workflows import prepare
 
     from tcode_agent.protocol.compute import ROOT
     from tcode_agent.server.compute import sessions
+    from tcode_agent.session.store_sqlite import SessionSQLiteStore
 
     def interrupted(*_):
         raise OSError("interrupted after acceptance")
 
     with rig.server() as s:
         user = s.owner()
-        prepare(s, user)
+        user.create("peer@example.test")
+        peer = s.web("peer@example.test")
+        path = prepare(s, user)
+        SessionSQLiteStore.upsert(
+            dict(id="sibling", workspace_id="demo", workdir=str(path), tenant_id=user.tid,
+                 user_id=user.uid, metadata={"workspace_generation": 1, "private_site": user.user["instance_id"]}),
+            str(s.root),
+        )
         body = data(user)
 
         def submit(sid, status):
@@ -2044,6 +2103,34 @@ def test_same_session_post_can_finish_an_interrupted_link_without_reassigning(ri
             initial = submit("one", 201)
         key = initial["execution_id"]
         assert initial["link_pending"]
+        # A missing secondary index must neither hide a valid receipt nor authorize writes.
+        url = f"runtime/jobs/{key}?session_id=one&workspace_id=demo"
+        before = records_digest(rig.station)
+        for _ in range(2):
+            job = user.get(url)["job"]
+            assert job["cursor"] == 0 and not job["cancellation_supported"]
+            assert job["metadata"]["site_timeline"] and job["metadata"]["link_pending"]
+            assert job["external_id"] == key and job["session_id"] == "one"
+        user.get(url.replace("demo", "other"), 404)
+        peer.get(url, 404)
+        user.get(url.replace("one", "sibling"), 404)
+        user.get(url.replace(key, "exec-" + "0" * 32), 404)
+        with monkeypatch.context() as patch:
+            original = sessions.session_link
+
+            def new_generation(actor, sid):
+                root, link = original(actor, sid)
+                return root, {**link, "generation": link["generation"] + 1}
+
+            patch.setattr(sessions, "session_link", new_generation)
+            user.get(url, 404)
+        assert user.client.post(
+            f"/api/runtime/jobs/{key}/cancel", headers=user.headers,
+            json=dict(session_id="one", workspace_id="demo", expected_cursor=0,
+                      operation_id="no-index", expected_revision=job["revision"], attempt=1),
+        ).status_code == 404
+        assert records_digest(rig.station) == before
+        assert not (path / "tmp" / "shared_tracker.sqlite").exists()
         submit("another", 409)
         assert call(user, "requests/req-1")["execution_id"] == key
         for _ in range(2):

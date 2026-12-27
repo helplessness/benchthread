@@ -411,6 +411,20 @@ class Station:
         return None, target
 
     async def submit(self, actor, req: Submission, *, session=None):
+        result, status, link = await self._admit(actor, req, session)
+        if link is not None:
+            # The durable decision is committed. Wait for short journal locks off
+            # the event loop and never repeat admission or dispatch for an index.
+            from .sessions import index_receipt
+
+            try:
+                await asyncio.to_thread(index_receipt, actor, link, result)
+            except (OSError, Rejected, sqlite3.Error, HTTPException) as exc:
+                logging.getLogger(__name__).warning("Station receipt index pending (%s)", type(exc).__name__)
+                result["link_pending"] = True
+        return result, status
+
+    async def _admit(self, actor, req, session):
         catalog = Catalog()
         previous, target = self.admitted(actor, req, catalog)
         if previous:
@@ -570,29 +584,17 @@ class Station:
             )
             event(db, find(db, key))
         self.before("accepted", key)
-        result = self.job(actor, key)
-        if session is not None:
-            self.link(actor, spec["session"], result)
-        return result, 201
-
-    @staticmethod
-    def link(actor, link, result):
-        from .sessions import index_receipt
-
-        try:
-            index_receipt(actor, link, result)
-        except (OSError, Rejected, sqlite3.Error, HTTPException):
-            result["link_pending"] = True
+        return self.job(actor, key), 201, spec.get("session")
 
     def replay(self, actor, row, session):
         result = self.view(row, actor)
+        link = None
         if session is not None:
             # Retry a lost index write only on an explicit POST to the original session.
             # index_receipt checks the workspace generation and inserts at most once.
             link = json.loads(row["approved_spec_ref"]).get("session")
             require(link and link["session_id"] == session, 409, "idempotency_conflict")
-            self.link(actor, link, result)
-        return result, 200
+        return result, 200, link
 
     def can_read(self, row, scope, catalog):
         t = catalog.readers.get(row["target_id"])
