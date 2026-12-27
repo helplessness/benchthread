@@ -28,6 +28,7 @@ type ExecutionSettingsProps = {
     selected: Accessor<string>;
     available: Accessor<ModelOption[]>;
     visible: Accessor<ModelOption[]>;
+    loading?: Accessor<boolean>;
     sites?: Accessor<{ label: string; origin: string; models: { ref: string; name: string; id: string; official: boolean }[]; error?: string }[]>;
     error: Accessor<string>;
     pending: Accessor<boolean>;
@@ -103,6 +104,7 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
     const option = props.model.visible().find(item => item.id === id);
     return option ? modelLabel(option) : id ? modelDisplayLabel({ id, name: id }) : '选择模型';
   };
+  const emptyModelLabel = () => props.model.loading?.() ? '正在加载模型…' : props.model.error() ? '模型加载失败' : '无可用模型';
   const switching = () => props.runtime.pending() || props.model.pending() || props.agentPending?.() || sessionStore.isRunning();
   const planning = () => sessionStore.selectedAgentName() === 'plan' || sessionStore.currentSession()?.metadata?.plan_mode === true;
   const showScheduler = () => {
@@ -145,7 +147,7 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
           disabled={switching() || !sessionStore.currentSessionId() || props.model.available().length === 0}
         >
           <Show when={props.model.sites?.()?.length || props.model.selected().startsWith('site:')} fallback={
-            <For each={props.model.visible().length > 0 ? props.model.visible() : [{ id: '', provider_id: '', model_id: '', name: props.model.error() ? '模型加载失败' : '无可用模型' }]}>
+            <For each={props.model.visible()} fallback={<option value="">{emptyModelLabel()}</option>}>
               {(model) => <option value={model.id}>{modelLabel(model)}</option>}
             </For>
           }>

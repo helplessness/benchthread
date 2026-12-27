@@ -168,6 +168,60 @@ it('reserves installed connection slots for the selected session and task and dr
   expect(response.mock.calls.map(call => call[0]).slice(6)).toEqual(['/api/models']);
 });
 
+it.each(['same', 'changed', 'revoked'])('rechecks a blocked Web tab promptly after a temporary outage (%s)', async outcome => {
+  const { response, reload, post } = await page();
+  response.mockRejectedValueOnce(new TypeError('offline'));
+  await vi.advanceTimersByTimeAsync(12_000);
+  expect(document.body.inert).toBe(true);
+  response.mockResolvedValueOnce(outcome === 'revoked'
+    ? Response.json({}, { status: 401 })
+    : Response.json({ user: { context_version: outcome === 'changed' ? 'other' : 'before' } }));
+  await vi.advanceTimersByTimeAsync(3_000);
+  expect(response.mock.calls.map(([path]) => path)).toEqual(['/api/auth/context', '/api/auth/me', '/api/auth/me']);
+  expect(document.body.inert).toBe(outcome !== 'same');
+  expect(reload).toHaveBeenCalledTimes(outcome === 'same' ? 0 : 1);
+  expect(post).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(8_000);
+  expect(response).toHaveBeenCalledTimes(3);
+});
+
+it('keeps a single retry clock during an outage and clears it when leaving', async () => {
+  const { response, leavePage } = await page();
+  response.mockRejectedValue(new TypeError('offline'));
+  await vi.advanceTimersByTimeAsync(24_500);
+  // First heartbeat at 12s, then five retries. No extra heartbeat at 24s.
+  expect(response.mock.calls.map(([path]) => path)).toEqual(['/api/auth/context', ...Array(6).fill('/api/auth/me')]);
+  leavePage(false);
+  await vi.advanceTimersByTimeAsync(26_000);
+  expect(response).toHaveBeenCalledTimes(7);
+});
+
+it('cancels the pending Web retry on early recovery and skips hidden tabs', async () => {
+  const { response, reload } = await page();
+  const online = vi.mocked(window.addEventListener).mock.calls.find(([name]) => name === 'online')![1] as () => void;
+  response.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+  await vi.advanceTimersByTimeAsync(12_000);
+  expect(document.body.inert).toBe(true);
+  response.mockImplementation(async () => Response.json({ user: { context_version: 'before' } }));
+  online();
+  online();
+  await vi.advanceTimersByTimeAsync(3_000);
+  expect(document.body.inert).toBe(false);
+  expect(response).toHaveBeenCalledTimes(3);
+  response.mockRejectedValueOnce(new TypeError('offline'));
+  await vi.advanceTimersByTimeAsync(9_000);
+  Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(document.body.inert).toBe(true);
+  expect(response).toHaveBeenCalledTimes(4);
+  Object.defineProperty(document, 'hidden', { value: false });
+  online();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(document.body.inert).toBe(false);
+  expect(response).toHaveBeenCalledTimes(5);
+  expect(reload).not.toHaveBeenCalled();
+});
+
 it('keeps the same desktop editor active during an outage and never queues a write', async () => {
   const { post, response, reload } = await page(true);
   response.mockRejectedValue(new TypeError('offline'));

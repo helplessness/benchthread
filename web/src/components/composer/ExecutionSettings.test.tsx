@@ -2,6 +2,21 @@ import { renderToString } from 'solid-js/web';
 import { expect, it } from 'vitest';
 import ExecutionSettings from './ExecutionSettings';
 
+it.each([
+  [true, '', '正在加载模型…'],
+  [true, '上一次请求失败', '正在加载模型…'],
+  [false, '', '无可用模型'],
+  [false, '加载失败', '模型加载失败'],
+] as const)('describes an empty catalog while loading=%s with error "%s"', (loading, error, expected) => {
+  const html = renderToString(() => <ExecutionSettings
+    agents={() => []} handleAgentChange={async () => {}} handleReasoningEffortChange={() => {}}
+    runtime={{ selected: () => 'tcode-native', available: () => [], error: () => '', pending: () => false, onChange: async () => {} }}
+    model={{ selected: () => '', visible: () => [], available: () => [], loading: () => loading, error: () => error, pending: () => false, onChange: async () => {} }}
+  />);
+  expect(html).toContain('>' + expected + '</option>');
+  if (loading) expect(html).not.toContain('无可用模型');
+});
+
 it('keeps the native reasoning control out of external and active-goal requests', () => {
   const fields = (runtime: string, guiding: boolean) => renderToString(() =>
     <ExecutionSettings agents={() => []} handleAgentChange={async () => {}}

@@ -2384,7 +2384,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               handleAgentChange={handleAgentChange}
               handleReasoningEffortChange={handleReasoningEffortChange}
               runtime={{selected:selectedRuntimeId,available:runtimeOptions,error:runtimeLoadError,pending:runtimeChangePending,onChange:handleRuntimeChange}}
-              model={{selected:activeModel,available:allModels,visible:visibleModelOptions,sites:siteModels.groups,
+              model={{selected:activeModel,available:allModels,visible:visibleModelOptions,loading:modelsLoading,sites:siteModels.groups,
                 onMenuReady:open => { openModelMenu = open; },
                 hasDetails:() => !!siteModels.selected() && !siteModels.blocked() && !siteModels.pending(),
                 showDetails:siteModels.details, toggleDetails:() => siteModels.showDetails(v => !v), error:modelLoadError,pending:modelChangePending,onChange:handleModelChange,onRefresh:()=>{void siteModels.refresh(); if(!modelsLoading()) void loadAvailableModels(sessionStore.currentSessionId(), true);}}}

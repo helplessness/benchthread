@@ -221,27 +221,27 @@ export async function startSite() {
   let checking: Promise<void> | undefined;
   let verified = Date.now(), retry = 0;
   function connection(online: boolean) {
-    if (!installedOwner || ended) return;
+    if (ended || ending.signal.aborted || changing?.stale) return;
     if (online) {
       verified = Date.now();
       outage = 0;
       window.clearTimeout(retry); retry = 0;
       shield();
     } else {
-      // The page has its own device and volatile identity. Focus and occasional
-      // timeouts must not replace the entire conversation or remount its editor.
+      // A Web tab stays shielded until the same identity is verified. On
+      // desktop the shell tracks the outage without taking the editor's focus.
+      if (!installedOwner) shield('无法确认当前账号。请检查网络，恢复后会自动重试。');
       if (!outage) {
         outage = Date.now();
-        tellShell({kind: 'unreachable'});
+        if (installedOwner) tellShell({kind: 'unreachable'});
       }
       const stale = Date.now() - outage >= 90000;
-      // The desktop shell handles expiry. A second overlay here would steal
-      // focus even while this session is still valid and the user is typing.
+      // Retry the identity read only. Never replay a request from the editor.
       if (!retry) retry = window.setTimeout(() => { retry = 0; void verify(); }, stale ? 10000 : 2500);
     }
   }
   async function verify(resuming = false) {
-    if (ended || !version || changing?.stale) return;
+    if (ended || ending.signal.aborted || !version || changing?.stale) return;
     if (resuming && !installedOwner) shield('正在核对当前账号和空间…');
     if (resuming && installedOwner && !outage && Date.now() - verified < 10000) return;
     if (document.hidden || checking) return checking;
@@ -253,12 +253,9 @@ export async function startSite() {
         if ([401, 403, 409].includes(response.status)) return leavePage(false);
         if (!response.ok) throw Error();
         if ((await response.json()).user?.context_version !== version) return leavePage(false);
-        if (!ended && !document.hidden && !changing?.stale) {
-          if (installedOwner) connection(true); else shield();
-        }
+        if (!document.hidden) connection(true);
       } catch {
-        if (installedOwner) connection(false);
-        else if (!ended) shield('无法确认当前账号。请检查网络，恢复后会自动重试。');
+        connection(false);
       } finally { checking = undefined; }
     })();
     return checking;
@@ -275,7 +272,13 @@ export async function startSite() {
     ending.abort();
   });
   window.addEventListener('pageshow', event => { if (event.persisted) leavePage(false); });
-  if (version) window.setInterval(verify, installedOwner ? 25000 : 12000);
+  if (version) {
+    const heartbeat = window.setInterval(() => { if (!retry) void verify(); }, installedOwner ? 25000 : 12000);
+    ending.signal.addEventListener('abort', () => {
+      window.clearTimeout(retry);
+      clearInterval(heartbeat);
+    }, { once: true });
+  }
 }
 
 export async function siteRequest<T>(path: string, data?: unknown, method = data ? 'POST' : 'GET'): Promise<T> {
