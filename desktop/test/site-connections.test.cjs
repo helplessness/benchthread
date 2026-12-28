@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { connections } = require('../server-connections.cjs');
 const { id } = require('../site-store.cjs');
-const { addresses, canonical, SiteTimeout } = require('../site-transport.cjs');
+const { addresses, canonical, CertificateFailure, CertificateReview, SiteTimeout } = require('../site-transport.cjs');
 const { digest } = require('../site-store.cjs');
 const credentials = { email: 'same@example.test', password: 'synthetic-private-demo' };
 
@@ -33,6 +33,7 @@ function scenario(t, options = {}) {
     const s = server(origin);
     calls.push([origin, route, !!body || !!bearer]);
     if (s.offline) throw new SiteTimeout('offline');
+    if (route.startsWith('/.well-known/') && s.discovery) await s.discovery();
     const user = { user_id: s.user, email: 'same@example.test', tenant_id: s.tenant, role: 'member' };
     if (route.startsWith('/.well-known/')) return {
       origin, instance_id: s.instance, issuer: s.issuer || origin, display_name: 'lab',
@@ -153,6 +154,101 @@ test('P1-B-2,7 conflicting port and duplicate, wrong issuer, new instance and in
   assert.equal((await f.act('check')).sites[0].status, 'review');
   assert.equal(f.urls.length, 0);
   assert.ok(f.calls.slice(sent).every(c => !c[2]));
+});
+
+test('P1-B-7 an explicit recheck of the original instance releases review but never restores the previous grant', async t => {
+  const f = scenario(t);
+  const a = await f.login(A), b = await f.login(B);
+  const s = f.server(A), original = s.instance;
+  const view = async () => (await f.act('list')).sites.find(item => item.id === a);
+  const before = (await view()).binding;
+  const sent = f.calls.length;
+  s.instance = id();
+  await f.act('check', a);
+  assert.equal((await view()).status, 'review');
+  await assert.rejects(f.add(A), /实例/);
+  f.restart();
+  await assert.rejects(f.act('login', a));
+  s.instance = original;
+  await f.act('check', a, {background:true});
+  assert.equal((await view()).status, 'review');
+  assert.equal(await f.add(A), a);
+  assert.equal((await view()).status, 'reauth');
+  assert.equal((await view()).binding, undefined);
+  assert.equal((await view()).warning, true);
+  await f.act('cancel', a);
+  f.restart();
+  assert.equal((await view()).status, 'reauth');
+  assert.ok(f.calls.slice(sent).every(([, , secret]) => !secret));
+  await f.act('login', a, {remember:true});
+  assert.equal((await view()).status, 'online');
+  assert.notEqual((await view()).binding, before);
+  assert.equal((await view()).warning, false);
+  assert.equal(f.calls.slice(sent).filter(([, route]) => route.endsWith('/login')).length, 1);
+  assert.equal((await f.act('check', b)).sites.find(item => item.id === b).status, 'online');
+});
+
+test('P1-B-7 a certificate verification failure requires review, while a temporary outage does not', async t => {
+  const f = scenario(t);
+  const a = await f.login(A), s = f.server(A);
+  const first = (await f.act('list')).sites[0];
+  s.offline = true;
+  const offline = (await f.act('check', a)).sites[0];
+  assert.equal(offline.status, 'offline');
+  assert.equal(offline.binding, first.binding);
+  s.offline = false;
+  const start = f.calls.length;
+  s.discovery = () => { throw new CertificateFailure('certificate'); };
+  const blocked = (await f.act('check', a)).sites[0];
+  assert.equal(blocked.status, 'review');
+  assert.equal(blocked.binding, undefined);
+  assert.equal(blocked.remember, false);
+  await assert.rejects(f.add(A), /certificate/);
+  assert.ok(!f.raw().includes('sealed'));
+  delete s.discovery;
+  assert.equal(await f.add(A), a);
+  s.instance = id();
+  await assert.rejects(f.act('login', a), /实例/);
+  assert.ok(f.calls.slice(start).every(([, , secret]) => !secret));
+});
+
+test('P1-B-7 a late identity recheck cannot recreate a removed site', async t => {
+  const f = scenario(t);
+  const a = await f.login(A), s = f.server(A);
+  s.protocol = 2;
+  await f.act('check', a);
+  assert.equal((await f.act('list')).sites[0].status, 'review');
+  s.protocol = 1;
+  const called = wait(), pending = wait();
+  s.discovery = () => { called.resolve(); return pending.promise; };
+  const checking = f.add(A);
+  await called.promise;
+  delete s.discovery;
+  await f.act('remove', a);
+  pending.resolve();
+  await assert.rejects(checking);
+  f.restart();
+  assert.deepEqual((await f.act('list')).sites, []);
+});
+
+test('P1-B-7 dismissing a site during certificate confirmation cannot restore the forgotten pin', async t => {
+  const asked = wait(), decision = wait();
+  const f = scenario(t, { confirmTrust: () => { asked.resolve(); return decision.promise; } });
+  const a = await f.login(A);
+  const cert = new (require('node:crypto').X509Certificate)(require('node:tls').rootCertificates[0]);
+  const review = new CertificateReview(A, cert);
+  let remembered = false;
+  review.remember = () => { remembered = true; };
+  const s = f.server(A);
+  s.discovery = () => { throw review; };
+  const attempt = f.add(A);
+  await asked.promise;
+  await f.act('remove', a);
+  delete s.discovery;
+  decision.resolve(true);
+  await assert.rejects(attempt);
+  assert.equal(remembered, false);
+  assert.deepEqual((await f.act('list')).sites, []);
 });
 
 test('P1-B-2,3 login stays in the app, tenant selection is explicit, and cancellation discards late replies', async t => {

@@ -2,7 +2,7 @@
 const { randomBytes } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { relay, REFRESH_WINDOW } = require('./site-inference.cjs');
-const { CertificateReview, forgetTrust, transport, canonical, SiteError, SiteTimeout, transient, expect } = require('./site-transport.cjs');
+const { CertificateFailure, CertificateReview, forgetTrust, transport, canonical, SiteError, SiteTimeout, transient, expect } = require('./site-transport.cjs');
 const { id, isId, label, principal, same, store, digest, token } = require('./site-store.cjs');
 
 const DISCOVERY = '/.well-known/tcode-configuration';
@@ -111,6 +111,7 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
 
   async function verify(row, guard = signal, interactive = false) {
     unique(row);
+    const original = rows.get(row.id) || drafts.get(row.id);
     let data;
     try {
       data = await send(row.origin, DISCOVERY, { signal: guard });
@@ -120,10 +121,12 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
       const { origin, fingerprint, previous } = error;
       expect(origin === row.origin && await confirmTrust({ origin, fingerprint, previous }), '已取消连接');
       guard.throwIfAborted();
-      expect(!rows.has(row.id) || rows.get(row.id) === row, invalid);
+      // The dialog can outlive a removal or account change. Recheck the
+      // exact owner (including an unsaved address) before storing any pin.
+      expect((rows.get(row.id) || drafts.get(row.id)) === original && (!original || original === row), invalid);
       // Never carry a credential across a change of server key.
       if (rows.has(row.id)) {
-        const cleared = invalidate(row, { review: false, warning: !!row.device });
+        const cleared = invalidate(row, { review: true, warning: !!row.device });
         Object.assign(row, cleared);
         rows.set(row.id, row);
       }
@@ -153,6 +156,13 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
       const details = await verify(row, signal, true);
       if (known) {
         expect((rows.get(row.id) || drafts.get(row.id)) === known, invalid);
+        // Only explicit discovery can lift review, after revalidating the
+        // original instance. A separate login must still obtain a new grant.
+        if (known.review) {
+          const checked = { ...known, ...details, review: false };
+          write(known, checked);
+          return summary(checked);
+        }
         return summary({ ...row, ...details });
       }
       Object.assign(row, details);
@@ -227,7 +237,8 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
     const invite = !!payload.invite;
     expect(email && typeof payload.password === 'string' && payload.password.length > 0 && payload.password.length <= 1024,
       '请输入邮箱和密码');
-    expect(!row.review && !pending.has(row.id) && !checking.has(row.id), '正在核对站点，请稍后重试');
+    expect(!row.review, '请先重新核对站点身份');
+    expect(!pending.has(row.id) && !checking.has(row.id), '正在核对站点，请稍后重试');
     const cancel = new AbortController();
     const guard = AbortSignal.any([signal, cancel.signal]);
     pending.set(row.id, cancel);
@@ -363,7 +374,7 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
       write(current, updated);
     } catch (error) {
       if (rows.get(row.id) !== current || closed) return;
-      if (error instanceof CertificateReview) {
+      if (error instanceof CertificateFailure) {
         invalidate(current, { review: true, warning: !!current.device });
       } else if (rotating || error?.status === 401 || error?.status === 403) {
         if (!rotating) invalidate(current, { warning: false });

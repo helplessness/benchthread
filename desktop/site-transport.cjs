@@ -118,7 +118,10 @@ const keyId = cert => createHash('sha256').update(cert.publicKey.export({ type: 
   .digest('hex').match(/../g).join(':').toUpperCase();
 const pinFile = (root, origin) => path.join(root, 'site-pin-' + createHash('sha256').update(origin).digest('hex') + '.pem');
 
-class CertificateReview extends SiteError {
+// Only a verified candidate can be offered for pinning. A rejected chain
+// can stop a saved connection too, without giving the UI a pin to accept.
+class CertificateFailure extends SiteError {}
+class CertificateReview extends CertificateFailure {
   constructor(origin, cert, previous) {
     super(previous ? '服务器身份已变化，请重新核对证书' : '请先核对服务器证书');
     this.origin = origin;
@@ -210,7 +213,7 @@ function pinnedAgent(root, url, ip, ca, keepAlive, pin) {
           const verified = candidate(url, socket.getPeerCertificate(true));
           if (!verified || keyId(verified) !== expected) {
             socket.destroy(verified ? new CertificateReview(url.origin, verified, expected)
-              : new SiteError('服务器身份已变化，请重新核对证书'));
+              : new CertificateFailure('服务器身份已变化，请重新核对证书'));
             return;
           }
           if (!verified.raw.equals(pin.raw)) {
@@ -423,7 +426,12 @@ function transport(root, { resolve = lookup, localFixture = false, pools = new M
         noSocket ? () => { noSocket = false; } : undefined);
     } catch (error) {
       if (error instanceof SiteError) throw error;
-      if (/CERT|SSL|TLS|ISSUER|SELF_SIGNED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|ERR_OSSL/.test(error?.code)) throw new SiteError('证书验证失败，请核对域名和信任链');
+      if (/CERT|SSL|TLS|ISSUER|SELF_SIGNED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|ERR_OSSL/.test(error?.code)) {
+        const trust = untrusted.has(error.code) || ['ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_REVOKED',
+          'CERT_UNTRUSTED', 'CERT_REJECTED', 'UNABLE_TO_GET_ISSUER_CERT'].includes(error.code);
+        const Reason = trust ? CertificateFailure : SiteError;
+        throw new Reason('证书验证失败，请核对域名和信任链');
+      }
       if (timer.aborted && !signal?.aborted) throw networkError(new SiteTimeout('连接站点超时，请检查网络后重试'));
       if (!signal?.aborted && /^(E(?:HOSTUNREACH|CONNRESET|CONNREFUSED|PIPE|NETUNREACH|TIMEDOUT|AI_AGAIN|NOTFOUND|NETDOWN|HOSTDOWN)|ERR_STREAM_PREMATURE_CLOSE)$/.test(error?.code))
         throw networkError(new SiteNetworkError('连接暂时中断，请稍后重试'));
@@ -432,4 +440,4 @@ function transport(root, { resolve = lookup, localFixture = false, pools = new M
   };
 }
 
-module.exports = { CertificateReview, forgetTrust, transport, siteReadTimeout, siteChannel, browserBundle, canonical, addresses, privateFile, SiteError, SiteTimeout, transient, expect, computeRoute };
+module.exports = { CertificateFailure, CertificateReview, forgetTrust, transport, siteReadTimeout, siteChannel, browserBundle, canonical, addresses, privateFile, SiteError, SiteTimeout, transient, expect, computeRoute };
