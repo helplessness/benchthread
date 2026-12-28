@@ -418,8 +418,57 @@ def test_page_directory_check_sees_new_transactions_and_quarantine(monkeypatch, 
     assert not (tmp_path / "missing").exists()
 
 
+def test_site_wal_idle_handle_preserves_updates_and_releases_at_shutdown(tmp_path, monkeypatch):
+    from contextlib import closing
+    from tcode_agent import sqlite_runtime
+
+    path = tmp_path / "sessions #1.sqlite"
+    with sqlite_runtime.keep_wal_open(path):
+        assert not path.exists()
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("CREATE TABLE events (n INTEGER)")
+    with sqlite_runtime.keep_wal_open(path):
+        with closing(sqlite3.connect(path, timeout=0)) as writer:
+            assert writer.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+            assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    connections = []
+    connect = sqlite_runtime.connect
+
+    def track(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        connections.append(db)
+        return db
+
+    monkeypatch.setattr(sqlite_runtime, "connect", track)
+    sidecar = path.with_name(path.name + "-wal")
+    with pytest.raises(RuntimeError, match="exit"):
+        with sqlite_runtime.keep_wal_open(path):
+            [held] = connections
+            assert not held.in_transaction
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                held.execute("INSERT INTO events VALUES (0)")
+            for n in (1, 2):
+                with closing(sqlite3.connect(path, timeout=0)) as writer:
+                    writer.execute("INSERT INTO events VALUES (?)", (n,))
+                    writer.commit()
+                assert sidecar.is_file()
+                with closing(sqlite3.connect(path, timeout=0)) as other:
+                    assert other.execute("SELECT count(*) FROM events").fetchone()[0] == n
+                    assert other.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+            with closing(sqlite3.connect(path, timeout=0)) as writer:
+                writer.execute("INSERT INTO events VALUES (3)")
+                writer.commit()
+            raise RuntimeError("exit")
+    with pytest.raises(sqlite3.ProgrammingError):
+        held.execute("SELECT 1")
+    assert not sidecar.exists()
+    with closing(sqlite3.connect(path)) as reader:
+        assert reader.execute("SELECT sum(n) FROM events").fetchone()[0] == 6
+
+
 def test_workspace_wal_lifetime_keeps_no_authorization_or_read_transaction(tmp_path, monkeypatch):
     from contextlib import closing
+    from tcode_agent import sqlite_runtime
     from tcode_agent.server import server_discovery, workdirs
 
     root = str(tmp_path)
@@ -431,14 +480,14 @@ def test_workspace_wal_lifetime_keeps_no_authorization_or_read_transaction(tmp_p
     who = workdirs.WorkspaceContext("team", "member", "lab")
     workdirs.set_workspace_state(root, who, "active")
     connections = []
-    connect = workdirs.sqlite_connect
+    connect = sqlite_runtime.connect
 
     def track(*args, **kwargs):
         db = connect(*args, **kwargs)
         connections.append(db)
         return db
 
-    monkeypatch.setattr(workdirs, "sqlite_connect", track)
+    monkeypatch.setattr(sqlite_runtime, "connect", track)
     with workdirs.keep_workspace_wal_open(root):
         [held] = connections
         assert not held.in_transaction

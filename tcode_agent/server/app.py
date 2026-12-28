@@ -1044,8 +1044,15 @@ async def _start_services(stack: AsyncExitStack) -> None:
     if configured():
         if maintenance.foreground_allowed():
             from ..runtime.guidance_store import GuidanceSQLiteStore
+            from ..runtime.run_coordinator import _gateway_db_path
+            from ..sqlite_runtime import keep_wal_open
             from .workdirs import keep_workspace_wal_open
-            stack.enter_context(keep_workspace_wal_open(ServerState.get_workdir()))
+            root = ServerState.get_workdir()
+            stack.enter_context(keep_workspace_wal_open(root))
+            # Session history and result viewer limits share the same burst of reads.
+            # Keep their existing WALs open only during normal site operation.
+            stack.enter_context(keep_wal_open(SessionSQLiteStore.db_path(root)))
+            stack.enter_context(keep_wal_open(_gateway_db_path()))
             # Startup holds the state lock and has not admitted any chat sockets.
             await _owned_io(GuidanceSQLiteStore.expire_site_foreground, workdir=_guidance_store_workdir(), run_id=None)
         # Only a private, explicitly registered HTTP Job Protocol service. No local runner or plugin.

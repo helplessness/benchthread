@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import sqlite3
+import stat
 import threading
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, closing, contextmanager
+from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
 
@@ -32,6 +36,34 @@ def connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
     kwargs.setdefault("factory", SQLiteConnection)
     with SQLITE_LIFECYCLE_LOCK:
         return sqlite3.connect(*args, **kwargs)
+
+
+@contextmanager
+def keep_wal_open(path: Path, *, ready: Callable[[sqlite3.Connection], bool] | None = None) -> Iterator[None]:
+    """Keep an existing WAL mapped without retaining a read transaction.
+
+    Repeated last-close checkpoints and rebuilding the shared index can block
+    independent request readers. Use rw (never create) so SQLite can perform
+    its normal last-close cleanup at shutdown. No request uses this handle.
+    """
+    try:
+        info = path.lstat()
+    except OSError:
+        info = None
+    with ExitStack() as stack:
+        if info and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            try:
+                db = stack.enter_context(closing(connect(
+                    path.absolute().as_uri() + "?mode=rw", uri=True, timeout=0, isolation_level=None,
+                )))
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA query_only=ON")
+                if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal" or (ready is not None and not ready(db)):
+                    stack.close()
+            except sqlite3.OperationalError:
+                # Busy or read-only store. Normal request connections still check it.
+                stack.close()
+        yield
 
 
 def enable_wal(connection: sqlite3.Connection, *, timeout: float) -> None:

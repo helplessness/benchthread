@@ -103,6 +103,7 @@ def test_slow_viewer_charge_leaves_auth_readable_and_rechecks_before_call(rig, m
 
 def test_viewer_charge_window_survives_reopening_and_keeps_local_counters_separate(tmp_path, monkeypatch):
     from tcode_agent.agui import rate_limit
+    from tcode_agent.sqlite_runtime import keep_wal_open
     clock = SimpleNamespace(time=lambda: 59)
     monkeypatch.setattr(rate_limit, "time", clock)
     db = tmp_path / "gateway.sqlite"
@@ -111,10 +112,11 @@ def test_viewer_charge_window_survives_reopening_and_keeps_local_counters_separa
     assert gate.consume("a", app, limit=2, start_on_first_use=True) == 1
     assert gate.consume("a", "local", limit=1) == 0
     clock.time = lambda: 61
-    other = rate_limit.GatewayRateLimiter(db)
-    assert other.consume("a", app, limit=2, start_on_first_use=True) == 0
-    assert other.consume("a", "local", limit=1) == 0
-    assert other.consume("b", app, limit=2, start_on_first_use=True) == 1
+    with keep_wal_open(db):
+        other = rate_limit.GatewayRateLimiter(db)
+        assert other.consume("a", app, limit=2, start_on_first_use=True) == 0
+        assert other.consume("a", "local", limit=1) == 0
+        assert other.consume("b", app, limit=2, start_on_first_use=True) == 1
     clock.time = lambda: 118
     with pytest.raises(rate_limit.RateLimitExceeded):
         gate.consume("a", app, limit=2, start_on_first_use=True)
