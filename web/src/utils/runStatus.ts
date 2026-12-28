@@ -287,8 +287,13 @@ export function agentEventDisplayMessage(event: Record<string, any>): string {
 
 export function formatAgentRunError(value: unknown): string {
   const raw = String(value || '').trim() || '请求失败';
-  const unavailable = raw.match(/^Model provider request failed \([^)]*\bstatus=(50[0234])\)/i);
-  if (unavailable) return `模型服务暂时不可用（${unavailable[1]}），请稍后再试`;
+  // The saved message has a prefix. A live WebSocket error has none.
+  const code = raw.match(/^(?:发生错误[:：]\s*)?Model provider request failed \([^\n]*,\s*status=(\d{3})(?:,\s*request_id=[^\n]*)?\)$/i)?.[1];
+  if (code === '401') return '模型服务认证失败（401），请检查该服务的密钥';
+  if (code === '403') return '当前账号没有使用此模型的权限（403），请联系服务管理员';
+  if (code === '408') return '模型服务响应超时（408），请稍后再试';
+  if (code === '429') return '模型服务请求过多或额度不足（429），请稍后再试或检查额度';
+  if (code?.startsWith('5')) return `模型服务暂时不可用（${code}），请稍后再试`;
   const llmTimeout = raw.match(/^LLM request timed out after ([\d.]+)s(?: in harness)?/i);
   if (llmTimeout) {
     return `主模型在 ${Math.round(Number(llmTimeout[1]))} 秒内未返回结果`;

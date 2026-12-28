@@ -800,7 +800,7 @@ export default function ChatView(props: ChatViewProps) {
           </div>
         </div>
       </Show>
-      <Show when={sessionStore.isRunning() && !sessionStore.questionRequest()}>
+      <Show when={sessionStore.isRunning() && !sessionStore.questionRequest() && !sessionStore.permissionRequest()}>
         <div class="chat-running-dock sticky bottom-0 z-10 pb-3 pt-4" ref={element => {
           onMount(() => {
             const body = element.closest<HTMLElement>('.studio-chat-body');

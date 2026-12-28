@@ -42,6 +42,7 @@ import { openResearchWiki } from '../utils/wikiNavigation';
 import WikiActionCard from './WikiActionCard';
 import {
   canReviewOutcome,
+  formatAgentRunError,
   outcomeVerificationNarrative,
   outcomeVerificationSummary,
   shouldAttemptOutcomeAcceptance,
@@ -1322,6 +1323,10 @@ function MessageItem(props: MessageItemProps) {
     const next = text?.match(/^继续异步任务 ([A-Za-z0-9_-]+)。$/);
     if (next && sessionStore.currentSession()?.metadata?.async_completion_events
       ?.some((event: {identifier: string}) => event.identifier === next[1])) return '继续分析这次任务的结果';
+    if (props.message.role === 'assistant' && /^发生错误[:：]\s*Model provider request failed \(/i.test(props.message.content || '')) {
+      const hint = formatAgentRunError(props.message.content);
+      return hint === props.message.content.trim() ? props.message.content : '发生错误: ' + hint;
+    }
     return text ?? props.message.content;
   });
   createEffect(() => {

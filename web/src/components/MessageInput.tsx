@@ -311,7 +311,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   });
   // Hide only the live handoff. If it ends without a receipt, the stored
   // draft immediately becomes available for reconciliation again.
-  const [liveSiteRequests, setLiveSiteRequests] = createSignal<string[]>([]);
+  const [sendingChatDrafts, setSendingChatDrafts] = createSignal<string[]>([]);
   const siteModels = createSiteModels(() => {
     const session = sessionStore.currentSession();
     const workspace_id = String(session?.workspace_id || session?.workdir_name || '');
@@ -1644,7 +1644,9 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     const onNativeReplyCompleted = predict ? prediction.beginTurn(requestId) : undefined;
     if (!onNativeReplyCompleted) prediction.cancelCurrent();
     let sent = false, rejected = false, receipt = false;
-    if (siteTurn && ticket) setLiveSiteRequests(ids => [...ids, requestId]);
+    // A live approval or ongoing response is not a lost receipt. Only hide
+    // this reservation, and keep its durable copy until delivery is proven.
+    if (ticket) setSendingChatDrafts(ids => [...ids, requestId]);
     void sendMessage(finalMessage, {
       savedDraftRevision: siteDraft.revision(finalMessage),
       ...(ticket || namedSite ? {
@@ -1678,10 +1680,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         sessionStore.setSessionStatus(submittedSessionId, error instanceof Error ? error.message : '提交失败');
       }
     }).finally(async () => {
-      if (siteTurn) {
-        setLiveSiteRequests(ids => ids.filter(id => id !== requestId));
-        if (submittedKey === draftKey()) void siteModels.lookup(requestId);
-      }
+      if (siteTurn && submittedKey === draftKey()) void siteModels.lookup(requestId);
       if (namedSite && sent && submittedSessionId && submittedIdentity === composerIdentity()) {
         if (accepted) return;
         const route = '/api/sessions/' + encodeURIComponent(submittedSessionId) + '/chat-receipts/' + encodeURIComponent(requestId);
@@ -1702,6 +1701,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         if (await local.settle(ticket)) return;
       }
       if (!sent || rejected) await local.settle(ticket, 'unsent');
+    }).finally(() => {
+      if (ticket) setSendingChatDrafts(ids => ids.filter(id => id !== requestId));
     });
   };
 
@@ -1873,7 +1874,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         </Show>
         <Show when={editor()} keyed>{local => <LocalDrafts editor={local}
           id={draftBoxId} open={draftBoxOpen()} count={setDraftCount} close={() => setDraftBoxOpen(false)}
-          hidden={[...stagedGuidanceItems().map(item => item.id), ...liveSiteRequests()]}
+          hidden={[...stagedGuidanceItems().map(item => item.id), ...sendingChatDrafts()]}
           append={text => {
             setInput(value => [value, text].filter(Boolean).join('\n\n'));
             queueMicrotask(() => { if (textareaRef) { autoSizeTextarea(textareaRef); textareaRef.focus(); } });

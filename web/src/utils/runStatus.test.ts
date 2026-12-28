@@ -21,6 +21,19 @@ describe('run status text', () => {
     expect(formatAgentRunError('Model provider request failed (provider=test, model=private, status=502)'))
       .toBe('模型服务暂时不可用（502），请稍后再试');
   });
+  it.each([
+    [401, '认证'], [403, '权限'], [408, '超时'], [429, '额度'], [503, '暂时不可用'],
+  ])('keeps provider error %s consistent on live delivery and history', (status, clue) => {
+    const raw = 'Model provider request failed (provider=desktop-internal, model=private, status='
+      + status + ', request_id=request-code)';
+    const rendered = formatAgentRunError(raw);
+    expect(rendered).toContain(clue);
+    expect(rendered).toContain(String(status));
+    expect(rendered).not.toMatch(/internal|private|request-code/);
+    expect(formatAgentRunError('发生错误: ' + raw)).toBe(rendered);
+    expect(formatAgentRunError('发生错误：' + raw)).toBe(rendered);
+    expect(formatAgentRunError('示例 ' + raw)).toBe('示例 ' + raw);
+  });
   it('removes review and modification controls once confirmation is accepted', () => {
     expect(canReviewOutcome({advisory:true, confirmation_state:'pending', needs_user_confirmation:true})).toBe(true);
     expect(canReviewOutcome({advisory:true, delivery_state:'accepted'})).toBe(false);
