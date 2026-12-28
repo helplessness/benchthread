@@ -111,6 +111,11 @@ def test_desktop_catalogue_gzip_is_scoped_to_authenticated_json_reads(lab):
         reply = client.get("/api/sessions", headers={**headers, "Accept-Encoding": offered})
         assert reply.status_code == 200
         assert (reply.headers.get("content-encoding") == "gzip") == compressed
+        metric = reply.headers.get("server-timing", "")
+        if compressed:
+            assert metric.startswith("site;dur=") and metric[9:].isdigit()
+        else:
+            assert not metric
         assert reply.json() == reference.json()
         assert "no-store" in reply.headers["cache-control"]
         if compressed:
@@ -121,6 +126,7 @@ def test_desktop_catalogue_gzip_is_scoped_to_authenticated_json_reads(lab):
     for url, extra in [("/api/auth/context", {}), ("/api/sessions", {"Range": "bytes=0-9"})]:
         response = client.get(url, headers={**headers, **extra, "Accept-Encoding": "gzip"})
         assert "content-encoding" not in response.headers
+        assert "server-timing" not in response.headers
     owner.call("devices/" + device.device, "DELETE")
     assert client.get("/api/sessions", headers={**headers, "Accept-Encoding": "gzip"}).status_code == 401
 

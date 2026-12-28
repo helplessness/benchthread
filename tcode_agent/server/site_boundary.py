@@ -302,6 +302,7 @@ class SiteGate:
                 return await self.reject(scope, receive, send, 404, "未启用站点连接")
             return await self.app(scope, receive, send)
         write = not socket and scope["method"] not in {"GET", "HEAD", "OPTIONS"}
+        received_at = time.monotonic()
         acquired = started = False
         marker = stream = None
         try:
@@ -347,6 +348,7 @@ class SiteGate:
             if socket:
                 return await _live_socket(self.app, scope, receive, send, value)
             protected = value and not (write and path.startswith(IDENTITY))
+            compact = protected and _compact_read(scope)
 
             async def checked(msg):
                 nonlocal acquired, started
@@ -361,6 +363,10 @@ class SiteGate:
                         mutations.release()
                         acquired = False
                     headers = MutableHeaders(scope=msg)
+                    if compact and msg["status"] == 200:
+                        # Only the authenticated installed page needs the site
+                        # share of time to headers. No request or owner IDs.
+                        headers["server-timing"] = f"site;dur={round((time.monotonic() - received_at) * 1000)}"
                     headers["x-content-type-options"] = "nosniff"
                     headers["referrer-policy"] = "no-referrer"
                     if path.startswith(("/api/files/", "/api/media/")):
@@ -377,7 +383,7 @@ class SiteGate:
                         raise ConnectionAbortedError("authorization changed during response")
                 await send(msg)
 
-            if protected and _compact_read(scope):
+            if compact:
                 # Keep the authorization checks outside the encoder, including
                 # the final validity check immediately before sending bytes.
                 return await GZipMiddleware(self.app, minimum_size=1536, compresslevel=3)(scope, receive, checked)

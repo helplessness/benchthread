@@ -1,6 +1,24 @@
 import { sanitizeMessageVerification, type Message } from '../stores/session';
 import { sanitizeMessageContentBlocks } from './contentBlocks';
 
+// The installed tree has to authenticate and load the target history *before*
+// switching. Let only the poll started by that same render consume the read.
+// No history is kept here across renders, reconnects or account changes.
+const justOpened = new WeakSet<Message[]>();
+export function markStationHistory(messages: Message[]) {
+  justOpened.add(messages);
+  queueMicrotask(() => justOpened.delete(messages));
+}
+
+export function initialStationHistory(messages: Message[]) {
+  if (!justOpened.delete(messages)) return;
+  const opened = performance.now();
+  return (visible: Message[], jobs: { id?: string }[]) =>
+    visible === messages && performance.now() - opened < 1500 &&
+    jobs.every(job => job.id && visible.some(m =>
+      m.presentation === 'async_completion' && m.id === 'msg-async-continuation-' + job.id));
+}
+
 // A background GET must not silently rebase an unrelated send or an older draft.
 // Accept a station receipt update only together with the actual visible card.
 type ReceiptState = { identifier: string; continuation_status?: string };

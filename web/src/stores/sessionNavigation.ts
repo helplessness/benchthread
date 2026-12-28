@@ -1,7 +1,7 @@
 import { batch } from 'solid-js';
 import { bootstrapSession, getSession, markSessionAsyncCompletionsRead } from '../api/client';
 import type { SessionDetailView, SessionSummary } from '../api/sessions';
-import { mergeWithLocalSyntheticMessages, shouldApplySessionSelection } from '../utils/messageSnapshots';
+import { markStationHistory, mergeWithLocalSyntheticMessages, shouldApplySessionSelection } from '../utils/messageSnapshots';
 import { restoredSchedulerMode } from '../utils/schedulerCapabilities';
 import { isFixedTeamBootstrapAgent } from '../utils/teamRegistry';
 import { isOpenSession, researchLink, sessionPlaceKey } from '../utils/sessionPlaces';
@@ -139,6 +139,7 @@ export function createSessionNavigator(
       batch(() => {
         sessionStore.upsertSession(session);
         sessionStore.switchSession(id);
+        if (station && data.messages?.length && data.metadata?.chat_version) markStationHistory(sessionStore.messages());
         if (options.expected || options.station) home();
       });
       if (options.hydrate) return true;

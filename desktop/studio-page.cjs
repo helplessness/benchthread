@@ -125,6 +125,7 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
   }
 
   async function forward(req, out, head, signal, retried) {
+    const started = performance.now();
     const socket = head !== undefined;
     const { method, url: route, headers } = req;
     const read = !socket && (method === 'GET' || method === 'HEAD') &&
@@ -149,6 +150,9 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     if (socket) Object.assign(fields, { Connection: 'Upgrade', Upgrade: 'websocket' });
     const call = https.request({ hostname: url.hostname, port: url.port || 443, agent, path: route, method,
       headers: fields, signal, connectGuard: guard });
+    const requested = performance.now();
+    let connected = requested;
+    if (summary) call.once('socket', () => { connected = performance.now(); });
     const retry = () => forward(req, out, head, signal, true).catch(() => problem(out, 503));
     let received = false;
     call.setTimeout(socket ? 25000 : read ? 15000 : 65000,
@@ -186,6 +190,16 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
       // No upstream headers may change browser state or supply executable code.
       const safe = /^(?:application\/(?:json|octet-stream|pdf|x-ndjson)|text\/(?:event-stream|plain)|image\/(?:png|jpeg|webp|gif)|video\/mp4|audio\/(?:mpeg|wav))(?:;|$)/i.test(type);
       const reply = { ...apiHeaders, 'Content-Type': safe ? type : 'application/octet-stream' };
+      if (summary && status === 200 && safe) {
+        // The connection agent hands off only an authenticated TLS socket.
+        // Site time (when supplied) is contained in the upstream interval.
+        const timing = ['prepare;dur=' + Math.round(requested - started),
+          'connect;dur=' + Math.round(connected - requested),
+          'upstream;dur=' + Math.round(performance.now() - connected)];
+        const site = incoming.headers['server-timing'];
+        if (compressed && typeof site === 'string' && /^site;dur=\d{1,7}$/.test(site)) timing.push(site);
+        reply['Server-Timing'] = timing.join(', ');
+      }
       for (const name of ['content-length','content-range','accept-ranges','content-disposition','x-artifact-part','x-artifact-sha256']) {
         if (incoming.headers[name]) reply[name] = incoming.headers[name];
       }

@@ -15,15 +15,18 @@ export function createSiteDraft(ref: () => Reference, text: () => string, write:
       ? JSON.stringify([siteScope(), item]) : '';
   });
   let epoch = 0;
+  let reading: AbortController | undefined;
+  let lastRead = -Infinity;
   const [saved, setSaved] = createSignal<Snapshot>();
   const [busy, setBusy] = createSignal(false);
   const [hint, setHint] = createSignal('');
   const [conflict, setConflict] = createSignal(false);
   const matching = () => saved()?.text === text();
 
-  async function call(target: Reference, action: string, params = {}): Promise<Response> {
+  async function call(target: Reference, action: string, params = {}, read?: AbortSignal): Promise<Response> {
+    const deadline = AbortSignal.timeout(9000);
     const response = await fetch('/api/v1/workbench', {
-      method: 'POST', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(9000),
+      method: 'POST', cache: 'no-store', redirect: 'error', signal: read ? AbortSignal.any([deadline, read]) : deadline,
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, ...target, ...params })
     });
     if (!response.ok) throw Error('未确认');
@@ -33,26 +36,39 @@ export function createSiteDraft(ref: () => Reference, text: () => string, write:
   async function refresh() {
     if (!context() || busy()) return;
     const seq = ++epoch;
+    reading?.abort();
+    const request = new AbortController();
+    reading = request;
     try {
-      const data = await call(ref(), 'draft');
+      const data = await call(ref(), 'draft', {}, request.signal);
       if (seq !== epoch) return;
+      lastRead = performance.now();
       if (saved() && data.revision !== saved()!.revision && text() && data.text !== text()) setConflict(true);
       setSaved(data);
     } catch {
-      if (seq === epoch) setSaved();
+      if (seq === epoch) { lastRead = -Infinity; setSaved(); }
+    } finally {
+      if (reading === request) reading = undefined;
     }
   }
 
   createEffect(on(context, () => {
     ++epoch;
+    reading?.abort();
+    lastRead = -Infinity;
     setBusy(false); setSaved(); setConflict(false); setHint('');
     void refresh();
   }));
   createEffect(on(text, () => setHint('')));
   onMount(() => {
     if (namedSite) {
-      window.addEventListener('focus', refresh);
-      onCleanup(() => { ++epoch; window.removeEventListener('focus', refresh); });
+      // Clicking inside the installed Web frame also fires focus. Avoid a
+      // second read on selection. Opening the draft box always refreshes.
+      const focus = () => {
+        if (!reading && performance.now() - lastRead >= 1500) void refresh();
+      };
+      window.addEventListener('focus', focus);
+      onCleanup(() => { ++epoch; reading?.abort(); window.removeEventListener('focus', focus); });
     }
   });
 

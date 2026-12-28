@@ -106,6 +106,7 @@ test('only negotiated viewer and narrow JSON reads pass gzip to the installed pa
       const reply = new PassThrough();
       reply.statusCode = 200;
       reply.headers = {'content-type':'application/json'};
+      reply.headers['server-timing'] = options.path === '/api/sessions' ? 'site;dur=13' : 'site;dur=8, secret;desc="private"';
       if (encoding) reply.headers['content-encoding'] = observed.length === 4 ? 'br' : 'gzip';
       call.emit('response', reply);
       reply.end(encoding ? require('node:zlib').gzipSync('{"doc":"内容"}') : '{}');
@@ -120,6 +121,7 @@ test('only negotiated viewer and narrow JSON reads pass gzip to the installed pa
       'X-TCode-Installed-Page':page.gate, Origin:page.origin,'Accept-Encoding':encoding}});
   const compressed = await read();
   assert.equal(compressed.headers.get('content-encoding'), 'gzip');
+  assert.equal(compressed.headers.get('server-timing'), null);
   assert.deepEqual(await compressed.json(), {doc:'内容'});
   assert.deepEqual(await (await read(undefined,'gzip;q=0')).json(), {});
   assert.deepEqual(await (await read('/api/sessions/sample')).json(), {});
@@ -132,10 +134,15 @@ test('only negotiated viewer and narrow JSON reads pass gzip to the installed pa
     '/api/async-completions', '/api/runtime/jobs/exec-' + '1'.repeat(32)]) {
     const doc = await load(path);
     assert.equal(doc.headers.get('content-encoding'), 'gzip');
+    const timing = doc.headers.get('server-timing');
+    assert.match(timing, /^prepare;dur=\d+, connect;dur=\d+, upstream;dur=\d+(, site;dur=13)?$/);
+    assert.equal(timing.includes('site;dur='), path === '/api/sessions');
     assert.deepEqual(await doc.json(), {doc:'内容'});
   }
   for (const path of ['/api/auth/context','/api/sessions/sample/side-chats','/api/files/read','/api/runtime/jobs/local']) {
-    assert.deepEqual(await (await load(path)).json(), {});
+    const doc = await load(path);
+    assert.equal(doc.headers.get('server-timing'), null);
+    assert.deepEqual(await doc.json(), {});
   }
   assert.deepEqual(await (await load('/api/sessions/sample',{Range:'bytes=1-3'})).json(), {});
 });

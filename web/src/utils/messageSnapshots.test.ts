@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { Message } from '../stores/session';
 import {
   hasNewVisibleReceipt,
+  markStationHistory,
+  initialStationHistory,
   mergeAndStabilizeVisibleMessages,
   shouldApplyHydratedSession,
   shouldApplySessionSelection,
@@ -9,6 +11,22 @@ import {
 } from './messageSnapshots';
 
 describe('messageSnapshots', () => {
+  it('coalesces only the opening poll, never another snapshot or an unseen job', async () => {
+    const messages: Message[] = [{role:'assistant', id:'msg-async-continuation-exec-1',
+      content:'done', presentation:'async_completion'}];
+    expect(initialStationHistory(messages)).toBeUndefined();
+    markStationHistory(messages);
+    const initial = initialStationHistory(messages)!;
+    expect(initial(messages, [])).toBe(true);
+    expect(initial(messages, [{id:'exec-1'}])).toBe(true);
+    expect(initial(messages, [{id:'exec-2'}])).toBe(false);
+    expect(initial([...messages], [])).toBe(false);
+    expect(initialStationHistory(messages)).toBeUndefined();
+    markStationHistory(messages);
+    await Promise.resolve();
+    expect(initialStationHistory(messages)).toBeUndefined();
+  });
+
   it('advances the station revision only for a changed receipt displayed with its original card', () => {
     const identifier = 'exec-' + 'f'.repeat(32);
     const event = {identifier, continuation_status: 'available'};

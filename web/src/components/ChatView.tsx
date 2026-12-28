@@ -18,7 +18,7 @@ import HumanReviewCard, { reviewReferences } from './HumanReviewCard';
 import MarkdownContent from './MarkdownContent';
 import { getChatRuntimeStatus, getSession, getSymphonyLocalIssues, hasActiveChatSocket } from '../api/client';
 import { collectProcessTools, isSubmissionReceipt, processElapsedLabel, type PresentedChatTurn } from '../utils/chatPresentation';
-import { hasNewVisibleReceipt, mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
+import { hasNewVisibleReceipt, initialStationHistory, mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
 import { chatPollDelayMs, createChatPoll } from '../utils/chatSocketLifecycle';
 import { followsChatBottom } from '../utils/scrollBoundary';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
@@ -576,6 +576,7 @@ export default function ChatView(props: ChatViewProps) {
     let timer: number | undefined;
     let consecutiveFailures = 0;
     let hasActiveAsyncIssue = false;
+    let initialHistory = namedSite ? initialStationHistory(untrack(sessionStore.messages)) : undefined;
     const activity = namedSite ? new AbortController() : undefined;
     onCleanup(() => activity?.abort());
 
@@ -584,7 +585,9 @@ export default function ChatView(props: ChatViewProps) {
     const ownsSnapshot = () => !disposed && pageVisible()
       && sessionStore.currentSessionId() === sessionId && !hasActiveChatSocket(sessionId);
 
-    const syncRuntimeStatus = async (): Promise<boolean> => {
+    const syncRuntimeStatus = async () => {
+      const fresh = initialHistory;
+      initialHistory = undefined;
       try {
         const [runtime, localIssuesData] = await Promise.all([
           getChatRuntimeStatus(sessionId),
@@ -592,10 +595,10 @@ export default function ChatView(props: ChatViewProps) {
             sessionIds: [sessionId], activity: true, signal: activity?.signal,
           } : undefined),
         ]);
-        if (!runtime) return false;
+        if (!runtime) return;
         // A new user turn may have started while this background poll was in
         // flight. Its live socket owns foreground state until it finishes.
-        if (!ownsSnapshot()) return true;
+        if (!ownsSnapshot()) return;
 
         hasActiveAsyncIssue = (Array.isArray(localIssuesData?.issues) ? localIssuesData.issues : [])
           .some((issue) => isActiveAsyncIssueState(issue?.state));
@@ -606,6 +609,10 @@ export default function ChatView(props: ChatViewProps) {
         const interruptGuidance = Boolean(runtime.pending_guidance_interrupt);
         // The status API separates chat ownership from detached descendants.
         const running = Boolean(runtime.running);
+        const currentHistory = !!fresh && !running && !hasActiveAsyncIssue && !waitingNextStep &&
+          !runtime.workflow_background_active && !runtime.child_session_active &&
+          !localIssuesData?.unavailable && Array.isArray(localIssuesData?.issues) &&
+          fresh(sessionStore.messages(), localIssuesData.issues);
 
         sessionStore.setSessionIsRunning(sessionId, running);
         if (sessionStore.getSessionRuntimeState(sessionId).questionRequest) {
@@ -626,10 +633,9 @@ export default function ChatView(props: ChatViewProps) {
             sessionStore.setSessionStatus(sessionId, '后台继续处理中...');
           }
         }
-        return true;
+        return { currentHistory };
       } catch (e) {
         console.error('Runtime status sync error:', e);
-        return false;
       }
     };
 
@@ -655,10 +661,12 @@ export default function ChatView(props: ChatViewProps) {
           const runtimeSynced = await syncRuntimeStatus();
           if (!ownsSnapshot()) return;
           const currentMessages = sessionStore.messages();
-          const latest = await getSession(sessionId, { bustCache: takeReceipt() });
+          const receipt = takeReceipt();
+          if (runtimeSynced?.currentHistory && !receipt) return;
+          const latest = await getSession(sessionId, { bustCache: receipt });
           if (!ownsSnapshot() || currentMessages !== sessionStore.messages()) return;
           const snapshotSynced = Boolean(latest?.session_id === sessionId && Array.isArray(latest.messages));
-          pollSucceeded = runtimeSynced || snapshotSynced;
+          pollSucceeded = !!runtimeSynced || snapshotSynced;
 
           if (snapshotSynced && latest) {
             const stableNext = mergeAndStabilizeVisibleMessages(currentMessages, latest.messages);
