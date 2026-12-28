@@ -241,6 +241,17 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   const [preferredHarnessModel, setPreferredHarnessModel] = createSignal('deepseek/deepseek-v4-flash');
   let modelLoadGeneration = 0;
   let agentCatalogLoadGeneration = 0;
+  // In a slow station an obsolete catalogue can hold a connection for
+  // an entire timeout. Scope cancellation to this composer, never to a
+  // model change, file upload, send or another instance of the settings UI.
+  let modelRead: AbortController | undefined;
+  let skillRead: AbortController | undefined;
+  onCleanup(() => {
+    modelLoadGeneration++;
+    agentCatalogLoadGeneration++;
+    modelRead?.abort();
+    skillRead?.abort();
+  });
 
 
   const updateLocalWikiContext = (page: WikiChatPage | null) => {
@@ -415,19 +426,21 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   const loadAgentCatalogForSession = async (
     sessionId?: string | null,
     workdirName?: string | null,
+    signal?: AbortSignal,
   ) => {
     const generation = ++agentCatalogLoadGeneration;
     const [agentData, teamCatalog] = await Promise.all([
       getAgents(
         String(sessionId || '').trim() || undefined,
         String(workdirName || '').trim() || undefined,
+        signal,
       ),
       getTeamCatalog(
         String(sessionId || '').trim() || undefined,
         String(workdirName || '').trim() || undefined,
       ),
     ]);
-    if (generation !== agentCatalogLoadGeneration) return;
+    if (generation !== agentCatalogLoadGeneration || signal?.aborted) return;
     hydrateTeamCatalog(teamCatalog);
 
     // /api/agents applies Agent.hidden and already includes visible team aliases.
@@ -811,15 +824,18 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     setCommandView(view); setCommandQuery(''); setHighlightedCommandIndex(0); setIsCommandMenuOpen(true);
   };
   const loadComposerSkills = async () => {
+    skillRead?.abort();
+    const signal = namedSite ? (skillRead = new AbortController()).signal : undefined;
     setSkillsLoading(true); setSkillsError('');
     const identity = composerIdentity(); const key = catalogSessionKey();
+    const current = () => !signal?.aborted && identity === composerIdentity() && key === catalogSessionKey();
     try {
       const workspace = sessionStore.currentSession()?.workspace_id || sessionStore.currentSession()?.workdir_name || '';
-      const catalog = await getSkillCatalog(workspace);
-      if (identity === composerIdentity() && key === catalogSessionKey()) setSkillCatalog(catalog.skills);
+      const catalog = await getSkillCatalog(workspace, signal);
+      if (current()) setSkillCatalog(catalog.skills);
     } catch (error) {
-      if (key === catalogSessionKey()) { setSkillCatalog([]); setSkillsError(error instanceof Error ? error.message : '技能加载失败'); }
-    } finally { if (key === catalogSessionKey()) setSkillsLoading(false); }
+      if (current()) { setSkillCatalog([]); setSkillsError(error instanceof Error ? error.message : '技能加载失败'); }
+    } finally { if (current()) setSkillsLoading(false); }
   };
   const executeBuiltin = async (name: string, args = '') => {
     if (name === 'help') { openCommandView('help'); return; }
@@ -906,6 +922,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   const loadAvailableModels = async (sessionId?: string | null, refreshOnly = false) => {
     if (refreshOnly && selectedRuntimeId() !== 'tcode-native') return;
     const generation = ++modelLoadGeneration;
+    modelRead?.abort();
+    const signal = namedSite ? (modelRead = new AbortController()).signal : undefined;
     setModelsLoading(true);
     const session = untrack(() => (
       sessionId
@@ -914,7 +932,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     ));
     const workspaceId = sessionWorkspaceId(session) || undefined;
     try {
-      const runtimeData = await getChatRuntimes(sessionId || undefined, workspaceId);
+      const runtimeData = await getChatRuntimes(sessionId || undefined, workspaceId, signal);
       if (generation !== modelLoadGeneration) return;
       const availableRuntimes = runtimeData.runtimes || [];
       setRuntimeOptions(availableRuntimes);
@@ -949,7 +967,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
         setRuntimeLoadError('');
         return;
       }
-      const modelData = await getModels(sessionId || undefined, workspaceId);
+      const modelData = await getModels(sessionId || undefined, workspaceId, signal);
       if (generation !== modelLoadGeneration) return;
       if (sessionId && sessionStore.currentSessionId() !== sessionId) return;
 
@@ -1138,7 +1156,9 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   createEffect(on(catalogSessionKey, (key) => {
     const [sessionId, workdir, workdirName] = JSON.parse(key);
     void loadPluginCommandsForSession(workdir || undefined);
-    void loadAgentCatalogForSession(sessionId, workdirName);
+    const agents = namedSite ? new AbortController() : undefined;
+    onCleanup(() => agents?.abort());
+    void loadAgentCatalogForSession(sessionId, workdirName, agents?.signal);
     setSkillCatalog([]);
     closeCommandMenu('if-idle');
     setCommandFeedback('');
@@ -1276,6 +1296,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
     setModelChangePending(true);
     // Invalidate a model-list response that started before this selection.
     modelLoadGeneration += 1;
+    modelRead?.abort();
     const prev = activeModel();
     const sessionId = sessionStore.currentSessionId() || undefined;
     const workspaceId = sessionWorkspaceId(sessionStore.currentSession()) || undefined;

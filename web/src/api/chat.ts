@@ -2137,12 +2137,13 @@ function normalizeChatGuidanceQueue(
   return normalized;
 }
 
-export async function getChatGuidanceQueue(sessionId: string): Promise<ChatGuidanceQueue> {
+export async function getChatGuidanceQueue(sessionId: string, signal?: AbortSignal): Promise<ChatGuidanceQueue> {
   if (!sessionId) {
     throw new Error('没有活动会话');
   }
 
-  const resp = await fetch(`${API_BASE}/api/chat/guidance/${encodeURIComponent(sessionId)}`);
+  const url = `${API_BASE}/api/chat/guidance/${encodeURIComponent(sessionId)}`;
+  const resp = await (signal ? fetch(url, { signal }) : fetch(url));
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(String(data?.detail || data?.error || '读取排队指导失败'));
@@ -2174,7 +2175,7 @@ export async function deleteChatGuidanceItem(
 
 const recoverablePermissions = new WeakSet<object>();
 const latestPermissionPoll = new Map<string, symbol>();
-export async function getChatRuntimeStatus(sessionId: string): Promise<ChatRuntimeStatus | null> {
+export async function getChatRuntimeStatus(sessionId: string, signal?: AbortSignal): Promise<ChatRuntimeStatus | null> {
   // Callers may start polling inside a Solid effect: this snapshot must not
   // subscribe that effect to the runtime state it is about to update.
   const questionAtStart = untrack(() => sessionStore.getSessionRuntimeState(sessionId).questionRequest);
@@ -2187,10 +2188,11 @@ export async function getChatRuntimeStatus(sessionId: string): Promise<ChatRunti
   const last = tracker?.last;
   latestPermissionPoll.set(pollKey, poll);
   try {
-    const resp = await fetch(`${API_BASE}/api/chat/status/${encodeURIComponent(sessionId)}`);
+    const url = `${API_BASE}/api/chat/status/${encodeURIComponent(sessionId)}`;
+    const resp = await (signal ? fetch(url, { signal }) : fetch(url));
     if (!resp.ok) return null;
     const data = await resp.json();
-    if (composerIdentity() !== identity || (data.session_id && data.session_id !== sessionId)) return null;
+    if (signal?.aborted || composerIdentity() !== identity || (data.session_id && data.session_id !== sessionId)) return null;
     if (latestPermissionPoll.get(pollKey) === poll && 'active_desktop_permission_mode' in data) {
       sessionStore.setSessionDesktopApprovalStatus(sessionId, data.permission_review ?? null,
         data.active_desktop_permission_mode ?? null);

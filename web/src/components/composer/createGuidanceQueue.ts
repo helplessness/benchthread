@@ -17,6 +17,8 @@ function loadDismissedGuidance(): string[] {
 /** Own the active session's guidance queue and its polling lifetime. */
 export function createGuidanceQueue() {
   const [activeTurn, setActiveTurn] = createSignal('');
+  let pendingRead: AbortController | undefined;
+  onCleanup(() => pendingRead?.abort());
   let refreshGeneration = 0;
   let refreshing = false;
   const [guidanceQueue, setGuidanceQueue] = createSignal<ChatGuidanceQueueItem[]>([]);
@@ -69,6 +71,8 @@ export function createGuidanceQueue() {
     // A slow site can take longer than one polling interval. Polls cannot
     // supersede an unfinished read. Explicit actions still force a refresh.
     const seq = ++refreshGeneration;
+    pendingRead?.abort();
+    pendingRead = undefined;
     refreshing = true;
     const sessionId = sessionStore.currentSessionId();
     if (showLoading) {
@@ -80,15 +84,16 @@ export function createGuidanceQueue() {
       refreshing = false;
       return null;
     }
+    const signal = namedSite ? (pendingRead = new AbortController()).signal : undefined;
     try {
-      const queue = await getChatGuidanceQueue(sessionId);
-      if (sessionStore.currentSessionId() === queue.session_id && seq === refreshGeneration) {
+      const queue = await (signal ? getChatGuidanceQueue(sessionId, signal) : getChatGuidanceQueue(sessionId));
+      if (!signal?.aborted && sessionStore.currentSessionId() === queue.session_id && seq === refreshGeneration) {
         setActiveTurn(queue.active_turn_id || '');
         setGuidanceQueue(queue.items);
       }
       return queue;
     } catch (e) {
-      if (showLoading) {
+      if (showLoading && !signal?.aborted) {
         console.error('Failed to load guidance queue:', e);
       }
       return null;

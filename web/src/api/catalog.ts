@@ -4,17 +4,18 @@ import type { TeamCatalogEntry } from '../utils/teamRegistry';
 
 const API_BASE = '';
 
-export async function getAgents(sessionId?: string, workdirName?: string) {
+export async function getAgents(sessionId?: string, workdirName?: string, signal?: AbortSignal) {
   try {
     const params = new URLSearchParams();
     if (sessionId) params.set('session_id', sessionId);
     if (workdirName) params.set('workdir_name', workdirName);
     const suffix = params.size > 0 ? `?${params.toString()}` : '';
-    const resp = await fetch(`${API_BASE}/api/agents${suffix}`);
+    const url = `${API_BASE}/api/agents${suffix}`;
+    const resp = await (signal ? fetch(url, { signal }) : fetch(url));
     const data = await resp.json();
     return data.agents || [];
   } catch (e) {
-    console.error('Agents error:', e);
+    if (!signal?.aborted) console.error('Agents error:', e);
     return [];
   }
 }
@@ -112,19 +113,19 @@ export type ChatRuntimeOption = {
 
 // Both requests must use the same workspace, including on retry. A 410 from a
 // previously removed workspace can otherwise be reused by the HTTP cache.
-function fetchModelCatalog(path: '/api/chat/runtimes' | '/api/models', sessionId?: string, workspaceId?: string) {
+function fetchModelCatalog(path: '/api/chat/runtimes' | '/api/models', sessionId?: string, workspaceId?: string, signal?: AbortSignal) {
   const params = new URLSearchParams();
   if (sessionId) params.set('session_id', sessionId);
   if (workspaceId) params.set('workspace_id', workspaceId);
-  return fetch(`${API_BASE}${path}${params.size ? `?${params}` : ''}`, { cache: 'no-store' });
+  return fetch(`${API_BASE}${path}${params.size ? `?${params}` : ''}`, { cache: 'no-store', signal });
 }
 
-export async function getChatRuntimes(sessionId?: string, workspaceId?: string): Promise<{
+export async function getChatRuntimes(sessionId?: string, workspaceId?: string, signal?: AbortSignal): Promise<{
   default_runtime_id: string;
   preferred_model_id: string;
   runtimes: ChatRuntimeOption[];
 }> {
-  const resp = await fetchModelCatalog('/api/chat/runtimes', sessionId, workspaceId);
+  const resp = await fetchModelCatalog('/api/chat/runtimes', sessionId, workspaceId, signal);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(String(data.detail || `Harness 列表请求失败 (${resp.status})`));
@@ -164,8 +165,8 @@ export async function getChatRuntimes(sessionId?: string, workspaceId?: string):
   };
 }
 
-export async function getModels(sessionId?: string, workspaceId?: string): Promise<{ current_model: string; models: ModelOption[]; config_scope?: string; config_workdir?: string }> {
-  const resp = await fetchModelCatalog('/api/models', sessionId, workspaceId);
+export async function getModels(sessionId?: string, workspaceId?: string, signal?: AbortSignal): Promise<{ current_model: string; models: ModelOption[]; config_scope?: string; config_workdir?: string }> {
+  const resp = await fetchModelCatalog('/api/models', sessionId, workspaceId, signal);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(String(data.detail || `模型列表请求失败 (${resp.status})`));

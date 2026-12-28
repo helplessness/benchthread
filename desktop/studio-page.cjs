@@ -47,6 +47,29 @@ async function asset(base, file) {
   return fs.readFile(resolved);
 }
 
+// A successful status can precede a stalled or broken body. Keep a small
+// detail private to this request until complete, even for chunked gzip.
+// Large responses switch to streaming and can never restart mid-stream.
+async function readDetail(incoming, signal) {
+  const chunks = [];
+  let size = 0;
+  const timer = setTimeout(() => {
+    incoming.destroy(Object.assign(new Error('stalled detail body'), { code: 'ETIMEDOUT' }));
+  }, 1800);
+  try {
+    for await (const part of incoming.iterator({ destroyOnReturn: false })) {
+      signal.throwIfAborted();
+      chunks.push(part);
+      size += part.length;
+      if (size >= 65536) return { bytes: Buffer.concat(chunks, size), stream: true };
+      timer.refresh();
+    }
+    return { bytes: Buffer.concat(chunks, size), stream: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function createPage({ root, assets, owner, station, binding, authorize, valid, sharedPools }) {
   expect(/^http:\/\/127\.0\.0\.1:\d+$/.test(owner));
   const endpoint = new URL(station);
@@ -158,7 +181,7 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     let received = false;
     // A reused VPN socket may look healthy well after packets stop flowing.
     // For interactive, bodyless detail reads only, spend the existing retry
-    // earlier. Never start two requests together or interrupt a response.
+    // earlier. Never start two requests together or replay visible bytes.
     const detail = summary && !retried && (
       /^\/api\/(?:sessions\/[a-zA-Z0-9_:-]{1,160}|runtime\/jobs\/exec-[a-f0-9]{32})$/.test(route) ||
       (route.startsWith('/api/symphony/local-issues?') && new URL(route, origin).searchParams.has('receipt_session_id'))
@@ -233,6 +256,26 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
         reply['Content-Encoding'] = 'gzip';
       }
       if (!safe) reply['content-disposition'] = 'attachment';
+      if (detail && status === 200 && /^application\/json(?:;|$)/i.test(type) &&
+          !reply['content-range'] && Number(reply['content-length'] || 0) <= 65536) {
+        void readDetail(incoming, signal).then(({ bytes, stream }) => {
+          if (!alive() || signal.aborted) {
+            incoming.destroy();
+            return problem(out, 401);
+          }
+          out.writeHead(status, reply);
+          if (!stream) return out.end(bytes);
+          out.write(bytes);
+          return pipeline(incoming, out);
+        }, error => {
+          incoming.destroy();
+          if (signal.aborted) return;
+          if (alive() && !out.headersSent &&
+              ['ECONNRESET', 'ERR_STREAM_PREMATURE_CLOSE', 'ETIMEDOUT'].includes(error.code)) return retry();
+          problem(out, 503);
+        }).catch(() => out.destroy());
+        return;
+      }
       out.writeHead(status, reply);
       void pipeline(incoming, out).catch(() => out.destroy());
     });

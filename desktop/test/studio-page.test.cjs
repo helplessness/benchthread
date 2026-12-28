@@ -251,6 +251,56 @@ test('only an entirely silent reused detail read recovers early, at most once', 
   ]);
 });
 
+test('partial detail bodies recover before display only, without joining attempts', async t => {
+  const { PassThrough } = require('node:stream');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-body-'));
+  t.after(() => fs.rm(root, {recursive:true,force:true}));
+  const calls = new Map();
+  let valid = true;
+  const page = await createPage({ root, owner:'http://127.0.0.1:9345', assets:root,
+    station:'https://10.20.30.40:18663', binding:'mine', authorize:async () => 'current', valid:()=>valid });
+  t.after(()=>page.close());
+  t.mock.method(require('node:https'), 'request', ({ path, method }) => {
+    const key = path.split('/').at(-1);
+    const attempt = (calls.get(key) || 0) + 1;
+    calls.set(key, attempt);
+    const request = new PassThrough();
+    request.setTimeout = () => {};
+    request.resume();
+    request.once('finish', () => {
+      const doc = new PassThrough();
+      doc.statusCode = 200;
+      doc.headers = {'content-type':'application/json'};
+      if (key === 'denied' && attempt === 2) doc.statusCode = 403;
+      request.emit('response', doc);
+      if (key === 'large') {
+        doc.write('a'.repeat(65536));
+        setImmediate(()=>doc.end('tail'));
+      } else if (key === 'retired') {
+        valid = false;
+        doc.end('private');
+      } else if (attempt === 1 && method === 'GET') {
+        doc.write('incomplete');
+        if (key !== 'hang') setImmediate(() => doc.destroy(Object.assign(new Error('reset'), { code:'ECONNRESET' })));
+      } else doc.end(key === 'denied' ? 'forbidden' : 'replacement');
+    });
+    return request;
+  });
+  const read = key => fetch(page.origin + '/api/sessions/' + key, {headers:{'X-TCode-Installed-Page':page.gate}});
+  await Promise.all(['hang', 'reset', 'denied'].map(async key => {
+    const response = await read(key);
+    assert.equal(response.status, key === 'denied' ? 403 : 200);
+    assert.equal(await response.text(), key === 'denied' ? 'forbidden' : 'replacement');
+    assert.equal(calls.get(key), 2);
+  }));
+  assert.equal(await (await read('large')).text(), 'a'.repeat(65536) + 'tail');
+  assert.equal(calls.get('large'), 1);
+  const denied = await read('retired');
+  assert.equal(denied.status,401);
+  assert.doesNotMatch(await denied.text(), /private/);
+  assert.equal(calls.get('retired'),1);
+});
+
 test('late denial after rotation keeps the Web page, retries one read and no writes', async t => {
   const { PassThrough } = require('node:stream');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-rotation-'));

@@ -579,6 +579,9 @@ export default function ChatView(props: ChatViewProps) {
     let initialHistory = namedSite ? initialStationHistory(untrack(sessionStore.messages)) : undefined;
     const activity = namedSite ? new AbortController() : undefined;
     onCleanup(() => activity?.abort());
+    const readRuntime = () => activity
+      ? getChatRuntimeStatus(sessionId, activity.signal)
+      : getChatRuntimeStatus(sessionId);
 
     // A response can outlive both the selected session and this effect (even
     // when the user switches away and back). A live socket owns newer turns.
@@ -590,7 +593,7 @@ export default function ChatView(props: ChatViewProps) {
       initialHistory = undefined;
       try {
         const [runtime, localIssuesData] = await Promise.all([
-          getChatRuntimeStatus(sessionId),
+          readRuntime(),
           getSymphonyLocalIssues(200, sessionId, namedSite ? {
             sessionIds: [sessionId], activity: true, signal: activity?.signal,
           } : undefined),
@@ -655,7 +658,7 @@ export default function ChatView(props: ChatViewProps) {
         const hasLiveSocket = hasActiveChatSocket(sessionId);
         if (hasLiveSocket) {
           // A live socket does not guarantee receipt of an earlier question.
-          pollSucceeded = Boolean(await getChatRuntimeStatus(sessionId));
+          pollSucceeded = Boolean(await readRuntime());
         }
         if (!hasLiveSocket) {
           const runtimeSynced = await syncRuntimeStatus();

@@ -1,10 +1,26 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { getChatRuntimes, getModels, pluginPanelQuery, selectModel } from './client';
+import { getAgents, getChatRuntimes, getModels, getSkillCatalog, pluginPanelQuery, selectModel } from './client';
 
 describe('model API client', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('passes the composer cancellation to its catalogues without aborting settings reads', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) });
+    vi.stubGlobal('fetch', fetchMock);
+    const reader = new AbortController();
+    await Promise.all([
+      getAgents('session-1', 'ws', reader.signal),
+      getChatRuntimes('session-1', 'ws', reader.signal),
+      getModels('session-1', 'ws', reader.signal),
+      getSkillCatalog('ws', reader.signal),
+      getModels('session-1', 'ws'),
+    ]);
+    reader.abort();
+    expect(fetchMock.mock.calls.map(([, init]) => init?.signal?.aborted))
+      .toEqual([true, true, true, true, undefined]);
   });
 
   it('sends the active workspace together with the session id', async () => {

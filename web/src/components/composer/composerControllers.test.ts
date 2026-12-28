@@ -341,6 +341,33 @@ describe('composer guidance queue', () => {
     expect(api.getChatGuidanceQueue).toHaveBeenCalledTimes(3);
   });
 
+  it('releases pending site reads when switching A to B to A, keeping only the last turn', async () => {
+    site.enabled = true;
+    const [id, setId] = createSignal('session-1');
+    store.currentSessionId = id;
+    const pending: Array<(turn: string) => void> = [];
+    api.getChatGuidanceQueue.mockImplementation((session: string) => new Promise(resolve => {
+      pending.push(turn => resolve({ session_id: session, active_turn_id: turn, items: [] }));
+    }));
+    const { queue, dispose } = createRoot(dispose => ({ queue: createGuidanceQueue(), dispose }));
+    try {
+      setId('session-2');
+      setId('session-1');
+      const reads = api.getChatGuidanceQueue.mock.calls.map(call => call[1] as AbortSignal);
+      expect(reads.map(read => read.aborted)).toEqual([true, true, false]);
+      pending[2]('current');
+      pending[1]('other');
+      pending[0]('old');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(queue.activeTurn()).toBe('current');
+      setId('session-3');
+      const last = api.getChatGuidanceQueue.mock.calls[3][1] as AbortSignal;
+      expect(last.aborted).toBe(false);
+      dispose();
+      expect(last.aborted).toBe(true);
+    } finally { dispose(); }
+  });
+
   it('polls only active queues and stops on disposal', async () => {
     store.isRunning = () => true;
     api.getChatGuidanceQueue.mockResolvedValue({ session_id: 'session-1', items: [] });

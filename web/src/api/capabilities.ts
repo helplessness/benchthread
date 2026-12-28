@@ -200,9 +200,10 @@ const skillWorkspaceQuery = (workspaceId = '') => {
   return value ? `?workspace_id=${encodeURIComponent(value)}` : '';
 };
 
-export async function getSkillCatalog(workspaceId = ''): Promise<SkillCatalogResponse> {
+export async function getSkillCatalog(workspaceId = '', signal?: AbortSignal): Promise<SkillCatalogResponse> {
   if (namedSite && !workspaceId.trim()) return { skills: [], agents: [] };
-  const resp = await fetch(`${API_BASE}/api/skills${skillWorkspaceQuery(workspaceId)}`);
+  const url = `${API_BASE}/api/skills${skillWorkspaceQuery(workspaceId)}`;
+  const resp = await (signal ? fetch(url, { signal }) : fetch(url));
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(String(data.detail || '无法加载技能目录'));
