@@ -628,30 +628,32 @@ class SessionManager:
             return site_history.private(session)
         return True
 
+    @staticmethod
+    def _inspect_page(paths):
+        """One directory scan per unchanged folder, one binding per visible workspace."""
+        visible = set(preflight.visible_ids(paths))
+        if not os.environ.get("TCODE_SITE_ORIGIN"):
+            return visible, None
+        from ..server import site_history
+        return visible, site_history.read_bindings(paths[s] for s in visible)
+
+    @classmethod
+    def _visible_after_read(cls, rows, owner, visible, bindings):
+        if bindings is not None:
+            from ..server import site_history
+        return [s for sid, directory, s in rows if sid in visible and cls._sessions.get(sid) is s
+                and s.id == sid and s.workdir == directory and cls._matches_identity(s, **owner)
+                and (bindings is None or site_history.private_in_batch(s, bindings))]
+
     @classmethod
     async def visible_rows(cls, candidates, **owner):
-        """Filter a bounded in-memory selection without holding a permission cache.
-
-        Only immutable IDs and directories cross to the thread. The event loop
-        rechecks row identity, ownership and transcript visibility after the I/O.
-        """
+        """Only IDs and paths cross the thread boundary. Recheck live rows on return."""
         rows = [(s.id, s.workdir, s) for s in candidates if cls._matches_identity(s, **owner)]
         if not rows:
             return []
-        site = bool(os.environ.get("TCODE_SITE_ORIGIN"))
-        if site:
-            from ..server import site_history
         paths = {sid: directory for sid, directory, _ in rows}
-
-        def inspect():
-            visible = set(preflight.visible_ids(paths))
-            bindings = site_history.read_bindings(paths[s] for s in visible) if site else {}
-            return visible, bindings
-
-        visible, bindings = await asyncio.to_thread(inspect)
-        return [s for sid, directory, s in rows if sid in visible and cls._sessions.get(sid) is s
-                and s.id == sid and s.workdir == directory and cls._matches_identity(s, **owner)
-                and (not site or site_history.private_in_batch(s, bindings))]
+        page = await asyncio.to_thread(cls._inspect_page, paths)
+        return cls._visible_after_read(rows, owner, *page)
 
     @classmethod
     def _load_from_disk(cls):
@@ -1888,6 +1890,14 @@ class SessionManager:
     ) -> dict[str, Session]:
         """Get all sessions (sync version)"""
         cls._load_from_disk()
+        if os.environ.get("TCODE_SITE_ORIGIN"):
+            # The Web usage panel runs in a worker. Use the same per-read checks
+            # as the session list, including a fresh binding after each refresh.
+            owner = dict(tenant_id=tenant_id, user_id=user_id, workspace_id=workspace_id)
+            rows = [(sid, s.workdir, s) for sid, s in tuple(cls._sessions.items())
+                    if cls._matches_identity(s, **owner)]
+            page = cls._inspect_page({sid: directory for sid, directory, _ in rows})
+            return {s.id: s for s in cls._visible_after_read(rows, owner, *page)}
         return {
             session_id: session
             for session_id, session in tuple(cls._sessions.items())

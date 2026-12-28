@@ -63,6 +63,100 @@ def conversations(monkeypatch):
     return owner, marker, reads, checks, sessions
 
 
+def test_usage_scan_rechecks_each_owned_transcript_but_binds_each_folder_once(conversations, monkeypatch):
+    owner, marker, reads, checks, sessions = conversations
+    batches = []
+    inspect = preflight.visible_ids
+
+    def visible(ids):
+        batches.append(set(ids))
+        return inspect(ids)
+
+    monkeypatch.setattr(preflight, "visible_ids", visible)
+    listed = SessionManager.get_all_sync(**owner)
+    assert "root" in listed and "leaf" in listed
+    assert not {"deleted", "mixed", "hidden", "previous", "imported", "foreign"} & listed.keys()
+    assert batches == [set(checks)] == [sessions.keys() - {"foreign"}]
+    assert len(reads) == 1
+    marker["generation"] = 4
+    assert not SessionManager.get_all_sync(**owner)
+    assert len(reads) == len(batches) == 2
+
+
+def test_usage_scan_does_not_return_a_replaced_or_moved_row(conversations, monkeypatch):
+    owner, _, _, _, sessions = conversations
+    lookup = site_history.read_bindings
+
+    def change(directories):
+        result = lookup(directories)
+        sessions.pop("root")
+        sessions["leaf"].workdir = "/test/another"
+        sessions["child"].user_id = "someone"
+        return result
+
+    monkeypatch.setattr(site_history, "read_bindings", change)
+    listed = SessionManager.get_all_sync(**owner)
+    assert "other0" in listed
+    assert not {"root", "leaf", "child"} & listed.keys()
+
+
+def test_web_list_projects_fresh_batched_runtime_and_receipts(tmp_path, monkeypatch):
+    from tcode_agent.runtime import TaskRuntimeStore, task_runtime_db
+    from tcode_agent.server import sessions_api
+    from tcode_agent.session import notification_reads
+
+    reads, opened = [], []
+    seen = {}
+    connection = task_runtime_db.connection
+
+    def read(ids):
+        reads.append(set(ids))
+        return dict(seen)
+
+    def track(workdir, **kwargs):
+        if not kwargs.get("write"):
+            opened.append(workdir)
+        return connection(workdir, **kwargs)
+
+    monkeypatch.setattr(site_history, "configured", lambda: True)
+    monkeypatch.setattr(sessions_api, "_workdir_name_from_path", lambda path, _: Path(path).name)
+    monkeypatch.setattr(sessions_api.ServerState, "get_workdir", lambda: str(tmp_path))
+    monkeypatch.setattr(notification_reads, "read_receipts", read)
+    monkeypatch.setattr(task_runtime_db, "connection", track)
+    dirs = [str((tmp_path / name).resolve()) for name in ("red", "blue", "empty")]
+    rows = []
+    for sid, path in zip(("one", "two", "three", "four"), (dirs[0], dirs[1], dirs[0], dirs[2])):
+        event = dict(id="notice", session_id=sid, identifier="exec-" + sid,
+                     status="completed", delivery_status="delivered")
+        rows.append(Session(id=sid, workdir=path, workspace_id=Path(path).name,
+                            user_id="alice", tenant_id="lab",
+                            metadata=dict(private_site="lab", async_completion_events=[event])))
+    TaskRuntimeStore.record_event(runtime_id="job", runtime_kind="mcp_job", session_id="one",
+                                  workdir=dirs[0], status="queued", metadata={"site_execution": "exec-one"})
+    TaskRuntimeStore.record_event(runtime_id="tool", runtime_kind="agent_tool", session_id="two",
+                                  workdir=dirs[1], status="waiting_external")
+    # An ID from another tracker must not change the empty summary of "three".
+    TaskRuntimeStore.record_event(runtime_id="other", runtime_kind="agent_tool", session_id="three",
+                                  workdir=dirs[1], status="running")
+    expected = [sessions_api._serialize_session_summary(row) for row in rows]
+    opened.clear()
+    reads.clear()
+    projected = sessions_api._serialize_session_page(rows)
+    assert projected == expected
+    assert sorted(opened) == sorted(dirs)
+    assert reads == [{row.id for row in rows}]
+    assert projected[0]["task_runtime"]["counts"]["completed"] == 1
+    assert projected[2]["task_runtime"]["active_total"] == 0
+    assert not Path(dirs[-1]).exists()
+    seen[("one", "notice")] = "2026-01-02T03:04:05Z"
+    TaskRuntimeStore.record_event(runtime_id="tool", runtime_kind="agent_tool", session_id="two",
+                                  workdir=dirs[1], status="failed")
+    second = sessions_api._serialize_session_page(rows)
+    assert [r["async_completion_unread_count"] for r in second] == [0, 1, 1, 1]
+    assert second[1]["task_runtime"]["counts"]["failed"] == 1
+    assert len(opened) == 6 and len(reads) == 2
+
+
 def test_workbench_rechecks_one_binding_per_directory_not_per_chat(conversations, monkeypatch):
     from tcode_agent.server import workbench
 

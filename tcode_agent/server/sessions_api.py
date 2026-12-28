@@ -481,7 +481,19 @@ async def preview_or_apply_fork_file(session_id: str, payload: ForkFileRequest, 
         raise HTTPException(409, str(exc) if isinstance(exc, ValueError) else "文件无法安全访问") from exc
 
 
-def _serialize_session_summary(session: Session) -> dict[str, Any]:
+def _serialize_session_page(rows: list[Session]) -> list[dict[str, Any]]:
+    """Project an already authorized Web list. No snapshot outlives this read."""
+    if not rows or not site_history.configured():
+        return [_serialize_session_summary(s) for s in rows]
+    from ..runtime import TaskRuntimeStore
+    from ..session.notification_reads import read_receipts
+
+    summaries = TaskRuntimeStore.list_summaries(rows, default_workdir=ServerState.get_workdir())
+    receipts = read_receipts(s.id for s in rows if (s.metadata or {}).get("async_completion_events"))
+    return [_serialize_session_summary(s, runtime_summary=summaries[s.id], receipts=receipts) for s in rows]
+
+
+def _serialize_session_summary(session: Session, *, runtime_summary=None, receipts=None) -> dict[str, Any]:
     session_context = _workspace_context_from_request(
         None,
         tenant_id=str(getattr(session, "tenant_id", "") or ""),
@@ -490,6 +502,8 @@ def _serialize_session_summary(session: Session) -> dict[str, Any]:
     )
     summary = serialize_session_summary(
         session,
+        runtime_summary=runtime_summary,
+        receipts=receipts,
         default_workdir=ServerState.get_workdir(),
         session_context=session_context,
         workdir_name=_workdir_name_from_path,
@@ -805,10 +819,7 @@ async def list_sessions(
         "tenant_id": workspace_context.tenant_id,
         "user_id": workspace_context.user_id,
         "workspace_id": filter_workspace or "",
-        "sessions": [
-            _serialize_session_summary(s)
-            for s in sorted(root_by_id.values(), key=_sort_key)
-        ]
+        "sessions": _serialize_session_page(sorted(root_by_id.values(), key=_sort_key))
     }
     if include_archive_counts:
         archive_counts: dict[str, int] = {}

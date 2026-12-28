@@ -500,6 +500,25 @@ class TaskRuntimeStore:
         """
 
         normalized_session_id = str(session_id or "").strip()
+        workdir = str(storage.workspace_path(workdir))
+        connection = storage.connection(workdir) if normalized_session_id or event_limit else nullcontext()
+        return cls._summary(normalized_session_id, session_metadata, item_limit, event_limit, connection)
+
+    @classmethod
+    def list_summaries(cls, sessions, *, default_workdir: str) -> dict[str, dict[str, Any]]:
+        """Read one workspace at a time, closing its snapshot before opening the next."""
+        groups = {}
+        for session in sessions:
+            groups.setdefault(session.workdir or default_workdir, []).append(session)
+        result = {}
+        for workdir, rows in groups.items():
+            with storage.connection(str(storage.workspace_path(workdir))) as snapshot:
+                for row in rows:
+                    result[row.id] = cls._summary(row.id.strip(), row.metadata, 0, 0, nullcontext(snapshot))
+        return result
+
+    @classmethod
+    def _summary(cls, normalized_session_id, session_metadata, item_limit, event_limit, connection):
         # The station owns the live job. Its local index is an immutable link,
         # so resolve the queued link and the waiting tool from the same receipt
         # used by the conversation. Never mutate runtime history on a read.
@@ -523,13 +542,12 @@ class TaskRuntimeStore:
         recent_events: list[dict[str, Any]] = []
         total = resolved_total = 0
         updated_at = 0.0
-        workdir = str(storage.workspace_path(workdir))
-        connection = storage.connection(workdir) if normalized_session_id or event_limit else nullcontext()
         with connection as db:
             if db is not None:
                 conn, scope_id = db
                 # Keep counts, visible payloads and event hydration on the same snapshot.
-                conn.execute("BEGIN")
+                if not conn.in_transaction:
+                    conn.execute("BEGIN")
                 if normalized_session_id:
                     rows = conn.execute(
                         """

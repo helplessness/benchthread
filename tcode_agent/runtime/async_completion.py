@@ -152,10 +152,10 @@ async def _notification_sessions(session_id="", *, unread_filter=None, **owner):
     return sessions
 
 
-def unread_completion_count(session: Optional[Session]) -> int:
+def unread_completion_count(session: Optional[Session], *, receipts=None) -> int:
     return sum(
         1
-        for event in session_completion_events(session)
+        for event in session_completion_events(session, receipts=receipts)
         if not str(event.get("read_at") or "").strip()
     )
 

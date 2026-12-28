@@ -209,6 +209,8 @@ def _completed_reply_id(session: Session, messages) -> str:
 def serialize_session_summary(
     session: Session,
     *,
+    runtime_summary: dict[str, Any] | None = None,
+    receipts=None,
     default_workdir: str,
     session_context: Any,
     workdir_name: Callable[[str, Any], str],
@@ -227,7 +229,7 @@ def serialize_session_summary(
     message_preview = message_preview[:240]
 
     session_workdir = str(getattr(session, "workdir", "") or "")
-    task_runtime = TaskRuntimeStore.summary_for_session(
+    task_runtime = runtime_summary if runtime_summary is not None else TaskRuntimeStore.summary_for_session(
         session.id,
         workdir=session_workdir or default_workdir,
         item_limit=0,
@@ -250,7 +252,7 @@ def serialize_session_summary(
         "message_count": len(visible_messages),
         "message_preview": message_preview,
         "completed_reply_id": _completed_reply_id(session, visible_messages),
-        "async_completion_unread_count": unread_completion_count(session),
+        "async_completion_unread_count": unread_completion_count(session, receipts=receipts),
         "usage": session_own_usage(session),
         "goal_terminal_status": _goal_terminal_status(session, visible_messages),
         "goal_status": _current_goal_status(session, visible_messages),
