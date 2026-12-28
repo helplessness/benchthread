@@ -144,6 +144,16 @@ export function hasCompleteSiteReceipt(w: JobWorkspace) {
     !!w.result_revision && Array.isArray(w.timeline) && w.timeline.length > 0;
 }
 
+// A completed receipt has no live cursor to refresh. Replacing an identical
+// board row or updating a chat must not restart the user's disclosure read.
+export function sameCompletedReceipt(a: JobWorkspace, b: JobWorkspace) {
+  return hasCompleteSiteReceipt(a) && hasCompleteSiteReceipt(b) &&
+    a.tenant_id === b.tenant_id && a.user_id === b.user_id &&
+    a.workspace_id === b.workspace_id && a.workspace_generation === b.workspace_generation &&
+    a.session_id === b.session_id && a.job_id === b.job_id && a.issue_identifier === b.issue_identifier &&
+    a.result_revision === b.result_revision && a.completed_at === b.completed_at;
+}
+
 export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
   const [hydratedWorkspace, setHydratedWorkspace] = createSignal<JobWorkspace | null>(null);
   const [runtimeJob, setRuntimeJob] = createSignal<RuntimeJob | null>(null);
@@ -579,19 +589,26 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
   });
 
   const lazyRuntime = createMemo(() => namedSite && hasCompleteSiteReceipt(effectiveWorkspace()));
+  // Only the technical lookup is stable. The visible row, result rights,
+  // cancellation controls and timeline always use the current projection.
+  const runtimeSource = createMemo<JobWorkspace>(() => effectiveWorkspace(), {}, {
+    equals: (a, b) => namedSite && sameCompletedReceipt(a, b),
+  });
   const [showTechnical, setShowTechnical] = createSignal(false);
   let runtimeScope = '';
   createEffect(() => {
-    const jobId = effectiveJobId();
-    const currentSession = sessionStore.currentSession();
+    const workspace = runtimeSource();
+    const jobId = resolveWorkspaceJobId(workspace);
+    const lazy = namedSite && hasCompleteSiteReceipt(workspace);
+    const currentSession = lazy ? undefined : sessionStore.currentSession();
     const sessionId = String(
-      effectiveWorkspace().session_id || currentSession?.session_id || '',
+      workspace.session_id || currentSession?.session_id || '',
     ).trim();
     const workspaceId = String(
-      effectiveWorkspace().workspace_id || currentSession?.workspace_id || '',
+      workspace.workspace_id || currentSession?.workspace_id || '',
     ).trim();
-    const workspace = effectiveWorkspace();
-    const scope = JSON.stringify([workspace.tenant_id, workspace.user_id, workspaceId, sessionId, jobId, workspace.issue_identifier]);
+    const scope = JSON.stringify([workspace.tenant_id, workspace.user_id, workspaceId, workspace.workspace_generation,
+      sessionId, jobId, workspace.issue_identifier, workspace.job_ref?.broker, lazy && workspace.result_revision]);
     if (scope !== runtimeScope) {
       runtimeScope = scope;
       setShowTechnical(false);
@@ -599,10 +616,11 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
       setRuntimeEvents([]);
       setRuntimeJobError('');
     }
-    if (accountExecution() || !jobId || !sessionId || !workspaceId) {
+    if ((namedSite && workspace.job_ref?.broker === 'tcode-site' && workspace.site_execution) ||
+      !jobId || !sessionId || !workspaceId) {
       return;
     }
-    if (lazyRuntime() && !showTechnical()) {
+    if (lazy && (!showTechnical() || withdrawn())) {
       setRuntimeJob(null);
       setRuntimeEvents([]);
       setRuntimeJobError('');

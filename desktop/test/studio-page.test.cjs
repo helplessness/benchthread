@@ -131,7 +131,7 @@ test('only negotiated viewer and narrow JSON reads pass gzip to the installed pa
     'X-TCode-Installed-Page':page.gate, 'Accept-Encoding':'gzip', ...extra,
   }});
   for (const path of ['/api/sessions/sample', '/api/sessions', '/api/symphony/local-issues?q=task',
-    '/api/async-completions', '/api/runtime/jobs/exec-' + '1'.repeat(32)]) {
+    '/api/skills?workspace_id=sample', '/api/async-completions', '/api/runtime/jobs/exec-' + '1'.repeat(32) + '?session_id=sample']) {
     const doc = await load(path);
     assert.equal(doc.headers.get('content-encoding'), 'gzip');
     const timing = doc.headers.get('server-timing');
@@ -139,7 +139,7 @@ test('only negotiated viewer and narrow JSON reads pass gzip to the installed pa
     assert.equal(timing.includes('site;dur='), path === '/api/sessions');
     assert.deepEqual(await doc.json(), {doc:'内容'});
   }
-  for (const path of ['/api/auth/context','/api/sessions/sample/side-chats','/api/files/read','/api/runtime/jobs/local']) {
+  for (const path of ['/api/auth/context','/api/sessions/sample/side-chats','/api/skills/sample','/api/files/read','/api/runtime/jobs/local']) {
     const doc = await load(path);
     assert.equal(doc.headers.get('server-timing'), null);
     assert.deepEqual(await doc.json(), {});

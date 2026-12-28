@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import ScheduledTasksWorkspace from './ScheduledTasksWorkspace';
 import SettingsWorkspace from './SettingsWorkspace';
 import PluginAsyncTargetsSettings from './PluginAsyncTargetsSettings';
-import JobWorkspacePanel, { hasCompleteSiteReceipt, selectJobTimeline } from './JobWorkspacePanel';
+import JobWorkspacePanel, { hasCompleteSiteReceipt, sameCompletedReceipt, selectJobTimeline } from './JobWorkspacePanel';
 import { awaitingStationReview, boardSummary, issueStateLabel } from './SymphonyWorkspace';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -15,13 +15,24 @@ it('can defer only the technical projection on a complete site receipt', () => {
     completed_at: '2026-12-28T00:00:00Z', timeline: [{ kind: 'published' }],
   };
   expect(hasCompleteSiteReceipt(receipt)).toBe(true);
+  expect(sameCompletedReceipt(receipt, { ...receipt, timeline: [...receipt.timeline], last_observed_at: 'later' })).toBe(true);
+  for (const change of [
+    { tenant_id: 't2' }, { user_id: 'u2' }, { workspace_id: 'w2' }, { workspace_generation: 2 },
+    { session_id: 's2' }, { issue_identifier: 'issue' }, { result_revision: 8 }, { completed_at: 'different' },
+    { job_id: 'two', job_ref: { ...receipt.job_ref, job_id: 'two' } },
+  ]) expect(sameCompletedReceipt(receipt, { ...receipt, ...change })).toBe(false);
   for (const patch of [
     { job_ref: { broker: 'tcode-local', job_id: 'one' } }, { job_ref: { broker: 'other', job_id: 'one' } },
     { job_id: 'two' }, { session_id: '' }, { workspace_id: '' }, { completed_at: '' },
     { timeline: [] }, { timeline: undefined }, { result_revision: undefined }, { lifecycle_status: 'running' },
     { action_policy: { cancel: true } }, { cancellation: { state: 'pending' } },
     { site_execution: { attempt: 1, revision: 7, timeline: [] } },
-  ]) expect(hasCompleteSiteReceipt({ ...receipt, ...patch })).toBe(false);
+  ]) {
+    const other = { ...receipt, ...patch };
+    expect(hasCompleteSiteReceipt(other)).toBe(false);
+    expect(sameCompletedReceipt(receipt, other)).toBe(false);
+    expect(sameCompletedReceipt(other, other)).toBe(false);
+  }
 });
 
 describe('list-first services and tasks', () => {

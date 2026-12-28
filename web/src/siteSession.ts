@@ -192,6 +192,11 @@ export async function startSite() {
     if (ended || changing?.stale) throw Error('此页面已过期');
     const method = (init?.method || request?.method || 'GET').toUpperCase();
     const write = !['GET', 'HEAD'].includes(method);
+    // The capability probe is a background read transported as POST. Do
+    // not occupy the last interactive slot or replay any POST on recovery.
+    const probe = installedOwner && method === 'POST' && init?.priority === 'low' &&
+      url.pathname === '/api/mcp-apps/v1/job-result';
+    if (probe && changing) throw Error('此页面已过期');
     if (write && installedOwner && outage) throw new DOMException('连接正在恢复，草稿仍在本页', 'NetworkError');
     if (write && changing) {
       if (changing.sent) throw Error('正在核对账号和空间，请稍候');
@@ -200,13 +205,14 @@ export async function startSite() {
     const signal = init?.signal || request?.signal;
     const bound = signal ? AbortSignal.any([signal, ending.signal]) : ending.signal;
     const dispatch = () => {
-      if (ended || changing?.stale) throw Error('此页面已过期');
+      if (ended || changing?.stale || (probe && changing)) throw Error('此页面已过期');
+      if (probe && outage) throw new DOMException('连接正在恢复', 'NetworkError');
       return send(input, { ...init, headers: headers(init?.headers || request?.headers, write),
         cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal: bound });
     };
     const background = installedOwner && !write && init?.priority !== 'high' &&
       /^(?:\/api\/(?:agents|skills|models|sessions|workflow|async-completions|symphony|chat|v1\/workbench))(?:\/|$)/.test(url.pathname);
-    const result = await (background ? schedule(bound, dispatch) : dispatch());
+    const result = await (background || probe ? schedule(bound, dispatch) : dispatch());
     if (ended) throw Error('此页面已过期');
     if (result.status === 401 && version) leavePage(false);
     if (result.status === 409 && (await result.clone().json().catch(() => ({}))).code === 'context_changed') {

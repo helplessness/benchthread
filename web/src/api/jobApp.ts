@@ -42,7 +42,7 @@ const temporary = (status: number) => [408, 429, 500, 502, 503, 504].includes(st
 // loading HTML, tool results or files, or modifying the stored conversation.
 async function probe(session_id: string, identifier: string, signal: AbortSignal) {
   const response = await fetch(endpoint, {
-    method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+    method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, priority: 'low',
     body: JSON.stringify({ session_id, identifier, probe: true }), signal,
   });
   if (temporary(response.status)) {

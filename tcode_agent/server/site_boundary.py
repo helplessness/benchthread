@@ -274,7 +274,7 @@ async def _live_socket(app, scope, receive, send, value):
 # Only these existing JSON reads cross the installed bridge as gzip.
 # Auth, file bytes, byte ranges, live streams and writes keep their formats.
 _STUDIO_READ = re.compile(
-    r"/api/(?:sessions(?:/[a-zA-Z0-9_:-]{1,160})?|symphony/local-issues|async-completions|runtime/jobs/exec-[a-f0-9]{32})"
+    r"/api/(?:sessions(?:/[a-zA-Z0-9_:-]{1,160})?|skills|symphony/local-issues|async-completions|runtime/jobs/exec-[a-f0-9]{32})"
 )
 
 

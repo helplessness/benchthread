@@ -168,6 +168,32 @@ it('reserves installed connection slots for the selected session and task and dr
   expect(response.mock.calls.map(call => call[0]).slice(6)).toEqual(['/api/models']);
 });
 
+it('queues only result discovery and drops it on navigation, leaving the real viewer call interactive', async () => {
+  const { response } = await page(true);
+  let release!: () => void;
+  const slow = new Promise<void>(resolve => { release = resolve; });
+  const endpoint = '/api/mcp-apps/v1/job-result';
+  response.mockClear();
+  response.mockImplementation(async url => {
+    if (url.startsWith('/api/skills')) await slow;
+    return Response.json({});
+  });
+  const busy = [1, 2, 3].map(n => window.fetch('/api/skills?i=' + n));
+  const request = new AbortController();
+  const lookup = (signal?: AbortSignal) => window.fetch(endpoint, {
+    method: 'POST', body: '{"probe":true}', priority: 'low', signal,
+  });
+  const stale = lookup(request.signal);
+  const next = lookup();
+  await window.fetch(endpoint, { method: 'POST', body: '{"call":{}}' });
+  expect(response.mock.calls.slice(3).map(c => c[1]?.body)).toEqual(['{"call":{}}']);
+  request.abort();
+  await expect(stale).rejects.toMatchObject({name: 'AbortError'});
+  release();
+  await Promise.all([...busy, next]);
+  expect(response.mock.calls.slice(3).map(c => c[1]?.body)).toEqual(['{"call":{}}', '{"probe":true}']);
+});
+
 it.each(['same', 'changed', 'revoked'])('rechecks a blocked Web tab promptly after a temporary outage (%s)', async outcome => {
   const { response, reload, post } = await page();
   response.mockRejectedValueOnce(new TypeError('offline'));

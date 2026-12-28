@@ -165,11 +165,12 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     guard.throwIfAborted();
     const fields = { Host: url.host, Authorization: 'Bearer ' + access, 'X-TCode-Studio': page };
     const viewer = !socket && method === 'POST' && route === '/api/mcp-apps/v1/job-result';
+    const pathname = route.split('?')[0];
     const summary = read && method === 'GET' && !headers.range &&
-      /^\/api\/(?:sessions(?:\/[a-zA-Z0-9_:-]{1,160})?|symphony\/local-issues|async-completions|runtime\/jobs\/exec-[a-f0-9]{32})$/.test(route.split('?')[0]);
+      /^\/api\/(?:sessions(?:\/[a-zA-Z0-9_:-]{1,160})?|skills|symphony\/local-issues|async-completions|runtime\/jobs\/exec-[a-f0-9]{32})$/.test(pathname);
     const filters = summary && route.startsWith('/api/symphony/local-issues?') ? new URL(route, origin).searchParams : null;
     const detail = summary && !retried && (
-      /^\/api\/(?:sessions\/[a-zA-Z0-9_:-]{1,160}|runtime\/jobs\/exec-[a-f0-9]{32})$/.test(route) ||
+      /^\/api\/(?:sessions\/[a-zA-Z0-9_:-]{1,160}|runtime\/jobs\/exec-[a-f0-9]{32})$/.test(pathname) ||
       filters?.has('receipt_session_id') || /^exec-[a-f0-9]{32}$/.test(filters?.get('q') || '')
     );
     const compressed = (viewer || summary) && (headers['accept-encoding'] || '').split(',').some(v => v.trim().toLowerCase() === 'gzip');

@@ -97,6 +97,17 @@ def context(d, headers):
                       "X-TCode-CSRF": attrs["csrf_token"]}
 
 
+def test_skill_compression_only_selects_installed_catalogue_reads():
+    from tcode_agent.server.site_boundary import _compact_read
+    headers = [(b"x-tcode-studio", b"page"), (b"accept-encoding", b"gzip")]
+    scope = {"method": "GET", "path": "/api/skills", "headers": headers}
+    assert _compact_read(scope)
+    assert not _compact_read({**scope, "method": "POST"})
+    assert not _compact_read({**scope, "path": "/api/skills/example"})
+    assert not _compact_read({**scope, "headers": headers[1:]})
+    assert not _compact_read({**scope, "headers": headers + [(b"range", b"bytes=10-19")]})
+
+
 def test_desktop_catalogue_gzip_is_scoped_to_authenticated_json_reads(lab):
     owner = lab.owner()
     for name in ("one", "two", "three"):
