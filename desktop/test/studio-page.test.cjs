@@ -203,6 +203,54 @@ test('a timed-out page connection retries one safe read only while the binding i
   assert.equal(calls,6);
 });
 
+test('only an entirely silent reused detail read recovers early, at most once', async t => {
+  const { PassThrough } = require('node:stream');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-stalled-'));
+  t.after(() => fs.rm(root, {recursive:true,force:true}));
+  const calls = new Map();
+  const page = await createPage({root, owner:'http://127.0.0.1:9345', assets:root,
+    station:'https://10.20.30.40:18663', binding:'mine', authorize:async () => 'current', valid:()=>true});
+  t.after(()=>page.close());
+  t.mock.method(require('node:https'), 'request', ({path: route, method}) => {
+    const key = method + ' ' + route;
+    const index = (calls.get(key) || 0) + 1;
+    calls.set(key, index);
+    const request = new PassThrough({ autoDestroy: false });
+    request.socket = {bytesRead:42};
+    request.reusedSocket = !route.endsWith('new');
+    request.setTimeout = () => {};
+    request.resume();
+    request.once('finish', () => {
+      const doc = new PassThrough();
+      doc.statusCode = 200;
+      doc.headers = {'content-type':'application/json'};
+      if (route.endsWith('body')) request.emit('response', doc);
+      if (route.endsWith('partial')) setImmediate(() => request.socket.bytesRead++);
+      const timer = setTimeout(() => {
+        if (!route.endsWith('body')) request.emit('response', doc);
+        doc.end(JSON.stringify({index}));
+      }, 1500);
+      request.once('error', () => clearTimeout(timer));
+    });
+    return request;
+  });
+  const headers = {'X-TCode-Installed-Page':page.gate, Origin:page.origin};
+  const read = async (route, count, method='GET') => {
+    const result = await fetch(page.origin + '/api/' + route, {headers,method});
+    assert.equal(result.status, 200);
+    assert.equal((await result.json()).index, count);
+    assert.equal(calls.get(method + ' /api/' + route), count);
+    assert.equal(result.headers.get('server-timing')?.includes('previous;dur=') ?? false, count === 2);
+  };
+  await Promise.all([
+    read('sessions/selected', 2), read('symphony/local-issues?receipt_session_id=demo', 2),
+    read('runtime/jobs/exec-' + 'a'.repeat(32), 2),
+    read('sessions/new', 1), read('sessions/partial', 1), read('sessions/body', 1),
+    read('sessions/selected', 1, 'POST'), read('symphony/local-issues?workspace_id=demo', 1),
+    read('sessions', 1), read('v1/workbench', 1, 'POST'),
+  ]);
+});
+
 test('late denial after rotation keeps the Web page, retries one read and no writes', async t => {
   const { PassThrough } = require('node:stream');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-rotation-'));

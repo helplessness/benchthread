@@ -121,10 +121,11 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     const disconnect = new AbortController();
     out.once('close', () => disconnect.abort());
     const signal = AbortSignal.any([stop.signal, disconnect.signal]);
-    await forward(req, out, head, signal, false);
+    await forward(req, out, head, signal);
   }
 
-  async function forward(req, out, head, signal, retried) {
+  async function forward(req, out, head, signal, previousMs) {
+    const retried = previousMs !== undefined;
     const started = performance.now();
     const socket = head !== undefined;
     const { method, url: route, headers } = req;
@@ -153,8 +154,28 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     const requested = performance.now();
     let connected = requested;
     if (summary) call.once('socket', () => { connected = performance.now(); });
-    const retry = () => forward(req, out, head, signal, true).catch(() => problem(out, 503));
+    const retry = () => forward(req, out, head, signal, performance.now() - started).catch(() => problem(out, 503));
     let received = false;
+    // A reused VPN socket may look healthy well after packets stop flowing.
+    // For interactive, bodyless detail reads only, spend the existing retry
+    // earlier. Never start two requests together or interrupt a response.
+    const detail = summary && !retried && (
+      /^\/api\/(?:sessions\/[a-zA-Z0-9_:-]{1,160}|runtime\/jobs\/exec-[a-f0-9]{32})$/.test(route) ||
+      (route.startsWith('/api/symphony/local-issues?') && new URL(route, origin).searchParams.has('receipt_session_id'))
+    );
+    if (detail) call.once('finish', () => {
+      const channel = call.socket;
+      if (!call.reusedSocket || !channel || received || call.destroyed) return;
+      const initial = channel.bytesRead;
+      const timer = setTimeout(() => {
+        if (!received && !call.destroyed && !signal.aborted && channel.bytesRead === initial) {
+          call.destroy(Object.assign(new Error('idle site socket'), { code: 'ETIMEDOUT' }));
+        }
+      }, 1200);
+      const clear = () => clearTimeout(timer);
+      call.once('response', clear);
+      call.once('close', clear);
+    });
     call.setTimeout(socket ? 25000 : read ? 15000 : 65000,
       () => call.destroy(Object.assign(new Error('station timeout'), { code: 'ETIMEDOUT' })));
     call.once('error', error => {
@@ -196,6 +217,7 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
         const timing = ['prepare;dur=' + Math.round(requested - started),
           'connect;dur=' + Math.round(connected - requested),
           'upstream;dur=' + Math.round(performance.now() - connected)];
+        if (retried) timing.push('previous;dur=' + Math.round(previousMs));
         const site = incoming.headers['server-timing'];
         if (compressed && typeof site === 'string' && /^site;dur=\d{1,7}$/.test(site)) timing.push(site);
         reply['Server-Timing'] = timing.join(', ');
