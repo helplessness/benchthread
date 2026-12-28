@@ -32,7 +32,18 @@ export function matchesReceiptHistory(
   return source.length === shown.length
     && !!events?.some(e => e.identifier === identifier && e.continuation_status === 'available')
     && source.some(m => m.id === id && m.presentation === 'async_completion')
-    && source.every((m, i) => !!m.id && messageSnapshotEqual(shown[i], m));
+    && source.every((m, i) => {
+      if (!m.id) return false;
+      const visible = shown[i];
+      // The live view keeps streamed calls on a final answer even when
+      // the persisted turn puts them only on the preceding tool steps.
+      // Never mask a server-provided call, a changed answer or a receipt.
+      if (m.role === 'assistant' && !m.presentation && m.content.trim()
+          && !m.tool_calls && visible.tool_calls?.length) {
+        return messageSnapshotEqual(visible, { ...m, tool_calls: visible.tool_calls });
+      }
+      return messageSnapshotEqual(visible, m);
+    });
 }
 
 export function hasNewVisibleReceipt(

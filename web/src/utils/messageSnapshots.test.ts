@@ -58,6 +58,27 @@ describe('messageSnapshots', () => {
     expect(matchesReceiptHistory(shown, shown, identifier)).toBe(false);
   });
 
+  it('keeps the local tool display when continuing the same confirmed Web turn', () => {
+    const identifier = 'exec-' + '7'.repeat(32);
+    const events = [{identifier, continuation_status: 'available'}];
+    const call = {tool_name:'submit_job', arguments:{}, state:'completed' as const};
+    const answer: Message = {id:'a1', role:'assistant', content:'submitted'};
+    const card: Message = {id:'msg-async-continuation-' + identifier, role:'assistant',
+      content:'done', presentation:'async_completion'};
+    const source: Message[] = [answer, card, {id:'q2', role:'user', content:'from Web'},
+      {id:'a2', role:'assistant', content:'63'}];
+    const shown = mergeAndStabilizeVisibleMessages([{...answer,tool_calls:[call]}, card], source);
+    expect(shown[0].tool_calls).toEqual([call]);
+    const matches = (first: Message) => matchesReceiptHistory(shown, [first,...source.slice(1)], identifier, events);
+    expect(matches(answer)).toBe(true);
+    expect(matches({...answer,content:''})).toBe(false);
+    expect(matches({...answer,tool_calls:[{...call,state:'error'}]})).toBe(false);
+    expect(matches({...answer,metadata:{source_runtime_id:'elsewhere'}})).toBe(false);
+    expect(matchesReceiptHistory([{...answer}, {...card,tool_calls:[call]}, ...source.slice(2)],
+      source, identifier, events)).toBe(false);
+    expect(matchesReceiptHistory(shown, source.slice(0, 2), identifier, events)).toBe(false);
+  });
+
   it('refreshes a goal reply when delayed verification arrives without changing ordinary replies', () => {
     const final: Message = {id:'goal-final',role:'assistant',content:'研究结果',
       verification:{verification_status:'UNVERIFIED',confidence:0.5}};

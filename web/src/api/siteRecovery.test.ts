@@ -10,8 +10,9 @@ vi.mock('../siteSession', async importOriginal => ({
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
-it.each([false, true])('uses the visible station version only for its receipt, continuation=%s', async resume => {
-  const id = 'paired-' + resume, identifier = 'exec-' + '8'.repeat(32);
+it.each(['draft', 'receipt', 'retained tools'])('uses the visible station version only for its receipt (%s)', async mode => {
+  const resume = mode !== 'draft';
+  const id = 'paired-' + mode, identifier = 'exec-' + '8'.repeat(32);
   const card = {id: 'msg-async-continuation-' + identifier, presentation: 'async_completion',
     role: 'assistant' as const, content: 'done'};
   const shown = [card, {id: 'a',role:'assistant' as const, content:'from Web'}];
@@ -46,7 +47,8 @@ it.each([false, true])('uses the visible station version only for its receipt, c
   vi.stubGlobal('fetch', fetch);
   sessionStore.setSessions([{session_id:id, metadata:{chat_version:'draft'}} as any]);
   sessionStore.setCurrentSessionId(id);
-  sessionStore.setMessages(shown);
+  sessionStore.setMessages(mode === 'retained tools'
+    ? [card, {...shown[1], tool_calls: [{tool_name: 'read', arguments: {}}]}] : shown);
   await expect(resume ? sendMessage('继续异步任务 ' + identifier + '。', {async_continuation_id:identifier})
     : sendMessage('原来的草稿')).rejects.toThrow(resume ? '本次未继续' : '版本冲突');
   expect(versions).toEqual([resume ? 'rendered' : 'draft']);
