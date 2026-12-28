@@ -125,6 +125,32 @@ def test_parent_filter_precedes_journal_and_scope(conversations):
     asyncio.run(run())
 
 
+def test_bell_skips_journals_for_read_events_without_trusting_unread_metadata(conversations, monkeypatch):
+    owner, marker, _, checks, sessions = conversations
+    seen = []
+    main = threading.get_ident()
+    unread = {"child", "mixed", "previous", "deleted", "foreign"}
+
+    def receipts(ids):
+        assert threading.get_ident() != main and "foreign" not in ids
+        seen.append(set(ids))
+        return {(sid, sid): "read" for sid in ids if sid not in unread}
+
+    monkeypatch.setattr(async_completion, "read_receipts", receipts)
+    def poll():
+        return {r["id"] for r in asyncio.run(async_completion.list_completion_events(unread_only=True, **owner))}
+
+    assert poll() == {"child"}
+    assert len(seen) == 1 and "other1" in seen[0]
+    assert "child" in checks and "other1" not in checks
+    assert "read_at" not in sessions["other1"].metadata["async_completion_events"][0]
+    sessions["other1"].metadata["async_completion_events"].append({"id":"new"})
+    assert poll() == {"child", "new"}
+    marker["generation"] = 4
+    assert not poll()
+    assert len(seen) == 3
+
+
 def test_bell_checks_one_workspace_per_read_and_never_reuses_authority(conversations):
     owner, marker, reads, _, sessions = conversations
     main = threading.get_ident()

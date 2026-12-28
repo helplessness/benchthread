@@ -3,12 +3,52 @@ import { getChatRuntimeStatus, hasActiveChatSocket, sendMessage } from './chat';
 import { sessionStore } from '../stores/session';
 import { FileNameConflict, fileSession, listSiteFiles, readSite, type Station } from './space';
 import { openFileView } from './computeFiles';
+import { bindReceiptHistory } from '../utils/messageSnapshots';
 
 vi.mock('../siteSession', async importOriginal => ({
   ...await importOriginal<typeof import('../siteSession')>(), namedSite: true, siteSocket: async () => [],
 }));
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it.each([false, true])('uses the visible station version only for its receipt, continuation=%s', async resume => {
+  const id = 'paired-' + resume, identifier = 'exec-' + '8'.repeat(32);
+  const card = {id: 'msg-async-continuation-' + identifier, presentation: 'async_completion',
+    role: 'assistant' as const, content: 'done'};
+  const shown = [card, {id: 'a',role:'assistant' as const, content:'from Web'}];
+  const versions: string[] = [];
+  class Socket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    readyState = 1;
+    onopen?: () => void;
+    onmessage?: (frame: {data: string}) => void;
+    constructor() { queueMicrotask(() => this.onopen?.()); }
+    send(payload: string) {
+      versions.push(JSON.parse(payload).chat_version);
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({
+        type: 'error', session_id: id, code: 'context_stale', error: '版本冲突', done:true,
+      }) }));
+    }
+    close() { this.readyState = 3; }
+  }
+  vi.stubGlobal('window', { location: { protocol: 'http:', host: 'localhost' } });
+  vi.stubGlobal('WebSocket', Socket);
+  const fetch = vi.fn(async () => Response.json({session_id:id,metadata:{chat_version:'latest'},
+    messages:[...shown, {id:'new',role:'user',content:'更新'}]}));
+  vi.stubGlobal('fetch', fetch);
+  sessionStore.setSessions([{session_id:id, metadata:{chat_version:'draft'}} as any]);
+  sessionStore.setCurrentSessionId(id);
+  sessionStore.setMessages(shown);
+  bindReceiptHistory(shown, id, 'rendered', shown, [{identifier, continuation_status:'available'}]);
+  await expect(resume ? sendMessage('继续异步任务 ' + identifier + '。', {async_continuation_id:identifier})
+    : sendMessage('原来的草稿')).rejects.toThrow(resume ? '本次未继续' : '版本冲突');
+  expect(versions).toEqual([resume ? 'rendered' : 'draft']);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(sessionStore.messages()[0]).toBe(card);
+  expect(sessionStore.messages().map(item => item.content)).toEqual(['done', 'from Web', '更新']);
+  expect(sessionStore.currentSession()?.metadata?.chat_version).toBe('latest');
+});
 
 it('recovers a silent admitted socket only from a new snapshot with the original user turn', async () => {
   const id = 'interrupted-at-terminal';

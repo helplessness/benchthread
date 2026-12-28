@@ -22,6 +22,33 @@ export function initialStationHistory(messages: Message[]) {
 // A background GET must not silently rebase an unrelated send or an older draft.
 // Accept a station receipt update only together with the actual visible card.
 type ReceiptState = { identifier: string; continuation_status?: string };
+
+// A task card is an explicit action on the history now on screen. A draft
+// may predate that history, so it must keep its original conflict check.
+const receiptHistory = new WeakMap<Message[], { session: string; version: string; ids: Set<string> }>();
+
+export function bindReceiptHistory(shown: Message[], session: string, version: string,
+                                   source: Message[], events?: ReceiptState[]) {
+  receiptHistory.delete(shown);
+  if (!version || !events?.length || source.length !== shown.length) return;
+  const ids = new Set<string>();
+  for (let i = 0; i < source.length; i++) {
+    const a = shown[i], b = source[i];
+    if (!b.id || a.id !== b.id || a.role !== b.role || a.content !== b.content ||
+        a.presentation !== b.presentation) return;
+    if (b.presentation === 'async_completion') ids.add(b.id);
+  }
+  const available = events.filter(e => e.continuation_status === 'available'
+    && ids.has('msg-async-continuation-' + e.identifier));
+  if (available.length) receiptHistory.set(shown, { session, version, ids: new Set(available.map(e => e.identifier)) });
+}
+
+export function receiptHistoryVersion(shown: Message[], session: string, identifier?: string) {
+  if (!identifier) return;
+  const entry = receiptHistory.get(shown);
+  return entry && entry.session === session && entry.ids.has(identifier) ? entry.version : undefined;
+}
+
 export function hasNewVisibleReceipt(
   before: ReceiptState[] | undefined, next: ReceiptState[] | undefined, messages: Message[],
 ): boolean {

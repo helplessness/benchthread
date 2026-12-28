@@ -75,7 +75,7 @@ def session_completion_events(session: Optional[Session], *, receipts=None) -> l
     return apply_reads(session.id, [dict(item) for item in raw if isinstance(item, dict)], receipts=receipts)
 
 
-async def _notification_sessions(session_id="", **owner):
+async def _notification_sessions(session_id="", *, unread_filter=None, **owner):
     # Never warm the full session store or wait for a running task's lock to
     # poll the bell. Read-all must use the exact same visible set as the list.
     def relevant(sid, metadata):
@@ -120,6 +120,8 @@ async def _notification_sessions(session_id="", **owner):
     if SessionManager._loaded:
         rows = (s for s in SessionManager._sessions.values() if relevant(s.id, s.metadata))
         if desktop_scope.managed() and not desktop_scope.local():
+            if unread_filter is not None:
+                rows = await unread_filter([s for s in rows if SessionManager._matches_identity(s, **owner)])
             rows = await SessionManager.visible_rows(rows, **owner)
         else:
             rows = (s for s in rows if SessionManager._matches_owner(s, **owner))
@@ -626,10 +628,22 @@ async def list_completion_events(
         "workspace_id": workspace_id,
     }
     target_session_id = str(session_id or "").strip()
-    sessions = await _notification_sessions(target_session_id, **owner)
+    receipts = None
+
+    async def unread(rows):
+        # The bell polls every few seconds. Discard fully read candidates
+        # before the journal and transcript walk. This is never permission to
+        # show a row: visible_rows still checks each candidate after the await.
+        nonlocal receipts
+        receipts = await asyncio.to_thread(read_receipts, [s.id for s in rows])
+        return [s for s in rows if any(not str(e.get("read_at") or "").strip()
+                                      for e in session_completion_events(s, receipts=receipts))]
+
+    sessions = await _notification_sessions(target_session_id, unread_filter=unread if unread_only else None, **owner)
     if not sessions:
         return []
-    receipts = await asyncio.to_thread(read_receipts, [s.id for s in sessions])
+    if receipts is None:
+        receipts = await asyncio.to_thread(read_receipts, [s.id for s in sessions])
     events: list[dict[str, Any]] = []
     for session in sessions:
         if not target_session_id and SessionManager.is_archived_session(session):

@@ -439,7 +439,7 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
       sessionStore.unmarkAsyncJobContinued(sessionId, props.alert.identifier);
       const detail = error instanceof Error ? error.message : String(error || '继续任务失败');
       setNotice(detail);
-      sessionStore.setStatus(detail);
+      sessionStore.setSessionStatus(sessionId, detail);
     } finally {
       setSubmitting(false);
     }
@@ -521,7 +521,7 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
           </div>
 
           <Show when={continuationAvailable() && notice()}>
-            <div class={`mt-3 text-xs ${tone().soft}`}>{notice()}</div>
+            <div role="status" class={`mt-3 text-xs ${tone().soft}`}>{notice()}</div>
           </Show>
         </div>
 

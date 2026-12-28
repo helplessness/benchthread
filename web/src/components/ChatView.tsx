@@ -18,7 +18,7 @@ import HumanReviewCard, { reviewReferences } from './HumanReviewCard';
 import MarkdownContent from './MarkdownContent';
 import { getChatRuntimeStatus, getSession, getSymphonyLocalIssues, hasActiveChatSocket } from '../api/client';
 import { collectProcessTools, isSubmissionReceipt, processElapsedLabel, type PresentedChatTurn } from '../utils/chatPresentation';
-import { hasNewVisibleReceipt, initialStationHistory, mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
+import { bindReceiptHistory, hasNewVisibleReceipt, initialStationHistory, mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
 import { chatPollDelayMs, createChatPoll } from '../utils/chatSocketLifecycle';
 import { followsChatBottom } from '../utils/scrollBoundary';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
@@ -677,6 +677,9 @@ export default function ChatView(props: ChatViewProps) {
             // The server commits the card and its claimable receipt together.
             // Adopt the revision only alongside the matching visible history.
             const metadata = latest.metadata;
+            if (namedSite && metadata?.chat_version && ownsSnapshot() && stableNext !== currentMessages) {
+              bindReceiptHistory(stableNext, sessionId, metadata.chat_version, latest.messages, metadata.async_completion_events);
+            }
             if (namedSite && metadata?.chat_version && ownsSnapshot() && hasNewVisibleReceipt(
               sessionStore.currentSession()?.metadata?.async_completion_events, metadata.async_completion_events, stableNext,
             )) {

@@ -78,6 +78,7 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
   const base = await fs.realpath(assets);
   const gate = secret(), page = secret(), pools = sharedPools || new Map();
   const stop = new AbortController(), connections = new Set();
+  const pendingReads = new Map();
   let origin;
   const alive = () => !stop.signal.aborted && valid();
   const server = http.createServer({ headersTimeout: 10000, requestTimeout: 90000 },
@@ -194,18 +195,33 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     // A reused VPN socket may look healthy well after packets stop flowing.
     // For interactive, bodyless detail reads only, spend the existing retry
     // earlier. Never start two requests together or replay visible bytes.
-    if (detail) call.once('finish', () => {
+    if (summary) call.once('finish', () => {
+      if (received || call.destroyed) return;
+      pendingReads.set(call, performance.now());
+      let timer;
+      const clear = () => { pendingReads.delete(call); clearTimeout(timer); };
+      call.once('response', clear);
+      call.once('close', clear);
       const channel = call.socket;
-      if (!call.reusedSocket || !channel || received || call.destroyed) return;
+      if (!detail || !call.reusedSocket || !channel) return;
       const initial = channel.bytesRead;
-      const timer = setTimeout(() => {
+      const recover = () => {
         if (!received && !call.destroyed && !signal.aborted && channel.bytesRead === initial) {
           call.destroy(Object.assign(new Error('idle site socket'), { code: 'ETIMEDOUT' }));
         }
+      };
+      timer = setTimeout(() => {
+        // Several in-flight reads stalled together usually indicate a busy
+        // site. Give the original response one grace period before reconnecting.
+        const cutoff = performance.now() - 600;
+        for (const [other, at] of pendingReads) {
+          if (other !== call && at <= cutoff) {
+            timer = setTimeout(recover, 1400);
+            return;
+          }
+        }
+        recover();
       }, 1200);
-      const clear = () => clearTimeout(timer);
-      call.once('response', clear);
-      call.once('close', clear);
     });
     call.setTimeout(socket ? 25000 : read ? 15000 : 65000,
       () => call.destroy(Object.assign(new Error('station timeout'), { code: 'ETIMEDOUT' })));

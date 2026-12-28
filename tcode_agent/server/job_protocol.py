@@ -138,8 +138,17 @@ def _client(target, context=None, timeout=20, *, station=False):
     if station:
         # Operator-pinned local MCPs must never forward a task credential on a redirect or proxy.
         import httpx
+        import ssl
+        endpoint = urlsplit(target["url"])
+
         def direct(**kw):
+            # HTTPX builds a TLS pool even for plain loopback HTTP. Avoid a
+            # synchronous CA bundle read on every status check. The unused
+            # pool fails closed; HTTPS keeps the normal HTTPX trust store.
+            if endpoint.scheme == "http" and endpoint.hostname == "127.0.0.1" and "verify" not in kw:
+                kw["verify"] = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             return httpx.AsyncClient(**{**kw, "follow_redirects": False, "trust_env": False})
+
         options = {"httpx_client_factory": direct}
     transport = StreamableHttpTransport(target["url"], headers=headers, **options)
     return Client(transport, timeout=timeout, init_timeout=20)

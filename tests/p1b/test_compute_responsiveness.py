@@ -15,6 +15,29 @@ from tcode_agent.server.compute import completions, worker
 from tcode_agent.server.compute.dispatch import Dispatcher
 
 
+def test_plain_station_poll_avoids_ca_disk_io_and_keeps_redirects_off(monkeypatch):
+    import ssl
+    import httpx
+    from tcode_agent.server import job_protocol as protocol
+
+    manager = SimpleNamespace(_resolve_header_environment=lambda raw: raw)
+    monkeypatch.setattr(protocol, "_client_dependencies", lambda: (
+        lambda transport, **kw: transport, lambda url, **kw: kw, manager, lambda _: {},
+    ))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **options: options)
+
+    def options(url):
+        transport = protocol._client({"url": url}, station=True)
+        return transport["httpx_client_factory"](follow_redirects=True, trust_env=True)
+
+    plain = options("http://127.0.0.1:8000/mcp")
+    assert not plain["follow_redirects"] and not plain["trust_env"]
+    assert plain["verify"].verify_mode == ssl.CERT_REQUIRED and plain["verify"].check_hostname
+    assert plain["verify"].cert_store_stats()["x509_ca"] == 0
+    assert "verify" not in options("https://127.0.0.1:8000/mcp")
+    assert "httpx_client_factory" not in protocol._client({"url":"https://example.test/mcp"})
+
+
 def test_board_queries_do_not_wait_for_sqlite_on_the_web_loop():
     from starlette.datastructures import QueryParams
 

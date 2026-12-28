@@ -1161,6 +1161,27 @@ def test_shutdown_during_durable_intent_does_not_send_or_reissue(rig, monkeypatc
         assert rig.held() == 1 and rig.rows()[0]["check_state"] == "unknown"
 
 
+def test_long_running_task_coalesces_tracking_writes_but_cancel_wakes_immediately(rig):
+    limits = dict(queue_ms=30000, run_ms=120000, total_ms=160000)
+    rig.setup(time_limits=limits)
+    with rig.server() as s:
+        owner = s.owner()
+        key = call(owner, "jobs", data(owner, time_limits=limits), 201)["execution_id"]
+        rig.run()
+        rig.run(step=500)
+        rig.t = 60000
+        rig.run()
+        stable = rig.rows()[0]
+        assert stable["next_ms"] == rig.t + 2000
+        assert not rig.run(step=1200, required=False)
+        now = call(owner, "requests/req-1")
+        assert call(owner, "jobs/" + key + "/actions", action(now))["decision"] == "pending"
+        assert rig.rows()[0]["next_ms"] == rig.t
+        rig.run()
+        assert rig.count("submitTool") == rig.count("cancelTool") == 1
+        assert rig.rows()[0]["run_deadline_ms"] == stable["run_deadline_ms"]
+
+
 def test_tracking_writes_less_often_without_moving_deadlines(rig):
     with rig.server() as s:
         owner = s.owner()

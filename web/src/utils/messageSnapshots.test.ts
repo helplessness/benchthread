@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { Message } from '../stores/session';
 import {
   hasNewVisibleReceipt,
+  bindReceiptHistory,
+  receiptHistoryVersion,
   markStationHistory,
   initialStationHistory,
   mergeAndStabilizeVisibleMessages,
@@ -37,6 +39,30 @@ describe('messageSnapshots', () => {
     expect(hasNewVisibleReceipt([event], [{...event, continuation_status:'continued'}], [card])).toBe(true);
     expect(hasNewVisibleReceipt([], [event], [{...card, id:'not-the-same'}])).toBe(false);
     expect(hasNewVisibleReceipt([], [event], [{...card, presentation:undefined}])).toBe(false);
+  });
+
+  it('binds a station continuation only to its displayed server history, not a draft or another card', () => {
+    const identifier = 'exec-' + '3'.repeat(32);
+    const card: Message = {role:'assistant', id:'msg-async-continuation-' + identifier,
+      content:'done', presentation:'async_completion'};
+    const shown: Message[] = [card, {id:'question',role:'user',content:'from Web'},
+      {id:'answer',role:'assistant',content:'63'}];
+    const version = () => receiptHistoryVersion(shown, 'A', identifier);
+    const events = [{identifier, continuation_status:'available'}];
+    bindReceiptHistory(shown, 'A', 'web', shown, events);
+    expect(version()).toBe('web');
+    expect(receiptHistoryVersion(shown, 'B', identifier)).toBeUndefined();
+    expect(receiptHistoryVersion(shown, 'A')).toBeUndefined();
+    expect(receiptHistoryVersion(shown, 'A', 'other')).toBeUndefined();
+    expect(receiptHistoryVersion([...shown], 'A', identifier)).toBeUndefined();
+    bindReceiptHistory(shown, 'A', 'short', [card], events);
+    expect(version()).toBeUndefined();
+    bindReceiptHistory(shown, 'A', 'changed', [card, shown[1], {...shown[2],content:'unseen'}], events);
+    expect(version()).toBeUndefined();
+    bindReceiptHistory(shown, 'A', 'mismatch', shown, [{identifier:'other'}]);
+    expect(version()).toBeUndefined();
+    bindReceiptHistory(shown, 'A', 'done', shown, [{identifier, continuation_status:'continued'}]);
+    expect(version()).toBeUndefined();
   });
 
   it('refreshes a goal reply when delayed verification arrives without changing ordinary replies', () => {

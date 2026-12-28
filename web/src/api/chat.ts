@@ -24,7 +24,7 @@ import {
 } from '../utils/chatSocketLifecycle';
 import { sanitizeMessageContentBlocks } from '../utils/contentBlocks';
 import { generateId } from '../utils/id';
-import { mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
+import { mergeAndStabilizeVisibleMessages, receiptHistoryVersion, stabilizeMessages } from '../utils/messageSnapshots';
 import {
   agentEventDisplayMessage,
   agentEventStatusText,
@@ -443,6 +443,10 @@ export async function sendMessage(message: string, options: SendMessageOptions =
   if (!sessionId) {
     throw new Error('没有活动会话。请先创建带工作目录的会话。');
   }
+  const selectedVersion = namedSite ? currentSession?.metadata?.chat_version : undefined;
+  const cardVersion = selectedVersion && receiptHistoryVersion(
+    sessionStore.messages(), sessionId, options.async_continuation_id,
+  );
   cancelRequestedSessions.delete(sessionId);
 
   if (sessionStore.isHarnessSwitchPending(sessionId)) {
@@ -458,7 +462,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
   if (isDesktopPermissionPending(sessionId, selectedRuntimeId)) throw new Error('请先确认桌面权限设置，再发送消息');
   // Use the version of the displayed conversation. Fetching a fresh token
   // for an old tab would silently rebase a send onto somebody else's reply.
-  let chatVersion = namedSite ? currentSession?.metadata?.chat_version : undefined;
+  let chatVersion = cardVersion || selectedVersion;
   if (namedSite && !chatVersion) {
     const fresh = await getSession(sessionId, { bustCache: true });
     if (!fresh?.metadata?.chat_version || fresh.messages.length || sessionStore.messages().length) {
@@ -556,7 +560,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
                 async_completion_events: latest.metadata!.async_completion_events } } : row));
       }
       updateSessionMessages(targetSessionId, (current) =>
-        replace ? latest.messages : mergeAndStabilizeVisibleMessages(current, latest.messages)
+        replace ? stabilizeMessages(current, latest.messages) : mergeAndStabilizeVisibleMessages(current, latest.messages)
       );
       return true;
     };
@@ -1497,7 +1501,9 @@ export async function sendMessage(message: string, options: SendMessageOptions =
                 item => item.id !== optimisticUserMessageId && item.id !== optimisticAssistantMessageId));
             }
             console.error('Error:', data.error);
-            const displayError = formatAgentRunError(data.error);
+            const displayError = namedSite && unsent && options.async_continuation_id && data.code === 'context_stale'
+              ? '会话有更新，本次未继续。请核对最新消息后再试。'
+              : formatAgentRunError(data.error);
             closeDisposition = 'terminal';
             if (targetSessionId) contextCompactingSessions.delete(targetSessionId);
             if (targetSessionId) {
@@ -1529,7 +1535,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
                   && activeChatSockets.get(targetSessionId) === ws;
                 await syncSessionSnapshot(targetSessionId, () => owns() &&
                   sessionStore.sessions().some(row => row.session_id === targetSessionId &&
-                    (row.metadata?.chat_version || chatVersion) === chatVersion), admittedUser, conflict);
+                    (row.metadata?.chat_version || selectedVersion) === selectedVersion), admittedUser, conflict);
                 if (!owns()) { settleRejected(new Error(displayError)); ws.close(); return; }
               }
               sessionStore.setSessionIsRunning(targetSessionId, false);

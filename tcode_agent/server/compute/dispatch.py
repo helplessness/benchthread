@@ -292,7 +292,12 @@ class Dispatcher(Station):
             # A stable remote job needs no new receipt every 300 ms. Claim and
             # release are durable writes. Keep the fast cadence near a deadline.
             total = json.loads(row["approved_spec_ref"])["limits"]["total_deadline_ms"]
-            if min(total, row["run_deadline_ms"] or total) - now > 1000:
+            remaining = min(total, row["run_deadline_ms"] or total) - now
+            # Poll long, healthy jobs less often. A stop action sets next_ms
+            # to now independently, and neither lease nor deadline is renewed.
+            if remaining > 2000 and now - row["started_ms"] >= 45000:
+                delay = 2000
+            elif remaining > 1000:
                 delay = 1000
         queue = dict(
             holder=None,

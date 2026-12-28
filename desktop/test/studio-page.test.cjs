@@ -278,7 +278,7 @@ test('only an entirely silent reused detail read recovers early, at most once', 
       const timer = setTimeout(() => {
         if (!route.endsWith('body')) request.emit('response', doc);
         doc.end(JSON.stringify({index}));
-      }, 1500);
+      }, index === 1 && route.includes('stalled') ? 3300 : 1500);
       request.once('error', () => clearTimeout(timer));
     });
     return request;
@@ -292,12 +292,15 @@ test('only an entirely silent reused detail read recovers early, at most once', 
     assert.equal(result.headers.get('server-timing')?.includes('previous;dur=') ?? false, count === 2);
   };
   await Promise.all([
-    read('sessions/selected', 2), read('symphony/local-issues?receipt_session_id=demo', 2),
-    read('runtime/jobs/exec-' + 'a'.repeat(32), 2),
+    // A short site-wide stall is not evidence of independent dead sockets.
+    read('sessions/selected', 1), read('symphony/local-issues?receipt_session_id=demo', 1),
+    read('runtime/jobs/exec-' + 'a'.repeat(32), 1), read('sessions/stalled', 2),
     read('sessions/new', 1), read('sessions/partial', 1), read('sessions/body', 1),
     read('sessions/selected', 1, 'POST'), read('symphony/local-issues?workspace_id=demo', 1),
     read('sessions', 1), read('v1/workbench', 1, 'POST'),
   ]);
+  // Preserve early recovery when only this one channel is silent.
+  await read('sessions/isolated', 2);
 });
 
 test('partial detail bodies recover before display only, without joining attempts', async t => {
