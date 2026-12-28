@@ -9,7 +9,7 @@ import stat
 import tempfile
 import threading
 import time
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
@@ -148,6 +148,29 @@ def _read_workspace_state(
         (context.tenant_id, context.user_id, context.workspace_id),
     ).fetchone()
     return dict(row) if row is not None else None
+
+
+@contextmanager
+def keep_workspace_wal_open(server_workdir: str) -> Iterator[None]:
+    """Keep SQLite's WAL index mapped while the station serves reads.
+
+    Even mode=ro can reinitialize -shm after the last reader disconnects.
+    No transaction or permission result survives here. Requests still open
+    their own connections and check the current generation.
+    """
+    path = workspace_state_db_path(server_workdir)
+    with ExitStack() as handles:
+        if path.is_file():
+            try:
+                db = handles.enter_context(closing(sqlite_connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)))
+                db.row_factory = sqlite3.Row
+                if (db.execute("PRAGMA journal_mode").fetchone()[0] != "wal"
+                        or _workspace_schema_version(db) < _WORKSPACE_SCHEMA_VERSION):
+                    handles.close()
+            except sqlite3.OperationalError:
+                # A concurrent writer may be initializing the DB. Use the normal readers.
+                handles.close()
+        yield
 
 
 @contextmanager

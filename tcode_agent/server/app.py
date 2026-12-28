@@ -1044,6 +1044,8 @@ async def _start_services(stack: AsyncExitStack) -> None:
     if configured():
         if maintenance.foreground_allowed():
             from ..runtime.guidance_store import GuidanceSQLiteStore
+            from .workdirs import keep_workspace_wal_open
+            stack.enter_context(keep_workspace_wal_open(ServerState.get_workdir()))
             # Startup holds the state lock and has not admitted any chat sockets.
             await _owned_io(GuidanceSQLiteStore.expire_site_foreground, workdir=_guidance_store_workdir(), run_id=None)
         # Only a private, explicitly registered HTTP Job Protocol service. No local runner or plugin.

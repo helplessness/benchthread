@@ -418,6 +418,42 @@ def test_page_directory_check_sees_new_transactions_and_quarantine(monkeypatch, 
     assert not (tmp_path / "missing").exists()
 
 
+def test_workspace_wal_lifetime_keeps_no_authorization_or_read_transaction(tmp_path, monkeypatch):
+    from contextlib import closing
+    from tcode_agent.server import server_discovery, workdirs
+
+    root = str(tmp_path)
+    monkeypatch.delenv("TCODE_WORKSPACE_STATE_DB", raising=False)
+    monkeypatch.setattr(server_discovery, "configured", lambda: True)
+    path = workdirs.workspace_state_db_path(root)
+    with workdirs.keep_workspace_wal_open(root):
+        assert not path.parent.exists()
+    who = workdirs.WorkspaceContext("team", "member", "lab")
+    workdirs.set_workspace_state(root, who, "active")
+    connections = []
+    connect = workdirs.sqlite_connect
+
+    def track(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        connections.append(db)
+        return db
+
+    monkeypatch.setattr(workdirs, "sqlite_connect", track)
+    with workdirs.keep_workspace_wal_open(root):
+        [held] = connections
+        assert not held.in_transaction
+        assert workdirs.workspace_state(root, who)["status"] == "active"
+        workdirs.set_workspace_state(root, who, "deleted")
+        assert workdirs.workspace_state(root, who)["status"] == "deleted"
+        with closing(sqlite3.connect(path, timeout=0)) as writer:
+            assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            held.execute("UPDATE workspace_states SET status='active'")
+    with pytest.raises(sqlite3.ProgrammingError):
+        held.execute("SELECT 1")
+    assert workdirs.workspace_state(root, who)["status"] == "deleted"
+
+
 def test_site_version_receipt_draft_and_attachment_use_live_wal_not_a_writer(tmp_path, monkeypatch, conversations):
     from tcode_agent.server import site_turns
 
