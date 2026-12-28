@@ -14,6 +14,7 @@ import AssetHistory from './AssetHistory';
 import { useClientPlatform } from '../clientPlatform';
 import { previewFolderImport } from '../utils/folderImport';
 import { installUploadFeedback } from '../utils/uploadFeedback';
+import { workspaceDisplayLabel } from '../utils/sessionWorkspaces';
 import { isHtmlFile, isImageFile, isOfficeFile, isPdfFile, isZipFile } from '../utils/filePreview';
 import OfficeFilePreview from './OfficeFilePreview';
 import TextFilePreview from './TextFilePreview';
@@ -38,6 +39,7 @@ interface FileBrowserProps {
   initialHistory?: boolean;
   workdir?: string;
   workspaceId?: string;
+  workspaceLabel?: string;
   jobId?: string;
   artifactRoot?: string;
   initialPath?: string;
@@ -100,6 +102,7 @@ export default function FileBrowser(props: FileBrowserProps) {
     }
   };
   const canUpload = () => !inSpace() && !props.jobId && Boolean(props.workspaceId?.trim());
+  const uploadLocation = () => workspaceDisplayLabel(props.workspaceId?.trim() || '', props.workspaceLabel) + '/upload/';
 
   const isArtifactMode = () => Boolean(props.jobId && props.artifactRoot);
   const hasFileScope = () => isArtifactMode() || Boolean(!props.jobId && (props.workspaceId?.trim() || props.workdir?.trim()));
@@ -297,7 +300,7 @@ export default function FileBrowser(props: FileBrowserProps) {
       }
       if (!isCurrent()) return;
       setUploadErrors(failed);
-      setUploadNotice(`已上传 ${saved.length} 个文件到 ${workspace}/upload/${failed.length ? `，${failed.length} 个失败` : ''}`);
+      setUploadNotice(`已上传 ${saved.length} 个文件到 ${uploadLocation()}${failed.length ? `，${failed.length} 个失败` : ''}`);
       if (saved.length) {
         await loadFiles('upload');
         if (isCurrent()) await loadFileContent(saved[saved.length - 1]);
@@ -513,7 +516,7 @@ export default function FileBrowser(props: FileBrowserProps) {
       }>
       <Show when={dragOver()}>
         <div class="absolute inset-0 z-50 flex items-center justify-center border-2 border-dashed p-6 text-center text-sm" style={{ background: 'var(--tcode-surface, #fffdf7)', color: 'var(--tcode-primary, #586641)', 'border-color': 'currentColor', opacity: '.95' }}>
-          {uploading() ? '正在上传，请等待当前批次完成' : canUpload() ? `松开即可上传到 ${props.workspaceId}/upload/` : props.jobId ? '任务产物只读，请切回工作区资产库上传' : '请先选择工作区'}
+          {uploading() ? '正在上传，请等待当前批次完成' : canUpload() ? `松开即可上传到 ${uploadLocation()}` : props.jobId ? '任务产物只读，请切回工作区资产库上传' : '请先选择工作区'}
         </div>
       </Show>
       <div class="file-browser-toolbar flex flex-wrap items-center justify-between gap-2 border-b border-[#2a3136] bg-[#10161a] px-4 py-4">
@@ -628,7 +631,7 @@ export default function FileBrowser(props: FileBrowserProps) {
         <Show when={folderPlan()}>{plan=><div class="mb-2 rounded border p-3" role="region" aria-label="确认文件夹导入"><p>将 {plan().files.length} 个文件（{formatSize(plan().bytes)}）复制到当前本地工作区，保留目录结构。跳过 {plan().skipped} 个隐藏或缓存文件；不会修改源目录，也不会在此步骤上传至远程 MCP。</p><div class="mt-2 flex gap-2"><button class="btn btn-sm" disabled={uploading()} onClick={()=>{const files=plan().files;setFolderPlan(undefined);void uploadFiles(files,true);}}>确认导入</button><button class="btn btn-sm" onClick={()=>setFolderPlan(undefined)}>取消</button></div></div>}</Show>
         <Show when={!showHistory()}>
           <span class="file-browser-upload-hint">{props.jobId ? '任务产物只读' : canUpload()
-            ? `拖放或${desktop ? '导入' : '上传'}到 ${props.workspaceId}/upload/` : '选择工作区后可上传文件'}</span>
+            ? `拖放或${desktop ? '导入' : '上传'}到 ${uploadLocation()}` : '选择工作区后可上传文件'}</span>
         </Show>
         <Show when={uploading()}><p class="mt-1">切换工作区会停止剩余上传；已完成的文件保留在原工作区。</p></Show>
         <Show when={uploadNotice()}><p role="status" class="mt-1 break-all">{uploadNotice()}</p></Show>

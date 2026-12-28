@@ -21,6 +21,10 @@ from ..maintenance.paths import Blocked, ensure_private, require_root, sync_dir,
 from .server_discovery import _LAB_NETWORKS
 
 
+def default_file_service_id(origin: str) -> str:
+    return "files-" + hashlib.sha256(origin.encode()).hexdigest()[:16]
+
+
 def configure(args):
     try:
         address = ipaddress.IPv4Address(args.host)
@@ -38,7 +42,7 @@ def configure(args):
     os.environ.update(TCODE_SITE_ORIGIN=origin, TCODE_SITE_MODE="lab", TCODE_ENTERPRISE_MODE="1",
                       TCODE_AUTH_REQUIRED="1", TCODE_COMPUTER_USE_ENABLED="0")
     os.environ.setdefault("TCODE_CONFIG_ROOT", str(root))
-    os.environ.setdefault("TCODE_SITE_FILES", "files-" + hashlib.sha256(origin.encode()).hexdigest()[:16])
+    os.environ.setdefault("TCODE_SITE_FILES", default_file_service_id(origin))
     # A closed deployment may additionally restrict the listener to just one client.
     if allowed := os.getenv("TCODE_SITE_CLIENT_IP"):
         ipaddress.IPv4Address(allowed)

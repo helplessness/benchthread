@@ -255,11 +255,25 @@ def _handoff(source, target, receipt):
                       boundary_ref=digest(receipt), scope={kind: "committed"})
 
 
+def _embedded_service_id(sealed: Path) -> str:
+    # Only reconstruct the self-host default. The caller must still match
+    # the sealed instance, service registration and every file owner.
+    if "TCODE_SITE_FILES" in os.environ:
+        return os.environ["TCODE_SITE_FILES"]
+    if not (sealed / "data/.tcode/site-tls/ca.pem").is_file():
+        return ""
+    from ..server.self_host import default_file_service_id
+    from ..server.server_discovery import site
+
+    cfg = site()
+    return default_file_service_id(cfg.origin) if cfg.mode == "lab" and not cfg.proxy else ""
+
+
 def _embedded_files_only(sealed, report, source):
     """A Web move may carry only its registered SDK service and exact owner set."""
     base = Path("data/.tcode/site-files")
     root = sealed / base
-    service_id = os.environ.get("TCODE_SITE_FILES", "")
+    service_id = _embedded_service_id(sealed)
     if not service_id or not (root / "service/artifacts.sqlite3").is_file():
         return False
     with immutable(sealed / "data/.tcode/auth.sqlite") as db:

@@ -26,14 +26,18 @@ def _configure(entry, root):
             environment(project, desktop=True)
         configure_environment(project, root, None)
     if entry in {"web", "script"}:
-        from ..server.launcher import _default_env_file, _load_env_file
+        from ..server.launcher import _configure_site_paths, _default_env_file, _load_env_file
+        from ..server.server_discovery import configured
         if entry == "script":
             environment(project)
             os.environ.setdefault("TCODE_WORKER_LOG_DIR", str(project / "runs/worker_logs"))
             os.environ.setdefault("TCODE_TRACKER_API_TOKEN_FILE", str(project / "tmp/tracker-api.token"))
-        default = next((p for p in [project / ".tcode-local", Path.cwd() / ".tcode-local"]
-                        if p.is_dir()), project if entry == "script" or (project / "tcode.json").is_file() else root)
-        os.environ.setdefault("TCODE_CONFIG_ROOT", str(default))
+        if configured():
+            _configure_site_paths(str(root))
+        else:
+            default = next((p for p in [project / ".tcode-local", Path.cwd() / ".tcode-local"]
+                            if p.is_dir()), project if entry == "script" or (project / "tcode.json").is_file() else root)
+            os.environ.setdefault("TCODE_CONFIG_ROOT", str(default))
         if entry == "web":
             _load_env_file(os.environ.get("TCODE_ENV_FILE") or _default_env_file(str(root)))
 

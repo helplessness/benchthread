@@ -39,6 +39,54 @@ def test_first_site_uses_its_own_identity_and_files(sites, tmp_path):
         self_host.configure(options(tmp_path, port=8081))
 
 
+@pytest.mark.parametrize("entry", ["web", "script"])
+def test_site_maintenance_reserves_the_same_paths_as_web(sites, tmp_path, monkeypatch, entry):
+    from tcode_agent.maintenance.__main__ import _configure
+    from tcode_agent.maintenance.paths import reservation, targets
+
+    root = tmp_path / "site"
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".tcode-local").mkdir()
+    monkeypatch.setenv("TCODE_SITE_ORIGIN", f"https://{IP}:8080")
+    monkeypatch.setenv("TCODE_ENV_FILE", os.devnull)
+    monkeypatch.delenv("TCODE_CONFIG_ROOT", raising=False)
+    monkeypatch.delenv("TCODE_MCP_CONFIG", raising=False)
+    _configure(entry, root)
+    assert os.environ["TCODE_CONFIG_ROOT"] == str(root)
+    assert os.environ["TCODE_MCP_CONFIG"] == str(root / "mcp.json")
+    expected = reservation(targets(root))["locations"]
+
+    # Explicit deployment overrides remain authoritative. They must still
+    # trigger the guard if the configuration differs from the enrolled one.
+    custom = tmp_path / "custom"
+    monkeypatch.setenv("TCODE_CONFIG_ROOT", str(custom))
+    monkeypatch.setenv("TCODE_MCP_CONFIG", str(custom / "provided.json"))
+    _configure(entry, root)
+    assert os.environ["TCODE_CONFIG_ROOT"] == str(custom)
+    assert os.environ["TCODE_MCP_CONFIG"] == str(custom / "provided.json")
+    assert reservation(targets(root))["locations"] != expected
+
+
+def test_file_service_on_handoff_respects_explicit_configuration(sites, tmp_path, monkeypatch):
+    from tcode_agent.maintenance.relocate import _embedded_service_id
+
+    self_host.configure(options(tmp_path))
+    original = os.environ.pop("TCODE_SITE_FILES")
+    sealed = tmp_path / "sealed"
+    assert not _embedded_service_id(sealed)
+    cert = sealed / "data/.tcode/site-tls/ca.pem"
+    cert.parent.mkdir(parents=True)
+    cert.touch()
+    assert _embedded_service_id(sealed) == original
+    monkeypatch.setenv("TCODE_SITE_PROXY", "127.0.0.1")
+    assert not _embedded_service_id(sealed)
+    monkeypatch.delenv("TCODE_SITE_PROXY")
+    monkeypatch.setenv("TCODE_SITE_FILES", "")
+    assert not _embedded_service_id(sealed)
+    monkeypatch.setenv("TCODE_SITE_FILES", "operator-setting")
+    assert _embedded_service_id(sealed) == "operator-setting"
+
+
 def handshake(context, ca, host):
     """Use verified IP TLS without network, SNI or an installed CA."""
     client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)

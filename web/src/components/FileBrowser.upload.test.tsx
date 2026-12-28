@@ -11,6 +11,15 @@ describe('asset upload entry', () => {
     expect(html).toContain('multiple');
     expect(html).toContain('test1/upload/');
   });
+  it('uses the project label and keeps opaque workspace IDs out of the upload destination', () => {
+    const id = 'ws-0123456789abcdef01234567';
+    const resolved = renderToString(() => <FileBrowser workspaceId={id} workspaceLabel="观察记录" />);
+    expect(resolved).toContain('观察记录/upload/');
+    expect(resolved).not.toContain(id);
+    const loading = renderToString(() => <FileBrowser workspaceId={id} />);
+    expect(loading).toContain('工作区/upload/');
+    expect(loading).not.toContain(id);
+  });
   it('keeps job artifacts read-only and missing workspace uploads disabled', () => {
     const artifact = renderToString(() => <FileBrowser workspaceId="test1" jobId="job1" artifactRoot="outputs" />);
     expect(artifact).toContain('任务产物只读');

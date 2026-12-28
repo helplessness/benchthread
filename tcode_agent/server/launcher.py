@@ -22,6 +22,12 @@ def _load_env_file(env_file: str):
         pass
 
 
+def _configure_site_paths(workdir: str) -> None:
+    """Reserve the same named-site paths at startup and during offline maintenance."""
+    config_root = Path(os.environ.setdefault("TCODE_CONFIG_ROOT", workdir))
+    os.environ.setdefault("TCODE_MCP_CONFIG", str(config_root / "mcp.json"))
+
+
 def _default_env_file(workdir: str) -> str:
     configured_root = str(os.environ.get("TCODE_CONFIG_ROOT", "") or "").strip()
     if configured_root:
@@ -181,8 +187,7 @@ Examples:
     if configured() and not args.local:
         # A named site owns its configuration. Never pick up the operator's
         # desktop development tree or a member's project as an implicit root.
-        config_root = Path(os.environ.setdefault("TCODE_CONFIG_ROOT", workdir))
-        os.environ.setdefault("TCODE_MCP_CONFIG", str(config_root / "mcp.json"))
+        _configure_site_paths(workdir)
     if not os.environ.get("TCODE_CONFIG_ROOT"):
         candidates = [source_root / ".tcode-local", Path.cwd() / ".tcode-local"]
         fallback = source_root if args.deployment or (source_root / "tcode.json").is_file() else root
