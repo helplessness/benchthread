@@ -3,6 +3,7 @@
 // Never accept a renderer-selected upstream, a forwarded cookie or a remote asset.
 const http = require('node:http');
 const https = require('node:https');
+const { isIPv4 } = require('node:net');
 const { randomBytes } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -166,14 +167,24 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     const viewer = !socket && method === 'POST' && route === '/api/mcp-apps/v1/job-result';
     const summary = read && method === 'GET' && !headers.range &&
       /^\/api\/(?:sessions(?:\/[a-zA-Z0-9_:-]{1,160})?|symphony\/local-issues|async-completions|runtime\/jobs\/exec-[a-f0-9]{32})$/.test(route.split('?')[0]);
+    const filters = summary && route.startsWith('/api/symphony/local-issues?') ? new URL(route, origin).searchParams : null;
+    const detail = summary && !retried && (
+      /^\/api\/(?:sessions\/[a-zA-Z0-9_:-]{1,160}|runtime\/jobs\/exec-[a-f0-9]{32})$/.test(route) ||
+      filters?.has('receipt_session_id') || /^exec-[a-f0-9]{32}$/.test(filters?.get('q') || '')
+    );
     const compressed = (viewer || summary) && (headers['accept-encoding'] || '').split(',').some(v => v.trim().toLowerCase() === 'gzip');
     if (compressed) fields['Accept-Encoding'] = 'gzip';
     const copy = socket ? ['sec-websocket-key','sec-websocket-version','sec-websocket-protocol'] :
       ['accept','content-type','content-length','x-tcode-context-version','x-tcode-csrf','x-tcode-session','x-artifact-part','range','if-range'];
     for (const name of copy) if (headers[name]) fields[name] = headers[name];
     if (socket) Object.assign(fields, { Connection: 'Upgrade', Upgrade: 'websocket' });
+    // While a new LAN socket is handshaking, another verified one may have
+    // returned to this account's pool. Re-enter that pool once on a stall.
+    // The transport detaches this guard before handing HTTP the socket.
+    const connectGuard = detail && isIPv4(url.hostname)
+      ? AbortSignal.any([guard, AbortSignal.timeout(1400)]) : guard;
     const call = https.request({ hostname: url.hostname, port: url.port || 443, agent, path: route, method,
-      headers: fields, signal, connectGuard: guard });
+      headers: fields, signal, connectGuard });
     const requested = performance.now();
     let connected = requested;
     if (summary) call.once('socket', () => { connected = performance.now(); });
@@ -182,10 +193,6 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     // A reused VPN socket may look healthy well after packets stop flowing.
     // For interactive, bodyless detail reads only, spend the existing retry
     // earlier. Never start two requests together or replay visible bytes.
-    const detail = summary && !retried && (
-      /^\/api\/(?:sessions\/[a-zA-Z0-9_:-]{1,160}|runtime\/jobs\/exec-[a-f0-9]{32})$/.test(route) ||
-      (route.startsWith('/api/symphony/local-issues?') && new URL(route, origin).searchParams.has('receipt_session_id'))
-    );
     if (detail) call.once('finish', () => {
       const channel = call.socket;
       if (!call.reusedSocket || !channel || received || call.destroyed) return;
@@ -206,7 +213,7 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
       // The TLS connection guard closes a stalled socket with 'aborted'
       // before it can supply a response. A closed frame was handled above.
       if (read && !retried && alive() &&
-          (guard.aborted || ['ECONNRESET','ETIMEDOUT','EPIPE'].includes(error.code))) {
+          ((!call.socket && connectGuard.aborted) || ['ECONNRESET','ETIMEDOUT','EPIPE'].includes(error.code))) {
         void retry();
       } else problem(out, 503);
     });

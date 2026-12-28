@@ -203,6 +203,55 @@ test('a timed-out page connection retries one safe read only while the binding i
   assert.equal(calls,6);
 });
 
+test('a connecting detail can re-enter the verified pool once, never for a list or a write', async t => {
+  const { PassThrough } = require('node:stream');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-joining-'));
+  t.after(() => fs.rm(root, { recursive:true, force:true }));
+  const page = await createPage({ root, owner:'http://127.0.0.1:9345', assets:root,
+    station:'https://10.20.30.40:18663', binding:'one', authorize:async () => 'current', valid:()=>true });
+  t.after(()=>page.close());
+  const original = AbortSignal.timeout;
+  let early;
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    if (ms !== 1400) return original(ms);
+    early = new AbortController();
+    return early.signal;
+  });
+  const seen = [];
+  t.mock.method(require('node:https'), 'request', ({connectGuard, method}) => {
+    const call = new PassThrough({ autoDestroy:false });
+    call.setTimeout = () => {};
+    call.resume();
+    call.once('finish', () => {
+      seen.push([method, !!early]);
+      if (early) {
+        early.abort();
+        early = undefined;
+        assert.ok(connectGuard.aborted);
+        call.destroy(new Error('aborted'));
+        return;
+      }
+      const response = new PassThrough();
+      response.statusCode = 200;
+      response.headers = {'content-type':'application/json'};
+      call.emit('response', response);
+      response.end('{}');
+    });
+    return call;
+  });
+  const read = async (path, method='GET') => {
+    const res = await fetch(page.origin + '/api/' + path, { method,
+      headers:{'X-TCode-Installed-Page':page.gate, Origin:page.origin} });
+    assert.equal(res.status,200);
+    await res.json();
+  };
+  await read('sessions/one');
+  await read('symphony/local-issues?q=exec-' + 'a'.repeat(32));
+  await read('symphony/local-issues?q=abc');
+  await read('sessions/one','POST');
+  assert.deepEqual(seen,[['GET',true],['GET',false],['GET',true],['GET',false],['GET',false],['POST',false]]);
+});
+
 test('only an entirely silent reused detail read recovers early, at most once', async t => {
   const { PassThrough } = require('node:stream');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-stalled-'));

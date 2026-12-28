@@ -19,9 +19,10 @@ export async function controlWorkerExecution(sessionId: string, taskId: string,
   return data.task as Record<string, any>;
 }
 
-export async function getSideChats(parentSessionId: string): Promise<SubagentItem[]> {
-  const resp = await fetch(`/api/sessions/${encodeURIComponent(parentSessionId)}/side-chats`, {cache:'no-store'});
+export async function getSideChats(parentSessionId: string, signal?: AbortSignal): Promise<SubagentItem[]> {
+  const resp = await fetch(`/api/sessions/${encodeURIComponent(parentSessionId)}/side-chats`, {cache:'no-store', signal});
   const data = await resp.json().catch(() => ({}));
+  signal?.throwIfAborted();
   if (!resp.ok) throw new Error(data.detail || '加载侧边聊天失败');
   return Array.isArray(data.side_chats) ? data.side_chats : [];
 }

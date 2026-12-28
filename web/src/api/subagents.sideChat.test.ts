@@ -23,6 +23,19 @@ it('keeps side chats out of the main collaboration API projection', async () => 
   expect(await getSubagents('side-isolation-test')).toEqual([{ session_id: 'worker', side_question: false }]);
 });
 
+it('does not restore stale tabs if the user switches sessions while reading the body', async () => {
+  const controller = new AbortController();
+  const fetchMock = vi.fn().mockResolvedValue({
+    ok: true, json: async () => {
+      controller.abort();
+      return { side_chats: [{ session_id: 'moved' }] };
+    },
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  await expect(getSideChats('old', controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  expect(fetchMock).toHaveBeenCalledWith('/api/sessions/old/side-chats', {cache:'no-store', signal: controller.signal});
+});
+
 it('does not turn a temporary list failure into an empty set of saved tabs', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
     ok: false, json: async () => ({ detail: '暂时不可用' }),

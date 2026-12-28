@@ -131,6 +131,13 @@ export default function App(props: AppProps) {
   const [closingSideChats, setClosingSideChats] = createSignal<string[]>([]);
   const [sideChatError, setSideChatError] = createSignal('');
   let sideChatSyncGeneration = 0;
+  let sideChatRead: AbortController | undefined;
+  const retireSideChatList = () => {
+    sideChatRead?.abort();
+    sideChatRead = undefined;
+    return ++sideChatSyncGeneration;
+  };
+  onCleanup(retireSideChatList);
   const [activeDiscussionSessionId, setActiveDiscussionSessionId] = createSignal('');
   const [collaborationTab, setCollaborationTab] = createSignal<CollaborationTab>('tasks');
   const [discussionOpen, setDiscussionOpen] = createSignal(false);
@@ -237,10 +244,11 @@ export default function App(props: AppProps) {
   const syncSideChats = async (parent: string, reveal = false) => {
     const originalView = companionView(), originalVisibility = inspectorVisible();
     const request = inspectorRequest();
-    const generation = ++sideChatSyncGeneration;
+    const generation = retireSideChatList();
+    if (namedSite) sideChatRead = new AbortController();
     const owner = identity();
     try {
-      const items = await getSideChats(parent);
+      const items = await (sideChatRead ? getSideChats(parent, sideChatRead.signal) : getSideChats(parent));
       if (generation !== sideChatSyncGeneration || parent !== sessionStore.currentSessionId() || owner !== identity()) return;
       const open = items.filter(item=>!closingSideChats().includes(item.session_id));
       setSideChats(open);
@@ -270,7 +278,7 @@ export default function App(props: AppProps) {
       if (owner !== identity()) return;
       saveSideChatSelection(parent,created.session_id);
       if (parent !== sessionStore.currentSessionId()) return;
-      sideChatSyncGeneration++; // Ignore a list started before this tab was persisted.
+      retireSideChatList(); // Ignore a list started before this tab was persisted.
       setSideChats(current=>[...current,{session_id:created.session_id,parent_session_id:parent,agent_name:created.agent_name,title:'侧边聊天',status:'idle',created_at:Date.now()/1000,message_count:0,last_message:'',side_question:true}]);
       openCompanion(`sidechat:${created.session_id}`);
     } catch (error) {
@@ -379,7 +387,7 @@ export default function App(props: AppProps) {
     if (previous?.citation) restored.tabs.push('evidence');
     if (!restored.tabs.length) restored.tabs.push('collaboration');
     if (!restored.tabs.includes(active)) active = restored.tabs[restored.tabs.length - 1];
-    sideChatSyncGeneration++;
+    retireSideChatList();
     setSideChats([]); setSideChatError(''); setDiscussionOpen(false);
     setCompanionTabs(restored.tabs);
     setClosedCompanionTabs(restored.closed.filter(item => item !== 'evidence' && !restored.tabs.includes(item)));

@@ -148,7 +148,9 @@ function candidate(url, peer) {
 }
 
 function pinnedAgent(root, url, ip, ca, keepAlive, pin) {
-  const agent = new https.Agent({ keepAlive, maxFreeSockets: 4, maxCachedSessions: 0 });
+  // Retain up to one Chromium origin's HTTP/1 slots. Each socket still
+  // expires before the server idle timeout, scoped to one credential.
+  const agent = new https.Agent({ keepAlive, maxFreeSockets: 6, maxCachedSessions: 0 });
   agent.createConnection = (options, done) => {
     const signal = options.connectGuard;
     const pinned = new BlockList();
