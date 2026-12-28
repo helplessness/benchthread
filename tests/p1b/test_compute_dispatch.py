@@ -1060,9 +1060,40 @@ def test_board_projection_releases_receipt_lock_before_result_io(rig, monkeypatc
         assert call(owner, "jobs/" + key)["execution_id"] == key
         assert calls == [(key, False)] * 3
         calls.clear()
+        assert owner.get(board + "?activity=true&workspace_id=demo")["issues"] == [
+            {"id": key, "state": "completed"}
+        ]
+        assert calls == [(key, True)]
+        calls.clear()
         job = owner.get(f"runtime/jobs/{key}?session_id=one&workspace_id=demo")["job"]
         assert job["metadata"]["site_timeline"] and calls and set(calls) == {(key, True)}
         assert before == records_digest(rig.station) and rig.count("submitTool") == 1
+
+
+def test_activity_stays_scoped_keeps_live_handoffs_and_rechecks_access(rig):
+    from test_site_workflows import prepare
+
+    with rig.server() as s:
+        owner = s.owner()
+        owner.create("other@example.test")
+        other = s.web("other@example.test")
+        prepare(s, owner)
+        job = submit_session_job(owner, "activity-read")
+        board = "symphony/local-issues?activity=true"
+        scope = board + "&filter_session_ids=one"
+        before = records_digest(rig.station)
+        for suffix in ("", "&account=true", "&workspace_id=demo&q=" + job,
+                       "&workspace_id=demo&receipt_session_id=one"):
+            assert owner.client.get("/api/" + board + suffix, headers=owner.headers).status_code == 400
+        assert not other.get(scope)["issues"]
+        assert not owner.get(scope + "&workspace_id=another")["issues"]
+        assert not owner.get(board + "&filter_session_ids=two")["issues"]
+        [row] = owner.get(scope)["issues"]
+        assert row["state"] == "queued" and row["id"] == job
+        assert row["workspace"]["handoff"]["execution_id"] == job
+        assert not rig.sent and before == records_digest(rig.station)
+        set_target(rig.home, members={})
+        assert not owner.get(scope)["issues"]
 
 
 def test_dispatch_keeps_receipt_commits_off_the_web_loop(rig, monkeypatch):

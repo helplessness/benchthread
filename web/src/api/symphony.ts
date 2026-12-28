@@ -91,6 +91,8 @@ export async function getSymphonyLocalIssues(
     workspaceId?: string;
     query?: string;
     receiptSessionId?: string;
+    /** Site notifications only. Closed jobs have an id and state, not a result. */
+    activity?: boolean;
     signal?: AbortSignal;
     account?: boolean;
     after?: number;
@@ -126,10 +128,13 @@ export async function getSymphonyLocalIssues(
     }
     if (filters.query) search.set('q', filters.query);
     if (filters.receiptSessionId) search.set('receipt_session_id', filters.receiptSessionId);
+    if (filters.activity) search.set('activity', 'true');
     if (filters.account) search.set('account', 'true');
     if (filters.after) search.set('after', String(filters.after));
     const url = `${API_BASE}/api/symphony/local-issues?${search.toString()}`;
-    const resp = filters.signal ? await fetch(url, { signal: filters.signal, priority: 'high' }) : await fetch(url);
+    const resp = filters.signal ? await fetch(url, {
+      signal: filters.signal, priority: filters.query ? 'high' : 'low',
+    }) : await fetch(url);
     const data = await resp.json().catch(() => ({}));
     if (resp.status === 401 || resp.status === 403) {
       return { count: 0, total: 0, issues: [], unavailable: true, denied: true };

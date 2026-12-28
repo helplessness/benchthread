@@ -505,7 +505,9 @@ export default function App(props: AppProps) {
     const activeSession = sessionStore.currentSession();
 
     const [skillsResult, teamsResult] = await Promise.allSettled([
-      namedSite && !activeSession?.workdir_name ? Promise.resolve({ skills: [] }) :
+      // The desktop owns the navigation tree. Its installed page needs
+      // the composer's catalogue, not a second request for a hidden count.
+      installedOwner || (namedSite && !activeSession?.workdir_name) ? Promise.resolve({ skills: [] }) :
       fetch(namedSite ? '/api/skills?workspace_id=' + encodeURIComponent(activeSession!.workdir_name!) : '/api/skills', { signal }).then((response) => {
         if (!response.ok) throw new Error(`Skills status failed: ${response.status}`);
         return response.json();
@@ -1086,6 +1088,8 @@ export default function App(props: AppProps) {
     setResolvedReviews(new Set<string>());
     setAlertScope(`${identity()}:${workspace}`);
     if (!currentUser() || !workspace) return;
+    const alerts = namedSite ? new AbortController() : undefined;
+    onCleanup(() => alerts?.abort());
     let disposed = false;
     let loading = false;
     let decisionRevision = 0;
@@ -1104,7 +1108,7 @@ export default function App(props: AppProps) {
         const results = await Promise.allSettled([
           listWorkflowRuns({ workdir_name: workspace }),
           namedSite ? { reviews: [] } : getPendingReviewNotices(),
-          getSymphonyLocalIssues(500, '', { workspaceId: workspace }),
+          getSymphonyLocalIssues(500, '', { workspaceId: workspace, activity: namedSite, signal: alerts?.signal }),
         ]);
         if (disposed) return;
         if (results[0].status === 'fulfilled') setWorkflowAlertRuns(results[0].value.runs);

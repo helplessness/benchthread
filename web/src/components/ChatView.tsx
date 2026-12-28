@@ -576,6 +576,8 @@ export default function ChatView(props: ChatViewProps) {
     let timer: number | undefined;
     let consecutiveFailures = 0;
     let hasActiveAsyncIssue = false;
+    const activity = namedSite ? new AbortController() : undefined;
+    onCleanup(() => activity?.abort());
 
     // A response can outlive both the selected session and this effect (even
     // when the user switches away and back). A live socket owns newer turns.
@@ -586,7 +588,9 @@ export default function ChatView(props: ChatViewProps) {
       try {
         const [runtime, localIssuesData] = await Promise.all([
           getChatRuntimeStatus(sessionId),
-          getSymphonyLocalIssues(200, sessionId, namedSite ? { sessionIds: [sessionId] } : undefined),
+          getSymphonyLocalIssues(200, sessionId, namedSite ? {
+            sessionIds: [sessionId], activity: true, signal: activity?.signal,
+          } : undefined),
         ]);
         if (!runtime) return false;
         // A new user turn may have started while this background poll was in

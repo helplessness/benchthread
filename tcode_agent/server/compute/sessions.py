@@ -192,12 +192,14 @@ def job_summaries(actor, after, limit):
     return dict(jobs=rows, next=page["next"])
 
 
-def board_issues(actor, workspace, sessions, query, limit, account=False, after=0, receipt_session=""):
+def board_issues(actor, workspace, sessions, query, limit, account=False, after=0, receipt_session="", *, activity=False):
     """Read the owning installation's Job Protocol jobs in the normal async board."""
     from ...maintenance.runtime import current
 
     if len(sessions) > 500 or len(query) > 512:
         raise HTTPException(400, "任务筛选条件过长")
+    if activity and (account or query or receipt_session or not (sessions or workspace)):
+        raise HTTPException(400, "动态提醒需要指定会话或工作区")
     service = getattr(current(), "compute", None)
     issues = []
     cursor = None
@@ -221,7 +223,8 @@ def board_issues(actor, workspace, sessions, query, limit, account=False, after=
                 page = dict(jobs=[job])
             else:
                 page = service.jobs(actor, q=query, limit=min(500, max(1, limit)), after=after,
-                                    board=None if overview else (workspace, sessions), overview=overview)
+                                    board=None if overview else (workspace, sessions), overview=overview,
+                                    summary=activity)
         except Rejected as exc:
             raise HTTPException(exc.status, "无法读取当前账号的任务") from None
         cursor = page.get("next")
@@ -235,7 +238,13 @@ def board_issues(actor, workspace, sessions, query, limit, account=False, after=
                     raise HTTPException(exc.status, "无法读取原站任务") from None
                 job["timeline"] = _timeline(e for e in events["events"] if e["revision"] <= job["revision"])
             if link or overview:
-                issues.append(_issue(job, link))
+                # Closed IDs suppress stale runtime notices. Background refreshes
+                # never need the result, file catalogue or timeline to do that.
+                status = _job_status(job)
+                if activity and status in TASK_RUNTIME_TERMINAL_STATUSES:
+                    issues.append(dict(id=job["execution_id"], state=status))
+                else:
+                    issues.append(_issue(job, link))
         actor.check()
     return dict(count=len(issues), total=len(issues), issues=issues, has_more=cursor is not None, next=cursor,
                 filters=dict(session_ids=sessions, workspace_id=workspace))

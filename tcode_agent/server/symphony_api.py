@@ -156,6 +156,7 @@ async def list_symphony_local_issues(
     account: bool = False,
     after: int = Query(default=0, ge=0, lt=2**53),
     receipt_session_id: str = "",
+    activity: bool = False,
 ):
     session_filters = [
         item.strip()
@@ -168,7 +169,7 @@ async def list_symphony_local_issues(
 
         def read_board():
             return board_issues(actor(request), workspace_id.strip(), session_filters, q.strip(), limit,
-                                account, after, receipt_session_id.strip())
+                                account, after, receipt_session_id.strip(), activity=activity)
 
         return await asyncio.to_thread(read_board)
     context = _workspace_context_from_request(request, workspace_id=workspace_id)

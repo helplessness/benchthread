@@ -21,6 +21,23 @@ describe('异步任务看板', () => {
       ]);
   });
 
+  it('separates low-priority activity reads from exact user requests', async () => {
+    const request = vi.fn(async (_url: string, _options: RequestInit) => Response.json({
+      issues: [{ id: 'job', state: 'completed' }],
+    }));
+    vi.stubGlobal('fetch', request);
+    const { signal } = new AbortController();
+    const result = await getSymphonyLocalIssues(200, 'chat', { activity: true, sessionIds: ['chat'], signal });
+    await getSymphonyLocalIssues(10, '', { workspaceId: 'demo', query: 'job', receiptSessionId: 'chat', signal });
+    expect(result.issues).toEqual([{ id: 'job', state: 'completed' }]);
+    const [[poll, a], [detail, b]] = request.mock.calls;
+    expect(poll).toContain('activity=true');
+    expect(poll).toContain('filter_session_ids=chat');
+    expect(a).toEqual({ signal, priority: 'low' });
+    expect(detail).not.toContain('activity');
+    expect(b).toEqual({ signal, priority: 'high' });
+  });
+
   it('does not report a failed refresh or an unreadable response as an empty board', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.stubGlobal('fetch', vi.fn()

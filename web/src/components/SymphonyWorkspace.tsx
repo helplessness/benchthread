@@ -199,7 +199,8 @@ export default function SymphonyWorkspace(props: {
   const [now, setNow] = createSignal(Date.now());
   let listing = 0;
   let refreshing = false;
-  onCleanup(() => { listing++; });
+  let listRequest: AbortController | undefined;
+  onCleanup(() => { listing++; listRequest?.abort(); });
   createEffect(() => {
     if (!issues().some(issue => issue.workspace?.handoff) || !pageVisible()) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -750,6 +751,9 @@ export default function SymphonyWorkspace(props: {
     if (!pageVisible()) return;
     const selection = selectedIssueModal();
     const turn = ++listing;
+    listRequest?.abort();
+    listRequest = namedSite ? new AbortController() : undefined;
+    const signal = listRequest?.signal;
     refreshing = true;
     const currentSessionId = sessionStore.currentSessionId() || '';
     const workspace = currentWorkspaceId();
@@ -770,7 +774,7 @@ export default function SymphonyWorkspace(props: {
         500, props.overview ? '' : currentSessionId || '', {
           sessionIds: filterMode === 'session' ? relatedSessionIds : undefined,
           workspaceId: filterMode === 'workspace' ? workspace : undefined,
-          account: !!props.overview || (namedSite && filterMode === 'all'), after,
+          account: !!props.overview || (namedSite && filterMode === 'all'), after, signal,
         },
       );
       let data = await page();
@@ -982,6 +986,7 @@ export default function SymphonyWorkspace(props: {
 
   const shouldPollIssues = () =>
     props.active !== false
+    && !(namedSite && readingFocus())
     &&
     autoRefresh()
     && pageVisible()
@@ -998,8 +1003,14 @@ export default function SymphonyWorkspace(props: {
     onCleanup(() => window.clearInterval(timer));
   });
 
+  // Opening a receipt already starts an authorized read of that exact job.
+  // Defer the broad initial page until the list is visible. Normal polling
+  // still reconciles an open detail, including lost access and stop requests.
+  const listVisible = createMemo(() => pageVisible() && (!namedSite || (
+    props.active !== false && !readingFocus() && !(props.focusRequest && selectedIssueModal())
+  )));
   createEffect(on(
-    [() => sessionStore.currentSessionId(), currentWorkspaceId, issueFilterMode, () => sessionStore.subagentsVersion(), pageVisible],
+    [() => sessionStore.currentSessionId(), currentWorkspaceId, issueFilterMode, () => sessionStore.subagentsVersion(), listVisible],
     ([session, workspace, mode, , visible], previous) => {
       const moved = !previous || previous[2] !== mode || previous[1] !== workspace
         || (mode === 'session' && previous[0] !== session);
@@ -1011,6 +1022,7 @@ export default function SymphonyWorkspace(props: {
       if (visible) void loadIssues({ silent: !moved, refreshSessions: true });
       else {
         listing++;
+        listRequest?.abort();
         refreshing = false;
         setLoading(false);
         setVerifiedAt(0);
