@@ -1,5 +1,24 @@
 import type { Session } from '../stores/session';
 
+// A typed name and a selected row are mutually exclusive destinations.
+// The server may return an opaque id even for a human-readable name.
+export async function resolveTaskWorkspace(
+  rows: readonly { name: string; display_name?: string; project_name?: string }[],
+  selected: string,
+  input: string,
+  create: (label: string) => Promise<string | undefined>,
+): Promise<string | undefined> {
+  const label = input.trim();
+  if (label) {
+    if (rows.some(row => [row.name, row.display_name, row.project_name].includes(label))) {
+      throw new Error('同名工作区已存在，请在列表中选择，或换个名称。');
+    }
+    return create(label);
+  }
+  if (!selected || !rows.some(row => row.name === selected)) throw new Error('请重新选择工作区。');
+  return selected;
+}
+
 export type WorkspaceListPreferences = { grouped:boolean; order:string[]; pinned:string[]; collapsed:string[]; names:Record<string,string> };
 export type FolderView = { alias: string; pinned: boolean; rank: number };
 export type FolderOperation = 'pin' | 'unpin' | 'order' | 'rename';

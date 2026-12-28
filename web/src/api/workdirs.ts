@@ -27,14 +27,17 @@ function workdirApiError(detail: unknown, fallback: string): string {
   if (message === 'workspace state changed; retry the request') {
     return '工作区状态已变化，请刷新后重新确认。';
   }
+  if (message === 'workdir name is required' || message === 'invalid workdir name') {
+    return '请输入有效的工作区名称，例如“实验记录”。';
+  }
   if (message === 'workdir is soft-deleted; restore it before reuse') {
-    return '同名 Workspace 位于回收站，请点击“恢复”后继续使用。';
+    return '同名工作区在回收站，请先恢复。';
   }
   if (message === 'workdir already exists') {
-    return '同名 Workspace 已存在，请直接选择该目录。';
+    return '同名工作区已存在，请在列表中选择，或换个名称。';
   }
   if (message.startsWith('workdir cleanup is incomplete')) {
-    return '同名 Workspace 尚未清理完成，请先在回收站中恢复或继续永久删除。';
+    return '同名工作区尚未清理完成，请先在回收站中恢复或继续永久删除。';
   }
   return message;
 }
@@ -110,7 +113,7 @@ export async function getDeletedWorkdirs(): Promise<DeletedWorkdirItem[]> {
   const resp = await fetch(`${API_BASE}/api/workdirs/deleted`);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.detail || '读取 Workspace 回收站失败');
+    throw new Error(data.detail || '读取工作区回收站失败');
   }
   return Array.isArray(data.workdirs) ? data.workdirs : [];
 }
@@ -122,7 +125,7 @@ export async function restoreWorkdir(name: string): Promise<Record<string, unkno
   );
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.detail || '恢复 Workspace 失败');
+    throw new Error(data.detail || '恢复工作区失败');
   }
   return data;
 }
@@ -175,7 +178,7 @@ export async function getWorkdirPurgeStatus(name: string): Promise<{
   );
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.detail || '读取 Workspace 清理状态失败');
+    throw new Error(data.detail || '读取工作区清理状态失败');
   }
   return {
     status: String(data.status || ''),

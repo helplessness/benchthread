@@ -1,11 +1,37 @@
-import {expect,it} from 'vitest';
+import {expect,it,vi} from 'vitest';
 import {
-  parseWorkspaceList, sessionActivity, sessionIsRunning, sessionWorkspaceKey, sidebarRuntime,
+  parseWorkspaceList, resolveTaskWorkspace, sessionActivity, sessionIsRunning, sessionWorkspaceKey, sidebarRuntime,
   workspaceAccentHue, workspaceActivity, workspaceDisplayLabel,
 } from './sessionWorkspaces';
 import type {Session} from '../stores/session';
 import {pendingQuestionSessions, sessionAttention} from './sessionRuntimeNotices';
 import {reorderSessions} from './sessionReorder';
+
+const existing = [{name:'first'}, {name:'ws-1',display_name:'已存在'}];
+
+it('gives the typed name precedence and uses only the id returned by the server', async () => {
+  const add = vi.fn(async (_name:string) => 'ws-2');
+  expect(await resolveTaskWorkspace(existing, 'first', '  实验记录  ', add)).toBe('ws-2');
+  expect(add.mock.calls).toEqual([['实验记录']]);
+  expect(await resolveTaskWorkspace([], '', '首个项目', add)).toBe('ws-2');
+  expect(await resolveTaskWorkspace(existing,'first',' ',add)).toBe('first');
+  expect(add).toHaveBeenCalledTimes(2);
+});
+
+it.each(['已存在', 'first'])('asks for explicit selection when %s already exists', async label => {
+  const add=vi.fn();
+  await expect(resolveTaskWorkspace(existing, 'first', label, add)).rejects.toThrow('已存在');
+  expect(add).not.toHaveBeenCalled();
+});
+
+it('never falls back to the previous selection after a refusal, failure or disappearance', async () => {
+  const add=vi.fn(async () => undefined);
+  expect(await resolveTaskWorkspace(existing,'first','另一个',add)).toBeUndefined();
+  await expect(resolveTaskWorkspace(existing,'first','另一个',async () => {throw Error('未获授权');})).rejects.toThrow('未获授权');
+  await expect(resolveTaskWorkspace(existing,'removed','',add)).rejects.toThrow('选择工作区');
+  expect(add).toHaveBeenCalledTimes(1);
+});
+
 it('uses human names without exposing generated keys while loading or after restore',()=>{
   const id='ws-'+ 'a'.repeat(24);
   expect(workspaceDisplayLabel(id)).toBe('工作区');

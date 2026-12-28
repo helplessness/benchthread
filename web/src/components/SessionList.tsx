@@ -48,7 +48,7 @@ import UsageDetailModal from './UsageDetailModal';
 import { reorderSessions, sessionDragSort, stationSort } from '../utils/sessionReorder';
 import {
   activityLabels, folderCommand, siteFolderPreferences, type FolderOperation, parseWorkspaceList, sessionActivity, sessionIsRunning, sessionWorkspaceKey, sidebarRuntime,
-  workspaceAccentHue, workspaceActivity, type SessionActivity, type WorkspaceListPreferences,
+  resolveTaskWorkspace, workspaceAccentHue, workspaceActivity, type SessionActivity, type WorkspaceListPreferences,
 } from '../utils/sessionWorkspaces';
 import { watchWorkspaceMenus, watchSessionMenu } from '../utils/workspaceMenu';
 
@@ -369,11 +369,10 @@ export default function SessionList(props: SessionListProps) {
     });
   });
 
-  createEffect(() => {
-    const request = props.openCreateRequest;
-    if (!request) return;
-    void openWorkdirModal();
-  });
+  // Opening reads the busy flag. Finishing a create must not replay the last request.
+  createEffect(on(() => props.openCreateRequest, request => {
+    if (request) void openWorkdirModal();
+  }));
 
   const formatTime = (timestamp: number) => {
     const date = new Date(timestamp);
@@ -390,8 +389,15 @@ export default function SessionList(props: SessionListProps) {
   };
 
   const workspaceMutationActive = () => Boolean(
-    savingFolder() || deletingWorkdirName() || purgingWorkdirName() || restoringWorkdirName(),
+    creatingSession() || savingFolder() || deletingWorkdirName() || purgingWorkdirName() || restoringWorkdirName(),
   );
+  const pendingWorkdir = () => newWorkdirName().trim();
+  const selectedRow = () => pendingWorkdir() ? '' : selectedWorkdirName();
+  const chooseWorkdir = (name: string) => {
+    setNewWorkdirName('');
+    setSelectedWorkdirName(name);
+    setWorkdirError('');
+  };
 
   let trashRequest = 0;
   const trashItems = createMemo(() => deletedWorkdirs().filter(item =>
@@ -409,10 +415,12 @@ export default function SessionList(props: SessionListProps) {
   };
 
   const openWorkdirModal = async (preferred?: string) => {
-    setWorkdirError('');
+    const owner = siteScope();
+    if (creatingSession()) return;
     const current = await refreshWorkdirs();
+    if (disposed || owner !== siteScope() || showWorkdirModal()) return;
     const active = preferred || sessionWorkspaceId(sessionStore.currentSession());
-    setSelectedWorkdirName(current.find(row => row.name === active)?.name || current[0]?.name || '');
+    chooseWorkdir(current.find(row => row.name === active)?.name || (preferred ? '' : current[0]?.name || ''));
     setManageWorkdirs(false);
     setShowWorkdirModal(true);
   };
@@ -421,63 +429,48 @@ export default function SessionList(props: SessionListProps) {
     void openWorkdirModal();
   };
 
-  const handleCreateWorkdir = async () => {
-    const name = newWorkdirName().trim();
-    if (!name) return;
-    setWorkdirError('');
+  const handleCreateWorkdir = async (name: string) => {
+    const owner = siteScope();
+    const active = () => !disposed && owner === siteScope() && showWorkdirModal();
     const deletedMatch = deletedWorkdirs().find((item) => item.workspace_id === name || item.display_name === name);
     if (deletedMatch) {
       if (deletedMatch.status === 'purged') {
         const confirmed = await confirmAction(
-          `Workspace“${name}”已经永久删除，但检测到系统残留目录。\n\n继续后会清理残留并创建一个全新的 Workspace；旧文件和历史不会恢复。是否继续？`,
+          `工作区“${name}”已永久删除，但仍有残留目录。清理残留并创建新工作区吗？旧文件和会话不会恢复。`,
         );
-        if (!confirmed) return;
+        if (!confirmed || !active()) return;
       } else {
         if (deletedMatch.status !== 'deleted') {
           setWorkdirError(
             deletedMatch.status === 'deleting'
-              ? `同名 Workspace“${name}”上次删除未完成，请先在回收站中恢复或重试删除。`
+              ? `工作区“${name}”上次删除未完成，请先在回收站中恢复或重试删除。`
               : deletedMatch.status === 'purge_failed'
-              ? `同名 Workspace“${name}”永久删除失败，请先在回收站中重试清理。`
-              : `同名 Workspace“${name}”正在永久删除，请等待清理完成后再创建。`,
+              ? `工作区“${name}”永久删除失败，请先在回收站中重试清理。`
+              : `工作区“${name}”正在清理，请稍后再创建。`,
           );
           return;
         }
         if (!deletedMatch.files_present) {
-          setWorkdirError(`同名 Workspace“${name}”仍在回收站记录中，但文件已不存在，请先永久删除该记录。`);
+          setWorkdirError(`回收站中“${name}”的文件已不存在，请先永久删除该记录。`);
           return;
         }
         const confirmed = await confirmAction(
-          `同名 Workspace“${name}”位于回收站。\n\n是否恢复原 Workspace（包括保留的文件和历史会话）？`,
+          `工作区“${name}”在回收站。要先恢复它和原有文件、会话吗？`,
         );
-        if (!confirmed) return;
-        setRestoringWorkdirName(name);
-        try {
-          await restoreWorkdir(deletedMatch.workspace_id);
-          const current = await refreshWorkdirs();
-          setSelectedWorkdirName(deletedMatch.workspace_id || current[0]?.name || '');
-          setNewWorkdirName('');
-        } catch (e) {
-          setWorkdirError(e instanceof Error ? e.message : '恢复 Workspace 失败');
-        } finally {
-          setRestoringWorkdirName('');
-        }
+        if (confirmed && active()) await handleRestoreWorkdir(deletedMatch.workspace_id);
+        // Restoring a deleted project never implicitly starts a new session.
         return;
       }
     }
-    try {
-      const created = await createWorkdir(name);
-      await refreshWorkdirs();
-      if (created?.name) {
-        setSelectedWorkdirName(created.name);
-      }
-      setNewWorkdirName('');
-      if (created?.warning) {
-        setWorkdirError(created.warning);
-      }
-    } catch (e) {
-      setWorkdirError(e instanceof Error ? e.message : '创建工作目录失败');
-    }
+    const created = await createWorkdir(name);
+    if (!active()) return;
+    if (!created?.name) throw new Error('无法确认新工作区，请刷新工作区列表。');
+    const current = await refreshWorkdirs();
+    if (!active()) return;
+    if (!current.some(row => row.name === created.name)) throw new Error('工作区列表已变化，请重新打开并确认。');
+    chooseWorkdir(created.name);
+    if (created.warning) { setWorkdirError(created.warning); return; }
+    return created.name;
   };
 
   const removalLabel = (title: string, id: string) => {
@@ -516,13 +509,16 @@ export default function SessionList(props: SessionListProps) {
   };
 
   const handleRestoreWorkdir = async (name: string) => {
+    const owner = siteScope();
     setRestoringWorkdirName(name);
     setWorkdirError('');
     try {
       await restoreWorkdir(name);
+      if (disposed || owner !== siteScope()) return;
       const current = await refreshWorkdirs();
+      if (disposed || owner !== siteScope()) return;
       await (namedSite ? refreshTaskRuntimeSummaries() : loadSessions());
-      setSelectedWorkdirName(name || current[0]?.name || '');
+      if (!disposed && owner === siteScope()) chooseWorkdir(current.some(row => row.name === name) ? name : '');
     } catch (e) {
       const reason = e instanceof Error ? e.message : '恢复工作区失败';
       if (showWorkdirModal()) setWorkdirError(reason);
@@ -580,24 +576,25 @@ export default function SessionList(props: SessionListProps) {
     }
   };
 
-  const handleConfirmCreateSession = async () => {
-    const selected = selectedWorkdirName().trim();
-    if (!selected) {
-      setWorkdirError('请选择工作目录');
-      return;
-    }
+  const handleConfirmCreateSession = async (start: boolean) => {
+    if (workspaceMutationActive() || !showWorkdirModal()) return;
+    const owner = siteScope();
+    const active = () => !disposed && owner === siteScope() && showWorkdirModal();
     setCreatingSession(true);
     setWorkdirError('');
     try {
+      const selected = await resolveTaskWorkspace(workdirs(), selectedRow(), pendingWorkdir(), handleCreateWorkdir);
+      if (!start || !selected || !active()) return;
       const agentName = readPreference(preferenceKeys.agent, 'build');
       const resp = await bootstrapSession(agentName, undefined, selected);
+      if (!active()) return;
+      if (!resp?.session_id) throw new Error('未确认新会话，请先检查会话列表。');
       await loadSessions();
-      if (resp?.session_id) {
-        await handleSelectSession(resp.session_id);
-      }
+      if (!active()) return;
+      await handleSelectSession(resp.session_id);
       setShowWorkdirModal(false);
     } catch (e) {
-      setWorkdirError(e instanceof Error ? e.message : '创建会话失败');
+      if (active()) setWorkdirError(e instanceof Error ? e.message : '创建失败，请检查工作区。');
     } finally {
       setCreatingSession(false);
     }
@@ -1426,7 +1423,7 @@ export default function SessionList(props: SessionListProps) {
           setWorkdirError(project.warning || '');
           try {
             await refreshWorkdirs();
-            if (!disposed) setSelectedWorkdirName(project.name);
+            if (!disposed) { setNewWorkdirName(''); setSelectedWorkdirName(project.name); }
           } catch {
             if (!disposed) setWorkdirError('工作区已创建，暂时无法刷新列表。重新打开「新建任务」即可选择。');
           }
@@ -1443,7 +1440,7 @@ export default function SessionList(props: SessionListProps) {
               <button
                 class="inline-flex h-8 items-center justify-center rounded border border-[#303539] bg-[#171c20] px-3 text-xs text-[#8b949e] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]"
                 onClick={() => setShowWorkdirModal(false)}
-                disabled={creatingSession() || workspaceMutationActive()}
+                disabled={workspaceMutationActive()}
               >
                 关闭
               </button>
@@ -1451,12 +1448,12 @@ export default function SessionList(props: SessionListProps) {
             <div class="min-h-0 space-y-4 overflow-y-auto px-5 py-5">
               <div class="flex flex-wrap items-center gap-3 text-sm">
                 <strong class="mr-auto">工作区 <span class="ml-1 text-xs font-normal">{workdirs().length}</span></strong>
-                <button class="btn btn-sm" type="button" disabled={creatingSession() || workspaceMutationActive()}
+                <button class="btn btn-sm" type="button" disabled={workspaceMutationActive()}
                   onClick={() => { setWorkdirError(''); setBatchOpen(true); }}>批量管理</button>
-                <button class="btn btn-sm" type="button" aria-pressed={manageWorkdirs()} onClick={() => setManageWorkdirs(!manageWorkdirs())}>{manageWorkdirs() ? '完成管理' : '管理'}</button>
+                <button class="btn btn-sm" type="button" disabled={workspaceMutationActive()} aria-pressed={manageWorkdirs()} onClick={() => setManageWorkdirs(!manageWorkdirs())}>{manageWorkdirs() ? '完成管理' : '管理'}</button>
               </div>
               <Show when={CreateProject}>
-                <button class="task-create-local-workspace" type="button" disabled={creatingSession() || workspaceMutationActive()}
+                <button class="task-create-local-workspace" type="button" disabled={workspaceMutationActive()}
                   onClick={() => setCreatingProject(true)}>
                   <FolderIcon/>
                   <span><strong>从本地文件夹创建工作区</strong><small>可关联多个本机文件夹</small></span>
@@ -1468,14 +1465,14 @@ export default function SessionList(props: SessionListProps) {
               <div class="max-h-56 overflow-y-auto rounded-2xl border border-[#2a3136] bg-[#0f1418]">
                 <For each={workdirs()}>
                   {(dir) => (
-                    <div class="task-workdir-row flex min-h-12 items-center border-b border-[#2a3136] last:border-b-0" data-selected={selectedWorkdirName() === dir.name}>
+                    <div class="task-workdir-row flex min-h-12 items-center border-b border-[#2a3136] last:border-b-0" data-selected={selectedRow() === dir.name}>
                       <label class="flex min-w-0 flex-1 cursor-pointer items-center gap-3 px-4 py-3">
                         <input
                           type="radio"
                           name="workdir"
                           class="h-4 w-4 shrink-0 accent-[#38bdf8]"
-                          checked={selectedWorkdirName() === dir.name}
-                          onChange={() => setSelectedWorkdirName(dir.name)}
+                          checked={selectedRow() === dir.name}
+                          onChange={() => chooseWorkdir(dir.name)}
                           disabled={workspaceMutationActive()}
                         />
                         <span class="truncate text-sm text-[#e6edf3]" title={dir.project_name || dir.display_name || dir.name}>{dir.project_name || dir.display_name || dir.name}</span>
@@ -1589,30 +1586,30 @@ export default function SessionList(props: SessionListProps) {
                 />
                 <button
                   class="inline-flex items-center justify-center rounded-xl border border-[#38bdf8]/35 bg-[#38bdf8]/12 px-4 text-sm font-semibold text-[#8ed5ff] transition-colors hover:bg-[#38bdf8]/18 disabled:opacity-50"
-                  onClick={handleCreateWorkdir}
-                  disabled={!newWorkdirName().trim() || creatingSession() || workspaceMutationActive()}
+                  onClick={() => void handleConfirmCreateSession(false)}
+                  disabled={!pendingWorkdir() || workspaceMutationActive()}
                 >
-                  添加
+                  仅添加
                 </button>
               </div>
               <Show when={workdirError()}>
-                <div class="text-xs text-[#ff9c96]">{workdirError()}</div>
+                <div class="text-xs text-[#ff9c96]" role="alert">{workdirError()}</div>
               </Show>
             </div>
             <div class="flex justify-end gap-2 border-t border-[#2a3136] px-5 py-4">
               <button
                 class="inline-flex items-center justify-center rounded-xl border border-[#303539] bg-[#171c20] px-4 py-2 text-sm text-[#8b949e] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]"
                 onClick={() => setShowWorkdirModal(false)}
-                disabled={creatingSession() || workspaceMutationActive()}
+                disabled={workspaceMutationActive()}
               >
                 取消
               </button>
               <button
                 class="task-create-primary inline-flex items-center justify-center px-5 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50"
-                onClick={handleConfirmCreateSession}
-                disabled={creatingSession() || workspaceMutationActive() || !selectedWorkdirName().trim()}
+                onClick={() => void handleConfirmCreateSession(true)}
+                disabled={workspaceMutationActive() || !(pendingWorkdir() || selectedRow())}
               >
-                {creatingSession() ? '创建中…' : '创建任务'}
+                {creatingSession() ? '创建中…' : pendingWorkdir() ? '添加并创建任务' : '创建任务'}
               </button>
             </div>
           </div>
