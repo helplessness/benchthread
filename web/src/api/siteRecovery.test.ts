@@ -3,7 +3,6 @@ import { getChatRuntimeStatus, hasActiveChatSocket, sendMessage } from './chat';
 import { sessionStore } from '../stores/session';
 import { FileNameConflict, fileSession, listSiteFiles, readSite, type Station } from './space';
 import { openFileView } from './computeFiles';
-import { bindReceiptHistory } from '../utils/messageSnapshots';
 
 vi.mock('../siteSession', async importOriginal => ({
   ...await importOriginal<typeof import('../siteSession')>(), namedSite: true, siteSocket: async () => [],
@@ -34,21 +33,59 @@ it.each([false, true])('uses the visible station version only for its receipt, c
   }
   vi.stubGlobal('window', { location: { protocol: 'http:', host: 'localhost' } });
   vi.stubGlobal('WebSocket', Socket);
-  const fetch = vi.fn(async () => Response.json({session_id:id,metadata:{chat_version:'latest'},
-    messages:[...shown, {id:'new',role:'user',content:'更新'}]}));
+  let preflight = resume;
+  const fetch = vi.fn(async () => {
+    if (preflight) {
+      preflight = false;
+      return Response.json({session_id:id, metadata:{chat_version:'rendered',chat_history_confirmed:true,
+        async_completion_events:[{identifier,continuation_status:'available'}]}, messages:shown});
+    }
+    return Response.json({session_id:id,metadata:{chat_version:'latest'},
+      messages:[...shown, {id:'new',role:'user',content:'更新'}]});
+  });
   vi.stubGlobal('fetch', fetch);
   sessionStore.setSessions([{session_id:id, metadata:{chat_version:'draft'}} as any]);
   sessionStore.setCurrentSessionId(id);
   sessionStore.setMessages(shown);
-  bindReceiptHistory(shown, id, 'rendered', shown, [{identifier, continuation_status:'available'}]);
   await expect(resume ? sendMessage('继续异步任务 ' + identifier + '。', {async_continuation_id:identifier})
     : sendMessage('原来的草稿')).rejects.toThrow(resume ? '本次未继续' : '版本冲突');
   expect(versions).toEqual([resume ? 'rendered' : 'draft']);
-  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenCalledTimes(resume ? 2 : 1);
   expect(sessionStore.messages()[0]).toBe(card);
   expect(sessionStore.messages().map(item => item.content)).toEqual(['done', 'from Web', '更新']);
   expect(sessionStore.currentSession()?.metadata?.chat_version).toBe('latest');
 });
+
+it.each(['unknown', 'changed', 'another-session', 'switched', 'offline', 'taken'])(
+  'never sends a receipt action with an unresolved station history (%s)', async mode => {
+    const id = 'check-' + mode, identifier = 'exec-' + '4'.repeat(32);
+    const card = {id:'msg-async-continuation-' + identifier, presentation:'async_completion',
+      role:'assistant' as const, content:'done'};
+    const socket = vi.fn();
+    const fetch = vi.fn(async () => {
+      if (mode === 'switched') sessionStore.setCurrentSessionId('elsewhere');
+      if (mode === 'offline') return new Response(null, {status:503});
+      return Response.json({
+        session_id: mode === 'another-session' ? 'foreign' : id,
+        metadata:{chat_version:'new',chat_history_confirmed:mode !== 'unknown',
+          async_completion_events:[{identifier,continuation_status:mode === 'taken' ? 'continued' : 'available'}]},
+        messages: mode === 'changed' ? [card, {id:'q',role:'user',content:'更新'}] : [card],
+      });
+    });
+    vi.stubGlobal('WebSocket', socket);
+    vi.stubGlobal('fetch', fetch);
+    sessionStore.setSessions([{session_id:id, metadata:{chat_version:'draft'}} as any]);
+    sessionStore.setCurrentSessionId(id);
+    sessionStore.setMessages([card]);
+    await expect(sendMessage('继续异步任务 ' + identifier + '。', {async_continuation_id:identifier}))
+      .rejects.toThrow('本次未继续');
+    expect(socket).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(sessionStore.sessions()[0].metadata?.chat_version).toBe('draft');
+    if (mode === 'changed') expect(sessionStore.messages().map(m => m.id)).toEqual([card.id, 'q']);
+    if (mode === 'taken') expect(sessionStore.currentSession()?.metadata?.async_completion_events?.[0]?.continuation_status)
+      .toBe('continued');
+  });
 
 it('recovers a silent admitted socket only from a new snapshot with the original user turn', async () => {
   const id = 'interrupted-at-terminal';

@@ -24,7 +24,7 @@ import {
 } from '../utils/chatSocketLifecycle';
 import { sanitizeMessageContentBlocks } from '../utils/contentBlocks';
 import { generateId } from '../utils/id';
-import { mergeAndStabilizeVisibleMessages, receiptHistoryVersion, stabilizeMessages } from '../utils/messageSnapshots';
+import { matchesReceiptHistory, mergeAndStabilizeVisibleMessages, stabilizeMessages } from '../utils/messageSnapshots';
 import {
   agentEventDisplayMessage,
   agentEventStatusText,
@@ -422,6 +422,8 @@ export function isDesktopPermissionPending(sessionId: string, runtimeId?: string
     && !sessionStore.getSessionRuntimeState(sessionId).desktopPermissionReady);
 }
 
+const receiptConflict = '会话有更新，本次未继续。请核对最新消息后再试。';
+
 export async function sendMessage(message: string, options: SendMessageOptions = {}): Promise<void> {
   const { currentSessionId, addMessage, setIsRunning, setStatus } = sessionStore;
   const stream = options.stream ?? true;
@@ -444,9 +446,12 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     throw new Error('没有活动会话。请先创建带工作目录的会话。');
   }
   const selectedVersion = namedSite ? currentSession?.metadata?.chat_version : undefined;
-  const cardVersion = selectedVersion && receiptHistoryVersion(
-    sessionStore.messages(), sessionId, options.async_continuation_id,
-  );
+  const turnOwner = namedSite ? composerIdentity() : '';
+  const continuation = options.async_continuation_id;
+  const shown = namedSite && continuation && message === `继续异步任务 ${continuation}。`
+    && options.savedDraftRevision == null && !options.siteAttachments?.length && !options.siteTurn
+    && sessionStore.messages().some(m => m.presentation === 'async_completion'
+      && m.id === 'msg-async-continuation-' + continuation) ? sessionStore.messages() : undefined;
   cancelRequestedSessions.delete(sessionId);
 
   if (sessionStore.isHarnessSwitchPending(sessionId)) {
@@ -462,8 +467,34 @@ export async function sendMessage(message: string, options: SendMessageOptions =
   if (isDesktopPermissionPending(sessionId, selectedRuntimeId)) throw new Error('请先确认桌面权限设置，再发送消息');
   // Use the version of the displayed conversation. Fetching a fresh token
   // for an old tab would silently rebase a send onto somebody else's reply.
-  let chatVersion = cardVersion || selectedVersion;
-  if (namedSite && !chatVersion) {
+  let chatVersion = selectedVersion;
+  if (shown && continuation && selectedVersion) {
+    // A second client may have rendered the final answer before its last
+    // metadata commit. Read once on click, never retry a submitted request.
+    const fresh = await getSession(sessionId, { bustCache: true });
+    if (turnOwner !== composerIdentity() || currentSessionId() !== sessionId || hasActiveChatSocket(sessionId)
+        || sessionStore.messages() !== shown) throw new Error(receiptConflict);
+    if (fresh?.session_id !== sessionId || !fresh.metadata?.chat_version) {
+      throw new Error('暂时无法核对任务状态，本次未继续。请稍后再试。');
+    }
+    if (fresh.metadata.chat_history_confirmed === false) {
+      throw new Error('上一条消息仍待核实，本次未继续。请先核对原会话。');
+    }
+    const events = fresh.metadata.async_completion_events;
+    if (Array.isArray(events) && events.some(e => e.identifier === continuation && e.continuation_status === 'continued')) {
+      sessionStore.setSessions(rows => rows.map(row => row.session_id === sessionId
+        ? { ...row, metadata: { ...row.metadata, async_completion_events: events } } : row));
+      sessionStore.setMessages(mergeAndStabilizeVisibleMessages(shown, fresh.messages));
+      throw new Error('这项任务已在另一端继续，本次未继续。');
+    }
+    if (fresh.metadata.chat_version !== selectedVersion && fresh.metadata.chat_history_confirmed === true) {
+      if (!matchesReceiptHistory(shown, fresh.messages, continuation, events)) {
+        sessionStore.setMessages(mergeAndStabilizeVisibleMessages(shown, fresh.messages));
+        throw new Error(receiptConflict);
+      }
+      chatVersion = fresh.metadata.chat_version;
+    }
+  } else if (namedSite && !chatVersion) {
     const fresh = await getSession(sessionId, { bustCache: true });
     if (!fresh?.metadata?.chat_version || fresh.messages.length || sessionStore.messages().length) {
       throw new Error('请重新打开会话并核对草稿后再发送');
@@ -471,6 +502,9 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     chatVersion = fresh.metadata.chat_version;
   }
   const protocols = namedSite ? await siteSocket() : undefined;
+  if (namedSite && (turnOwner !== composerIdentity() || (shown && sessionStore.messages() !== shown))) {
+    throw new Error('会话状态已改变，请重新核对后再发送');
+  }
   if (currentSessionId() !== sessionId || hasActiveChatSocket(sessionId)) throw new Error('会话状态已改变，请重新发送');
   const clientRequestId = String(options.request_id || generateId()).trim();
   const optimisticUserMessageId = generateId();
@@ -509,7 +543,6 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     let admitted = false;
     let admittedUser = '';
     let resolvingSiteError = false;
-    const turnOwner = namedSite ? composerIdentity() : '';
     let deliveredReplyId = '';
     let ws: WebSocket;
     try {
@@ -1502,7 +1535,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             }
             console.error('Error:', data.error);
             const displayError = namedSite && unsent && options.async_continuation_id && data.code === 'context_stale'
-              ? '会话有更新，本次未继续。请核对最新消息后再试。'
+              ? receiptConflict
               : formatAgentRunError(data.error);
             closeDisposition = 'terminal';
             if (targetSessionId) contextCompactingSessions.delete(targetSessionId);

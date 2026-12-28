@@ -18,6 +18,7 @@ def opened(lab):
     _, sid = start(lab, web)
     path = "sessions/" + sid
     snapshot = web.call(path, "GET")
+    assert snapshot["metadata"]["chat_history_confirmed"] is True
     scope = dict(tenant_id=web.tid, user_id=web.uid, workspace_id="demo")
     frame = dict(session_id=sid, workdir_name="demo", request_id=uuid4().hex, message="only once",
                  chat_version=snapshot["metadata"]["chat_version"])
@@ -111,7 +112,13 @@ def test_stale_view_and_same_number_after_cold_reload(opened):
     first = turns.prepare(session, frame)
     old_tab = turns.prepare(session, {**frame, "request_id": uuid4().hex})
     mid = uuid4().hex
+    before = session.current_revision
     run(first.admit(session, mid, frame["message"], scope))
+    from copy import copy
+    stale = copy(session)
+    stale.current_revision = before
+    assert turns.history_version(stale)[1] is False
+    assert web.call(path, "GET")["metadata"]["chat_history_confirmed"] is True
     with pytest.raises(turns.Conflict) as err:
         run(old_tab.admit(session, uuid4().hex, "stale", scope))
     assert err.value.code == "context_stale"
@@ -226,13 +233,16 @@ def test_writer_failure_never_proves_acceptance(opened, monkeypatch):
     with pytest.raises(turns.Conflict):
         turns.prepare(session, frame)
 
-    fresh = web.call(path, "GET")["metadata"]["chat_version"]
+    snapshot = web.call(path, "GET")["metadata"]
+    assert snapshot["chat_history_confirmed"] is False
+    fresh = snapshot["chat_version"]
     assert fresh != frame["chat_version"]
     with pytest.raises(turns.Conflict):
         turns.prepare(session, frame | {"request_id": uuid4().hex})
     retry = turns.prepare(session, frame | {"chat_version": fresh, "request_id": uuid4().hex})
     run(retry.admit(session, uuid4().hex, "only once", scope))
     assert turns.receipt(session, retry.request)["status"] == "accepted"
+    assert web.call(path, "GET")["metadata"]["chat_history_confirmed"] is True
     assert turns.receipt(session, op.request) == view
     assert len(session.messages) == 1
 

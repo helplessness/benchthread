@@ -1695,7 +1695,9 @@ async def get_session(session_id: str, request: Request):
     if (site_history.configured() and getattr(getattr(request, "state", None), "site_principal", None)
             and session and site_history.private(session)):
         from . import site_turns
-        response_metadata["chat_version"] = await asyncio.to_thread(site_turns.version, session)
+        token, confirmed = await asyncio.to_thread(site_turns.history_version, session)
+        response_metadata["chat_version"] = token
+        response_metadata["chat_history_confirmed"] = confirmed
     response_metadata.pop("goal_notebooks", None)  # Read historical measurements only on demand.
     response_metadata.pop("past_goal_messages", None)
     if isinstance(response_metadata.get("goal_mode"), dict):

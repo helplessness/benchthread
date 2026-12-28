@@ -138,19 +138,27 @@ def draft(session, *, operation="", revision=None, text=None):
         return dict(draft_id=scope, revision=current+1, current=current+1, operation=operation)
 
 
-def version(session, db=None):
+def history_version(session, db=None) -> tuple[str, bool]:
     # A crash *before* the user row commits leaves an unknown receipt. Fence
     # old tabs, but allow an explicit new send after the user refreshes and
     # checks the original. Never delete the old number or retry it.
     if db is None:
         with closing(_reader()) as connection:
-            return version(session, connection)
+            return history_version(session, connection)
     scope = _scope(session)
     latest = None
     if db.execute("SELECT 1 FROM sqlite_schema WHERE name='site_chat_receipts'").fetchone():
-        latest = db.execute("SELECT request FROM site_chat_receipts WHERE scope=? ORDER BY rowid DESC LIMIT 1",
+        latest = db.execute("SELECT request,accepted FROM site_chat_receipts WHERE scope=? ORDER BY rowid DESC LIMIT 1",
                             (scope,)).fetchone()
-    return digest([scope, session.current_revision, latest[0] if latest else None])
+    token = digest([scope, session.current_revision, latest[0] if latest else None])
+    # A task-card action must not adopt a newer version across an unknown
+    # reservation, or a receipt committed after we read the transcript.
+    confirmed = latest is None or (latest[1] is not None and latest[1] <= session.current_revision)
+    return token, confirmed
+
+
+def version(session, db=None):
+    return history_version(session, db)[0]
 
 
 def _row(db, scope, request):
