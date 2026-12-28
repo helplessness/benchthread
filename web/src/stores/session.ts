@@ -1560,21 +1560,6 @@ function createSessionStore() {
     }));
   };
 
-  const unmarkAsyncJobContinued = (sessionId: string, identifier: string) => {
-    const sid = String(sessionId || '').trim();
-    const key = sanitizeAsyncJobIdentifier(identifier);
-    if (!sid || !key) return;
-    setContinuedAsyncJobs(prev => {
-      const sessionItems = { ...(prev[sid] || {}) };
-      if (!sessionItems[key]) return prev;
-      delete sessionItems[key];
-      const next = { ...prev };
-      if (Object.keys(sessionItems).length > 0) next[sid] = sessionItems;
-      else delete next[sid];
-      return next;
-    });
-  };
-
   const workflowProposalRun = (sessionId: string, proposalKey: string) => {
     const sid = String(sessionId || '').trim();
     const key = sanitizeWorkflowProposalKey(proposalKey);
@@ -1665,7 +1650,6 @@ function createSessionStore() {
     setMessageToolDetailsCollapsed,
     isAsyncJobContinued,
     markAsyncJobContinued,
-    unmarkAsyncJobContinued,
     workflowProposalRun,
     markWorkflowProposalRunCreated,
     usageStats,

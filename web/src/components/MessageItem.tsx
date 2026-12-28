@@ -3,6 +3,7 @@ import { Portal } from 'solid-js/web';
 import MarkdownContent from './MarkdownContent';
 import { pageSelectionPreview, splitSmartReferences } from './composer/smartReference';
 import { namedSite, pageAvailable } from '../siteSession';
+import { composerIdentity } from '../stores/composer';
 import { discoverJobApp } from '../api/jobApp';
 import type { McpAppContentBlock } from '../utils/contentBlocks';
 import UserMessageText from './UserMessageText';
@@ -423,6 +424,10 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
   const continueAsyncJob = async () => {
     const sessionId = sessionStore.currentSessionId();
     if (!continuationAvailable() || !sessionId || submitting() || alreadyContinued()) return;
+    const identifier = props.alert.identifier;
+    const owner = composerIdentity();
+    const current = () => sessionStore.currentSessionId() === sessionId && composerIdentity() === owner
+      && props.alert.identifier === identifier;
 
     setSubmitting(true);
     setNotice('');
@@ -435,13 +440,14 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
         return;
       }
 
-      await sendMessage(message, { async_continuation_id: props.alert.identifier });
+      await sendMessage(message, { async_continuation_id: identifier });
+      if (!current() || alreadyContinued()) return;
       // This endpoint only acknowledges a server-committed continuation. A
       // blocked/partial turn or failed persistence must leave the action usable.
-      await markAsyncCompletionContinued(sessionId, props.alert.identifier);
-      sessionStore.markAsyncJobContinued(sessionId, props.alert.identifier);
+      await markAsyncCompletionContinued(sessionId, identifier);
+      if (current()) sessionStore.markAsyncJobContinued(sessionId, identifier);
     } catch (error) {
-      sessionStore.unmarkAsyncJobContinued(sessionId, props.alert.identifier);
+      if (!current() || alreadyContinued()) return;
       const detail = error instanceof Error ? error.message : String(error || '继续任务失败');
       setNotice(detail);
       sessionStore.setSessionStatus(sessionId, detail);
@@ -525,7 +531,7 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
             </Show>
           </div>
 
-          <Show when={continuationAvailable() && notice()}>
+          <Show when={continuationAvailable() && !alreadyContinued() && notice()}>
             <div role="status" class={`mt-3 text-xs ${tone().soft}`}>{notice()}</div>
           </Show>
         </div>

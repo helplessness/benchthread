@@ -130,7 +130,9 @@ export async function markAsyncCompletionContinued(
     `${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}/async-completions/${encodeURIComponent(identifier)}/continued`,
     { method: 'POST' },
   );
-  if (!resp.ok) throw new Error(`Continue async completion failed: ${resp.status}`);
+  if (!resp.ok) throw new Error(resp.status === 409
+    ? '尚未确认继续处理，请稍后查看原会话。'
+    : '暂时无法核对继续处理的结果，请查看原会话。');
 }
 
 

@@ -44,9 +44,10 @@ describe('session interaction failures and races', () => {
   });
   it.each([409, 500])('does not consume a continuation without committed server acknowledgment (%s)', async status => {
     const sessionId = `continue-uncommitted-${status}`;
-    sessionStore.unmarkAsyncJobContinued(sessionId, 'LOCAL-ORIGINAL');
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ detail: 'not committed' }), { status })));
-    await expect(markAsyncCompletionContinued(sessionId, 'LOCAL-ORIGINAL')).rejects.toThrow();
+    await expect(markAsyncCompletionContinued(sessionId, 'LOCAL-ORIGINAL')).rejects.toThrow(
+      status === 409 ? '尚未确认' : '核对',
+    );
     expect(sessionStore.isAsyncJobContinued(sessionId, 'LOCAL-ORIGINAL')).toBe(false);
   });
   it.each([404, 500])('rejects failed answers and permissions (%s)', async status => {
@@ -247,7 +248,8 @@ it('can send hi after async acceptance and keeps the manual continuation card', 
   });
   await expect(sendMessage('继续异步任务 LOCAL-ORIGINAL。', {
     async_continuation_id: 'LOCAL-ORIGINAL',
-  })).rejects.toThrow('async_resume_already_claimed');
+  })).rejects.toThrow('已领取');
+  expect(sessionStore.getSessionRuntimeState(id).status).not.toContain('async_resume');
   expect(sessionStore.messages().some(message => message.content === '继续异步任务 LOCAL-ORIGINAL。')).toBe(false);
   await sendMessage('hi');
   expect(sent).toEqual(['提交后台任务', '继续异步任务 LOCAL-ORIGINAL。', 'hi']);

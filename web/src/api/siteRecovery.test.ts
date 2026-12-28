@@ -10,9 +10,12 @@ vi.mock('../siteSession', async importOriginal => ({
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
-it.each(['busy', 'duplicate', 'switched', 'changed', 'unavailable'])(
-  'a server run conflict owns its final snapshot even when the peer closes first (%s)', async mode => {
+it.each(['busy', 'duplicate', 'switched', 'changed', 'unavailable',
+  'claim','claimPending','claimStale','claimOther','claimBusy'])(
+  'a refused turn owns its final snapshot even when the peer closes first (%s)', async mode => {
     const id = 'other-client-' + mode;
+    const resume = mode.startsWith('claim');
+    const identifier = 'exec-' + '7'.repeat(32);
     const initial = [{ id: 'first', role: 'user', content: '原来的问题' }];
     const winner = { id: 'other', role: 'user', content: '另一端已发送' };
     const running = mode !== 'duplicate';
@@ -29,7 +32,10 @@ it.each(['busy', 'duplicate', 'switched', 'changed', 'unavailable'])(
       send() {
         sends();
         queueMicrotask(() => {
-          this.onmessage?.({ data: JSON.stringify({ type: 'run_conflict', session_id: id, running, done: true,
+          this.onmessage?.({ data: JSON.stringify(resume && mode !== 'claimBusy' ? {
+            type: 'async_resume_rejected', session_id: id, done: true,
+            error: mode === 'claimOther' ? 'async_resume_original_context_unavailable' : 'async_resume_already_claimed',
+          } : { type: 'run_conflict', session_id: id, running, done: true,
             reason: running ? 'session_busy' : 'duplicate_completed' }) });
           this.close();
         });
@@ -54,17 +60,42 @@ it.each(['busy', 'duplicate', 'switched', 'changed', 'unavailable'])(
       if (mode === 'unavailable') return new Response('', {status: 503});
       if (mode === 'switched') sessionStore.setSessions([]);
       if (mode === 'changed') sessionStore.setSessions([row('newer')]);
+      if (mode === 'claimStale') sessionStore.setSessions([]);
+      if (resume) {
+        const next = row('next');
+        next.metadata.async_completion_events = [{
+          identifier, continuation_status: mode === 'claim' || mode === 'claimStale' ? 'continued' : 'available',
+        }];
+        return Response.json({ ...next, messages: [...initial, winner] });
+      }
       return Response.json({ ...row('next'), messages: [...initial, winner] });
     }));
     sessionStore.setSessions([row('initial')]);
     sessionStore.setCurrentSessionId(id);
     sessionStore.setMessages([...initial] as any);
-    await sendMessage('保留为草稿', {onDraftDelivery: delivery});
+    const result = sendMessage('保留为草稿', {onDraftDelivery: delivery,
+      async_continuation_id: resume ? identifier : undefined});
+    if (resume) {
+      const expected = mode === 'claimOther' ? '原会话' : mode === 'claimBusy' ? '另一条消息' : '已领取';
+      await expect(result).rejects.toThrow(expected);
+    } else await result;
     await new Promise(resolve => setTimeout(resolve, 0));
     expect([sends.mock.calls.length, reads, statuses]).toEqual([1, 1, 0]);
     expect(delivery.mock.calls.flat()).toEqual(['sent', 'rejected']);
     expect(hasActiveChatSocket(id)).toBe(false);
     expect(sessionStore.getSessionRuntimeState(id).status).not.toContain('断开');
+    if (resume) {
+      expect(sessionStore.getSessionRuntimeState(id).status).not.toContain('async_resume');
+      expect(sessionStore.messages().some(m => m.content === '保留为草稿')).toBe(false);
+      if (mode === 'claimStale') {
+        expect(sessionStore.sessions()).toHaveLength(0);
+        expect(sessionStore.messages().some(m => m.id === winner.id)).toBe(false);
+      } else {
+        expect(sessionStore.currentSession()?.metadata?.async_completion_events?.[0]?.continuation_status)
+          .toBe(mode === 'claim' ? 'continued' : 'available');
+      }
+      return;
+    }
     if (mode === 'switched') {
       expect(sessionStore.sessions()).toHaveLength(0);
       expect(sessionStore.messages().some(m => m.id === 'other')).toBe(false);

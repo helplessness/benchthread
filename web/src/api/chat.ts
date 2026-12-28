@@ -424,6 +424,25 @@ export function isDesktopPermissionPending(sessionId: string, runtimeId?: string
 
 const receiptConflict = '会话有更新，本次未继续。请核对最新消息后再试。';
 
+function continuationRefusal(reason: unknown): string {
+  switch (reason) {
+    case 'async_resume_already_claimed':
+    case '这项任务已领取，请先查看原会话。':
+      return '这项任务已领取，请在原会话查看进度。';
+    case 'async_resume_requires_site_authorization':
+    case 'async_resume_identity_unavailable':
+      return '请登录原账号，核对任务权限后再继续。';
+    case 'async_resume_session_unavailable':
+    case 'async_resume_original_context_unavailable':
+      return '无法读取原会话，请先确认会话和访问权限。';
+    case 'async_resume_result_identity_mismatch':
+    case 'async_resume_result_unavailable_or_already_continued':
+      return '本次未继续，请先在原会话核对任务和结果。';
+    default:
+      return '本次未继续，请在原会话核对任务状态。';
+  }
+}
+
 export async function sendMessage(message: string, options: SendMessageOptions = {}): Promise<void> {
   const { currentSessionId, addMessage, setIsRunning, setStatus } = sessionStore;
   const stream = options.stream ?? true;
@@ -932,23 +951,15 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             }
             break;
 
-          case 'async_resume_rejected': {
-            closeDisposition = 'terminal';
-            if (targetSessionId) {
-              updateSessionMessages(targetSessionId, current => current.filter(item =>
-                item.id !== optimisticUserMessageId && item.id !== optimisticAssistantMessageId));
-              sessionStore.setSessionIsRunning(targetSessionId, false);
-              sessionStore.setSessionStatus(targetSessionId, String(data.error || '恢复任务未获受理'));
-            }
-            settleRejected(new Error(String(data.error || '恢复任务未获受理')));
-            ws.close();
-            return;
-          }
+          case 'async_resume_rejected':
           case 'run_conflict': {
             readingTerminalFrame = true;
             siteStreams.delete(ws);
             options.onDraftDelivery?.('rejected');
-            const conflictRunning = Boolean(data.running);
+            const refused = data.type === 'async_resume_rejected';
+            const conflictRunning = !refused && Boolean(data.running);
+            const detail = refused ? continuationRefusal(data.error)
+              : conflictRunning ? '当前会话正在处理另一条消息' : '该请求已经处理完成，正在同步结果';
             closeDisposition = conflictRunning ? 'background' : 'terminal';
             if (targetSessionId && ownsRequest(targetSessionId)) {
               updateSessionMessages(targetSessionId, (current) =>
@@ -959,15 +970,15 @@ export async function sendMessage(message: string, options: SendMessageOptions =
                 )
               );
               sessionStore.setSessionIsRunning(targetSessionId, conflictRunning);
-              sessionStore.setSessionStatus(
-                targetSessionId,
-                conflictRunning
-                  ? '当前会话正在处理另一条消息'
-                  : '该请求已经处理完成，正在同步结果',
-              );
-              await syncSessionSnapshot(targetSessionId, () => ownsVersion(targetSessionId, selectedVersion));
+              sessionStore.setSessionStatus(targetSessionId, detail);
+              // Another client can still be committing. Reconcile the receipt
+              // once without replaying the continuation or claiming success.
+              if (namedSite || !refused) {
+                await syncSessionSnapshot(targetSessionId, () => ownsVersion(targetSessionId, selectedVersion));
+              }
             }
-            settleResolved();
+            if (refused || continuation) settleRejected(new Error(detail));
+            else settleResolved();
             ws.close();
             return;
           }
