@@ -24,6 +24,8 @@
 
 ## 连接独立应用
 
+自建站使用私有 CA 时，请从管理员处取得并核对该站的公开 CA 证书。在子命令前加 `--ca-file /path/to/ca.pem`，例如 `python site_client.py https://lab.example.org --ca-file /path/to/ca.pem targets`。该设置只对本次调用生效，仍会验证主机名。使用公信证书时无需此选项。
+
 站点管理员只对获准工具在对应目录条目同时设置 `external: true` 和 `integrations: true`。原来的桌面授权不会开启应用访问。成员登录 Web，在「账号与空间 → 第三方 MCP 客户端」创建有期限的独立授权。按需选择提交、文件、取消权限。请在应用的私密凭据存储中保管令牌，勿写入项目、命令行、聊天或日志。可在原处更换或撤销。撤销后由本人在原站核对已受理的任务。
 
 - 在外部客户端选择 Streamable HTTP，填入管理页显示的 `https://站点/api/v1/mcp`，用 `Authorization: Bearer <应用令牌>` 认证。设备票据、浏览器 Cookie 和工作进程的文件票据不能替代应用授权。

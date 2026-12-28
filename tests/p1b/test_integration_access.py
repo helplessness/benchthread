@@ -19,6 +19,40 @@ API = "v1/integrations"
 NAME = "fixture-new-420"
 
 
+def test_standalone_site_client_private_ca(tmp_path, monkeypatch):
+    """The CLI verifies the explicit issuer before prompting. It never disables TLS checks."""
+    import getpass
+    import runpy
+    import ssl
+    import sys
+
+    import httpx
+
+    from tcode_agent.server.self_host import SiteTLS
+
+    cli = str(EXAMPLES / "site_client.py")
+    origin = "https://192.168.1.37:8888"
+    ca = SiteTLS(tmp_path, "192.168.1.37").ca
+    values = []
+    monkeypatch.setattr(getpass, "getpass", lambda _: values.append("prompt") or "tc1." + "x" * 43)
+    monkeypatch.setattr(sys, "argv", [cli, origin, "--ca-file", str(tmp_path / "missing"), "targets"])
+    with pytest.raises(FileNotFoundError):
+        runpy.run_path(cli, run_name="__main__")
+    assert not values
+
+    def transport(*, verify, trust_env):
+        assert not trust_env and verify.check_hostname and verify.verify_mode == ssl.CERT_REQUIRED
+        assert verify.get_ca_certs(binary_form=True) == [ssl.PEM_cert_to_DER_cert(ca.read_text())]
+        values.append("trusted")
+        raise RuntimeError("transport configured")
+
+    monkeypatch.setattr(httpx, "HTTPTransport", transport)
+    monkeypatch.setattr(sys, "argv", [cli, origin, "--ca-file", str(ca), "targets"])
+    with pytest.raises(RuntimeError, match="transport configured"):
+        runpy.run_path(cli, run_name="__main__")
+    assert values == ["trusted"]
+
+
 def create(web, permissions=("submit", "files", "cancel"), status=200):
     return web.call(API, name="CI access", targets=[NAME], permissions=list(permissions), days=1, status=status)
 

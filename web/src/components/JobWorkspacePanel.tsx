@@ -135,6 +135,15 @@ function resolveWorkspaceJobId(workspace?: JobWorkspace | null) {
   ).trim();
 }
 
+// Only a complete, session-bound receipt already supplies both the result
+// and its station timeline. Pending/cancellable jobs still need a live cursor.
+export function hasCompleteSiteReceipt(w: JobWorkspace) {
+  return w.job_ref?.broker === 'tcode-site' && !!w.job_id && w.job_id === w.job_ref.job_id &&
+    !!w.session_id && !!w.workspace_id && !w.site_execution && w.lifecycle_status === 'completed' &&
+    w.action_policy?.cancel === false && !w.cancellation?.state && !!w.completed_at &&
+    !!w.result_revision && Array.isArray(w.timeline) && w.timeline.length > 0;
+}
+
 export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
   const [hydratedWorkspace, setHydratedWorkspace] = createSignal<JobWorkspace | null>(null);
   const [runtimeJob, setRuntimeJob] = createSignal<RuntimeJob | null>(null);
@@ -569,6 +578,8 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
       });
   });
 
+  const lazyRuntime = createMemo(() => namedSite && hasCompleteSiteReceipt(effectiveWorkspace()));
+  const [showTechnical, setShowTechnical] = createSignal(false);
   let runtimeScope = '';
   createEffect(() => {
     const jobId = effectiveJobId();
@@ -583,6 +594,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
     const scope = JSON.stringify([workspace.tenant_id, workspace.user_id, workspaceId, sessionId, jobId, workspace.issue_identifier]);
     if (scope !== runtimeScope) {
       runtimeScope = scope;
+      setShowTechnical(false);
       setRuntimeJob(null);
       setRuntimeEvents([]);
       setRuntimeJobError('');
@@ -590,13 +602,19 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
     if (accountExecution() || !jobId || !sessionId || !workspaceId) {
       return;
     }
-
-    let cancelled = false;
+    if (lazyRuntime() && !showTechnical()) {
+      setRuntimeJob(null);
+      setRuntimeEvents([]);
+      setRuntimeJobError('');
+      return;
+    }
+    const request = new AbortController();
+    const { signal } = request;
     void getRuntimeJob(jobId, sessionId, workspaceId, {
-      trackerIdentifier: effectiveWorkspace().issue_identifier,
+      trackerIdentifier: workspace.issue_identifier, signal,
     })
       .then(async (job) => {
-        if (cancelled) return;
+        if (signal.aborted) return;
         if (!job) {
           setRuntimeJob(null);
           setRuntimeEvents([]);
@@ -604,22 +622,20 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
           return;
         }
         const eventPage = siteJob() && Array.isArray(job.metadata?.site_timeline)
-          ? { events: [] } : await getRuntimeJobEvents(jobId, sessionId, workspaceId);
-        if (cancelled) return;
+          ? { events: [] } : await getRuntimeJobEvents(jobId, sessionId, workspaceId, 0, signal);
+        if (signal.aborted) return;
         setRuntimeJob(job);
         setRuntimeEvents(eventPage.events);
         setRuntimeJobError('');
       })
       .catch((error) => {
-        if (cancelled) return;
+        if (signal.aborted) return;
         setRuntimeJob(null);
         setRuntimeEvents([]);
         setRuntimeJobError(error instanceof Error ? error.message : '统一任务运行时不可用');
       });
 
-    onCleanup(() => {
-      cancelled = true;
-    });
+    onCleanup(() => request.abort());
   });
 
   /** 使用当前 Owner 和最新 Cursor 取消统一 Job，并立即更新面板投影。 */
@@ -853,18 +869,23 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
               {runtimeCancelLoading() ? '取消中...' : '取消任务'}
             </button>
           </Show>
-          <Show when={runtimeJob()}>
-            {(jobAccessor) => (
-              <div class="space-y-2 border-t border-[#2a3136] pt-2">
-                <Show when={!siteJob() && !isTerminalState()}>
-                  <div>执行状态：{describeLifecycleStatus({ status: jobAccessor().status })}</div>
+          <Show when={lazyRuntime() || !!runtimeJob()}>
+            <div class="space-y-2 border-t border-[#2a3136] pt-2">
+              <Show when={!siteJob() && !isTerminalState() && runtimeJob()}>
+                {job => <div>执行状态：{describeLifecycleStatus({ status: job().status })}</div>}
+              </Show>
+              <details open={showTechnical()} onToggle={event => setShowTechnical(event.currentTarget.open)}>
+                <summary class="cursor-pointer">高级：运行时技术信息</summary>
+                <Show when={runtimeJob()} fallback={!runtimeJobError() && <div role="status">正在读取…</div>}>
+                  {jobAccessor => <>
+                    <div>最近一次运行时记录：{jobAccessor().phase || '-'}</div>
+                    <div>Provider: {jobAccessor().provider}</div>
+                    <div>Cursor: {jobAccessor().cursor}</div>
+                    <div>Workspace Owner: {jobAccessor().owner.workspace_id}</div>
+                  </>}
                 </Show>
-                <details><summary class="cursor-pointer">高级：运行时技术信息</summary>
-                  <div>最近一次运行时记录：{jobAccessor().phase || '-'}</div>
-                  <div>Provider: {jobAccessor().provider}</div>
-                  <div>Cursor: {jobAccessor().cursor}</div>
-                  <div>Workspace Owner: {jobAccessor().owner.workspace_id}</div>
-                </details>
+              </details>
+              <Show when={runtimeJob()}>{jobAccessor =>
                 <Show when={!isTerminalState() && jobAccessor().cancellation_supported && !['completed', 'failed', 'cancelled'].includes(jobAccessor().status)}>
                   <button
                     class={panelButtonClass}
@@ -874,8 +895,8 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
                     {runtimeCancelLoading() ? '取消中...' : '取消任务'}
                   </button>
                 </Show>
-              </div>
-            )}
+              }</Show>
+            </div>
           </Show>
           <Show when={workspaceError()}>{message => (
             <div role="alert" class="rounded-2xl border border-[#5a1e23] bg-[#201317] p-3 text-[#ffb6b0]">{message()}</div>

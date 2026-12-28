@@ -3,6 +3,7 @@ import argparse
 import getpass
 import json
 import re
+import ssl
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -61,13 +62,20 @@ class Site:
 def main():
     parser = argparse.ArgumentParser(description="Use a dedicated third-party grant on one HTTPS site")
     parser.add_argument("origin")
+    parser.add_argument("--ca-file", type=Path, help="Use this verified PEM CA bundle for this site")
     commands = parser.add_subparsers(dest="op", required=True)
     commands.add_parser("targets")
     commands.add_parser("lookup").add_argument("request_id")
     commands.add_parser("job").add_argument("execution_id")
     commands.add_parser("submit").add_argument("approved_request", type=Path)
     args = parser.parse_args()
-    site = Site(args.origin, getpass.getpass("Application token: "))
+    transport = None
+    if args.ca_file is not None:
+        # A private site can use a dedicated trust root. Keep hostname checks,
+        # including for subsequent requests made by the optional file client.
+        context = ssl.create_default_context(cafile=str(args.ca_file))
+        transport = httpx.HTTPTransport(verify=context, trust_env=False)
+    site = Site(args.origin, getpass.getpass("Application token: "), transport=transport)
     site.initialize()
     if args.op == "targets":
         data = site.call("describe_targets")

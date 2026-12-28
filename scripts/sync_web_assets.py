@@ -14,15 +14,32 @@ OUTPUTS = ("web/dist", "tcode_agent/server/static")
 ENTRIES = ("index.html", "desktop.html", "molstar.html")
 
 
-def manifest(folder: Path) -> dict[str, bytes]:
+def manifest(folder: Path, *, generated: Path | None = None) -> dict[str, bytes]:
     if folder.resolve() != folder or (folder.exists() and not folder.is_dir()):
         raise ValueError(f"Expected a real directory: {folder}")
     files = {}
     for p in folder.rglob("*"):
         if p.is_symlink() or not (p.is_file() or p.is_dir()):
             raise ValueError(f"Unexpected asset type: {p}")
+        if generated is not None and generated in p.parents:
+            continue
         if p.is_file() and p.name != ".DS_Store":
             files[p.relative_to(folder).as_posix()] = hashlib.sha256(p.read_bytes()).digest()
+    return files
+
+
+def build_inputs(root: Path) -> dict[str, bytes]:
+    """Watch the editable sources. Prebuild populates the pinned Mol* vendor directory."""
+    web = root / "web"
+    files = {}
+    for name in ("src", "scripts", "public"):
+        generated = web / "public/vendor/molstar-5.11.0" if name == "public" else None
+        for path, digest in manifest(web / name, generated=generated).items():
+            files[f"web/{name}/{path}"] = digest
+    for path in (*web.glob("*.html"), *web.glob("*.json"), web / "vite.config.ts",
+                 root / "packages/tcode-panel-sdk/index.js"):
+        if path.is_file():
+            files[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).digest()
     return files
 
 
@@ -44,6 +61,7 @@ def check(root: Path) -> int:
 
 def sync(root: Path) -> int:
     old = {name: manifest(root / name) for name in OUTPUTS}
+    inputs = build_inputs(root)
     stage = Path(tempfile.mkdtemp(prefix=".web-build-", dir=root))
     try:
         dist, packaged = (stage / p for p in OUTPUTS)
@@ -57,6 +75,8 @@ def sync(root: Path) -> int:
         manifest(dist)  # Reject links before copying, including links in public/.
         shutil.copytree(dist, packaged)
         check(stage)
+        if inputs != build_inputs(root):
+            raise RuntimeError("UI sources changed during the build. Run build:sync again.")
         if any(manifest(root / name) != old[name] for name in OUTPUTS):
             raise RuntimeError("UI output changed during build. Retry after the other build finishes.")
         replaced = []
@@ -69,6 +89,8 @@ def sync(root: Path) -> int:
                 replaced.append(name)
                 (stage / name).rename(target)
             count = check(root)
+            if inputs != build_inputs(root):
+                raise RuntimeError("UI sources changed during installation. Run build:sync again.")
         except BaseException:
             for name in reversed(replaced):
                 target, backup = root / name, stage / "previous" / name

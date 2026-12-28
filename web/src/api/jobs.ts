@@ -236,11 +236,12 @@ export async function getRuntimeJob(
   jobId: string,
   sessionId: string,
   workspaceId: string,
-  options: { trackerIdentifier?: string } = {},
+  options: { trackerIdentifier?: string; signal?: AbortSignal } = {},
 ): Promise<RuntimeJob | null> {
   const params = new URLSearchParams({ session_id: sessionId, workspace_id: workspaceId });
   if (options.trackerIdentifier) params.set('tracker_identifier', options.trackerIdentifier);
-  const resp = await fetch(`${API_BASE}/api/runtime/jobs/${encodeURIComponent(jobId)}?${params}`);
+  const url = `${API_BASE}/api/runtime/jobs/${encodeURIComponent(jobId)}?${params}`;
+  const resp = await (options.signal ? fetch(url, { signal: options.signal }) : fetch(url));
   const data = await resp.json().catch(() => ({}));
   // Only the server can confirm that the owner-scoped tracker is authoritative.
   if (resp.ok && options.trackerIdentifier && data.job === null && data.projection_state === 'tracker_only') return null;
@@ -268,13 +269,15 @@ export async function getRuntimeJobEvents(
   sessionId: string,
   workspaceId: string,
   afterCursor = 0,
+  signal?: AbortSignal,
 ): Promise<{ events: RuntimeJobEvent[]; next_cursor: number }> {
   const params = new URLSearchParams({
     session_id: sessionId,
     workspace_id: workspaceId,
     after_cursor: String(Math.max(0, afterCursor)),
   });
-  const resp = await fetch(`${API_BASE}/api/runtime/jobs/${encodeURIComponent(jobId)}/events?${params}`);
+  const url = `${API_BASE}/api/runtime/jobs/${encodeURIComponent(jobId)}/events?${params}`;
+  const resp = await (signal ? fetch(url, { signal }) : fetch(url));
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(data.detail || '获取统一任务事件失败');

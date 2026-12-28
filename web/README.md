@@ -25,7 +25,9 @@ npm --prefix web test
 npm --prefix web run build
 ```
 
-开发服务器将 API/WebSocket 请求代理到本机 8080 端口；以 Vite 输出的地址为准。构建后的 `web/dist` 由 Python 后端提供。
+开发服务器将 API/WebSocket 请求代理到本机 8080 端口。以 Vite 输出的地址为准。日常构建生成 `web/dist`，安装包使用 `tcode_agent/server/static`。
+
+发布前在干净的目标提交执行 `npm --prefix web run build:sync`，用一次构建更新这两个生成目录，清除旧分块。两个目录中的手工改动都会被替换，请先保留需要的文件。若构建过程中源码或旧输出发生变化，请先核对并重新构建。用 `npm --prefix web run check:static` 比较两份产物和入口引用。比较通过只能证明两份产物一致，改过源码仍需重新构建。
 
 输入区拆分后的维护入口见 [维护地图](../docs/MAINTENANCE.md)。
 

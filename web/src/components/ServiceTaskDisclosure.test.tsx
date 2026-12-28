@@ -3,10 +3,26 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import ScheduledTasksWorkspace from './ScheduledTasksWorkspace';
 import SettingsWorkspace from './SettingsWorkspace';
 import PluginAsyncTargetsSettings from './PluginAsyncTargetsSettings';
-import JobWorkspacePanel, { selectJobTimeline } from './JobWorkspacePanel';
+import JobWorkspacePanel, { hasCompleteSiteReceipt, selectJobTimeline } from './JobWorkspacePanel';
 import { awaitingStationReview, boardSummary, issueStateLabel } from './SymphonyWorkspace';
 
 afterEach(() => vi.unstubAllGlobals());
+
+it('can defer only the technical projection on a complete site receipt', () => {
+  const receipt = {
+    job_ref: { broker: 'tcode-site', job_id: 'one' }, job_id: 'one', session_id: 's', workspace_id: 'w',
+    lifecycle_status: 'completed', action_policy: { cancel: false }, result_revision: 7,
+    completed_at: '2026-12-28T00:00:00Z', timeline: [{ kind: 'published' }],
+  };
+  expect(hasCompleteSiteReceipt(receipt)).toBe(true);
+  for (const patch of [
+    { job_ref: { broker: 'tcode-local', job_id: 'one' } }, { job_ref: { broker: 'other', job_id: 'one' } },
+    { job_id: 'two' }, { session_id: '' }, { workspace_id: '' }, { completed_at: '' },
+    { timeline: [] }, { timeline: undefined }, { result_revision: undefined }, { lifecycle_status: 'running' },
+    { action_policy: { cancel: true } }, { cancellation: { state: 'pending' } },
+    { site_execution: { attempt: 1, revision: 7, timeline: [] } },
+  ]) expect(hasCompleteSiteReceipt({ ...receipt, ...patch })).toBe(false);
+});
 
 describe('list-first services and tasks', () => {
   it('uses the site execution timeline without treating the administrative cursor as progress', () => {

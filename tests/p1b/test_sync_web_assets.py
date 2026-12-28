@@ -48,6 +48,47 @@ def test_clean_checkout_without_dist(root):
     assert assets.check(root) == 4
 
 
+@pytest.mark.parametrize("phase", ["build", "install"])
+def test_concurrent_source_edit_keeps_both_previous_trees_and_the_edit(root, monkeypatch, phase):
+    source = root / "web/src/index.ts"
+    source.parent.mkdir()
+    source.write_text("before")
+    before = [assets.manifest(root / key) for key in assets.OUTPUTS]
+    check = assets.check
+
+    def change_during_check(folder):
+        result = check(folder)
+        if (phase == "install") == (folder == root):
+            source.write_text("concurrent edit")
+        return result
+
+    monkeypatch.setattr(assets, "check", change_during_check)
+    with pytest.raises(RuntimeError, match="sources changed"):
+        assets.sync(root)
+    assert source.read_text() == "concurrent edit"
+    assert before == [assets.manifest(root / key) for key in assets.OUTPUTS]
+    assert not list(root.glob(".web-build-*"))
+
+
+def test_first_build_can_populate_vendor_but_still_checks_packaged_bytes(root, monkeypatch):
+    build = assets.subprocess.run
+
+    def prepare(command, **opts):
+        viewer = root / "web/public/vendor/molstar-5.11.0/molstar.js"
+        viewer.parent.mkdir(parents=True)
+        viewer.write_text("prepared")
+        build(command, **opts)
+        target = Path(command[-1]) / viewer.relative_to(root / "web/public")
+        target.parent.mkdir(parents=True)
+        target.write_bytes(viewer.read_bytes())
+
+    monkeypatch.setattr(assets.subprocess, "run", prepare)
+    assert assets.sync(root) == 5
+    (root / assets.OUTPUTS[1] / "vendor/molstar-5.11.0/molstar.js").write_text("stale")
+    with pytest.raises(ValueError, match="molstar.js"):
+        assets.check(root)
+
+
 @pytest.mark.parametrize("case", ["failed", "missing", "broken", "race", "second_rename", "link"])
 def test_old_build_survives_errors(root, monkeypatch, case):
     static = root / assets.OUTPUTS[1]

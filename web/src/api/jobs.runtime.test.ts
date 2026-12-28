@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { getLegacyJobDetails, getRuntimeJob, recoverJobArtifacts, resumeJob, retryJob } from './jobs';
+import { getLegacyJobDetails, getRuntimeJob, getRuntimeJobEvents, recoverJobArtifacts, resumeJob, retryJob } from './jobs';
 import { readFileSync } from 'node:fs';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -96,6 +96,23 @@ it('rejects incomplete successful responses rather than treating them as missing
   await expect(getRuntimeJob('remote', 'session', 'workspace', { trackerIdentifier: 'LOCAL-1' })).rejects.toThrow();
   respond(200, { job: null, projection_state: 'tracker_only' });
   await expect(getRuntimeJob('remote', 'session', 'workspace')).rejects.toThrow();
+});
+
+it('aborts dismissed runtime and timeline reads without cancelling a job', async () => {
+  const request = new AbortController();
+  vi.stubGlobal('fetch', vi.fn((_url, {signal}: RequestInit) => new Promise((_resolve, reject) => {
+    signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+  })));
+  const record = getRuntimeJob('old', 'session', 'workspace', { signal: request.signal });
+  const events = getRuntimeJobEvents('old', 'session', 'workspace', 0, request.signal);
+  request.abort();
+  const results = await Promise.allSettled([record, events]);
+  for (const result of results) expect(result).toMatchObject({ status: 'rejected', reason: { name: 'AbortError' } });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  for (const [url, options] of vi.mocked(fetch).mock.calls) {
+    expect(url).toMatch(/^\/api\/runtime\/jobs\/old(?:\/events)?\?/);
+    expect(options).toEqual({ signal: request.signal });
+  }
 });
 
 it('retrieves existing artifacts with owner scope, never invokes retry or resume', async () => {

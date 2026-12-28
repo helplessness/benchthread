@@ -1006,12 +1006,14 @@ export default function SymphonyWorkspace(props: {
   // Opening a receipt already starts an authorized read of that exact job.
   // Defer the broad initial page until the list is visible. Normal polling
   // still reconciles an open detail, including lost access and stop requests.
-  const listVisible = createMemo(() => pageVisible() && (!namedSite || (
-    props.active !== false && !readingFocus() && !(props.focusRequest && selectedIssueModal())
-  )));
+  const listView = createMemo(() => {
+    if (!pageVisible() || (namedSite && props.active === false)) return 'hidden';
+    if (namedSite && (readingFocus() || (props.focusRequest && selectedIssueModal()))) return 'receipt';
+    return 'list';
+  });
   createEffect(on(
-    [() => sessionStore.currentSessionId(), currentWorkspaceId, issueFilterMode, () => sessionStore.subagentsVersion(), listVisible],
-    ([session, workspace, mode, , visible], previous) => {
+    [() => sessionStore.currentSessionId(), currentWorkspaceId, issueFilterMode, () => sessionStore.subagentsVersion(), listView],
+    ([session, workspace, mode, , view], previous) => {
       const moved = !previous || previous[2] !== mode || previous[1] !== workspace
         || (mode === 'session' && previous[0] !== session);
       if (moved && namedSite) {
@@ -1019,8 +1021,17 @@ export default function SymphonyWorkspace(props: {
         setIssues([]); setIssueSnapshot(''); setTotal(0); setPartial(false);
         setReadError(false); setVerifiedAt(0); setSelectedIssueModal(null);
       }
-      if (visible) void loadIssues({ silent: !moved, refreshSessions: true });
-      else {
+      if (view === 'list') {
+        // Closing both the receipt and its panel should not start a scan of
+        // the workspace. Explicit refresh and scope changes take precedence.
+        if (!moved && previous?.[4] === 'receipt' && previous[0] === session) {
+          const turn = listing;
+          const timer = window.setTimeout(() => {
+            if (turn === listing) void loadIssues({ silent: true, refreshSessions: true });
+          }, 250);
+          onCleanup(() => window.clearTimeout(timer));
+        } else void loadIssues({ silent: !moved, refreshSessions: true });
+      } else {
         listing++;
         listRequest?.abort();
         refreshing = false;
