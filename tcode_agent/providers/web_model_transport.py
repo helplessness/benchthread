@@ -1,13 +1,13 @@
 """Restrict outbound requests originating from the browser model manager."""
 
-import asyncio
 import ipaddress
 import os
 import re
-import socket
 from urllib.parse import urlsplit
 
 import httpx
+
+from .site_transport import resolve_addresses, private_ca, private_destination, public_address
 
 
 def loopback_host(host: str) -> bool:
@@ -46,15 +46,11 @@ def validate_base_url(value: str, *, allow_loopback: bool) -> str:
                         or host.rstrip(".").endswith((".local", ".internal", ".localhost"))):
                     raise ValueError() from None
             else:
-                if not _public(address):
+                if not public_address(address) and not private_destination("MODEL", value):
                     raise ValueError()
     except ValueError:
-        raise ValueError("请输入公网 HTTPS 模型地址；本机模式可用回环 HTTP 地址，不允许内网或带凭据的地址") from None
+        raise ValueError("请填写 HTTPS 模型地址，内网地址须由部署者授权。本机模式也可用回环 HTTP 地址。") from None
     return value
-
-
-def _public(address) -> bool:
-    return address.is_global and not (address.is_multicast or address.is_reserved)
 
 
 # Some deployment networks resolve public names to a virtual address for
@@ -66,14 +62,26 @@ class _PinnedTransport(httpx.AsyncHTTPTransport):
     def __init__(self, *, allow_loopback: bool, probe: bool, trusted_config: bool,
                  tunnel_endpoint: str | None = None):
         super().__init__(trust_env=False)
+        self._private = None
         self.allow_loopback = allow_loopback
         self.probe = probe
         self.trusted_config = trusted_config
         self.tunnel_endpoint = httpx.URL(tunnel_endpoint) if tunnel_endpoint else None
 
+    async def aclose(self):
+        if self._private is not None:
+            await self._private.aclose()
+        await super().aclose()
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         outbound = request if self.trusted_config else await self._pin(request)
-        response = await super().handle_async_request(outbound)
+        if not self.trusted_config and private_destination("MODEL", str(request.url)):
+            if self._private is None:
+                http = getattr(self, "_http", httpx)
+                self._private = http.AsyncHTTPTransport(verify=private_ca("MODEL"), trust_env=False)
+            response = await self._private.handle_async_request(outbound)
+        else:
+            response = await super().handle_async_request(outbound)
         if self.probe:
             body = bytearray()
             try:
@@ -93,10 +101,8 @@ class _PinnedTransport(httpx.AsyncHTTPTransport):
             validate_base_url(str(request.url.copy_with(query=None, fragment=None)), allow_loopback=self.allow_loopback)
             local = loopback_host(host)
             port = request.url.port or (443 if request.url.scheme == "https" else 80)
-            infos = await asyncio.wait_for(
-                asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM), 5,
-            )
-            addresses = list(dict.fromkeys(ipaddress.ip_address(row[4][0]) for row in infos))
+            addresses = await resolve_addresses(host, port)
+            private = private_destination("MODEL", str(request.url))
             # Only the exact, deployment-pinned HTTPS endpoint can use the
             # virtual network. Still vet every answer, pin the IP and check TLS.
             tunnel = request.url == self.tunnel_endpoint and request.url.scheme == "https" and port == 443
@@ -104,7 +110,9 @@ class _PinnedTransport(httpx.AsyncHTTPTransport):
             def allowed(ip):
                 if local:
                     return ip.is_loopback
-                return _public(ip) or (tunnel and ip in _TUNNEL_NET)
+                if private:
+                    return ip == ipaddress.ip_address(host)
+                return public_address(ip) or (tunnel and ip in _TUNNEL_NET)
 
             if not addresses or not all(map(allowed, addresses)):
                 raise ValueError()

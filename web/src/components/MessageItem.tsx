@@ -336,15 +336,17 @@ function StationResultApp(props: { sessionId: string; identifier: string }) {
   </div>;
 }
 
-function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolText?: string; goalReceipt?: string }) {
+function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolText?: string; goalReceipt?: string; localReceipt?: boolean }) {
   const [submitting, setSubmitting] = createSignal(false);
   const [notice, setNotice] = createSignal('');
-  const stationResult = () => /^exec-[a-f0-9]{32}$/.test(props.alert.identifier)
-    && sessionStore.currentSession()?.metadata?.async_completion_events?.some(
+  const hasReceipt = () => sessionStore.currentSession()?.metadata?.async_completion_events?.some(
       (event: {identifier?: string}) => event.identifier === props.alert.identifier);
+  const stationResult = () => /^exec-[a-f0-9]{32}$/.test(props.alert.identifier) && hasReceipt();
+  // The live local message can arrive ahead of the session metadata refresh.
+  const canView = () => stationResult() || (!namedSite && props.localReceipt && /^LOCAL-\d+$/.test(props.alert.identifier));
   const openResult = () => {
     const session = sessionStore.currentSession();
-    if (session && stationResult()) window.dispatchEvent(new CustomEvent('tcode-open-goal-result', {
+    if (session && canView()) window.dispatchEvent(new CustomEvent('tcode-open-goal-result', {
       detail: {sessionId: session.session_id, workspaceId: session.workspace_id, id: props.alert.identifier},
     }));
   };
@@ -412,6 +414,8 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
     if (props.alert.catalogOnly) return '已登记远端文件清单，文件尚未自动下载到工作区。';
     const summary = formatted();
     if (props.toolText && !summary.structured && /^[\[{]/.test(summary.raw)) return '任务摘要不完整，工具返回文本见下方。';
+    if (canView() && props.alert.status === 'completed' && !summary.structured && /^[\[{]/.test(summary.raw))
+      return '任务已完成，打开完整结果查看详情。';
     return hideTargetId(summary.chatText ?? summary.text);
   });
 
@@ -502,7 +506,7 @@ function AsyncJobCompletionCard(props: { alert: AsyncJobCompletionAlert; toolTex
           </Show>
 
           <div class="mt-3 flex flex-wrap gap-2 text-xs">
-            <Show when={stationResult()}>
+            <Show when={canView()}>
               <button type="button" onClick={openResult} class={`rounded-lg border px-2.5 py-1 ${tone().chip}`}>
                 {props.alert.status === 'completed' ? '查看完整结果' : '查看任务详情'}
               </button>
@@ -2011,7 +2015,9 @@ function MessageItem(props: MessageItemProps) {
                           </Show>
                         }
                       >
-                        {(alert) => <AsyncJobCompletionCard alert={alert()} toolText={props.message.metadata?.tool_result_text} goalReceipt={props.message.metadata?.goal_receipt} />}
+                        {(alert) => <AsyncJobCompletionCard alert={alert()} toolText={props.message.metadata?.tool_result_text}
+                          localReceipt={props.message.id === 'msg-async-continuation-' + alert().identifier}
+                          goalReceipt={props.message.metadata?.goal_receipt} />}
                       </Show>
                     }
                   >

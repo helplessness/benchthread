@@ -12,7 +12,7 @@ from pathlib import Path
 from .guard import Control
 from .paths import Blocked, digest, require_root
 from .recovery import Recovery
-from .snapshot import capture, inspect_snapshot, restore_copy
+from .snapshot import capture, inspect_snapshot, restore_copy, with_templates
 
 
 def _configure(entry, root):
@@ -145,10 +145,8 @@ def main(argv=None) -> int:
                     if not path or name in extras:
                         raise Blocked("invalid_backup_root")
                     extras[name] = Path(path).expanduser()
-                templates = Path(__file__).resolve().parents[1] / "workflow/templates"
-                if templates.is_dir() and not templates.is_relative_to(root):
-                    extras["templates-installed"] = templates
-                args.snapshot = capture(control, freeze=args.command == "freeze", extra=extras)
+                args.snapshot = capture(control, freeze=args.command == "freeze",
+                                        extra=with_templates(root, extras))
             if args.command == "restore-copy":
                 restore_copy(control, args.destination, args.snapshot)
             if args.command == "reopen-chat":

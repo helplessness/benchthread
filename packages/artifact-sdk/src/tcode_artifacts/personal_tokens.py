@@ -77,11 +77,22 @@ class PersonalTokens:
             db.execute('CREATE TABLE IF NOT EXISTS job_grants '
                        '(digest TEXT PRIMARY KEY, owner TEXT NOT NULL, permissions TEXT NOT NULL, output TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS compute_accounts (owner TEXT PRIMARY KEY)')
+            # Only a deliberate revocation changes this stamp. Rotating a
+            # live credential keeps the owner's accepted jobs intact.
+            db.execute('CREATE TABLE IF NOT EXISTS compute_revocations (owner TEXT PRIMARY KEY, stamp TEXT NOT NULL)')
+
+    def compute_grant(self, owner):
+        """Current server-side authority for a durable owner, including pending JSON jobs."""
+        with closing(sqlite3.connect(self._uri, uri=True)) as db:
+            row = db.execute("""SELECT COALESCE(r.stamp, 'initial') FROM users u
+                JOIN compute_accounts c ON c.owner=u.owner
+                LEFT JOIN compute_revocations r ON r.owner=u.owner
+                WHERE u.owner=? AND u.digest IS NOT NULL""", (owner,)).fetchone()
+            return row[0] if row else None
 
     def can_submit(self):
         """Provider-side account permission; never take an owner from tool arguments."""
-        with closing(sqlite3.connect(self._uri, uri=True)) as db:
-            return db.execute('SELECT 1 FROM compute_accounts WHERE owner=?', (current_owner(),)).fetchone() is not None
+        return self.compute_grant(current_owner()) is not None
 
     @classmethod
     def list_access(cls, data_dir):
@@ -133,6 +144,8 @@ class PersonalTokens:
                     raise ValueError('active personal user required to grant compute')
                 db.execute('INSERT OR IGNORE INTO compute_accounts(owner) VALUES (?)' if action == 'grant-compute'
                            else 'DELETE FROM compute_accounts WHERE owner=?', (row[0],))
+                if action == 'revoke-compute':
+                    db.execute('INSERT OR REPLACE INTO compute_revocations VALUES (?,?)', (row[0], uuid4().hex))
                 return
             token = secrets.token_urlsafe(32)
             digest = hashlib.sha256(token.encode()).hexdigest()
@@ -146,6 +159,9 @@ class PersonalTokens:
                                   (digest if action == 'rotate' else None, name)).rowcount:
                     raise ValueError('unknown user')
                 db.execute('DELETE FROM job_grants WHERE owner=(SELECT owner FROM users WHERE name=?)', (name,))
+                if action == 'revoke':
+                    db.execute('INSERT OR REPLACE INTO compute_revocations SELECT owner,? FROM users WHERE name=?',
+                               (uuid4().hex, name))
             else:
                 raise ValueError('unknown operation')
             return token if action != 'revoke' else None

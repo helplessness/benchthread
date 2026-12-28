@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
+import stat
 import tarfile
 import tomllib
 import zipfile
+from collections.abc import Collection
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 
@@ -115,6 +118,9 @@ def _safe_names(names: set[str], *, label: str) -> None:
         ".ruff_cache",
         ".tox",
         ".venv",
+        ".tcode",
+        ".tcode-local",
+        "tmcp",
         "node_modules",
     }
     forbidden_filenames = {
@@ -130,7 +136,8 @@ def _safe_names(names: set[str], *, label: str) -> None:
         path = PurePosixPath(name)
         lowered_parts = {part.lower() for part in path.parts}
         lowered_name = path.name.lower()
-        _require(not path.is_absolute() and ".." not in path.parts, f"{label} contains unsafe path: {name}")
+        _require(not path.is_absolute() and ".." not in path.parts and "\\" not in name
+                 and name == path.as_posix(), f"{label} contains unsafe path: {name}")
         _require("__pycache__" not in path.parts, f"{label} contains __pycache__: {name}")
         _require(path.name != ".DS_Store", f"{label} contains .DS_Store: {name}")
         _require(path.suffix not in {".pyc", ".pyo"}, f"{label} contains bytecode: {name}")
@@ -140,33 +147,52 @@ def _safe_names(names: set[str], *, label: str) -> None:
             and lowered_name != ".env"
             and not lowered_name.startswith(".env.")
             and not lowered_name.startswith("config.local.")
-            and path.suffix.lower() not in {".key", ".p12", ".pem", ".pfx"},
+            and path.suffix.lower() not in {".key", ".p12", ".pem", ".pfx", ".db", ".sqlite", ".sqlite3"}
+            and not lowered_name.endswith(("-wal", "-shm", "-journal")),
             f"{label} contains local configuration or credential material: {name}",
         )
 
 
-def _check_web_assets(names: set[str], label: str) -> None:
-    # Vite also emits lazy workers that do not appear directly in index.html.
-    prefix = "tcode_agent/server/static/assets/"
-    expected = {
-        path.relative_to(ROOT).as_posix()
-        for path in (ROOT / prefix).rglob("*")
-        if path.is_file() and path.name != ".DS_Store"
-    }
-    _require(bool(expected), "missing reference Web build")
-    actual = {name for name in names if name.startswith(prefix)}
+def _runtime_files(names: Collection[str], read, label: str) -> dict[str, object]:
+    """Compare every runtime module and asset, including lazy chunks and the vendored SDK."""
+    expected = set()
+    prefixes = ("tcode_agent/server/static/", "tcode_agent/workflow/templates/",
+                "packages/artifact-sdk/src/tcode_artifacts/")
+    for prefix in prefixes:
+        files = {p.relative_to(ROOT).as_posix() for p in (ROOT / prefix).rglob("*")
+                 if p.is_file() and "__pycache__" not in p.parts and p.name != ".DS_Store"}
+        _require(bool(files), f"missing reference files in {prefix}")
+        expected.update(files)
+    expected.update(p.relative_to(ROOT).as_posix() for p in (ROOT / "tcode_agent").rglob("*.py"))
+    actual = {name for name in names if name.startswith(prefixes)
+              or (name.startswith("tcode_agent/") and name.endswith(".py"))}
     _require(actual == expected,
-             f"{label} Web asset mismatch: missing {sorted(expected - actual)}, extra {sorted(actual - expected)}")
+             f"{label} runtime mismatch: missing {sorted(expected - actual)}, extra {sorted(actual - expected)}")
+    # Iterate in archive order so compressed tarballs are traversed sequentially.
+    hashes = {}
+    for name in names:
+        if name not in actual:
+            continue
+        source = ROOT / name
+        data = source.read_bytes()
+        _require(not source.is_symlink() and data == read(name),
+                 f"{label} content mismatch: {name}")
+        hashes[name] = hashlib.sha256(data).hexdigest()
+    return {"runtime_count": len(actual), "runtime_sha256": hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()}
 
 
 def verify_wheel(path: Path, expected_version: str) -> dict[str, object]:
     _require(path.is_file() and path.suffix == ".whl", f"wheel does not exist: {path}")
     with zipfile.ZipFile(path) as archive:
-        names = {name.rstrip("/") for name in archive.namelist() if name and not name.endswith("/")}
+        members = [m for m in archive.infolist() if not m.is_dir()]
+        names = {m.filename for m in members}
+        _require(len(names) == len(members) and not any(stat.S_ISLNK(m.external_attr >> 16) for m in members),
+                 "wheel contains duplicate or linked entries")
         _safe_names(names, label="wheel")
         metadata = [name for name in names if name.endswith(".dist-info/METADATA")]
         _require(len(metadata) == 1, "wheel must contain one METADATA file")
         _check_python_version("wheel", BytesParser().parsebytes(archive.read(metadata[0])).get("Version", ""), expected_version)
+        runtime = _runtime_files(names, archive.read, "wheel")
 
     required = {
         "tcode_agent/__init__.py",
@@ -184,13 +210,18 @@ def verify_wheel(path: Path, expected_version: str) -> dict[str, object]:
     } | _molstar_files() | PLUGIN_CONTRACT_FILES | PAPER_PLUGIN_FILES
     missing = sorted(required - names)
     _require(not missing, f"wheel is missing required files: {missing}")
-    _check_web_assets(names, "wheel")
     _require(any(".dist-info/licenses/LICENSE" in name for name in names), "wheel license is missing")
-    return {"path": str(path), "files": len(names)}
+    return {"path": str(path), "files": len(names), **runtime}
 
 
 def _tar_names(archive: tarfile.TarFile) -> set[str]:
-    return {member.name.rstrip("/") for member in archive.getmembers() if member.isfile()}
+    names = set()
+    for member in archive:
+        if member.isdir():
+            continue
+        _require(member.isfile() and member.name not in names, "tarball contains duplicate or non-regular entries")
+        names.add(member.name)
+    return names
 
 
 def _strip_archive_root(names: set[str]) -> set[str]:
@@ -211,6 +242,13 @@ def verify_sdist(path: Path, expected_version: str) -> dict[str, object]:
         _require(len(metadata) == 1, "sdist must contain one top-level PKG-INFO file")
         with archive.extractfile(metadata[0]) as stream:
             _check_python_version("sdist", BytesParser().parse(stream).get("Version", ""), expected_version)
+        prefix = metadata[0].split("/")[0] + "/"
+        _require(all(k.startswith(prefix) for k in raw_names), "sdist contains multiple roots")
+        entries = {m.name[len(prefix):]: m for m in archive.getmembers() if m.isfile()}
+        def contents(name):
+            with archive.extractfile(entries[name]) as stream:
+                return stream.read()
+        runtime = _runtime_files(entries.keys(), contents, "sdist")
     names = _strip_archive_root(raw_names)
     required = {
         "LICENSE",
@@ -223,8 +261,7 @@ def verify_sdist(path: Path, expected_version: str) -> dict[str, object]:
     } | _molstar_files() | PLUGIN_CONTRACT_FILES | PAPER_PLUGIN_FILES
     missing = sorted(required - names)
     _require(not missing, f"sdist is missing required files: {missing}")
-    _check_web_assets(names, "sdist")
-    return {"path": str(path), "files": len(raw_names)}
+    return {"path": str(path), "files": len(raw_names), **runtime}
 
 
 def verify_npm_tarball(path: Path, expected_version: str) -> dict[str, object]:

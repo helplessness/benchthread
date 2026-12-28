@@ -318,6 +318,44 @@ async def _serve(token, project, runtime, computer, browser, stack, sock):
     ))
     workers: list[subprocess.Popen] = []
 
+    def start_workers():
+        for name in sidecar_scripts(os.environ):
+            command = (
+                [sys.executable, "--tcode-sidecar", name]
+                if getattr(sys, "frozen", False)
+                else [sys.executable, str(project / "scripts" / name)]
+            )
+            kwargs = maintenance.child_options()
+            if name == "shared_tracker_bridge_worker.py" and os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"):
+                from .managed_job_protocol import bridge_worker_environment
+                kwargs = {"stdin": subprocess.PIPE, **maintenance.child_options(bridge_worker_environment())}
+            workers.append(subprocess.Popen(command, cwd=runtime, **kwargs))
+
+    def activate_jobs():
+        # On a fresh desktop there was no consumer and no broker at boot.
+        # Start the original pair once, with exactly the normal lifetime.
+        from .managed_job_protocol import LOCAL_URL
+        if not maintenance.background_allowed() or server.should_exit:
+            return False
+        local = os.environ.get(LOCAL_URL) or start_optional_job_protocol(project, runtime, stack)
+        if server.should_exit or not maintenance.background_allowed():
+            return False
+        prepare_services(project, runtime, managed_job_url=local)
+        if os.environ.get("TCODE_DESKTOP_REMOTE_STATE") != "configured":
+            return False
+        start_workers()
+        return bool(workers)
+
+    startup = None
+
+    async def ensure_jobs():
+        nonlocal startup
+        if workers:
+            return all(worker.poll() is None for worker in workers)
+        if startup is None or startup.done():
+            startup = asyncio.create_task(asyncio.to_thread(activate_jobs))
+        return await asyncio.shield(startup)
+
     def parent_watch():
         # Electron keeps this pipe open. EOF means its process went away.
         sys.stdin.read()
@@ -330,17 +368,9 @@ async def _serve(token, project, runtime, computer, browser, stack, sock):
             await asyncio.sleep(0.05)
         if not server.started:
             return
-        for name in (sidecar_scripts(os.environ) if enabled else []):
-            command = (
-                [sys.executable, "--tcode-sidecar", name]
-                if getattr(sys, "frozen", False)
-                else [sys.executable, str(project / "scripts" / name)]
-            )
-            kwargs = maintenance.child_options()
-            if name == "shared_tracker_bridge_worker.py" and os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"):
-                from .managed_job_protocol import bridge_worker_environment
-                kwargs = {"stdin": subprocess.PIPE, **maintenance.child_options(bridge_worker_environment())}
-            workers.append(subprocess.Popen(command, cwd=runtime, **kwargs))
+        if enabled:
+            start_workers()
+            app.state.ensure_desktop_jobs = ensure_jobs
         with os.fdopen(3, "w", closefd=False) as ready:
             ready.write(json.dumps({"type": "ready", "protocol": 1, "port": port, "maintenance": maintenance.status()}) + "\n")
             ready.flush()
@@ -351,6 +381,10 @@ async def _serve(token, project, runtime, computer, browser, stack, sock):
     finally:
         announce.cancel()
         await asyncio.gather(announce, return_exceptions=True)
+        if getattr(app.state, "ensure_desktop_jobs", None) is ensure_jobs:
+            del app.state.ensure_desktop_jobs
+        if startup is not None:
+            await asyncio.gather(startup, return_exceptions=True)
         if enabled:
             await stop_local_processes()
         for worker in workers:

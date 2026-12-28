@@ -11,7 +11,7 @@ from pathlib import Path
 
 import httpx
 
-from .client import _identity, _local_path, _open_file, _parent, _scan_files
+from .client import _identity, _local_path, _open_file, _parent, _scan_files, direct_tls
 from .space import (ACTIONS, MAX_CONTROL, MAX_MEMBERS, PREFIX, SEGMENT, Problem, digest,
                     encode, inspect_receipt, manifest, name, number, part_header, require)
 
@@ -110,7 +110,8 @@ class SpaceClient:
         self._renewal = None
         self.traffic = {route: {'read': 0, 'part': 0} for route in ('http', 'shared')}
         self._http = httpx.Client(base_url=url + '/', headers=headers, timeout=io.timeout,
-                                  transport=io.transport, follow_redirects=False, trust_env=False)
+                                  transport=io.transport, follow_redirects=False, trust_env=False,
+                                  **(direct_tls(url) if io.transport is None else {}))
         try:
             meta = self._request('open', {})
             require(meta.get('service_id') == io.service_id, 403, 'wrong_service')

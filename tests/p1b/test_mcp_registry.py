@@ -53,6 +53,67 @@ def settings(**updates):
                    enabled=True, members=["*"]), **updates}
 
 
+def test_remote_admin_roles_and_policy_retirement_keep_other_services(sites, tmp_path, discovery, monkeypatch):
+    dest = "https://10.50.1.8:14321/api/mcp"
+    source = tmp_path.resolve() / "lab/mcp.json"
+    path = "mcp/config/sum"
+    with sites(TCODE_MCP_CONFIG=str(source)) as lab:
+        admin = lab.owner()
+        admin.create("member@example.test")
+        member = lab.web("member@example.test")
+        payload = settings(url=dest, members=[member.uid])
+        admin.call(path, "PUT", status=400, **payload)
+        assert discovery[1] == []
+        monkeypatch.setenv("TCODE_SITE_MCP_PRIVATE_ENDPOINTS", dest)
+        member.call(path, "PUT", status=403, **payload)
+        assert not discovery[1]
+        assert payload["token"] not in repr(admin.call(path, "PUT", **payload))
+        assert discovery[1] == [dest]
+        assert member.get("v1/compute/targets")["targets"]
+        assert not admin.get("v1/compute/targets")["targets"]
+        assert reserved("another", dest + "/")
+        assert not reserved("another", dest + "2")
+        discovery[0]["server"] = "other"
+        admin.call("mcp/config/other", "PUT", **settings())
+        monkeypatch.delenv("TCODE_SITE_MCP_PRIVATE_ENDPOINTS")
+        catalog = Catalog()
+        assert set(catalog.entries) == {"other"} and set(catalog.readers) == {"sum", "other"}
+        assert catalog.readers["sum"].permits((None, admin.tid, member.uid), False)
+        assert discovery[1] == [dest, settings()["url"]]
+        admin.call(path, "PUT", **{**payload, "token": "", "enabled": False})
+        assert reserved("alias", dest)
+        assert discovery[1] == [dest, settings()["url"]]
+
+
+def test_remote_schema_checked_before_send_intent_and_one_method_can_change(sites, tmp_path, discovery):
+    import asyncio
+    from copy import deepcopy
+    from unittest.mock import AsyncMock
+    from tcode_agent.server.compute.catalog import Rejected
+    from tcode_agent.server.compute.gateway import Gateway
+
+    rules, _ = discovery
+    original = rules["tools"][0]
+    added = dict(deepcopy(original), name="added", argumentStyle="input_config")
+    rules["tools"].append(added)
+    with sites(TCODE_MCP_CONFIG=str(tmp_path.resolve() / "lab/mcp.json")) as lab:
+        admin = lab.owner()
+        admin.call("mcp/config/sum", "PUT", **settings(url="https://tools.example.org/mcp"))
+        first, second = Catalog().entries.values()
+        gateway = object.__new__(Gateway)
+        intent = AsyncMock()
+        rules["tools"].reverse()
+        assert asyncio.run(gateway.invoke(first, {}, 1000, "describe", {})) == first.info
+        added["inputSchema"]["properties"]["scope"] = {"type": "string"}
+        assert asyncio.run(gateway.invoke(first, {}, 1000, "describe", {})) == first.info
+        with pytest.raises(Rejected, match="contract_changed"):
+            asyncio.run(gateway.invoke(second, {}, 1000, "submitTool", {}, before=intent))
+        intent.assert_not_awaited()
+        rules["tools"].append(original)
+        with pytest.raises(Rejected, match="contract_changed"):
+            asyncio.run(gateway.invoke(first, {}, 1000, "describe", {}))
+
+
 def test_web_admin_sole_registry_is_live_and_durable(sites, tmp_path, discovery):
     file = tmp_path.resolve() / "lab/mcp.json"
     cfg = dict(TCODE_MCP_CONFIG=str(file))

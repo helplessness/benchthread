@@ -17,6 +17,7 @@ from ...mcp.dynamic_headers import context_schema, render, validate_rules
 from ...plugin_sdk.testing import _async_target_validator
 from ...protocol.compute import KEY, Submission, file_fields, valid_inputs
 from ...protocol.inference import PROFILE, decode, digest
+from ...providers.site_transport import approved_mcp, mcp_endpoint
 from ..job_protocol import _digest, _errors, _file_contract, _schema
 
 CONFIG = "TCODE_SITE_COMPUTE"
@@ -39,6 +40,26 @@ def require(value, status=400, reason="invalid_request"):
 def _number(value, maximum=86400000):
     require(type(value) is int and 1 <= value <= maximum)
     return value
+
+
+# The envelope and the execution environment, never business arguments.
+# Keep the legacy, independent MCP schema and task readers unchanged.
+_HOST_FIELDS = {
+    "target_server", "target_tool", "target_version", "request_id", "execution_id", "run_id",
+    "workspace_id", "workspace_root", "workdir", "output_dir", "user_id", "tenant_id",
+    "artifact_id", "bundle_id", "space_id", "service_id", "session_id", "job_protocol_token",
+    "token", "authorization", "headers", "api_key", "credential", "command", "env",
+}
+
+
+def business_fields(schema):
+    """Station capabilities are explicit, including for schemas that permit extra keys."""
+    props = schema.get("properties", {})
+    require(isinstance(props, dict) and all(
+        not key.casefold().startswith("_tcode_") and key.removeprefix("__").casefold() not in _HOST_FIELDS
+        for key in props
+    ), 422, "reserved_parameter")
+    return props
 
 
 def _read(path):
@@ -92,7 +113,10 @@ def _entry(entry, config=None, *, declaration=None, bearer=""):
     require(execution["mode"] == "remote-job")
     schema = tool["inputSchema"]
     files = tool["files"]
-    require(isinstance(files, list) and tool.get("argumentStyle", "flat") == "flat")
+    # The remote-job envelope always carries business arguments. Only a
+    # receiver that invokes a native method applies its input_config wrapper.
+    require(isinstance(files, list) and tool.get("argumentStyle", "flat") in ("flat", "input_config"))
+    business_fields(schema)
     publishes = tool["output"]["contract"] == "artifact-bundle-v1"
     meta = _file_contract(entry["id"].lower(), tool["name"], files)
     try:
@@ -100,9 +124,14 @@ def _entry(entry, config=None, *, declaration=None, bearer=""):
     except (KeyError, ValueError, TypeError, AttributeError):
         raise Rejected(409, "contract_changed") from None
     rules = validate_rules(target.get("dynamic_headers", {}), {"X-TCode-File-Grant": "", "X-TCode-Output": ""})
-    addr = entry["url"]
-    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})/mcp", addr)
-    require(match and 1024 <= int(match[1]) <= 65535)
+    try:
+        # Revoking a private route must not remove its receipt reader or
+        # prevent unrelated services from starting. Never dispatch via it.
+        addr = mcp_endpoint(entry["url"], historical=True)
+        if not approved_mcp(addr):
+            entry = {**entry, "enabled": False}
+    except ValueError:
+        raise Rejected(400, "invalid_endpoint") from None
     require(all(re.fullmatch(KEY, entry[k]) for k in ("id", "revision", "instance")))
     # Pin the route, remote method names, raw declaration and policy on business variables.
     mapping = dict(
@@ -187,6 +216,24 @@ class Target:
     config: dict
     _bearer: str = field(default="", repr=False, compare=False)
 
+    @property
+    def discovered(self):
+        # Admin discovery supplies a bearer in memory. Operator manifests
+        # intentionally support peers without a discovery resource.
+        return bool(self._bearer)
+
+    def verify_declaration(self, live):
+        """Recheck only this method. Siblings can be added or reordered."""
+        tools = live.get("tools")
+        require(type(live.get("version")) is int and live["version"] == 1
+                and live.get("server") == self.mapping["instance"]
+                and live.get("execution") == self.mapping["execution"]
+                and isinstance(tools, list) and 0 < len(tools) <= 100
+                and all(isinstance(t, dict) and isinstance(t.get("name"), str) for t in tools)
+                and len({t["name"] for t in tools}) == len(tools), 409, "contract_changed")
+        method = next((t for t in tools if t["name"] == self.info["tool"]), None)
+        require(method and _digest(method) == _digest(self.mapping["tool"]), 409, "contract_changed")
+
     def credential(self):
         name = self.mapping["token_name"]
         token = os.getenv(name) if name else self._bearer
@@ -264,7 +311,8 @@ class Target:
             409,
             "contract_changed",
         )
-        require("_tcode_context" not in req.parameters and not _errors(info["input_schema"], req.parameters))
+        require(req.parameters.keys() <= business_fields(info["input_schema"]).keys()
+                and not _errors(info["input_schema"], req.parameters))
         rules = self.mapping["rules"]
         if rules:
             ctx = req.call_context
@@ -305,7 +353,7 @@ class Catalog:
                 try:
                     target = _entry(row, path)
                     self.readers[name] = target
-                    if row.get("enabled", True) is True:
+                    if target.config.get("enabled", True) is True:
                         self.entries[name] = target
                     else:
                         self.invalid.add(name)

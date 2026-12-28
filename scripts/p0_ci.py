@@ -20,6 +20,8 @@ WORKFLOW = ".github/workflows/protocol-v2.yml"
 SAMPLES = """compose.yaml Dockerfile scripts/start_web.sh scripts/load_tcode_env.sh
 scripts/p0_ci.py desktop/main.cjs web/src/api/sessions.ts desktop/test/p0.test.cjs
 tcode_agent/server/static/index.html packages/artifact-sdk/pyproject.toml
+packaging/desktop_manifest.py packaging/tcode-backend.spec
+desktop/scripts/build-backend-mac.sh packages/artifact-sdk/tests/test_compute_worker.py
 tcode_agent/artifact_transport.py examples/third_party_mcp/server.py
 tcode_agent/cli.py tests/p0/test_entrypoints.py tests/test_runtime_boundaries.py
 plugins/paper_research_workflow/plugin.py config/templates/mcp_agent_config.example.json

@@ -473,6 +473,47 @@ def test_json_options_and_optional_artifact_remain_independent(target):
     assert chat.file_choices(target, ["a.idx", "ignored.png"])[1]
 
 
+def test_named_optional_slot_without_extension_is_visible_only_when_unambiguous(target):
+    schema = target["input_schema"]
+    schema["required"] = ["source"]
+    extra = schema["properties"]["index"]
+    del extra["x-file-extensions"]
+    selected = {n: item(n, k) for n, k in [("rows.csv", "x"), ("extra.note", "y")]}
+    fields, question = chat.file_choices(target, selected)
+    assert not question and fields["index"] == ("索引", "extra.note")
+    request = chat.Choice(target, fields, question).submission({}, selected, "a" * 64)
+    assert [f.pointer for f in request.inputs] == ["/source", "/index"]
+    assert list(chat.file_choices(target, ["rows.csv"])[0]) == ["source"]
+    fields, question = chat.file_choices(target, ["rows.csv", "other.csv"])
+    assert not fields and "索引" in question and "原始文件" in question
+    del extra["title"]
+    assert chat.file_choices(target, selected)[1]
+
+
+@pytest.mark.parametrize("selected_file", [True, False])
+def test_user_selection_controls_mixed_exclusive_branch(target, selected_file):
+    schema = target["input_schema"]
+    schema["required"] = []
+    schema["properties"]["note"] = {"type": "string", "minLength": 1}
+    schema["oneOf"] = [{"required": ["source"]}, {"required": ["note"]}]
+    schema["properties"]["index"]["x-file-extensions"] = [".idx"]
+    selected = {"rows.csv": item("rows.csv", "x")} if selected_file else {}
+    choice = chat.Choice(target, *chat.file_choices(target, selected))
+    assert not choice.question
+    assert ("note" in choice.schema()["required"]) != selected_file
+    assert ("note" in choice.schema()["properties"]) != selected_file
+    args = {} if selected_file else {"note": "plain text"}
+    task = choice.submission(args, selected, "b" * 64)
+    assert len(task.inputs) == int(selected_file) and valid_inputs(target["files"], schema, task)
+    with pytest.raises(chat.Rejected):
+        choice.submission({"note": "extra"} if selected_file else {}, selected, "b" * 64)
+    if selected_file:
+        task.parameters["note"] = "forged"
+    else:
+        task.parameters.clear()
+    assert not valid_inputs(target["files"], schema, task)
+
+
 def test_all_or_none_for_unsupported_and_ambiguous_attachments(target):
     schema = target["input_schema"]
     schema["properties"]["note"] = {"type": "string"}
@@ -481,3 +522,67 @@ def test_all_or_none_for_unsupported_and_ambiguous_attachments(target):
     del schema["oneOf"]
     target["files"][0]["pointer"] = "/settings/source"
     assert chat.file_choices(target, ["A.idx", "B.csv"]) is None
+
+
+@pytest.mark.parametrize("envelope", ["flat", "input", "input_config", "payload"])
+def test_station_proxy_preserves_json_business_keys_and_conditions(target, monkeypatch, envelope):
+    import json
+    from tcode_agent.runtime.tool_arguments import validate_tool_arguments
+    from tcode_agent.server.compute.gateway import payload
+
+    monkeypatch.setattr(chat, "subject", lambda _: ("site", "tenant", "member"))
+    actual = dict(input={"items": [1, None, "x"]}, payload='{"input": 2}', input_config=[],
+                  arguments={"visible": False}, retry_policy=None, count=0, flag=False, mode="bounded")
+    props = dict(input={"type": "object"}, payload={"type": "string"}, input_config={"type": "array"},
+                 arguments={"type": "object"}, retry_policy={"type": ["string", "null"]},
+                 count={"type": "integer", "minimum": 0}, flag={"type": "boolean"}, mode={"enum": ["bounded", "free"]},
+                 precision={"type": "integer", "default": 2})
+    schema = {"type": "object", "properties": props, "required": ["mode"],
+              "if": {"properties": {"mode": {"const": "bounded"}}}, "then": {"required": ["count"]}}
+    target.update(files=[], input_schema=schema)
+    actor, origin = SimpleNamespace(check=lambda: None), dict(session_id="s", request_id="turn")
+    submit = AsyncMock(return_value=({"execution_id": "exec-one"}, 201))
+    service = SimpleNamespace(targets=lambda _: {"targets": [target]}, submit=submit)
+    turn = chat.Turn(actor, origin, {}, service)
+    choice = turn.choices["pair", "compare"]
+    assert choice.schema()["then"] == schema["then"]
+    desc = turn.definitions()["mcp_job-protocol-mcp_submit_job"]
+    tool = MCPTool(desc["server"], desc["tool"], desc["description"], desc["inputSchema"], desc["_meta"])
+    ctx = ToolContext("s", "m", "build", None)
+
+    def wrapped(values):
+        raw = dict(target_server="pair", target_tool="compare", **values)
+        return raw if envelope == "flat" else {envelope: raw}
+
+    async def run():
+        stamp, token = active_origin.set(origin), turn_catalog.set(turn)
+        try:
+            for bad, field in [({"mode": "bounded"}, "count"), (dict(actual, count=-1), "count"),
+                               (dict(actual, flag="false"), "flag"), (dict(actual, extra=1), "extra"),
+                               (dict(actual, env={}), "env"), (dict(actual, workdir="here"), "workdir")]:
+                result = await tool.execute(wrapped(bad), ctx)
+                assert field in result.output and "尚未提交" in result.output, (result.error, result.output)
+            assert not submit.await_count
+            call = wrapped(actual)
+            assert validate_tool_arguments(tool, call).accepted
+            result = await tool.execute(call, ctx)
+            assert result.metadata.get("execution_id") == "exec-one", (result.error, result.output)
+            request = submit.await_args.args[1]
+            row = dict(tenant_id="tenant", user_id="member", workspace_id="ws", run_id="run",
+                       target_id="pair", target_version="v-1")
+            args = payload(row, {"request": request.model_dump(), "target": target, "mapping": {"rules": {}}})
+            assert json.dumps(args["arguments"], sort_keys=True) == json.dumps(actual, sort_keys=True)
+            assert "precision" not in args["arguments"] and not request.inputs
+        finally:
+            turn_catalog.reset(token)
+            active_origin.reset(stamp)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("name", ["target_server", "__workspace_root", "tenant_id", "token",
+                                  "Authorization", "_tcode_context", "run_id", "command", "env"])
+def test_owned_fields_are_not_business_parameters(name):
+    from tcode_agent.server.compute.catalog import business_fields
+    with pytest.raises(chat.Rejected, match="reserved_parameter"):
+        business_fields({"properties": {name: {}}})

@@ -53,6 +53,27 @@ def personal_url(url, *, allow_loopback):
         or desktop_remote_personal_http(url))
 
 
+def local_personal_job(entry: dict) -> bool:
+    """Only an explicitly bound desktop job may reach a local SDK listener."""
+    if (os.environ.get("TCODE_DESKTOP_MANAGED") != "1"
+            or os.environ.get("TCODE_DESKTOP_SINGLE_USER") != "1"
+            or entry.get("invocation_mode") != "async"
+            or entry.get("transport", "streamable-http") != "streamable-http"):
+        return False
+    match = re.fullmatch(r"https?://127\.0\.0\.1:([1-9][0-9]{3,4})/mcp/?", str(entry.get("url", "")))
+    if not match or not 1024 <= (port := int(match[1])) <= 65535:
+        return False
+    try:
+        return all(urlsplit(os.environ.get(key, "")).port != port for key in (
+            "TCODE_TRACKER_API_BASE", "TCODE_INTERNAL_JOB_PROTOCOL_URL", "TCODE_HUMAN_REVIEW_API_BASE"))
+    except ValueError:
+        return False
+
+
+def personal_mcp_url(entry: dict) -> bool:
+    return personal_url(entry.get("url", ""), allow_loopback=local_development_services() or local_personal_job(entry))
+
+
 def artifact_configuration(entry: dict, *, allow_loopback: bool | None = None, saving: bool = False) -> dict:
     """Editable endpoint metadata only; never return credential values."""
     if not isinstance(entry, dict):

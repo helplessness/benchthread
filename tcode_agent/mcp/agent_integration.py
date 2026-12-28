@@ -186,7 +186,8 @@ class MCPTool(Tool):
                 and "input" not in args and "input_config" in args):
             normalized = dict(args)
             inner = normalized.pop("input_config")
-            normalized["input"] = inner.get("input", inner) if isinstance(inner, dict) else inner
+            normalized["input"] = (inner.get("input", inner) if isinstance(inner, dict)
+                                   and "target_server" not in inner else inner)
             return normalized
         return args
 
@@ -208,8 +209,10 @@ class MCPTool(Tool):
             return None
         if self._tool_name != "submit_job":
             return None
-        from ._proxy import _simplified_submit_args
-        parsed, error = _simplified_submit_args(args)
+        from ._proxy import _personal_candidate, _simplified_submit_args
+        if not self._metadata.get("siteTurn") and _personal_candidate(args):
+            return ToolArgumentValidation(accepted=True, validator="job-protocol-proxy")
+        parsed, error = _simplified_submit_args(args, site=bool(self._metadata.get("siteTurn")))
         if error is not None:
             return ToolArgumentValidation(accepted=False, reason=error.error or "Invalid local submission",
                                           location="arguments", validator="job-protocol-proxy")
@@ -273,7 +276,7 @@ class MCPTool(Tool):
                 "get_job_status", "collect_job_result", "terminate_job",
             }
 
-            if self._tool_name in {
+            if not site_call and self._tool_name in {
                 "submit_job",
                 "get_job_status",
                 "collect_job_result",

@@ -96,13 +96,13 @@ class PersonalTasks:
                                      DEFAULT_STORE_LIMIT if max_store_bytes is None else max_store_bytes,
                                      personal=True)
 
-    def submit(self, execution, inputs):
+    def submit(self, execution, inputs, *, publish=True):
         owner = current_owner()
         _, credential, _, service = request_identity.get()
         require(service == self.repository.service_id and self.tokens.owner(credential) == owner,
                 403, 'wrong_service')
         access = personal_access(self.repository, self.tokens, credential)
-        output = dict(kind='artifact_bundle', name=execution, version='1')
+        output = dict(kind='artifact_bundle', name=execution, version='1') if publish else None
         job = access.invoke('delegate', dict(binding=access.binding, execution=execution, attempt=1,
                                              inputs=inputs, output=output))
         require(job['state'] == 'reading', 409, 'grant_closed')

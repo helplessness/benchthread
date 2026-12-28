@@ -13,6 +13,12 @@ def resource_root() -> Path:
 
 
 def main() -> None:
+    if sys.argv[1:] == ["--check-release"]:
+        import json
+        from desktop_manifest import inspect_bundle
+
+        print(json.dumps(inspect_bundle(), sort_keys=True))
+        return
     if len(sys.argv) >= 3 and sys.argv[1] == "--tcode-sidecar":
         name = sys.argv[2]
         if name == "auto-swarm-builder":

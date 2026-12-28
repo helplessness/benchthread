@@ -20,6 +20,7 @@ from .paths import Blocked, digest, ensure_private, exclusive, read_json, sync_d
 
 _LOGS = ("-wal", "-journal", "-shm")
 _HEADER = b"SQLite format 3\x00"
+_BUNDLE = "templates-installed"
 
 
 def _payload(path: Path, relative: Path) -> bool:
@@ -205,6 +206,47 @@ def _sources(control: Control, extra: dict[str, Path]) -> dict[str, Path]:
     return roots
 
 
+def _installed() -> Path:
+    return Path(__file__).resolve().parents[1] / "workflow/templates"
+
+
+def with_templates(root: Path, extra: dict[str, Path] | None = None) -> dict[str, Path]:
+    """Reserve the built-in label for the bundle distributed with this runtime."""
+    sources = dict(extra or {})
+    if _BUNDLE in sources:
+        raise Blocked("invalid_backup_root")
+    templates = _installed()
+    if templates.is_dir() and not templates.is_relative_to(root):
+        if templates.resolve() != templates:
+            raise Blocked("invalid_backup_root")
+        sources[_BUNDLE] = templates
+    return sources
+
+
+def _template_ref(files: dict) -> str:
+    return digest({k: v for k, v in files.items() if k.startswith(_BUNDLE + "/")})
+
+
+def _bundle_matches(control: Control, path: Path | None, files: dict) -> bool:
+    """Only the running release's immutable bundle can follow a changed install prefix."""
+    if path != _installed():
+        return False
+    expected = control.scope.get("installed_templates")
+    if expected:
+        return expected == _template_ref(files)
+    # Older controls pinned the whole manifest. Never trust an arbitrary surviving
+    # directory at the previous location or pick one of several conflicting copies.
+    refs = set()
+    for token in control.scope.get("snapshots", {}):
+        try:
+            _, prior = _manifest(control, token)
+        except (Blocked, OSError, ValueError, KeyError):
+            return False
+        if prior["sources"] == control.scope["sources"] and not prior["inventory"]["issues"]:
+            refs.add(_template_ref(prior["files"]))
+    return refs == {_template_ref(files)}
+
+
 def capture(control: Control, *, freeze: bool, extra: dict[str, Path] | None = None) -> str:
     if control.fd is None or control.lease is None:
         raise Blocked("owner_required")
@@ -240,6 +282,7 @@ def capture(control: Control, *, freeze: bool, extra: dict[str, Path] | None = N
     report = inventory(prepared, roots, clean, previous=control.scope.get("inventory"),
                        decisions=decisions, control=control)
     if any(roots.get(name) != Path(original)
+           and not (name == _BUNDLE and _bundle_matches(control, roots.get(name), clean))
            for name, original in control.scope.get("sources", {}).items()):
         report["issues"] = sorted(set(report["issues"]) | {"source_root_changed"})
     if control.scope.get("sessions") and not control.scope["dirty"]:
@@ -258,6 +301,8 @@ def capture(control: Control, *, freeze: bool, extra: dict[str, Path] | None = N
     if not report["issues"]:
         scope["inventory"] = {key: report[key] for key in ("partitions", "owners", "services")}
         scope["sources"] = manifest["sources"]
+        if roots.get(_BUNDLE) == _installed():
+            scope["installed_templates"] = _template_ref(clean)
     if freeze:
         scope.update(preparing=None, dirty=False, owner_pid=None)
         control.change(mode="R0", admission="closed", snapshot_ref=token,
@@ -267,11 +312,7 @@ def capture(control: Control, *, freeze: bool, extra: dict[str, Path] | None = N
     return token
 
 
-def verified(control: Control, snapshot: str | None = None) -> tuple[Path, dict]:
-    if control.fd is None:
-        raise Blocked("owner_required")
-    control.read()
-    token = snapshot or control.state["snapshot_ref"]
+def _manifest(control: Control, token: str) -> tuple[Path, dict]:
     ref = control.scope.get("snapshots", {}).get(token)
     if not ref or not token.isalnum() or len(token) != 32:
         raise Blocked("unregistered_snapshot")
@@ -282,6 +323,14 @@ def verified(control: Control, snapshot: str | None = None) -> tuple[Path, dict]
     if (digest(data) != ref or data["format"] != 1 or data["snapshot"] != token
             or data["instance"] != control.state["instance_id"] or data["root"] != control.key):
         raise Blocked("manifest_mismatch")
+    return directory, data
+
+
+def verified(control: Control, snapshot: str | None = None) -> tuple[Path, dict]:
+    if control.fd is None:
+        raise Blocked("owner_required")
+    control.read()
+    directory, data = _manifest(control, snapshot or control.state["snapshot_ref"])
     sealed = directory / "sealed"
     if (_files(sealed) != data["files"] or digest(_files(directory / "raw")) != data["original"]
             or digest(read_json(directory / "original.json")) != data["original"]):

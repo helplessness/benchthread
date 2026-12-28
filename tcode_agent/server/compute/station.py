@@ -50,6 +50,19 @@ def ownership(row):
     return row["instance_id"], row["tenant_id"], row["user_id"]
 
 
+def reviewed_result(owner, row):
+    """Only for explicit reads of a verified result. Never use to dispatch or deliver."""
+    cycle = owner.state["cycle"]
+    if row["review_cycle"] == cycle:
+        return True
+    from ...maintenance.relocate import history_start
+
+    return (row["protected"] and row["execution_state"] == "succeeded"
+            and row["handoff_state"] == "finished" and row["check_state"] == "known"
+            and row["queue_state"] == "done" and row["publication_state"] in ("none", "published")
+            and history_start(owner) <= row["review_cycle"] < cycle)
+
+
 def authority(scope):
     instance, tenant, user = scope
     with auth._connect() as db:
@@ -451,6 +464,7 @@ class Station:
             await self.gateway.invoke(target, context, catalog.network["query"], "describe", {})
         except Exception as exc:
             if isinstance(exc, Rejected) and exc.code != "target_unavailable":
+                exc.request_id = req.request_id
                 raise
             logging.getLogger(__name__).warning("Site target preflight failed: %s", type(exc).__name__)
             # This attempt failed during read-only preflight, before any reservation.
@@ -738,7 +752,7 @@ class Station:
                     # This narrow receipt is recomputed from the trusted publication
                     # on a fresh device read. Never accept an MCP-supplied flag.
                     if (result["source"] == "desktop" and not self.paused
-                            and row["review_cycle"] == self.owner.state["cycle"]
+                            and reviewed_result(self.owner, row)
                             and row["handoff_state"] == "finished" and row["check_state"] == "known"
                             and row["queue_state"] == "done" and row["remote_id"]
                             and not row["reason_code"] and self.binding_active(row, spec, catalog)):

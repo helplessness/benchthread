@@ -88,7 +88,8 @@ async def _upload_directory(path, workspace_id, *, _open_file=None, _check_direc
     selected, base, headers = _endpoint or _artifact_endpoint(service_id)
     sdk()
     from tcode_artifacts.v1 import send_directory
-    async with httpx.AsyncClient(timeout=900, headers=headers, trust_env=not _endpoint, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=900, headers=headers, trust_env=not _endpoint, follow_redirects=False,
+                                 **(sdk().direct_tls(base) if _endpoint else {})) as client:
         try:
             return await send_directory(client, base, selected, path, files, workspace_id, _open_file, _check_directory)
         except (OSError, ValueError) as exc:
@@ -157,7 +158,8 @@ async def upload_file_as_artifact(
     sdk()
     from tcode_artifacts.v1 import send_file
     try:
-        async with httpx.AsyncClient(timeout=timeout, trust_env=not _endpoint, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=not _endpoint, follow_redirects=False,
+                                     **(sdk().direct_tls(base) if _endpoint else {})) as client:
             response = await send_file(client, base, headers, path, workspace_id, _open_file)
     except Exception as exc:
         raise ArtifactBoundaryError(
@@ -226,12 +228,29 @@ async def prepare_mcp_artifact_arguments(
     from ..artifact_transport import _artifact_endpoint
     from .custom_targets import configured_alias, pinned_target, validate_read_bindings, open_authorized_input, verify_authorized_directory
     artifact_target = target_server
-    from .personal_binding import async_file_endpoint
+    from .personal_binding import async_entry, async_file_endpoint
     from ._utils import _context_workspace_claims
-    personal_endpoint = async_file_endpoint(target_server, '', _context_workspace_claims(context))
-    from ..workspace.input_resources import input_file_contract, _target_arguments
+    from ..workspace.input_resources import input_file_contract, _target_arguments, prepare_input_file_contract
     claimed_server, claimed_tool, _, _ = _target_arguments(server_name, tool_name, arguments)
     pinned = input_file_contract(context, claimed_server, claimed_tool) or {}
+    references = arguments
+    published_paths = None
+    if not legacy_declarations and saved_bindings is None:
+        try:
+            if not pinned and async_entry(claimed_server):
+                await prepare_input_file_contract(server_name, tool_name, arguments, context)
+                pinned = input_file_contract(context, claimed_server, claimed_tool) or {}
+            if pinned.get("literal_arguments"):
+                # Business JSON may contain file-like ID fields of its own.
+                # Only declared pointers can select a file service or grant.
+                references = []
+                published_paths = declared_resource_paths(server_name, tool_name, arguments,
+                                                          context=context, references=references)
+                if not published_paths and not references:
+                    return arguments, []
+        except ValueError as exc:
+            raise ArtifactBoundaryError(str(exc)) from exc
+    personal_endpoint = async_file_endpoint(target_server, '', _context_workspace_claims(context))
     if pinned.get("binding_fingerprint") and not personal_endpoint:
         raise ArtifactBoundaryError("原个人文件绑定不可用，不改用共享服务")
     if target_server.startswith('plugin-'):
@@ -239,7 +258,7 @@ async def prepare_mcp_artifact_arguments(
         if target_server not in _mapping('TMCP_ARTIFACT_TARGET_SERVICES'):
             artifact_target = configured_alias(target_server, context)
     if artifact_target:
-        for source in _reference_services(arguments, personal=bool(personal_endpoint)):
+        for source in _reference_services(references, personal=bool(personal_endpoint)):
             if personal_endpoint:
                 if source != personal_endpoint[0]:
                     raise ArtifactBoundaryError("输入引用与绑定文件服务不匹配")
@@ -276,9 +295,10 @@ async def prepare_mcp_artifact_arguments(
                 if not isinstance(value, str):
                     raise ValueError("持久输入路径绑定与参数不一致")
                 declared[tuple(path)] = "file_or_directory"
+        elif published_paths is not None:
+            declared = published_paths
         else:
             if not legacy_declarations:
-                from ..workspace.input_resources import prepare_input_file_contract
                 await prepare_input_file_contract(server_name, tool_name, arguments, context)
             declared = declared_resource_paths(server_name, tool_name, arguments, context=context, legacy=legacy_declarations)
         if declared is None and target_server not in _DEFAULT_PORTABLE_ARTIFACT_SERVERS:

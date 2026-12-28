@@ -79,6 +79,24 @@ const nestedRecord = (value: unknown): JsonRecord | null => {
   return null;
 };
 
+// The tracker preview is deliberately capped. Keep it out of the detail
+// parser and use only a matching, finalized, local broker receipt.
+export function localJobJson(workspace?: import('../api/jobs').JobWorkspace): string {
+  const ref = workspace?.job_ref;
+  if (ref?.broker !== 'tcode-local' || !workspace?.job_id || workspace.job_id !== ref.job_id
+      || workspace.lifecycle_status !== 'completed' || !workspace.result_summary) return '';
+  try {
+    const envelope = asRecord(JSON.parse(workspace.result_summary));
+    if (!envelope || envelope.isError) return '';
+    const receipt = asRecord(envelope.structuredContent) || envelope;
+    if (receipt.job_id !== workspace.job_id || receipt.status !== 'completed' || receipt.validated !== true
+        || receipt.result_type !== 'generic' || receipt.output_bundle || !asRecord(receipt.target_result)) return '';
+    return JSON.stringify(receipt.target_result, null, 2);
+  } catch {
+    return '';
+  }
+}
+
 const firstRecord = (...values: unknown[]) => {
   for (const value of values) {
     const record = nestedRecord(value);
@@ -154,7 +172,7 @@ export const formatAsyncResultSummary = (
   const source = parseAsyncResultSummary(raw);
   if (!source) {
     if (/^[\[{]/.test(raw)) {
-      return { text: '结果详情未能解析，请打开原会话查看。', raw, structured: false };
+      return { text: '摘要不完整，请查看任务详情。', raw, structured: false };
     }
     return { text: compactText(raw), raw, structured: false };
   }

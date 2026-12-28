@@ -34,7 +34,12 @@ def test_plain_station_poll_avoids_ca_disk_io_and_keeps_redirects_off(monkeypatc
     assert not plain["follow_redirects"] and not plain["trust_env"]
     assert plain["verify"].verify_mode == ssl.CERT_REQUIRED and plain["verify"].check_hostname
     assert plain["verify"].cert_store_stats()["x509_ca"] == 0
-    assert "verify" not in options("https://127.0.0.1:8000/mcp")
+    from tcode_agent.providers.site_transport import StationTransport
+    remote = options("https://mcp.example.org/mcp")
+    assert "verify" not in remote and isinstance(remote["transport"], StationTransport)
+    assert not remote["follow_redirects"] and not remote["trust_env"]
+    with pytest.raises(ValueError):
+        options("https://127.0.0.1:8000/mcp")
     assert "httpx_client_factory" not in protocol._client({"url":"https://example.test/mcp"})
 
 

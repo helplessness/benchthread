@@ -1,5 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { asyncFinalForIssue } from './asyncResultSummary';
+import { asyncFinalForIssue, localJobJson } from './asyncResultSummary';
+
+it('reads completed local JSON from its exact job, including an older clipped board preview', () => {
+  const target = {parts: Array(550).fill(0), values: [false, [], null, 0], score: 34};
+  const receipt = {status: 'completed', validated: true, job_id: 'j', result_type: 'generic', target_result: target};
+  const result_summary = JSON.stringify({structuredContent: receipt});
+  const w = {job_id: 'j', job_ref: {job_id: 'j', broker: 'tcode-local'}, result_summary, lifecycle_status: 'completed'};
+  expect(JSON.parse(localJobJson(w))).toEqual(target);
+  for (const changed of [
+    {job_id: 'other'}, {job_ref: {job_id: 'other', broker: 'tcode-local'}},
+    {job_ref: {job_id: 'j', broker: 'tcode-site'}}, {lifecycle_status: 'failed'},
+    {result_summary: result_summary.slice(0, 500)},
+    ...[{job_id:'x'}, {validated:false}, {result_type:'file'}, {status:'failed'}].map(delta =>
+      ({result_summary: JSON.stringify({...receipt, ...delta})})),
+  ]) expect(localJobJson({...w, ...changed})).toBe('');
+});
 
 import { chatTechnicalDetails, completionHeading, formatAsyncCompletionNotice, formatAsyncResultSummary, hasRemoteCatalogOnly, hideTargetId, parseAsyncResultSummary, returnedFilePreview } from './asyncResultSummary';
 

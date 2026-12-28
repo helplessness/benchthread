@@ -379,7 +379,7 @@ def _find_local_issue_for_job_query(
     return None, checked
 
 
-def _simplified_submit_args(args: dict) -> tuple[Optional[dict], Optional[ToolResult]]:
+def _simplified_submit_args(args: dict, *, site=False) -> tuple[Optional[dict], Optional[ToolResult]]:
     raw_args = dict(args or {})
     # Some providers wrap the entire call in one JSON-encoded arguments field.
     # Unwrap only that unambiguous envelope; target-level arguments stay intact.
@@ -394,6 +394,19 @@ def _simplified_submit_args(args: dict) -> tuple[Optional[dict], Optional[ToolRe
                 break
         if isinstance(envelope, dict):
             raw_args = envelope
+    if site:
+        # A published tool can itself declare input, payload, arguments or
+        # retry_policy. Only unwrap one unambiguous protocol envelope. Never
+        # apply desktop aliases, strip arguments or decode business strings.
+        if len(raw_args) == 1 and next(iter(raw_args)) in ("input", "input_config", "payload"):
+            raw_args = decode_json_object(next(iter(raw_args.values())))
+        routes = ("target_server", "target_tool")
+        if not isinstance(raw_args, dict) or not all(
+            isinstance(raw_args.get(k), str) and raw_args[k].strip() for k in routes
+        ):
+            return None, ToolResult(title="异步任务", output="", error="请明确选择本站的服务和工具，尚未提交。")
+        return {"target_server": raw_args["target_server"], "target_tool": raw_args["target_tool"],
+                "target_args": {k: v for k, v in raw_args.items() if k not in routes}}, None
     for key in ("input", "input_config", "payload"):
         if key in raw_args:
             raw_args[key] = decode_json_object(raw_args[key])
@@ -648,6 +661,15 @@ async def _register_async_completion_watcher(
         pass
 
 
+def _personal_candidate(args):
+    """Identify only an unambiguous, locally configured public target."""
+    from .personal_binding import async_entry
+    candidate, _ = _simplified_submit_args(args, site=True)
+    if candidate and async_entry(candidate["target_server"]):
+        return candidate
+    return None
+
+
 async def _proxy_submit_job(
     self, args: dict, context: ToolContext
 ) -> Optional[ToolResult]:
@@ -657,7 +679,8 @@ async def _proxy_submit_job(
     site_tool = bool((getattr(self, "_metadata", None) or {}).get("siteTurn"))
     if site_tool != (station is not None):
         return ToolResult(title="异步任务", output="", error="本轮工具授权已变化，未提交任务。")
-    parsed, error = _simplified_submit_args(args)
+    candidate = None if site_tool else _personal_candidate(args)
+    parsed, error = (candidate, None) if candidate else _simplified_submit_args(args, site=site_tool)
     if error is not None:
         return error
     if parsed is None:
@@ -694,6 +717,25 @@ async def _proxy_submit_job(
         assert_submission_allowed(target_server_key, target_tool)
     except PermissionError as exc:
         return ToolResult(title="恢复已有结果", output="", error=str(exc), metadata={"async_resume_replay_blocked": True})
+    literal = False
+    if candidate:
+        # Select the route before applying legacy field aliases. A business
+        # object named input must never select a different service.
+        allowed = get_agent_allowed_routed_servers(context)
+        if allowed is not None and target_server_key not in allowed:
+            return ToolResult(title="异步任务", output="", error="当前助手未获准使用该服务。")
+        from ..workspace.input_resources import input_file_contract, prepare_input_file_contract
+        try:
+            await prepare_input_file_contract(target_server, target_tool, candidate["target_args"], context)
+        except ValueError as exc:
+            return ToolResult(title="计算输入声明不可用", output="", error=str(exc))
+        literal = (input_file_contract(context, target_server, target_tool) or {}).get("literal_arguments")
+        if not literal:
+            parsed, error = _simplified_submit_args(args)
+            if error is not None:
+                return error
+            if not parsed or (parsed["target_server"], parsed["target_tool"]) != (target_server, target_tool):
+                return ToolResult(title="异步任务", output="", error="目标与原始请求不一致，未提交任务。")
     from ..runtime.async_completion import normalize_continuation_policy
 
     context_extra = (
@@ -764,12 +806,11 @@ async def _proxy_submit_job(
     if tool_validation is not None:
         return tool_validation
 
-    tool_args = _normalize_routed_tool_args(
-        dict(parsed.get("target_args") or {}),
-        target_tool,
-    )
-    experiment_id = parsed["research_experiment_id"]
-    source_run_id = parsed["source_protein_run_id"]
+    tool_args = dict(parsed.get("target_args") or {})
+    if not literal:
+        tool_args = _normalize_routed_tool_args(tool_args, target_tool)
+    experiment_id = parsed.get("research_experiment_id", "")
+    source_run_id = parsed.get("source_protein_run_id", "")
     if experiment_id or source_run_id:
         from ..research.boltz_rounds import BOLTZ, experiment_for, next_round
         try:

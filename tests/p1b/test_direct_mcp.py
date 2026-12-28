@@ -43,12 +43,12 @@ def provider(monkeypatch):
     meta = {"version": 1, "server": NAME, "output": "json"}
     method = Box(name="lookup", description="查找条目。", meta={"tcode/direct": meta},
                  inputSchema=dict(type="object", properties={"query": {"type": "string"}}, required=["query"]))
-    state = Box(calls=[], methods=[method], meta=meta, hook=None, checks=0,
+    state = Box(calls=[], methods=[method], meta=meta, hook=None, checks=0, url=URL, prefix="station.",
                 reply=Box(is_error=False, structured_content=dict(ok=True, answer="yes"), content=[Box(type="text")]))
 
     @asynccontextmanager
     async def connect(destination, *, station, timeout):
-        assert station and destination["url"] == URL and destination["token"].startswith("station.")
+        assert station and destination["url"] == state.url and destination["token"].startswith(state.prefix)
         state.last_timeout = timeout
 
         async def discover():
@@ -87,6 +87,26 @@ def active(account):
         turn.active = False
         turn_catalog.reset(catalog)
         active_origin.reset(stamp)
+
+
+def test_remote_direct_revoke_during_call_no_replay_or_new_jobs(sites, tmp_path, provider, monkeypatch):
+    config = tmp_path / "lab/mcp.json"
+    provider.url, provider.prefix = "https://10.34.0.5:17532/published/mcp", "api."
+    payload = settings(url=provider.url, token="api." + secrets.token_urlsafe(36))
+    with sites(TCODE_MCP_CONFIG=str(config), TCODE_SITE_MCP_PRIVATE_ENDPOINTS=provider.url) as lab:
+        owner = lab.owner()
+        owner.call(PATH, "PUT", **payload)
+        assert reserved("third", provider.url + "?alias")
+        assert not reserved("third", provider.url + "/another")
+        with active(owner) as call:
+            assert not call().error
+            provider.hook = lambda: monkeypatch.delenv("TCODE_SITE_MCP_PRIVATE_ENDPOINTS")
+            assert call().error and len(provider.calls) == 2
+            assert call().error and len(provider.calls) == 2
+        assert not owner.call("v1/workbench", action="direct_tools")["result"]
+        owner.call(PATH, "PUT", **settings(url=provider.url, enabled=False, token=""))
+        owner.call(PATH, "DELETE")
+        assert not reserved(NAME)
 
 
 def test_direct_registry_visibility_no_file_service_and_no_job_runner(sites, tmp_path, provider):

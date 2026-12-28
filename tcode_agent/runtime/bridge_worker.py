@@ -364,6 +364,28 @@ async def _terminate_job(job_ref: dict[str, Any]) -> None:
         pass
 
 
+def _personal_workspace(workspace, scope, cwd):
+    """Use the tracker lease, never model arguments or the worker's process root."""
+    from tcode_agent.workspace_lifecycle import managed_workspace_storage_root, managed_workspace_owner_from_path
+
+    if not (workspace.get("input_file_contract") or {}).get("binding_fingerprint"):
+        return None
+    fields = ("tenant_id", "user_id", "workspace_id")
+    owner = tuple((scope or {}).get(key) for key in fields)
+    if not all(isinstance(part, str) and part and part not in (".", "..") and Path(part).name == part
+               for part in owner) or owner != tuple(workspace.get(key) for key in fields):
+        raise ValueError("任务领取范围与个人文件归属不一致")
+    root = managed_workspace_storage_root(cwd)
+    directory = root.joinpath(*owner) if root is not None else None
+    if (directory is None or not directory.is_dir() or directory.resolve() != directory
+            or managed_workspace_owner_from_path(directory, server_workdir=cwd) != owner):
+        raise ValueError("任务原工作区不可用，未读取个人文件")
+    control = (workspace.get("protein_run") or {}).get("control_workdir")
+    if control and Path(control).resolve() != directory:
+        raise ValueError("任务控制目录与个人文件归属不一致")
+    return directory
+
+
 async def _run_task(session: aiohttp.ClientSession, task: dict[str, Any]) -> None:
     task_id = str(task.get("task_id", "") or task.get("id", "") or "").strip()
     claim_token = str(task.get("claim_token", "") or "").strip()
@@ -409,14 +431,16 @@ async def _run_task(session: aiohttp.ClientSession, task: dict[str, Any]) -> Non
         from tcode_agent.mcp.artifact_boundary import prepare_mcp_artifact_arguments
         from tcode_agent.tools.base import ToolContext
         workspace = task.get("workspace") or {}
-        control = str(workspace.get("protein_run", {}).get("control_workdir") or cwd)
+        personal = _personal_workspace(workspace, scope, cwd)
+        control = str((workspace.get("protein_run") or {}).get("control_workdir") or personal or cwd)
         execution = str(workspace.get("protein_run", {}).get("run_root") or control)
         context = ToolContext(
             session_id=str(task.get("session_id") or ""), message_id=task_id,
             agent="bridge", abort=None,
             extra={"workdir": control, "workspace_root": execution,
                    "agent_workspace": {"control_workdir": control, "execution_workdir": execution},
-                   "workspace_id": submit_input.get("workspace_id") or "local"},
+                   "workspace_id": submit_input.get("workspace_id") or "local",
+                   **({key: scope[key] for key in ("tenant_id", "user_id", "workspace_id")} if personal else {})},
         )
         arguments = dict(submit_input.get('arguments') or {})
         if not str(submit_input.get('target_server') or '').startswith('plugin-'):

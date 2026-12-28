@@ -42,6 +42,50 @@ def receipt(key):
     return {"id": key, "terminal": True, "settled": True, "execution_id": "exec-" + key}
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_release_directory_change_preserves_only_identical_installed_templates(station, monkeypatch, legacy):
+    from tcode_agent.maintenance import snapshot
+
+    key = "templates-installed"
+    previous = station.parent / "version1/workflow/templates"
+    current = station.parent / "version2/workflow/templates"
+    for root in (previous, current):
+        root.mkdir(parents=True)
+        (root / "bundle.txt").write_text("bundle v1")
+    external = station.parent / "business"
+    external.mkdir()
+
+    def bundle(root):
+        monkeypatch.setattr(snapshot, "__file__", str(root.parents[1] / "maintenance/snapshot.py"))
+        with pytest.raises(Blocked, match="invalid_backup_root"):
+            snapshot.with_templates(station, {key: external})
+        return snapshot.with_templates(station, {"external": external})
+
+    with Control(station).hold(create=True) as control:
+        old = capture(control, freeze=False, extra=bundle(previous))
+        assert not inspect_snapshot(control, old)["issues"]
+        if legacy:
+            control.change(scope={"installed_templates": None})
+        shutil.rmtree(previous.parent.parent)
+        bad = bundle(current)
+        (current / "bundle.txt").write_text("different")
+        assert "source_root_changed" in inspect_snapshot(control, capture(
+            control, freeze=False, extra=bad))["issues"]
+        (current / "bundle.txt").write_text("bundle v1")
+        other = station.parent / "new-store"
+        other.mkdir()
+        for altered in ({**bad, "external": other}, {"external": external},
+                        {**bad, key: shutil.copytree(current, station.parent / "untrusted")}):
+            assert "source_root_changed" in inspect_snapshot(control, capture(
+                control, freeze=False, extra=altered))["issues"]
+        new = capture(control, freeze=True, extra=bundle(current))
+        assert not inspect_snapshot(control, new)["issues"]
+        assert verified(control, old)[1]["sources"][key] == str(previous)
+        assert verified(control, new)[1]["sources"][key] == str(current)
+        restored = restore_copy(control, station.parent / "new-copy")
+        assert (restored / key / "bundle.txt").read_text() == "bundle v1"
+
+
 def test_e73_independent_record_and_stale_snapshot(station):
     counts = Counter()
 

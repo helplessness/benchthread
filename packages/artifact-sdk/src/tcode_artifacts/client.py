@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import ssl
 import stat
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -13,6 +14,21 @@ from urllib.parse import urlsplit
 import httpx
 
 _WINDOWS = os.name == 'nt'
+
+
+def direct_tls(url: str) -> dict:
+    """Use the operator's CA bundle without enabling ambient proxies or redirects."""
+    bundle = os.environ.get("SSL_CERT_FILE")
+    if not bundle or urlsplit(url).scheme != "https":
+        return {}
+    # Never look up trust material relative to a user workspace. The server
+    # cannot supply or override this path in its discovery response.
+    if not os.path.isabs(bundle):
+        raise ValueError("SSL_CERT_FILE must be absolute")
+    try:
+        return {"verify": ssl.create_default_context(cafile=bundle)}
+    except (ValueError, OSError):
+        raise ValueError("Cannot load the configured CA bundle") from None
 
 
 def _local_path(path):
@@ -189,9 +205,11 @@ class ArtifactIO:
 
     def _client(self, service_id):
         url, headers = self._endpoint(service_id)
+        direct = self._personal or str(self.token).startswith(('job.', 'work.'))
         return httpx.Client(base_url=url + '/', headers=headers, timeout=self.timeout,
                             follow_redirects=False, transport=self.transport,
-                            trust_env=not (self._personal or str(self.token).startswith(('job.', 'work.'))))
+                            trust_env=not direct,
+                            **(direct_tls(url) if direct and self.transport is None else {}))
 
     def _request(self, method, path, *, service_id, **kwargs):
         with self._client(service_id) as client:

@@ -117,9 +117,10 @@ def validate_routed_request(
     )
 
     pair = (server_name.lower(), tool_name)
-    if pair in NATIVE_INPUT_FILES or pair[0].startswith("plugin-"):
+    contract = input_file_contract(context, *pair)
+    if (pair in NATIVE_INPUT_FILES and not contract) or pair[0].startswith("plugin-"):
         return None
-    if pair not in PUBLISHED_INPUT_TARGETS and input_file_contract(context, *pair) is None:
+    if pair not in PUBLISHED_INPUT_TARGETS and contract is None:
         return None
     try:
         if declared_resource_paths(*pair, normalized_args, context=context):
@@ -401,7 +402,7 @@ def build_job_protocol_submit_input(
     if not server_name.startswith('plugin-') and not local_gateway:
         routed_args = _portable_value(routed_args)
     from .custom_targets import pinned_target
-    if not pinned_target(context, server_name):
+    if not pinned_target(context, server_name) and not local_gateway:
         input_snapshot = _portable_value(input_snapshot)
     timeout_seconds = _routed_mcp_timeout_seconds(
         server_name=server_name,
@@ -476,6 +477,7 @@ async def enqueue_symphony_local_issue(
     from ..runtime.async_resume import assert_submission_allowed
     assert_submission_allowed(server_name, tool_name)
     execution_channel = _choose_async_execution_channel(server_name, context)
+    from ..workspace.input_resources import input_file_contract
     target_version = ""
     if execution_channel == "bridge" and os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"):
         claims = _context_workspace_claims(context)
@@ -493,7 +495,6 @@ async def enqueue_symphony_local_issue(
             target_version = str(_extract_contract_payload(observed).get("target_version") or "")
         if not target_version:
             raise ValueError("无法确认异步目标的获批版本，未入队")
-        from ..workspace.input_resources import input_file_contract
         approved = input_file_contract(context, server_name, tool_name) or {}
         if approved.get("binding_fingerprint") and approved.get("target_version") != target_version:
             raise ValueError("获批的文件或执行契约已变化，请重新审核，未入队")
@@ -501,7 +502,8 @@ async def enqueue_symphony_local_issue(
     tracker_workdir = workdir_text or str(os.environ.get("TCODE_WORKDIR") or "").strip()
 
     from .custom_targets import exact_fingerprint_arguments, pinned_target
-    tool_args = (copy.deepcopy(normalized_args) if pinned_target(context, server_name)
+    literal = (input_file_contract(context, server_name, tool_name) or {}).get("literal_arguments")
+    tool_args = (copy.deepcopy(normalized_args) if pinned_target(context, server_name) or literal
                  else _normalize_routed_tool_args(normalized_args, tool_name))
     fingerprint_args = exact_fingerprint_arguments(tool_args) if pinned_target(context, server_name) else tool_args
     from .dynamic_headers import fingerprint_arguments, rules_for
@@ -661,7 +663,6 @@ async def enqueue_symphony_local_issue(
     if execution_channel == "bridge" and os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"):
         submit_workspace["job_protocol_backend"] = "tcode-local"
         submit_input["target_version"] = target_version
-    from ..workspace.input_resources import input_file_contract
     file_contract = input_file_contract(context, server_name, tool_name)
     if file_contract is not None:
         submit_workspace["input_file_contract"] = file_contract

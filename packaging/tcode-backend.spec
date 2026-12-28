@@ -31,6 +31,9 @@ datas = [
     if "/server/static/" not in item[0]
 ]
 datas += tree(WEB_DIST, "tcode_agent/server/static")
+inputs = ROOT / "build/.desktop-backend-build.lock/inputs"
+datas += tree(inputs / "packages", "packages")
+datas.append((str(inputs / "desktop-runtime.json"), "."))
 datas.append((str(ROOT / "tcode_agent/tools/text_search.py"), "tcode_agent/tools"))
 PLUGIN_BUILD_ONLY = {
     ".cache", ".gitignore", "__pycache__", "docs", "evals", "examples", "prototype", "tests",
@@ -72,7 +75,7 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     runtime_hooks=[],
-    excludes=["pytest", "tkinter", "tmcp"],
+    excludes=["pytest", "tkinter", "tmcp", "tcode_artifacts"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

@@ -1,10 +1,48 @@
 # BenchThread Artifact Python SDK
 
-同仓库维护、可独立安装的文件客户端，可选安装 Artifact 服务端。发行包名 `tcode-artifact-sdk`，导入名 `tcode_artifacts`。当前版本 0.3.3，仅提供源码／wheel 安装，**尚未发布到 PyPI**。
+同仓库维护、可独立安装的文件客户端，可选安装 Artifact 服务端。发行包名 `tcode-artifact-sdk`，导入名 `tcode_artifacts`。当前版本 0.4.0，仅提供源码／wheel 安装，**尚未发布到 PyPI**。
 
 [个人模式最小示例](#最小-fastmcp-示例) · [桌面怎么连](#桌面-https-接入) · [后台任务怎么写](#异步工具) · [原有共享模式](#共享模式示例) · [只用文件服务](../../docs/RUNNING.md#不绑定-mcp-使用-artifact)
 
-基础客户端只依赖 `httpx`；安装基础包或导入 `ArtifactIO` 不会启动服务，也不导入 `tcode_agent` 或 `tmcp`。客户端和可选服务端沿用 Artifact HTTP v1 接口和 `ArtifactRef`／`BundleRef`，不实现计算、队列、审核或轮询。Python 3.10+。客户端在 Linux／macOS 保留安全目录描述符实现；**Windows 10+ 本地 NTFS 客户端为实验性支持（原生验收尚未完成）**，使用系统句柄，不提供关闭路径保护的降级方式。
+基础客户端只依赖 `httpx`；安装基础包或导入 `ArtifactIO` 不会启动服务，也不导入 `tcode_agent` 或 `tmcp`。客户端和可选服务端沿用 Artifact HTTP v1 接口和 `ArtifactRef`／`BundleRef`，基础包只负责文件。需要发布同步 Python 函数为后台任务的服务提供者可选装 [compute 扩展](#compute)。Python 3.10+。客户端在 Linux／macOS 保留安全目录描述符实现；**Windows 10+ 本地 NTFS 客户端为实验性支持（原生验收尚未完成）**，使用系统句柄，不提供关闭路径保护的降级方式。
+
+<a id="compute"></a>
+## 用原函数发布计算工具
+
+在执行端安装 `python -m pip install './packages/artifact-sdk[compute]'`。已经提供 `remote-job` 的服务继续用自己的执行队列。下面的扩展只替需要后台运行的**同步函数**提供一次受理、状态查询、取消与结果交付。站点仍用自己的 Job Protocol 跟踪远端原号。只需直连的即时工具可以直接提供带 `tcode/direct` 声明的 MCP。
+
+例如，受信任的 Python 模块 `page_tools` 在原函数旁声明文件角色。下例从工作目录读取指定文件，只在宿主分配的输出目录写结果。
+
+```python
+from pathlib import Path
+from tcode_artifacts.compute import File, Tool
+
+def excerpt(source: Path, count: int = 3, *, output_dir: Path):
+    lines = source.read_text(encoding="utf-8").splitlines()
+    (output_dir / "preview.txt").write_text("\n".join(lines[:count]), encoding="utf-8")
+
+TOOLS = [Tool(excerpt, files={"source": File(extensions=(".txt",))}, output="artifact-bundle-v1")]
+```
+
+- 函数用具名、带类型注解的参数。可用 `input_config: MyModel` 作为唯一业务入参，MyModel 是 Pydantic 模型。工具按原定义发布内联 JSON Schema。包裹只在执行端还原一次。扁平函数按原样接收普通 JSON，省略项使用原生默认值。不要把站点身份、令牌、工作目录或启动命令声明为业务参数。
+- `files={}` 明确无文件。单个路径、有序路径列表、目录分别用类型注解和 `File(kind="file"|"directory"|"file_or_directory")` 描述。文件只能是顶层字段。可选文件省略时不能指向服务器预设路径。结果为 JSON 时返回有界对象，输出文件时写入 `output_dir`。共享或传输由存储授权决定。
+- 不支持隐式路径、可变参数、递归类型或任意代码上传。模块与文件系统权限由执行端管理员控制。多个方法放在同一 `TOOLS` 列表。纯 JSON 即时调用用 `DIRECT = [原函数]`，设置 `mode` 为 `direct`，仅开放给受权站点，不创建任务。需要独立个人入口时可按下文沿用原服务。
+- 从私有配置启动 `python -m tcode_artifacts.compute_server page_tools --config /srv/page-tools/private.json`。配置文件仅属主可读写，运行根为独立私有绝对目录。下方尖括号均须替换，令牌由部署者随机生成，前缀 `station.` 后接 32–128 个 URL 安全字符。外部监听须配置 TLS 证书和私钥。回环示例中的地址是从执行端访问 Web 的地址。
+
+```json
+{
+  "name": "page-tools", "mode": "async", "revision": "1",
+  "root": "/srv/page-tools/state", "host": "127.0.0.1", "port": 18503,
+  "stations": [{
+    "id": "site-a", "token": "station.<random>",
+    "origin": "https://<site-ip>:18673", "ca": "/srv/page-tools/site-ca.pem", "service": "lab"
+  }]
+}
+```
+
+`service` 对应站点的 `TCODE_SITE_FILES`。无文件时可省略 `origin`、`ca` 和 `service`。在受信网络监听时加 `cert`、`key`（PEM 路径）。启用 `personal_service` 可在同一个异步服务上提供独立个人入口。用 `tcode-artifact users issue --data-dir /srv/page-tools/state/personal alice` 和 `grant-compute` 分别签发个人凭据和授予计算权。站点令牌和个人凭据独立。参见[站点配置](../../examples/third_party_mcp/SITE_COMPUTE.md#providers)。
+
+更换实现须更新 `revision`。先暂停新受理并核实在途，保留原目录、方法名、凭据范围与回执，再切换版本。提交号重试只能读取原记录。同步函数进入执行后不能强制安全取消。执行进程中断时结果可能待核实，不能自动再执行。已有计算队列、专用资源隔离、超时强杀或自定义调度的服务继续使用原生执行器。
 
 ## 最小 FastMCP 示例
 
@@ -75,6 +113,8 @@ if __name__ == "__main__":
 **可选：只公开工具说明。** 默认连握手也需要个人令牌。如果希望其他 MCP 客户端只填地址就能发现服务，可以给 `run_personal_mcp` 增加 `public_tools=("echo_file",)`（替换为实际注册的工具名）。可用 `public_json_resources={URI: 公开的 JSON 对象}` 一起发布静态说明。仅传可以公开的元数据，勿放令牌、文件内容或用户信息。匿名客户端只看到列出的定义，调用不会进入工具实现；`/artifact` 和所有私人结果仍需认证。
 
 ### 桌面 HTTPS 接入
+
+私有 CA 可由部署者在启动客户端前将 `SSL_CERT_FILE` 指向受信任的绝对路径 PEM 证书包。若还要访问公共地址，包内也应包含所需公共根证书。个人服务验证、MCP 握手、上传和下载都核验证书与主机名。个人连接禁用环境代理和重定向。请勿把服务发来的路径或证书自动加入信任。站点管理员配置远程工具时另用该站点的地址许可和 `TCODE_SITE_MCP_CA_FILE`。
 
 默认桌面不接受上面的环回 MCP 地址。让提供者在文件服务主机配置 HTTPS 反向代理：例如将 `https://lab.example.org/mcp` 和 `https://lab.example.org/artifact/…` 原路径转发至同机 `127.0.0.1:10240`，保留认证头并支持 MCP 流式响应。把示例域名换成桌面后端可达、证书受信任的真实域名。
 
@@ -296,7 +336,7 @@ python -m pip install './packages/artifact-sdk[test,example]'
 python -m pip install build
 python -m build packages/artifact-sdk
 # 将生成的 wheel 交付到远端，在远端自己的虚拟环境安装
-python -m pip install /path/to/tcode_artifact_sdk-0.3.3-py3-none-any.whl
+python -m pip install /path/to/tcode_artifact_sdk-0.4.0-py3-none-any.whl
 ```
 
 SDK 的最小依赖只有 httpx；运行 MCP 示例还需安装 `fastmcp>=3.2,<4`。无需安装整个 BenchThread。复制示例到远端时一并交付 wheel；SDK 不要求远端访问 BenchThread 的源码路径。

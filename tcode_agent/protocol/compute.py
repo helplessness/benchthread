@@ -114,11 +114,12 @@ _KINDS = {
 
 
 def file_branches(schema, fields):
-    """Keep ordinary JSON conditions separate from the finite attachment picker."""
+    """Compile flat file choices and exclusive file/value pairs for the picker."""
     branches = []
+    pairs = {}
     keys = set(fields)
     if not keys:
-        return branches
+        return branches, pairs
     for operator in ("oneOf", "anyOf"):
         alternatives = schema.get(operator, ())
         if not alternatives:
@@ -129,11 +130,20 @@ def file_branches(schema, fields):
         if not any((group | branch.get("properties", {}).keys()) & keys
                    for group, branch in zip(groups, alternatives)):
             continue
-        if not all(set(branch) == {"required"} and group and group <= keys
+        if not all(set(branch) == {"required"} and group and group <= schema["properties"].keys()
                    for group, branch in zip(groups, alternatives)):
-            raise ValueError("mixed attachment choice")
-        branches.append((operator, groups))
-    return branches
+            raise ValueError("unsupported attachment choice")
+        members = set.union(*groups)
+        if members <= keys:
+            branches.append((operator, groups))
+        else:
+            # Only two disjoint singleton alternatives can be decided from
+            # the selected files alone. Never infer arbitrary JSON conditions.
+            if (operator != "oneOf" or len(groups) != 2 or len(members) != 2
+                    or any(len(g) != 1 for g in groups) or members.intersection(schema.get("required", ()))):
+                raise ValueError("mixed attachment choice")
+            pairs[next(iter(members & keys))] = next(iter(members - keys))
+    return branches, pairs
 
 
 def file_count_bounds(prop):
@@ -181,15 +191,14 @@ def valid_inputs(files, schema, task, *, files_only=False):
             return False
         if len(task.inputs) > MAX_INPUTS:
             return False
-        if files_only:
-            # Check only the supported, finite picker choices. The site owns
-            # full schema validation. Never resolve schemas supplied by a peer.
-            for group in ("oneOf", "anyOf"):
-                choices = schema.get(group)
-                if choices is not None:
-                    if (len(choices) != 2 or any(len(c["required"]) != 1 for c in choices)
-                            or sum(c["required"][0] in task.parameters for c in choices) != 1):
-                        return False
+        # Only inspect presence constraints here. Full validation stays on the site.
+        branches, pairs = file_branches(schema, (p[1:] for p in shapes))
+        if any((left in task.parameters) == (right in task.parameters) for left, right in pairs.items()):
+            return False
+        for operator, groups in branches:
+            count = sum(group <= task.parameters.keys() for group in groups)
+            if not count or (operator == "oneOf" and count != 1):
+                return False
         scope = None
         n = 0
         for pointer, (kinds, repeated) in shapes.items():

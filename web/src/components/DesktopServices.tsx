@@ -17,6 +17,8 @@ export default function DesktopServices(props: { onOpenSettings: (section: 'mcp'
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal('');
   let details: HTMLDetailsElement | undefined;
+  let changedDuringRead = false;
+  let disposed = false;
   const jobState = () => status()?.job_protocol?.state || status()?.remote || 'checking';
   const jobAddress = () => {
     const job = status()?.job_protocol;
@@ -49,10 +51,21 @@ export default function DesktopServices(props: { onOpenSettings: (section: 'mcp'
       if (!response.ok) throw new Error();
       setStatus(await response.json());
     } catch { setError('无法读取服务状态，请稍后重试。'); }
-    finally { setBusy(false); }
+    finally {
+      setBusy(false);
+      if (changedDuringRead && !disposed) {
+        changedDuringRead = false;
+        void refresh();
+      }
+    }
   }
   onMount(() => {
     void refresh();
+    const onConfig = () => {
+      if (busy()) changedDuringRead = true;
+      else void refresh();
+    };
+    window.addEventListener('tcode-mcp-config-changed', onConfig);
     const closeOutside = (event: PointerEvent) => {
       if (details?.open && !details.contains(event.target as Node)) details.open = false;
     };
@@ -65,6 +78,8 @@ export default function DesktopServices(props: { onOpenSettings: (section: 'mcp'
     document.addEventListener('pointerdown', closeOutside, true);
     document.addEventListener('keydown', closeOnEscape);
     onCleanup(() => {
+      disposed = true;
+      window.removeEventListener('tcode-mcp-config-changed', onConfig);
       document.removeEventListener('pointerdown', closeOutside, true);
       document.removeEventListener('keydown', closeOnEscape);
     });

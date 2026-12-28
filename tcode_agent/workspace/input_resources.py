@@ -65,10 +65,13 @@ def pin_input_file_contract(context, server: str, tool: str, payload: dict) -> d
             raise ValueError("个人文件绑定摘要无效")
         contract["binding_fingerprint"] = fingerprint
         contract["target_version"] = str(payload.get("target_version") or "")
+        if payload.get("literal_arguments") is True:
+            contract["literal_arguments"] = True
     contracts = dict(getattr(context, "_mcp_file_contracts", {}))
     existing = contracts.get((server, tool))
     if existing is not None:
-        if existing != contract and (server, tool) not in NATIVE_INPUT_FILES:
+        if existing != contract and ((server, tool) not in NATIVE_INPUT_FILES or
+                                     existing.get("literal_arguments") or contract.get("literal_arguments")):
             raise ValueError("文件声明或绑定已变化，请核对后重新提交")
         return deepcopy(existing)  # One invocation never switches declarations midway.
     contracts[(server, tool)] = contract
@@ -146,7 +149,7 @@ NATIVE_INPUT_FILES = {
 }
 
 
-def _target_arguments(server, tool, arguments):
+def _target_arguments(server, tool, arguments, *, context=None):
     prefix: tuple = ()
     values = arguments
     server = str(server).strip().lower()
@@ -162,18 +165,21 @@ def _target_arguments(server, tool, arguments):
             values, prefix = values[key], (*prefix, key)
         server = str(values.get("target_server", "")).strip().lower()
         tool = str(values.get("target_tool", "")).strip()
+        if (input_file_contract(context, server, tool) or {}).get("literal_arguments"):
+            return server, tool, values, prefix
         if isinstance(values.get("arguments"), dict):
             values, prefix = values["arguments"], (*prefix, "arguments")
-    if not server.startswith('plugin-') and isinstance(values.get("input_config"), dict):
+    if (not server.startswith('plugin-') and isinstance(values.get("input_config"), dict)
+            and not (input_file_contract(context, server, tool) or {}).get("literal_arguments")):
         values, prefix = values["input_config"], (*prefix, "input_config")
     return server, tool, values, prefix
 
 
 def declared_resource_paths(
-    server: str, tool: str, arguments: dict[str, Any], *, context=None, legacy=False,
+    server: str, tool: str, arguments: dict[str, Any], *, context=None, legacy=False, references=None,
 ) -> dict[tuple, str] | None:
     """Parse one pinned declaration for both snapshots and transport."""
-    server, tool, values, prefix = _target_arguments(server, tool, arguments)
+    server, tool, values, prefix = _target_arguments(server, tool, arguments, context=context)
     from ..mcp.site_targets import standalone
     standalone(server)
     fields = NATIVE_INPUT_FILES.get((server, tool))
@@ -223,12 +229,16 @@ def declared_resource_paths(
                     raise ValueError("产物引用缺少有效的 artifact_id")
                 if kind == "directory":
                     raise ValueError("目录字段不能传入单文件引用")
+                if references is not None:
+                    references.append(value)
                 return
             if ref_kind in {"artifact_bundle", "bundle"} and "bundle_id" in value:
                 if not isinstance(value["bundle_id"], str) or not value["bundle_id"].strip():
                     raise ValueError("目录引用缺少有效的 bundle_id")
                 if kind == "file":
                     raise ValueError("文件字段不能传入目录引用")
+                if references is not None:
+                    references.append(value)
                 return
             if ref_kind == "artifact" and isinstance(value.get("path"), str) and value["path"].strip():
                 collect(value["path"], (*path, "path"), kind)

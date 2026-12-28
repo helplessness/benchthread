@@ -83,7 +83,20 @@ def _errors(schema, arguments):
     return errors[:20]
 
 
+def _literal(tool):
+    return tool.get("inputSchema", {}).get("x-tcode-arguments") == "literal"
+
+
+def _check_receipt(job, receipt, field, expected):
+    # Existing providers may omit the echo. A conflicting echo never identifies
+    # this job. Only check transport receipts, never keys inside a JSON result.
+    if (field in receipt or _literal(job.get("tool") or {})) and receipt.get(field) != expected:
+        raise ValueError("远端回执与当前任务不匹配，请核对原任务")
+
+
 def _published_arguments(target, tool, arguments):
+    if _literal(tool):
+        return arguments
     if (target.get("credential_binding") == target["server"] and tool["name"].endswith("_mcp_server")
             and isinstance(arguments, dict) and set(arguments) == {"input_config"}
             and "input_config" not in tool["inputSchema"].get("properties", {})):
@@ -136,17 +149,18 @@ def _client(target, context=None, timeout=20, *, station=False):
         headers.update(render(rules, supplied.get("values", {})))
     options = personal_http_transport_options(target)
     if station:
-        # Operator-pinned local MCPs must never forward a task credential on a redirect or proxy.
         import httpx
         import ssl
+        from ..providers.site_transport import StationTransport, mcp_endpoint
         endpoint = urlsplit(target["url"])
 
         def direct(**kw):
-            # HTTPX builds a TLS pool even for plain loopback HTTP. Avoid a
-            # synchronous CA bundle read on every status check. The unused
-            # pool fails closed; HTTPS keeps the normal HTTPX trust store.
-            if endpoint.scheme == "http" and endpoint.hostname == "127.0.0.1" and "verify" not in kw:
+            if endpoint.scheme == "http":
+                mcp_endpoint(target["url"])
+                # No CA bundle I/O on loopback status checks.
                 kw["verify"] = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            else:
+                kw["transport"] = StationTransport(target["url"])
             return httpx.AsyncClient(**{**kw, "follow_redirects": False, "trust_env": False})
 
         options = {"httpx_client_factory": direct}
@@ -271,7 +285,7 @@ class JobProtocol:
         """Resolve a desktop-owned connection in memory, never into the job store."""
         if "credential_binding" not in target:
             return target
-        from .desktop_config import local_development_services, personal_url, remote_services_paused
+        from .desktop_config import personal_mcp_url, remote_services_paused
         from ..mcp.manager_auto import MCPManager
 
         binding = target["credential_binding"]
@@ -286,7 +300,7 @@ class JobProtocol:
         if (not isinstance(entry, dict) or not entry.get("enabled", True) or len(owner) != 2
                 or not all(owner) or entry.get("personal_artifact_owner") != owner
                 or not entry.get("personal_artifact_id") or url != entry.get("url")
-                or not personal_url(url, allow_loopback=local_development_services())
+                or not personal_mcp_url(entry)
                 or not url.rstrip("/").endswith("/mcp")):
             raise ValueError("目标与当前账号的文件绑定不匹配")
         headers = MCPManager._resolve_header_environment(entry.get("headers") or {})
@@ -345,6 +359,14 @@ class JobProtocol:
                 raise ValueError("异步工具名称无效")
             names.add(n)
             _schema(tool.get("inputSchema"))
+            if _literal(tool):
+                if "files" not in tool:
+                    raise ValueError("标准异步工具须声明文件字段，无文件时请明确声明空列表")
+                from .compute.catalog import business_fields, Rejected
+                try:
+                    business_fields(tool["inputSchema"])
+                except Rejected:
+                    raise ValueError("标准异步工具含保留参数") from None
             if _wire(tool.get("output")).get("contract") not in {"json","artifact-bundle-v1"}:
                 raise ValueError("异步工具输出契约无效")
             _file_contract(name, n, tool.get("files", []))
@@ -451,6 +473,12 @@ class JobProtocol:
             if published:
                 target = await self.published_target(server, published, self.scope(data))
                 tool = next((t for t in target["tools"] if t["name"] == name), None)
+                if tool and _literal(tool):
+                    # A new sibling, removal or reordering must not invalidate
+                    # this method's approval. Retain its full connection binding.
+                    target = {k: v for k, v in target.items() if k != "version"}
+                    target["tools"] = [tool]
+                    target["version"] = _digest(target)[:24]
             elif target := self.static_targets(entries).get(server):
                 from ..mcp.personal_binding import allows_owner
                 if not allows_owner(target, *self.scope(data)[:2]):
@@ -517,6 +545,8 @@ class JobProtocol:
                 result.update(_file_contract(target["server"], tool["name"], files))
             if "credential_binding" in target:
                 result["binding_fingerprint"] = target["credential_fingerprint"]
+                if _literal(tool):
+                    result["literal_arguments"] = True
             rules = target.get("dynamic_headers")
             if rules:
                 result["call_context_schema"] = context_schema(rules)
@@ -675,6 +705,8 @@ class JobProtocol:
         if execution["mode"] == "remote-job":
             result = _unwrap(await client.call_tool(execution["submitTool"],
                 {"request_id": job["job_id"], "tool": tool["name"], "arguments": args}, raise_on_error=False))
+            if "request_id" in result and result["request_id"] != job["job_id"]:
+                raise ValueError("远端受理回执与当前请求不匹配")
             remote_id = result.get("job_id")
             if not self.valid_remote_id(remote_id):
                 raise ValueError("远端未返回有效任务标识")
@@ -772,6 +804,7 @@ class JobProtocol:
             async with self.target_client(job["target"], job["context"]) as client:
                 receipt = _unwrap(await client.call_tool(execution["lookupTool"],
                     {"request_id": identifier}, raise_on_error=False))
+                _check_receipt(job, receipt, "request_id", identifier)
                 if self.valid_remote_id(receipt.get("job_id")):
                     job["remote_id"] = receipt["job_id"]
                     with self.db() as db:
@@ -786,7 +819,12 @@ class JobProtocol:
                               (action == "cancel" or expired and job["status"] not in TERMINAL))
                 method = execution["cancelTool"] if cancel else execution["statusTool"]
                 result = _unwrap(await client.call_tool(method, args, raise_on_error=False))
+                _check_receipt(job, result, "job_id", job["remote_id"])
                 status = result.get("status")
+                if status == "publishing":
+                    # The worker is saving the original output, possibly after
+                    # an interrupted upload. Neither resubmit nor fetch early.
+                    status = "running"
                 if status not in TERMINAL | {"queued", "running"}:
                     raise ValueError("远端任务状态无效")
                 if status in TERMINAL:
@@ -815,14 +853,17 @@ class JobProtocol:
             if job["status"] not in TERMINAL or job["status"] == "completed" and "result" not in job:
                 raise ValueError("任务结果尚未可用")
             result = job.get("result")
-            bundle = find_output_bundle(result)
+            # A declared JSON value is opaque business data. Even a key which
+            # looks like a file reference must not become a download capability.
+            plain = _literal(job["tool"]) and job["tool"]["output"]["contract"] == "json"
+            bundle = None if plain else find_output_bundle(result)
             if bundle and job["target"].get("credential_binding") == job["target"]["server"]:
                 bundle = {**bundle, "binding_fingerprint":job["target"]["credential_fingerprint"]}
             if job["status"] == "completed" and job["tool"]["output"]["contract"] == "artifact-bundle-v1" and not bundle:
                 raise ValueError("远端结果缺少声明的 Artifact bundle")
             return {**self.receipt(job), "validated": job["status"] == "completed",
                     **({"result_type": "generic"} if job["tool"]["output"]["contract"] == "json" else {}),
-                    "target_result": result or {"error": job.get("error", "")},
+                    "target_result": result if result is not None else {"error": job.get("error", "")},
                     **({"result_app": {**job["result_app"], "server": job["target"]["server"]}} if job.get("result_app") else {}),
                     "output_bundle": bundle}
         receipt = self.receipt(job)

@@ -40,6 +40,45 @@ def configure(admin, tool=TOOL, *, status=200, **changes):
                                                            tool_policies={tool: policy}))
 
 
+@pytest.mark.parametrize("with_budget", [False, True])
+def test_rediscovery_never_reopens_a_retired_tool_or_its_old_grants(station, with_budget):
+    _, admin, spec, _ = station
+    spec["tools"].append(dict(spec["tools"][0], name="stays"))
+    if with_budget:
+        spec["tools"][0]["output"]["contract"] = "artifact-bundle-v1"
+    limit = dict(bytes=2048, members=2) if with_budget else None
+    admin.call(PATH, "PUT", **settings())
+    keys = ids(admin)
+    configure(admin, integrations=True, paused=True, output_budget=limit)
+    original = spec["tools"].pop(0)
+    admin.call(PATH, "PUT", **settings(token=""))
+    spec["tools"].append(original)
+    admin.call(PATH, "PUT", **settings(token=""))
+    assert ids(admin) == {"stays": keys["stays"]}
+    policy = admin.get("mcp/config")["servers"][0]["tool_policies"][TOOL]
+    assert policy["paused"] and not policy["integrations"]
+    assert policy["output_budget"] == limit
+    configure(admin, paused=False)
+    assert ids(admin) == keys and admin.get(API)["targets"] == []
+
+
+def test_whole_service_delete_preserves_retired_methods_terminal_history(station):
+    _, admin, spec, _ = station
+    spec["tools"].append(dict(spec["tools"][0], name="another"))
+    admin.call(PATH, "PUT", **settings())
+    previous = ids(admin)
+    row = call(admin, "jobs", data(admin, "before-removal", previous["another"]), 201)
+    ref = "jobs/" + row["execution_id"]
+    call(admin, ref + "/actions", action(row))
+    final = call(admin, ref)
+    spec["tools"].pop()
+    admin.call(PATH, "PUT", **settings(token=""))
+    assert "another" not in ids(admin)
+    admin.call(PATH, "DELETE", status=409)
+    assert ids(admin)[TOOL] == previous[TOOL]
+    assert call(admin, ref) == final
+
+
 def test_one_two_one_history_and_removed_read_only(station):
     lab, admin, spec, _ = station
     admin.call(PATH, "PUT", **settings())
@@ -90,7 +129,7 @@ def test_two_to_one_after_restart_and_old_format(sites, tmp_path, discovery):
         assert ids(lab.owner()) == {TOOL: original[TOOL]}
 
 
-def test_pause_only_one_admission_preserves_claims_and_ignores_rediscovery(station):
+def test_pause_only_one_without_rediscovery_but_new_admissions_verify_identity(station):
     lab, admin, spec, observed = station
     spec["tools"].append(dict(spec["tools"][0], name="second"))
     admin.call(PATH, "PUT", **settings())
@@ -98,13 +137,21 @@ def test_pause_only_one_admission_preserves_claims_and_ignores_rediscovery(stati
     first = data(admin, "first", keys[TOOL])
     r = call(admin, "jobs", first, 201)
     before = len(observed)
+    original = spec["server"]
     spec["server"] = "offline"
     configure(admin, paused=True)
     assert ids(admin) == {"second": keys["second"]}
     assert call(admin, "jobs", first)["execution_id"] == r["execution_id"]
     call(admin, "jobs", dict(first, request_id="new"), 409)
     assert len(observed) == before
-    call(admin, "jobs", data(admin, "other", keys["second"]), 201)
+    # Changing policy and replaying receipts are local operations. A new
+    # admission, even for the unpaused sibling, must verify its provider.
+    other = data(admin, "other", keys["second"])
+    assert call(admin, "jobs", other, 409)["reason_code"] == "contract_changed"
+    assert len(observed) > before
+    assert [job["execution_id"] for job in call(admin, "jobs")["jobs"]] == [r["execution_id"]]
+    spec["server"] = original
+    call(admin, "jobs", other, 201)
     call(admin, "jobs/" + r["execution_id"] + "/actions", action(r))
     configure(admin, paused=False)
     assert ids(admin) == keys

@@ -1,6 +1,6 @@
 import type { ConnectNotifications } from '../clientPlatform';
 import { desktop } from './bridge';
-import { marker } from './taskHistory';
+import { browserStorage, marker, taskStorage } from './taskHistory';
 
 export const LOCAL_BATCH = 'tcode:local-task-batch';
 
@@ -64,7 +64,11 @@ export function desktopNotificationLedger(identity: string, storage: Pick<Storag
 }
 
 export const connectDesktopNotifications: ConnectNotifications = (identity, isCurrent, format, open) => {
-  const ledger = desktopNotificationLedger(identity, localStorage);
+  const storage = taskStorage();
+  const legacy = desktopNotificationLedger(identity, browserStorage());
+  const owner = marker(JSON.stringify(['local', identity]));
+  const history = owner.then(key => desktopNotificationLedger(key, storage));
+  let sequence = 0;
   type Receipt = Parameters<typeof open>[0];
   const events = new Map<string, Receipt | Receipt[]>();
   const pending = new Set<string>();
@@ -79,38 +83,48 @@ export const connectDesktopNotifications: ConnectNotifications = (identity, isCu
     subscribe() {
       const unsubscribe = desktop!.onNotification(activate);
       return () => {
+        sequence++;
         unsubscribe();
         for (const id of events.keys()) removeReminder(id);
         events.clear();
       };
     },
     async sync(unread) {
+      const turn = ++sequence;
       const visible = new Set(unread.map(event => event.id));
       for (const [id, value] of events) {
         const items = Array.isArray(value) ? value : [value];
         if (items.every(item => !visible.has(item.id))) { events.delete(id); removeReminder(id); }
       }
-      if (!isCurrent() || localStorage.getItem('tcode.settings.notify') === '0') return;
-      const fresh = unread.filter(event => !pending.has(event.id) && !ledger.has(event.id));
+      if (!unread.length || !isCurrent() || storage.getItem('tcode.settings.notify') === '0') return;
+      const ledger = await history;
+      const scope = await owner;
+      const keys = new Map(await Promise.all(unread.map(async ({id}) =>
+        [id, await marker(JSON.stringify([scope, id]))] as const)));
+      if (turn !== sequence || !isCurrent() || storage.getItem('tcode.settings.notify') === '0') return;
+      const migrated = unread.filter(({id}) => legacy.has(id) && !ledger.has(keys.get(id)!));
+      if (migrated.length) ledger.remember(...migrated.map(({id}) => keys.get(id)!));
+      const fresh = unread.filter(({id}) => !pending.has(id) && !ledger.has(keys.get(id)!));
       if (!fresh.length) return;
       const ids = fresh.map(event => event.id).sort();
+      const delivered = () => ledger.remember(...ids.map(key => keys.get(key)!));
       ids.forEach(id => pending.add(id));
       let id: string | undefined;
       try {
         id = 'local-task:' + await marker(JSON.stringify([identity, ids]));
-        if (!isCurrent() || !retry.ready(id)) return;
+        if (turn !== sequence || !isCurrent() || !retry.ready(id)) return;
         events.set(id, fresh.length === 1 ? fresh[0] : fresh);
         const banner = fresh.length === 1 ? format(fresh[0]) : completionBanner(fresh.length, false);
         if (!await desktop!.notify({id, ...banner})) events.delete(id);
         retry.clear();
-        if (isCurrent()) ledger.remember(...ids);
+        if (isCurrent()) delivered();
       } catch {
         if (id) {
           retry.failed(id);
           const key = id;
           if (isCurrent() && events.has(id) && retry.remind(id, fresh.length, false, () => activate(key))) {
             retry.clear();
-            ledger.remember(...ids);
+            delivered();
           } else events.delete(id);
         }
       } finally {

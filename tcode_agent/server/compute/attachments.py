@@ -71,7 +71,7 @@ def file_choices(target, selected):
         return None
     try:
         slots = [_slot(field, props) for field in target["files"]]
-        groups = file_branches(schema, (slot.key for slot in slots))
+        groups, pairs = file_branches(schema, (slot.key for slot in slots))
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
     by_key = {slot.key: slot for slot in slots}
@@ -109,7 +109,8 @@ def file_choices(target, selected):
 
     # Untyped optional fields without a declared role must not silently
     # capture another file (or displace one of the required fields).
-    eligible = [s for s in slots if s.key in required | alternatives or s.extensions
+    eligible = [s for s in slots if s.key in required | alternatives or s.key in pairs or s.extensions
+                or (s.title.strip() and s.title != s.key)
                 or s.kind == "directory" or not (required or alternatives)]
     options = {name: [s for s in eligible if name in choices[s.key]] for name in kinds}
     order = sorted(kinds, key=lambda name: len(options[name]))
@@ -149,6 +150,9 @@ def file_choices(target, selected):
 
     if len(order) <= MAX_SELECTION:
         visit(0)
-    if budget < 0 or len(solutions) != 1:
+    if len(solutions) > 1:
+        roles = "、".join(s.title for s in slots if solutions[0].get(s.key) != solutions[1].get(s.key))
+        return {}, f"请核对{roles}对应的附件，再一起发送。尚未提交。"
+    if budget < 0 or not solutions:
         return {}, "附件用途不明确，请核对选择的文件或目录。尚未提交。"
     return solutions[0], ""

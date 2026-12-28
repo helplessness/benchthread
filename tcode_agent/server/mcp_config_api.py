@@ -18,7 +18,7 @@ from ..mcp.personal_binding import allows_owner, is_personal, personal_http_tran
 from ..runtime.workspace_registry import registry_workspace
 from .site_identity import is_admin as site_admin
 from .auth import auth_required, require_current_user, workdir_utils
-from .desktop_config import desktop_remote_personal_http, local_development_services, personal_url, remote_url
+from .desktop_config import local_development_services, local_personal_job, personal_mcp_url, remote_url
 from .state import ServerState
 from .compute import mcp_config as station_mcp
 
@@ -34,17 +34,16 @@ def _check_binding(entry, request):
             raise HTTPException(403, "当前账号或租户不能使用该个人 MCP 绑定")
 
 
-async def _personal_artifact_id(mcp_url, headers):
+async def _personal_artifact_id(entry):
     """Verify the sibling Artifact endpoint without accepting a server-provided URL."""
     from .desktop_config import remote_services_paused
 
-    parts = urlsplit(mcp_url)
+    mcp_url = entry["url"]
+    headers = entry.get("headers") or {}
     if remote_services_paused():
         raise HTTPException(409, "远端服务已暂停")
-    if not parts.path.rstrip('/').endswith('/mcp') or not remote_url(mcp_url, allow_loopback=local_development_services()):
+    if not personal_mcp_url(entry) or not urlsplit(mcp_url).path.rstrip('/').endswith('/mcp'):
         raise HTTPException(400, "个人文件服务需要以 /mcp 结尾的 SDK 地址")
-    if not personal_url(mcp_url, allow_loopback=local_development_services()):
-        raise HTTPException(400, "个人 MCP 地址无效")
     credentials = [v for k, v in headers.items() if k.lower() == 'authorization']
     if len(credentials) != 1:
         raise HTTPException(400, "需要一个 Authorization Bearer 个人令牌")
@@ -58,10 +57,12 @@ async def _personal_artifact_id(mcp_url, headers):
 async def verify_personal_artifact(base_url, token):
     """Both clients authenticate against the configured Artifact, never a redirect."""
     import httpx
+    from ..artifact_sdk import sdk
     if not isinstance(token, str) or not re.fullmatch(r'[!-~]{1,512}', token):
         raise HTTPException(400, "请输入有效的个人令牌")
     try:
-        async with httpx.AsyncClient(timeout=5, follow_redirects=False, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=5, follow_redirects=False, trust_env=False,
+                                     **sdk().direct_tls(base_url)) as client:
             res = await client.get(base_url + '/health', headers={'Authorization': 'Bearer ' + token})
             res.raise_for_status()
             data = res.json()
@@ -69,6 +70,8 @@ async def verify_personal_artifact(base_url, token):
                 or data.get('status') != 'ok' or not isinstance(data.get('service_id'), str)
                 or not _NAME.fullmatch(data['service_id'])):
             raise ValueError('invalid service metadata')
+    except (httpx.ConnectError, httpx.TimeoutException):
+        raise HTTPException(400, "无法连接个人文件服务，请检查服务地址、网络和证书信任") from None
     except (httpx.HTTPError, ValueError):
         raise HTTPException(400, "未验证同源个人文件服务，请检查凭据及服务是否启用了个人令牌模式") from None
     return data
@@ -157,10 +160,30 @@ def _public(name: str, entry: dict[str, Any]) -> dict[str, Any]:
         "header_names": sorted(str(key) for key in headers),
         "dynamic_headers": entry.get('dynamic_headers', {}),
         "editable": not web_managed,
-        "managed_message": "Web 部署的 Job Protocol 服务由服务器管理员配置" if web_managed else "",
+        "managed_message": (("由本机自动启动，供异步任务使用" if os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
+                             else "Web 部署的 Job Protocol 服务由服务器管理员配置") if web_managed else ""),
         "file_transfer": entry.get("file_transfer"),
         "personal_artifact": bool(entry.get("personal_artifact_id")),
     }
+
+
+async def _activate_desktop_jobs(request: Request, config: dict) -> None:
+    # Only the desktop launcher owns sidecars. A site registry, direct MCP
+    # or a disabled entry must never start a second queue.
+    if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
+        return
+    from .managed_job_protocol import async_enabled
+    if not async_enabled(config):
+        return
+    start = getattr(request.app.state, "ensure_desktop_jobs", None)
+    if start is None:
+        return
+    try:
+        if await start():
+            return
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise HTTPException(503, "配置已保存，本机异步服务未就绪，请在 MCP 设置中重新加载或重启应用。")
 
 
 async def _reload(workdir=None) -> None:
@@ -305,7 +328,7 @@ async def test_mcp_service(name: str, request: Request):
     if entry.get("personal_artifact_id") and entry.get("invocation_mode") == "async" and os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"):
         from ..mcp._proxy import _extract_contract_payload
         user = require_current_user(request)
-        await _personal_artifact_id(entry["url"], entry.get("headers") or {})
+        await _personal_artifact_id(entry)
         try:
             await MCPManager.initialize(ServerState.get_workdir())
             raw = await MCPManager.call_tool("job-protocol-mcp", "describe_target_tool", {"input":{
@@ -366,7 +389,7 @@ async def test_mcp_service(name: str, request: Request):
 async def _put_mcp_config(name: str, request: Request):
     _require_admin(request)
     if _web_managed_server(name):
-        raise HTTPException(403, "Web 端的 job-protocol-mcp 由平台管理，不能配置")
+        raise HTTPException(403, "内置任务服务由平台管理，不能配置")
     if not _NAME.fullmatch(name) or name.startswith("$"):
         raise HTTPException(400, "名称只能包含字母、数字、点、横线和下划线")
     payload = await request.json()
@@ -385,8 +408,6 @@ async def _put_mcp_config(name: str, request: Request):
     _ordinary_edit()
     url = str(payload.get("url") or "").strip()
     transport = str(payload.get("transport") or "streamable-http")
-    if not remote_url(url, allow_loopback=local_development_services()):
-        raise HTTPException(400, "地址必须是有效的 HTTP(S) MCP URL")
     if transport not in {"streamable-http", "sse"}:
         raise HTTPException(400, "传输方式仅支持 streamable-http 或 sse")
     invocation_mode = str(payload.get("invocation_mode") or "auto").strip().lower()
@@ -409,6 +430,12 @@ async def _put_mcp_config(name: str, request: Request):
     _check_binding(old, request)
     same_url = url == str(old.get("url") or "")
     personal_files = payload.get('personal_artifact', bool(same_url and old.get('personal_artifact_id')))
+    if not remote_url(url, allow_loopback=local_development_services()):
+        if not (personal_files is True and local_personal_job(
+                {"url": url, "transport": transport, "invocation_mode": invocation_mode})):
+            if os.environ.get("TCODE_DESKTOP_MANAGED") == "1" and remote_url(url, allow_loopback=True):
+                raise HTTPException(400, "本机 SDK 请使用 127.0.0.1 的独立端口和 /mcp 地址，选择异步执行并绑定个人文件")
+            raise HTTPException(400, "地址必须是有效的 HTTP(S) MCP URL")
     inherit = same_url and (not is_personal(old) or personal_files)
     headers = dict(old.get("headers") or {}) if inherit and isinstance(old.get("headers"), dict) else {}
     supplied = payload.get("headers")
@@ -449,7 +476,7 @@ async def _put_mcp_config(name: str, request: Request):
         if invocation_mode == 'async' and (transport != 'streamable-http' or dynamic_headers or payload.get("file_transfer", old.get("file_transfer"))):
             raise HTTPException(400, "个人文件异步任务需要 Streamable HTTP 和服务端发布的契约，不能手工覆盖传输或动态凭据")
         try:
-            config[name]['personal_artifact_id'] = await _personal_artifact_id(url, headers)
+            config[name]['personal_artifact_id'] = await _personal_artifact_id(config[name])
             actor = require_current_user(request)
             key = config[name]['personal_artifact_id']
             if (key in json.loads(os.environ.get('TMCP_ARTIFACT_SERVICES') or '{}') or
@@ -475,6 +502,8 @@ async def _put_mcp_config(name: str, request: Request):
         except Exception as exc:
             raise HTTPException(502, "文件传输未启用：无法连接远端 MCP 或本地 Job Protocol；原配置未修改，未提交计算") from exc
     _write(config)
+    if invocation_mode == "async" and config[name]["enabled"]:
+        await _activate_desktop_jobs(request, config)
     await _reload()
     if transfer_workdir and str(transfer_workdir) != str(ServerState.get_workdir()):
         await _reload(transfer_workdir)
@@ -490,7 +519,7 @@ async def delete_mcp_config(name: str, request: Request):
 async def _delete_mcp_config(name: str, request: Request):
     _require_admin(request)
     if _web_managed_server(name):
-        raise HTTPException(403, "Web 端的 job-protocol-mcp 由平台管理，不能删除")
+        raise HTTPException(403, "内置任务服务由平台管理，不能删除")
     config = _read()
     if name not in config or name.startswith("$"):
         raise HTTPException(404, "MCP 服务不存在")
@@ -520,5 +549,7 @@ async def _delete_mcp_config(name: str, request: Request):
 async def reload_mcp_config(request: Request):
     _require_admin(request)
     async with _edit_lock:
+        if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
+            await _activate_desktop_jobs(request, _read())
         await _reload()
     return {"reloaded": True}

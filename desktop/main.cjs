@@ -1,6 +1,7 @@
 const { app, BrowserWindow, WebContentsView, protocol, Menu, Tray, nativeImage, nativeTheme, dialog: nativeDialog, shell, session, ipcMain, Notification, desktopCapturer, globalShortcut, powerMonitor, clipboard, systemPreferences, screen } = require('electron');
 const { configureTestUI, hiddenWindow } = require('./test-ui.cjs');
 const { spawn } = require('node:child_process');
+const { taskReceipts } = require('./task-receipts.cjs');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -79,6 +80,7 @@ if (smoke && !testInstance) {
 const dataRoot = app.getPath('userData');
 let secrets; // Acquired only after the backend proves the committed installation.
 let siteProfile;
+let receiptCache;
 let siteConnections;
 let uiBuild;
 let modelConfigPending = false;
@@ -448,6 +450,14 @@ function installNativeHandlers() {
         retryable: error instanceof SiteError && transient(error) };
     }
   });
+  ipcMain.handle('desktop:task-receipts', (event, ...args) => {
+    assertSender(event, window, origin);
+    if (!siteProfile || quitting) throw Error('本机还未就绪');
+    receiptCache ??= taskReceipts(dataRoot, siteProfile);
+    if (!args.length) return receiptCache.read();
+    if (args.length !== 2) throw Error('无效的提醒记录');
+    return receiptCache.update(...args);
+  });
   ipcMain.handle('desktop:model-settings', async (event, payload) => {
     assertSender(event, window, origin);
     if (!secrets || modelConfigPending) throw new Error('正在处理模型配置，请稍候');
@@ -688,10 +698,15 @@ function closeBridges() {
   siteConnections?.close();
   siteConnections = undefined;
   siteProfile = undefined;
-  if (closingBridges || !computerStart) return closingBridges;
+  if (closingBridges) return closingBridges;
+  const receipts = receiptCache;
+  receiptCache = undefined;
+  if (!receipts && !computerStart) return;
   const pending = computerStart;
   computerStart = undefined;
   closingBridges = (async () => {
+    await receipts?.flush();
+    if (!pending) return;
     try { await pending; } catch { /* Partial startup still owns its resources. */ }
     const previous = browser;
     browser = undefined;

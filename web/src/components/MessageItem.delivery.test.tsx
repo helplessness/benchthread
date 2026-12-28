@@ -119,6 +119,19 @@ it('opens the matching station result and only offers to continue a successful j
   }
 });
 
+it('links a shortened local receipt to its full result without calling the completed task broken', () => {
+  const identifier = 'LOCAL-2026122811070245';
+  const card = (id: string) => renderToString(() => <MessageItem message={{
+    id, role:'assistant', presentation:'async_completion',
+    content:'[Symphony:' + identifier + ']\n统计 异步任务已完成。\n结果摘要: {"content":[',
+  }}/>);
+  const receipt = card('msg-async-continuation-' + identifier);
+  expect(receipt).toContain('查看完整结果');
+  expect(receipt).toContain('打开完整结果查看详情');
+  expect(receipt).not.toContain('摘要不完整');
+  expect(card('other')).not.toContain('查看完整结果');
+});
+
 it('offers workspace file actions only for validated paths in the host completion header', () => {
   const card = (path: string) => renderToString(() => <MessageItem message={{
     id:'receipt', role:'assistant', presentation:'async_completion',

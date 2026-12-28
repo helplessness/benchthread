@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { watchSiteResult, watchSiteView } from './viewAccess';
+import { watchSiteResult, watchSiteView, watchStationReceipt } from './viewAccess';
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -55,4 +55,21 @@ it('consumes successful receipt metadata so the timeout does not abort an unread
     expect(denied).toHaveBeenCalledOnce();
     expect(hit).toHaveBeenCalledTimes(2);
   } finally { stop(); }
+});
+
+it.each([403, 404, 409, 200])('drops a revoked or stale JSON view on %i without polling its contents', async status => {
+  const hit = vi.fn().mockResolvedValueOnce(new Response('busy', {status: 503}))
+    .mockResolvedValueOnce(Response.json({event_cursor: 7}))
+    .mockResolvedValueOnce(Response.json({event_cursor: 8}, {status}));
+  vi.stubGlobal('fetch', hit);
+  const denied = vi.fn();
+  const job = 'exec-'+'8'.repeat(32);
+  watchStationReceipt(job, 7, denied);
+  watchStationReceipt('local', 1, denied);
+  await vi.advanceTimersByTimeAsync(16000);
+  expect(denied).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(32000);
+  expect(denied).toHaveBeenCalledTimes(1);
+  expect(hit).toHaveBeenCalledTimes(3);
+  for (const [url] of hit.mock.calls) expect(url).toBe('/api/v1/compute/jobs/'+job+'/events?after=7');
 });

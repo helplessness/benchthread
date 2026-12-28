@@ -483,6 +483,7 @@ export default function SettingsWorkspace(props: {
   let content: HTMLElement | undefined;
   createEffect(() => {
     section();
+    setStatus('');
     if (content) content.scrollTop = 0;
   });
 
@@ -780,7 +781,8 @@ export default function SettingsWorkspace(props: {
               <details class="site-connection" open={!editing()}>
                 <summary>连接与成员 <Show when={editing()}><small>{access().includes('*') ? '全部成员' : '指定成员'}</small></Show></summary>
                 <label>服务名称<input value={name()} disabled={Boolean(editing())} onInput={e=>setName(e.currentTarget.value)} placeholder="MCP 发布的名称"/></label>
-                <label>MCP 地址<input value={url()} spellcheck={false} onInput={e=>setUrl(e.currentTarget.value)} placeholder="http://127.0.0.1:端口/mcp"/></label>
+                <label>MCP 地址<input value={url()} spellcheck={false} onInput={e=>setUrl(e.currentTarget.value)} placeholder="https://host.example/mcp"/></label>
+                <small class="settings-muted">同机服务可填 http://127.0.0.1:端口/mcp，内网 HTTPS 需部署者授权。</small>
                 <label>服务令牌<input type="password" autocomplete="new-password" value={siteToken()}
                   onInput={e=>setSiteToken(e.currentTarget.value)} placeholder={editing() ? '地址不变可留空' : '由服务提供者生成'}/></label>
                 <label>谁可以使用<select value={access().includes('*') ? 'all' : 'selected'} onChange={e => {

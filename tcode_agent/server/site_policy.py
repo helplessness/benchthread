@@ -98,10 +98,15 @@ def permit(path, method, user):
     if path == "/api/tenants" or path.startswith(("/api/tenants/", "/api/devices", "/api/invitations/",
                                                    "/api/auth/", "/api/admin/users", "/api/admin/runtime-capacity")):
         return
+    if path == "/api/config/web-models/test" and method == "POST":
+        # The site boundary and the route require an instance administrator.
+        # This fixed probe resolves a saved model and uses the same outbound
+        # policy as chat. It never runs a command or accepts a caller URL.
+        return
     if path.startswith(("/api/config/web-models", "/api/config/websearch", "/api/mcp/config",
                         "/api/config/internet-content", "/api/artifact-services/config", "/api/artifact-services/test")):
         if path.endswith(("/test", "/check", "/discover")) or path.startswith("/api/mcp/config") and not read:
-            # On-host MCP registration does not expose a shell or a raw
+            # Managed MCP registration does not expose a shell or a raw
             # client. The route still checks the administrator and row type.
             if not isolated():
                 from .compute.mcp_config import available
@@ -192,7 +197,14 @@ def authority(tenant, user):
     with auth._connect() as db:
         if not membership(db, user, tenant):
             return None
-        return f"{site().instance}:{generation(db, tenant, '')}:{generation(db, tenant, user)}"
+        epoch = f"{site().instance}:{generation(db, tenant, '')}:{generation(db, tenant, user)}"
+        owner = runtime.current()
+        if owner.scope.get("site_move") == "committed":
+            moved = owner.scope.get("receipt", {}).get("snapshot")
+            if not moved:
+                return None
+            epoch += ":" + moved
+        return epoch
 
 
 async def _stop(tenant, user=""):

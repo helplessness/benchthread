@@ -48,3 +48,16 @@ export function watchSiteResult(job: string, denied: () => void) {
     return response.status !== 403 && response.status !== 404;
   }, denied);
 }
+
+// An empty event page checks access to a terminal receipt without reading
+// the result repeatedly. The same receipt revision must still be current.
+export function watchStationReceipt(job: string, revision: number, denied: () => void) {
+  if (!/^exec-[0-9a-f]{32}$/.test(job) || !Number.isSafeInteger(revision) || revision < 1) return () => {};
+  return watchSiteView(async signal => {
+    const response = await fetch('/api/v1/compute/jobs/' + job + '/events?after=' + revision, {
+      signal, cache: 'no-store', redirect: 'error', credentials: 'same-origin',
+    });
+    if ([403, 404, 409].includes(response.status)) return false;
+    return !response.ok || (await response.json()).event_cursor === revision;
+  }, denied);
+}

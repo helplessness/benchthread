@@ -12,7 +12,7 @@ from pathlib import Path
 from .guard import Control
 from .inventory import inventory
 from .paths import Blocked, digest, exclusive, overlaps, require_root, reservation, sync_dir, targets
-from .snapshot import _copy, _files, _integrity, _sync_copy, capture, immutable, verified
+from .snapshot import _copy, _files, _integrity, _sync_copy, capture, immutable, verified, with_templates
 
 
 @contextmanager
@@ -40,9 +40,82 @@ def _destination_environment(old, new):
                 os.environ.pop(key, None)
 
 
+def history_start(owner: Control) -> int:
+    """The readable interval survives consecutive verified moves, never a recovery freeze."""
+    cycle = owner.state["cycle"]
+    receipt = owner.scope.get("receipt", {})
+    if (owner.scope.get("site_move") == "committed" and owner.state["admission"] == "normal"
+            and owner.state["snapshot_ref"] == digest(receipt)):
+        first = receipt.get("settled_since")
+        if type(first) is int and 0 <= first < cycle:
+            return first
+    return cycle
+
+
+def _settled_links(root, counts):
+    """The station ledger, not the queued submission event, owns the job state."""
+    if not counts.get("accepted_jobs"):
+        return {}
+    from ..server.compute.storage import JOIN, STATION, UNSETTLED
+
+    links = {}
+    with immutable(root / STATION) as db:
+        if (counts.get("held_jobs") or counts.get("handoff_gaps") or db.execute(
+                "SELECT 1 FROM station_request r LEFT JOIN dispatch_attempt d USING(execution_id)"
+                f" WHERE {UNSETTLED} LIMIT 1").fetchone()):
+            raise Blocked("move_task_review_required")
+        for row in db.execute(JOIN):
+            spec = json.loads(row["approved_spec_ref"])
+            link = spec.get("session")
+            if link:
+                links[row["execution_id"]] = (
+                    link["session_id"], row["tenant_id"], row["user_id"], link["workspace_id"],
+                    link["generation"], row["attempt"], row["instance_id"], spec["request"]["origin_ref"])
+    return links
+
+
+def _check_task_history(db, scope, original, sessions, settled):
+    """Allow only inert tool history and proven station receipts. Never edit task/event payloads."""
+    from ..runtime.task_runtime import task_runtime_id_for_external_job, task_runtime_id_for_tool_call
+
+    for sid, raw in db.execute("SELECT session_id,payload FROM task_runtime_records WHERE scope_id=?", (scope,)):
+        record = json.loads(raw)
+        session = sessions.get(sid)
+        if not session or original != session[3] or record.get("tracker_task_id"):
+            raise Blocked("move_task_review_required")
+        tenant, user, workspace, _, generation = session
+        meta = record.get("metadata") or {}
+        if any(meta.get(k) not in (None, "", v) for k, v in (
+                ("tenant_id", tenant), ("user_id", user), ("workspace_id", workspace),
+                ("workspace_generation", generation))):
+            raise Blocked("move_task_review_required")
+        key = record.get("external_id")
+        if record["runtime_kind"] == "mcp_job" and record.get("source") == "site":
+            expected = (sid, tenant, user, workspace, generation, meta.get("attempt"),
+                        meta.get("instance_id"), meta.get("origin_ref"))
+            if (key and meta.get("site_execution") == key and settled.get(key) == expected
+                    and record["runtime_id"] == task_runtime_id_for_external_job(key)
+                    and (meta.get("tenant_id"), meta.get("user_id"), meta.get("workspace_id"),
+                         meta.get("workspace_generation")) == expected[1:5]):
+                continue
+        if (key and record["runtime_kind"] == "agent_tool"
+                and record["runtime_id"] == task_runtime_id_for_tool_call(sid, key)):
+            result = meta.get("result_metadata") or {}
+            if result.get("accepted_async") is True:
+                link = settled.get(result.get("execution_id"))
+                if (record.get("source") == "mcp" and link and
+                        link[:5] == (sid, tenant, user, workspace, generation)):
+                    continue
+            elif record["status"] in {"completed", "failed", "cancelled"}:
+                continue
+        raise Blocked("move_task_review_required")
+
+
 def _remap(copy, owner, target, manifest, *, members=None):
     """Change query projections only. The event log and saved file bytes stay intact."""
     old, new = owner.root, target.root
+    settled = _settled_links(copy / "data", manifest["inventory"]["counts"]) if members is not None else {}
+    owners = {}
     ontology = copy / "data/.tcode/ontology/public-system"
     if ontology.exists():
         from ..ontology_core.system_admin import active
@@ -111,6 +184,7 @@ def _remap(copy, owner, target, manifest, *, members=None):
                     if not (copy / "data" / Path(original).relative_to(old)).is_dir():
                         raise Blocked("move_session_mismatch")
                 relocated = str(new / Path(original).relative_to(old))
+                owners[sid] = (tenant, user, workspace, original, pair[1])
                 if meta.get("config_snapshot_workdir") == original:
                     meta["config_snapshot_workdir"] = relocated
                 if meta.get("agent_workspace"):
@@ -128,9 +202,7 @@ def _remap(copy, owner, target, manifest, *, members=None):
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as db, db:
             db.execute("PRAGMA trusted_schema=OFF")
             # In-flight work or path-bearing trackers need a separate T3 review.
-            if db.execute("SELECT 1 FROM task_runtime_records WHERE scope_id=? LIMIT 1",
-                          (record["scope"],)).fetchone():
-                raise Blocked("move_task_review_required")
+            _check_task_history(db, record["scope"], record["original"], owners, settled)
             if db.execute("UPDATE task_runtime_imports SET workdir=? WHERE scope_id=? AND workdir=?",
                           (str(new / relative), record["scope"], record["original"])).rowcount != 1:
                 raise Blocked("move_partition_mismatch")
@@ -178,7 +250,7 @@ def _handoff(source, target, receipt):
         source._publish(old, source.claim["object"])
         target._load_approval(proposed, inspect_only=True)
         target.read()
-        target._publish(proposed, target.claim["object"])
+        target._publish(proposed, target.claim["object"], moved_site=kind == "site_move")
         target.change(mode="R4", admission="normal", snapshot_ref=digest(receipt),
                       boundary_ref=digest(receipt), scope={kind: "committed"})
 
@@ -240,11 +312,7 @@ def move(source: Control, destination: Path, reviewer: str, *, web=False, reset_
             raise Blocked("move_unused_destination_required")
         if not web and source.scope.get("profile") != "full":
             raise Blocked("move_recovery_in_progress")
-        extras = {}
-        templates = Path(__file__).resolve().parents[1] / "workflow/templates"
-        if templates.is_dir() and not templates.is_relative_to(source.root):
-            extras["templates-installed"] = templates
-        token = capture(source, freeze=False, extra=extras)
+        token = capture(source, freeze=False, extra=with_templates(source.root))
     sealed, manifest = verified(source, token)
     report = manifest["inventory"]
     if report["issues"] or (report["services"] and not (web and _embedded_files_only(sealed, report, source))):
@@ -276,11 +344,15 @@ def move(source: Control, destination: Path, reviewer: str, *, web=False, reset_
                     raise Blocked("source_changed")
                 receipt = {"snapshot": token, "approval": digest(reviewer), "files": digest(contents),
                            "locations": target._verify_paths()["locations"]}
+                if web and report["counts"].get("accepted_jobs"):
+                    receipt["settled_since"] = history_start(source)
                 target.change(cycle=source.state["cycle"] + 1,
                               dispatch_epoch=source.state["dispatch_epoch"] + 1,
                               scope={**web_scope, "receipt": receipt, "sessions": source.scope.get("sessions", {}),
                                      "previous_roots": [*source.scope.get("previous_roots", []), str(source.root)],
                                      "desktop_grants": source.scope.get("desktop_grants", {}),
-                                     "inventory": checked, "sources": {**manifest["sources"], "data": str(target.root)}})
+                                      "inventory": checked,
+                                      "installed_templates": source.scope.get("installed_templates"),
+                                      "sources": {**manifest["sources"], "data": str(target.root)}})
             _handoff(source, target, receipt)
             return {**target.status(), "snapshot": token, "counts": manifest["inventory"]["counts"]}

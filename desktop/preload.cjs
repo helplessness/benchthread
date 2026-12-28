@@ -9,6 +9,8 @@ function subscribe(channel, callback) {
 // Previews and MCP frames never receive native capabilities.
 if (process.isMainFrame) {
   contextBridge.exposeInMainWorld('tcodeDesktop', Object.freeze({
+    taskReceipts: () => ipcRenderer.invoke('desktop:task-receipts'),
+    updateTaskReceipt: (key, value) => ipcRenderer.invoke('desktop:task-receipts', key, value),
     siteAccount: payload => ipcRenderer.invoke('desktop:site-account', payload),
     setTheme: theme => ipcRenderer.invoke('desktop:set-theme', theme),
     openProject: () => ipcRenderer.invoke('desktop:open-project'),

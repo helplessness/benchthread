@@ -76,6 +76,17 @@ def _has_existing_state(root: Path) -> bool:
               })
 
 
+def _control_version(stream, *, moved_site: bool):
+    """Only a relocated site requires a reader aware of its new grant boundary.
+
+    Keep the host-wide reservation shape unchanged for other readers. An older
+    reader opening this particular root will reject the version before marking
+    it dirty or authorizing any schedules.
+    """
+    hexdigest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return {"format": "moved-site-v2", "sha256": hexdigest} if moved_site else hexdigest
+
+
 def _validate_claim(claim: dict) -> None:
     if (claim.keys() != {"uid", "root", "version", "object", "targets", "lock", "checksum"}
             or claim["checksum"] != digest({k: v for k, v in claim.items() if k != "checksum"})):
@@ -241,9 +252,9 @@ class Control:
         baseline = digest([self.key, instance, "enrolled"])
         self.change(mode="R4", admission="normal", snapshot_ref=baseline, boundary_ref=baseline)
 
-    def _publish(self, paths: dict, physical: list[int] | None) -> None:
+    def _publish(self, paths: dict, physical: list[int] | None, *, moved_site=False) -> None:
         with self.db.open("rb") as stream:
-            version = hashlib.file_digest(stream, "sha256").hexdigest()
+            version = _control_version(stream, moved_site=moved_site or isinstance(self.claim.get("version"), dict))
         claim = {"targets": paths, "root": self.key, "object": physical,
                  "uid": uid(), "version": version, "lock": identity(self.lock)}
         claim["checksum"] = digest(claim)
@@ -270,7 +281,7 @@ class Control:
                 or any(self.directory.glob("guard.sqlite-*"))):
             raise Blocked("control_not_sealed")
         with self.db.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != claim["version"]:
+            if _control_version(stream, moved_site=isinstance(claim["version"], dict)) != claim["version"]:
                 raise Blocked("control_mismatch")
         with closing(self._readonly()) as db:
             row = db.execute("SELECT * FROM recovery_guard WHERE root_id=?", (self.key,)).fetchone()
@@ -314,7 +325,7 @@ class Control:
                 out.flush()
                 os.fsync(out.fileno())
                 out.seek(0)
-                if hashlib.file_digest(out, "sha256").hexdigest() != self.claim["version"]:
+                if _control_version(out, moved_site=isinstance(self.claim["version"], dict)) != self.claim["version"]:
                     raise Blocked("control_mismatch")
             # Publish with exclusive creation, then remove the temporary name.
             os.link(temporary, destination)

@@ -35,6 +35,7 @@ files:
   - navigation-feedback.cjs
   - task-cursors.cjs
   - task-notifications.cjs
+  - task-receipts.cjs
   - capture-privacy.cjs
   - browser.cjs
   - browser-loading.cjs

@@ -3,8 +3,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import ScheduledTasksWorkspace from './ScheduledTasksWorkspace';
 import SettingsWorkspace from './SettingsWorkspace';
 import PluginAsyncTargetsSettings from './PluginAsyncTargetsSettings';
-import JobWorkspacePanel, { hasCompleteSiteReceipt, sameCompletedReceipt, selectJobTimeline } from './JobWorkspacePanel';
+import JobWorkspacePanel, { hasCompleteSiteReceipt, sameCompletedReceipt, selectJobTimeline, supportsBundleRecovery } from './JobWorkspacePanel';
 import { awaitingStationReview, boardSummary, issueStateLabel } from './SymphonyWorkspace';
+
+it('does not ask for a bundle ID on a standalone declared task without a run link', () => {
+  const current = { input_file_contract: { literal_arguments: true } };
+  expect(supportsBundleRecovery(current)).toBe(false);
+  expect(supportsBundleRecovery({ ...current, protein_run: { workspace_id: 'origin' } })).toBe(true);
+  expect(supportsBundleRecovery({})).toBe(true);
+  expect(supportsBundleRecovery({ job_ref: { broker: 'tcode-site' } })).toBe(false);
+});
 
 afterEach(() => vi.unstubAllGlobals());
 

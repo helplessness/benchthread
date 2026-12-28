@@ -131,6 +131,8 @@ export type JobWorkspace = {
   machine_label?: string;
   input_summary?: Record<string, any>;
   input_snapshot?: Record<string, any>;
+  input_file_contract?: { literal_arguments?: boolean };
+  protein_run?: { workspace_id?: string };
   resume_supported?: boolean;
   resume_command?: string;
   retry_of?: string;

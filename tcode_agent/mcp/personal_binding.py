@@ -34,19 +34,20 @@ def allows_owner(entry, tenant_id, user_id):
 def personal_transport_allowed(entry):
     if os.environ.get("TCODE_DESKTOP_MANAGED") != "1" or not is_personal(entry):
         return True
-    from ..server.desktop_config import local_development_services, personal_url
-    return personal_url(entry.get("url", ""), allow_loopback=local_development_services())
+    from ..server.desktop_config import personal_mcp_url
+    return personal_mcp_url(entry)
 
 
 def personal_http_transport_options(entry):
-    from ..server.desktop_config import desktop_remote_personal_http
-    if not is_personal(entry) or not desktop_remote_personal_http(entry.get("url", "")):
+    if not is_personal(entry):
         return {}
 
     import httpx
+    from ..artifact_sdk import sdk
 
     def direct_client(**kwargs):
-        return httpx.AsyncClient(**{**kwargs, "follow_redirects": False, "trust_env": False})
+        return httpx.AsyncClient(**{**kwargs, **sdk().direct_tls(entry["url"]),
+                                    "follow_redirects": False, "trust_env": False})
 
     return {"httpx_client_factory": direct_client}
 

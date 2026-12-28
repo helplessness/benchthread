@@ -28,7 +28,7 @@ from ..state import ServerState
 from .catalog import Catalog, Rejected, require
 from .gateway import public_result
 from .sessions import queue_outcome
-from .station import file_access, invoke, ownership, registered_output
+from .station import file_access, invoke, ownership, registered_output, reviewed_result
 from .storage import TERMINAL, find
 
 log = logging.getLogger(__name__)
@@ -176,7 +176,7 @@ def _job(session, actor, key):
 def completed_job(session, actor, key):
     service, row, spec, origin = _job(session, actor, key)
     require(_final(row) and row["execution_state"] == "succeeded"
-            and row["review_cycle"] == service.owner.state["cycle"], 409)
+            and reviewed_result(service.owner, row), 409)
     return row, spec, _receipt(row, spec, actor), origin
 
 

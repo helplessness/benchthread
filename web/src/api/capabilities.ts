@@ -80,6 +80,9 @@ async function mcpConfigRequest(path = '', init?: RequestInit) {
   const resp = await fetch(`${API_BASE}/api/mcp/config${path}`, init);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) throw new Error(String(data.detail || 'MCP 配置操作失败'));
+  if (typeof window !== 'undefined' && (init?.method === 'PUT' || init?.method === 'DELETE' || path === '/reload')) {
+    window.dispatchEvent(new Event('tcode-mcp-config-changed'));
+  }
   return data;
 }
 

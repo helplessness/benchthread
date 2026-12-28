@@ -656,7 +656,8 @@ def run_artifact(*, data_dir, service_id=None, token=None, host='127.0.0.1', por
 
 def run_personal_mcp(mcp, *, data_dir=None, service=None, files=False, service_id=None, host='127.0.0.1', port=10240,
                      max_file_bytes=DEFAULT_FILE_LIMIT, max_store_bytes=DEFAULT_STORE_LIMIT,
-                     public_tools=(), public_json_resources=None, public_call_tools=(), embedded=None, station=None):
+                     public_tools=(), public_json_resources=None, public_call_tools=(), embedded=None, station=None,
+                     tls_cert=None, tls_key=None):
     """Serve stateless MCP with per-request personal auth and optional same-origin files."""
     from fastapi import FastAPI
     from starlette.datastructures import Headers
@@ -666,6 +667,8 @@ def run_personal_mcp(mcp, *, data_dir=None, service=None, files=False, service_i
 
     if not 1 <= port <= 65535:
         raise ValueError('invalid port')
+    if bool(tls_cert) != bool(tls_key):
+        raise ValueError('provide both TLS certificate and key')
     if (data_dir is None) == (service is None):
         raise ValueError('choose exactly one of service or data_dir')
     if service is not None:
@@ -725,7 +728,7 @@ def run_personal_mcp(mcp, *, data_dir=None, service=None, files=False, service_i
         service_id = artifact.state.service_id
         client_host = {'0.0.0.0': '127.0.0.1', '::': '::1'}.get(host, host)
         url_host = f'[{client_host}]' if ':' in client_host else client_host
-        local_url = f'http://{url_host}:{port}{PREFIX}'
+        local_url = f'{"https" if tls_cert else "http"}://{url_host}:{port}{PREFIX}'
         app.mount(PREFIX, artifact)
 
     async def authenticated(scope, receive, send):
@@ -761,7 +764,8 @@ def run_personal_mcp(mcp, *, data_dir=None, service=None, files=False, service_i
             request_identity.reset(binding)
 
     app.mount('/', authenticated)
-    uvicorn.run(app, host=host, port=port, workers=1)
+    tls = dict(ssl_certfile=tls_cert, ssl_keyfile=tls_key) if tls_cert else {}
+    uvicorn.run(app, host=host, port=port, workers=1, **tls)
 
 
 def run_with_artifact(mcp, *, data_dir, service_id=None, token=None, host='127.0.0.1', port=10240,

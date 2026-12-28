@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from fastapi import HTTPException
 
 from ...maintenance.runtime import current
-from ...protocol.compute import Submission, input_fact
+from ...protocol.compute import Submission, file_branches, input_fact
 from ...protocol.inference import digest
 from ...types import ToolResult
 from .attachments import MAX_SELECTION, file_choices
@@ -44,6 +44,22 @@ def selected_files(actor, refs):
     return selected
 
 
+class FieldError(Rejected):
+    """A safe field location from the trusted schema, never the submitted value."""
+
+    def __init__(self, error):
+        super().__init__(422, "invalid_argument")
+        field = error["field"]
+        self.field = field if re.fullmatch(r"[\w.-]{1,96}", field) else "arguments"
+        self.reason = error["message"]
+
+
+def _validate(schema, arguments):
+    from ..job_protocol import _errors
+    if errors := _errors(schema, arguments):
+        raise FieldError(errors[0])
+
+
 @dataclass
 class Choice:
     spec: dict
@@ -61,6 +77,12 @@ class Choice:
         properties = {k: v for k, v in schema.get("properties", {}).items()
                       if k not in {f["pointer"][1:] for f in self.spec["files"]}}
         required = [k for k in schema.get("required", []) if k in properties]
+        _, pairs = file_branches(schema, (f["pointer"][1:] for f in self.spec["files"]))
+        for key, alternative in pairs.items():
+            if key in self.fields:
+                properties.pop(alternative)
+            else:
+                required.append(alternative)
         if context := self.spec.get("call_context_schema"):
             properties["_tcode_context"] = context
             if context.get("required"):
@@ -68,12 +90,19 @@ class Choice:
         for key, (title, value) in self.fields.items():
             properties[key] = dict(type="array" if isinstance(value, list) else "string",
                                    description=title + "（本站已匹配，可省略）", enum=[value])
-        return dict(type="object", properties=properties, additionalProperties=False,
-                    required=required)
+        result = dict(type="object", properties=properties, additionalProperties=False,
+                      required=required)
+        # Keep ordinary conditional constraints visible to describe_target_tool.
+        # File alternatives are resolved above, without exposing storage refs.
+        files = {f["pointer"][1:] for f in self.spec["files"]}
+        for key in ("anyOf", "oneOf", "allOf", "if", "then", "else", "not", "dependentRequired"):
+            if key in schema and not _mentions(schema[key], files):
+                result[key] = schema[key]
+        return result
 
     def submission(self, args, files, stamp):
-        from ..job_protocol import _errors
-        require(not self.question and not _errors(self.schema(), args))
+        require(not self.question)
+        _validate(self.schema(), args)
         facts, parameters = [], dict(args)
         target = self.spec
         extra = {}
@@ -90,12 +119,22 @@ class Choice:
                 facts.append(input_fact(f"/{key}/{idx}" if repeated else "/" + key, info))
                 refs.append({"kind": ref["kind"], oid: ref[oid]})
             parameters[key] = refs if repeated else refs[0]
-        require(not _errors(target["input_schema"], parameters))
+        _validate(target["input_schema"], parameters)
         return Submission(
             request_id="chat-" + stamp, origin_ref="src-" + stamp, target_id=target["target_id"],
             target_version=target["target_version"], digest_profile="jcs-v1",
             contract_digest=target["contract_digest"], output_contract=target["output"]["contract"],
             parameters=parameters, inputs=facts, **extra)
+
+
+def _mentions(value, names):
+    if not names:
+        return False
+    if isinstance(value, dict):
+        return bool(names & value.keys()) or any(_mentions(v, names) for v in value.values())
+    if isinstance(value, list):
+        return any(_mentions(v, names) for v in value)
+    return isinstance(value, str) and value in names
 
 
 def _definition(method, description, fields, required, stamp):
@@ -250,8 +289,9 @@ class Turn:
                 require(choice, 403, "forbidden")
                 if choice.question:
                     return stop(choice.question, submission_state="submission_not_sent")
-                if args["target_args"].keys() - choice.schema()["properties"].keys():
-                    return stop("工具参数不匹配，尚未提交。请让助手重新核对所选工具的参数。",
+                if unknown := args["target_args"].keys() - choice.schema()["properties"].keys():
+                    field = next((k for k in sorted(unknown) if re.fullmatch(r"[\w.-]{1,96}", k)), "")
+                    return stop(f"工具不接受此参数 {field}，尚未提交。请核对所选工具的参数。",
                                 submission_state="submission_not_sent")
                 request = choice.submission(args["target_args"], self.selected, self.stamp)
                 proposal = submit_proposal.get()
@@ -278,6 +318,11 @@ class Turn:
             if dispatching and isinstance(error, Rejected) and error.code == "admission_paused":
                 return stop("该工具已暂停接收新任务，本次未提交。已提交的任务仍可查看。",
                             submission_state="submission_not_sent")
+            if (dispatching and isinstance(error, Rejected)
+                    and error.code in {"contract_changed", "unsupported_capability", "invalid_contract"}
+                    and getattr(error, "request_id", None) == request.request_id):
+                return stop("服务的工具声明已变化，尚未提交。请联系站点管理员复核工具设置。",
+                            submission_state="submission_not_sent")
             if (dispatching and isinstance(error, Rejected) and error.status == 503
                     and error.code in {"target_unavailable", "session_busy"}
                     and getattr(error, "request_id", None) == request.request_id):
@@ -287,6 +332,9 @@ class Turn:
                 return stop("暂时无法连接本站计算服务，本次请求未提交。请稍后再试。",
                             submission_state="submission_not_sent")
             if not dispatching:
+                if isinstance(error, FieldError):
+                    return stop(f"请核对参数 {error.field}（{error.reason}），尚未提交。",
+                                submission_state="submission_not_sent")
                 return stop("请核对当前会话的工具、参数和附件，尚未提交。", submission_state="submission_not_sent")
             return stop("本站受理结果待核实，请打开“远程计算”查看。请勿重复提交。")
 

@@ -2,6 +2,7 @@ import { createRoot, createSignal } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncCompletionEvent } from '../api/generated/protocol';
 import { createTaskOverview, type TaskSummary } from './taskOverview';
+import { restoreTaskReceipts, taskHistory, taskStorage } from './taskHistory';
 import { connectDesktopNotifications, notificationRetry, registerReminders, type TaskReminder } from './notifications';
 import type { Site, Workbench } from './workbench';
 
@@ -313,6 +314,67 @@ describe('task notification recovery', () => {
     expect(state.visible()).toBe(false);
     click(second);
     await wait(()=>state.hub.open.mock.calls.length === 1);
+  });
+
+  it('retains only opaque local and site markers after a port change and respects mute across restarts', async () => {
+    const profile = new Map<string,string>();
+    const cache = {
+      taskReceipts: async () => Object.fromEntries(profile),
+      updateTaskReceipt: async (key:string, value:string|null) => {
+        if (value === null) profile.delete(key);
+        else profile.set(key,value);
+      },
+    };
+    const listen = (account='account-one') =>
+      connectDesktopNotifications(account, () => true, () => ({title:'demo',body:'answer'}),vi.fn());
+    const event = (id:string) => ({id} as AsyncCompletionEvent);
+    const job = event('job-private');
+    const site = 'a'.repeat(64), digest = 'b'.repeat(64);
+    storage.set('tcode-desktop-notifications-v1:account-one', '["legacy"]');
+    const first = await restoreTaskReceipts(cache);
+    try {
+      const notices = listen();
+      await notices.sync([event('legacy')]);
+      expect(bridge.notify).not.toHaveBeenCalled();
+      await notices.sync([job]);
+      const history = taskHistory(taskStorage());
+      history.record(site,digest,2);
+      history.checkpoint(site,new Map([[digest,{revision:7,settled:false}]]));
+      storage.set('tcode.settings.notify','0');
+      storage.set('tcode.settings.inAppNotify','0');
+      window.dispatchEvent(new Event('tcode:settings-changed'));
+      expect(JSON.stringify([...profile])).not.toMatch(/job-private|account-one|legacy|demo|answer/);
+      expect(bridge.notify).toHaveBeenCalledOnce();
+    } finally { first?.(); }
+    storage.clear();
+    const second = await restoreTaskReceipts(cache);
+    try {
+      const history = taskHistory(taskStorage());
+      expect(history.saved(site).get(digest)).toEqual(new Set([2]));
+      expect(history.cursors(site)?.get(digest)).toEqual({revision:7,settled:false});
+      expect(storage.get('tcode.settings.inAppNotify')).toBe('0');
+      const notices = listen();
+      await notices.sync([event('fresh')]);
+      expect(bridge.notify).toHaveBeenCalledOnce();
+      storage.set('tcode.settings.notify','1');
+      window.dispatchEvent(new Event('tcode:settings-changed'));
+      await notices.sync([job,event('legacy')]);
+      expect(bridge.notify).toHaveBeenCalledOnce();
+      await notices.sync([job,event('fresh')]);
+      await listen('account-two').sync([job]);
+      expect(bridge.notify).toHaveBeenCalledTimes(3);
+    } finally { second?.(); }
+  });
+
+  it('does not deliver a late notification after a newer empty read or unsubscribe',async()=>{
+    const local = connectDesktopNotifications('temporary',()=>true,vi.fn(),vi.fn());
+    const unsub = local.subscribe();
+    const events = [{id:'old'} as AsyncCompletionEvent];
+    await Promise.all([local.sync(events),local.sync([])]);
+    const stale = local.sync(events);
+    unsub();
+    await stale;
+    expect(bridge.notify).not.toHaveBeenCalled();
   });
 
   it('aggregates local completions without opening or marking any one receipt read',async()=>{

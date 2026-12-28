@@ -6,7 +6,32 @@ from contextvars import ContextVar
 import ipaddress
 import os
 from pathlib import Path
-from urllib.parse import urlsplit
+import posixpath
+from urllib.parse import unquote, urlsplit
+
+
+def _https_route(url):
+    parsed = urlsplit(str(url or ""))
+    if parsed.scheme != "https" or not parsed.hostname:
+        return None
+    host = parsed.hostname.lower().rstrip(".")
+    try:
+        host = str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    path = posixpath.normpath("/" + unquote(parsed.path).lstrip("/"))
+    return host, parsed.port or 443, path
+
+
+def same_service(left, right):
+    """Reserve a station endpoint even if another client adds a local alias."""
+    if left == right and left:
+        return True
+    route = _https_route(left)
+    if route:
+        return route == _https_route(right)
+    port = _local_port(left)
+    return bool(port and port == _local_port(right))
 
 
 def _local_port(url):
@@ -41,14 +66,13 @@ def reserved(name="", url=""):
     from ..server.compute.catalog import Rejected, _read
 
     try:
-        port = _local_port(url)
         from ..server.compute.mcp_config import managed, read, registry
         rows = list(_read(Path(raw))["targets"]) if raw else []
         if path := registry():
             rows.extend(dict(id=key, url=entry.get("url")) for key, entry in managed(read(path)).items())
         for row in rows:
             if (name and str(name).lower() == row["id"].lower()) or (
-                port and port == _local_port(row.get("url"))
+                url and same_service(url, row.get("url"))
             ):
                 return True
     except (OSError, TypeError, KeyError, ValueError, AttributeError, Rejected, RecursionError):

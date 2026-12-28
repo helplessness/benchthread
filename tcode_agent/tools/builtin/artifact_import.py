@@ -64,10 +64,10 @@ def _file_endpoint(key, owner, *, required_binding=None):
     if binding is None:
         return (*artifact_service(key), False)
     from ...mcp.manager_auto import MCPManager
-    from ...server.desktop_config import desktop_remote_personal_http, personal_url, local_development_services
+    from ...server.desktop_config import personal_mcp_url
     entry = binding[1]
     url = entry['url'].rstrip('/')
-    if not personal_url(url, allow_loopback=local_development_services()) or not url.endswith('/mcp'):
+    if not personal_mcp_url(entry) or not url.endswith('/mcp'):
         raise ValueError('invalid personal service URL')
     values = [v for k,v in entry.get('headers', {}).items() if k.lower() == 'authorization']
     if len(values) != 1:
@@ -75,7 +75,7 @@ def _file_endpoint(key, owner, *, required_binding=None):
     value = MCPManager._resolve_header_environment({'Authorization': values[0]})['Authorization']
     if not re.fullmatch(r'Bearer [!-~]{1,512}', value, re.I):
         raise ValueError('invalid personal credential')
-    return key, url[:-4] + '/artifact', {'X-Artifact-Token': value[7:]}, desktop_remote_personal_http(url)
+    return key, url[:-4] + '/artifact', {'X-Artifact-Token': value[7:]}, True
 
 
 def _service_candidates(name, owner, access_variable="TCODE_ARTIFACT_IMPORT_ACCESS", *, service_id=""):
@@ -145,16 +145,17 @@ class _DownloadValidationError(ValueError):
     """The remote response did not pass file integrity checks."""
 
 
-def _artifact_http_client(headers, *, direct):
+def _artifact_http_client(headers, *, direct, base):
+    from ...artifact_sdk import sdk
     return httpx.AsyncClient(headers=headers, follow_redirects=False, timeout=30,
-                             trust_env=not direct)
+                             trust_env=not direct, **(sdk().direct_tls(base) if direct else {}))
 
 
 async def _download(key, path, artifact_id="", owner=None):
     _, base, headers, direct = _file_endpoint(key, owner)
     if not headers.get("X-Artifact-Token"):
         raise ValueError("文件服务需要配置认证令牌")
-    async with _artifact_http_client(headers, direct=direct) as client:
+    async with _artifact_http_client(headers, direct=direct, base=base) as client:
         from ...artifact_sdk import sdk
         sdk()
         from tcode_artifacts.v1 import named_content
@@ -309,7 +310,7 @@ class ArtifactBrowseTool(ArtifactImportTool):
             _, base, headers, direct = _file_endpoint(key, owner)
             if not headers.get("X-Artifact-Token"):
                 return ToolResult(title=title, output="", error="文件服务需要配置认证令牌")
-            async with _artifact_http_client(headers, direct=direct) as client:
+            async with _artifact_http_client(headers, direct=direct, base=base) as client:
                 response = await client.get(f"{base}/api/v1/files", params={
                     "directory": directory, "offset": params.offset, "limit": params.limit,
                 })
@@ -438,7 +439,7 @@ class ArtifactUploadTool(_ArtifactFileTool):
         if context.abort is not None and context.abort.is_set():
             return ToolResult(title=title, output="", error="上传已取消")
         try:
-            async with _artifact_http_client(headers, direct=direct) as client:
+            async with _artifact_http_client(headers, direct=direct, base=base) as client:
                 # This is the last reversible point: never change the approved source or
                 # destination, or retry a PUT that may already have reached the service.
                 try:

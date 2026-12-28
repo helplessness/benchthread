@@ -1,5 +1,5 @@
 import type { Property } from './computeFiles';
-import { capabilities, siteName, siteOrigin, siteUser } from '../siteSession';
+import { capabilities, siteName, siteOrigin, siteScope, siteUser } from '../siteSession';
 import type { Entry, Station } from './space';
 
 export type Location = Station & { instance: string };
@@ -107,6 +107,27 @@ export function handoff(
 }
 
 export const handoffText = (state: keyof typeof hints) => hints[state];
+
+// This GET rechecks the current account, returns only the stored public
+// result, and never contacts a provider. Do not parse a clipped list summary.
+export async function readStationResult(id: string, revision: number, signal: AbortSignal) {
+  const scope = siteScope();
+  const instance = siteUser()?.instance_id;
+  if (!scope || !instance || !/^exec-[0-9a-f]{32}$/.test(id) || !Number.isSafeInteger(revision) || revision < 1)
+    throw Error('任务已变化');
+  const response = await fetch('/api/v1/compute/jobs/' + id, {
+    cache: 'no-store', redirect: 'error', credentials: 'same-origin', signal,
+  });
+  if ([403, 404].includes(response.status)) return null;
+  if (!response.ok) throw Error('暂时无法读取任务');
+  const job: Job = await response.json();
+  signal.throwIfAborted();
+  if (scope !== siteScope() || job.instance_id !== instance || job.execution_id !== id ||
+      job.revision !== revision || job.execution_state !== 'succeeded' || job.check_state !== 'known' ||
+      job.handoff_state !== 'finished' || job.artifact || job.result_available === false ||
+      !job.result || typeof job.result !== 'object' || Array.isArray(job.result)) return null;
+  return JSON.stringify(job.result, null, 2);
+}
 
 /** An execution with no session belongs to its account. Never borrow the open session's cursor. */
 export async function cancelStationExecution(id: string, attempt: number, revision: number) {

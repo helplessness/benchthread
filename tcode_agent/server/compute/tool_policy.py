@@ -26,6 +26,7 @@ def identities(name, settings):
     tools = settings["declaration"]["tools"]
     prior = settings.get("tool_ids", {})
     require(isinstance(prior, dict) and 0 < len(tools) <= 100)
+    require(len({tool["name"] for tool in tools}) == len(tools), 409, "contract_changed")
     ids = dict(prior)
     for tool in tools:
         method = tool["name"]

@@ -137,6 +137,13 @@ function resolveWorkspaceJobId(workspace?: JobWorkspace | null) {
 
 // Only a complete, session-bound receipt already supplies both the result
 // and its station timeline. Pending/cancellable jobs still need a live cursor.
+// Manual bundle recovery requires the original run link. A standalone
+// declared task uses its own result viewer. Leave legacy tasks unchanged.
+export function supportsBundleRecovery(w: JobWorkspace) {
+  if (w.job_ref?.broker === 'tcode-site') return false;
+  return !w.input_file_contract?.literal_arguments || Boolean(w.protein_run?.workspace_id);
+}
+
 export function hasCompleteSiteReceipt(w: JobWorkspace) {
   return w.job_ref?.broker === 'tcode-site' && !!w.job_id && w.job_id === w.job_ref.job_id &&
     !!w.session_id && !!w.workspace_id && !w.site_execution && w.lifecycle_status === 'completed' &&
@@ -212,7 +219,7 @@ export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
     if (!sites.length) { setWorkspaceError('本站文件服务暂不可用'); return; }
     setFileSites(sites);
   };
-  const recoveryAllowed = () => Boolean(!siteJob() && effectiveJobId() && effectiveWorkspace().issue_identifier
+  const recoveryAllowed = () => Boolean(supportsBundleRecovery(effectiveWorkspace()) && effectiveJobId() && effectiveWorkspace().issue_identifier
     && ['failed', 'cancelled', 'canceled', 'completed', 'done', 'closed'].includes(String(
       effectiveWorkspace().tracker_status || effectiveWorkspace().lifecycle_status || effectiveWorkspace().status || '',
     ).toLowerCase()));

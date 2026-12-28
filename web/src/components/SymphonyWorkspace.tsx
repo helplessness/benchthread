@@ -1,6 +1,7 @@
 import { namedSite, workspaceStorage } from '../siteSession';
 import type { BoardOverview } from '../desktop-app/taskOverview';
-import { handoff, handoffText } from '../api/compute';
+import { handoff, handoffText, readStationResult } from '../api/compute';
+import { watchStationReceipt } from '../api/viewAccess';
 import { showFeedback, confirmAction } from './FeedbackDialog';
 import { For, Show, createMemo, createSignal, on, onCleanup, createEffect } from 'solid-js';
 import { QueueDialog, QueueToolbar } from './PanelToolbar';
@@ -14,12 +15,55 @@ import {
 } from '../api/client';
 import { sessionStore } from '../stores/session';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
-import { asyncFinalForIssue, formatAsyncResultSummary } from '../utils/asyncResultSummary';
+import { asyncFinalForIssue, formatAsyncResultSummary, localJobJson } from '../utils/asyncResultSummary';
 import { isFinalIssueState, issueListSignature, reconcileOpenIssue, stationProgress } from '../utils/symphonyIssueSnapshot';
 import { hasAcceptedSubmission, isDispatchingSubmission, isUnresolvedSubmission } from '../utils/unresolvedSubmission';
 import HumanReviewPanel from './HumanReviewPanel';
 import JobWorkspacePanel from './JobWorkspacePanel';
 import WorkflowWorkspacePanel from './WorkflowWorkspacePanel';
+
+// Only an open detail requests the full station JSON. List previews and
+// completion notifications stay compact and never copy arbitrary fields.
+function IssueResult(props: { issue?: SymphonyLocalIssue; lost: (job: string) => void }) {
+  const fallback = () => formatAsyncResultSummary(props.issue?.result_summary);
+  const receipt = createMemo(() => {
+    const w = props.issue?.workspace;
+    if (!namedSite || !w?.job_id || w.job_ref?.broker !== 'tcode-site' || w.job_id !== w.job_ref.job_id ||
+        !w.result_revision || w.artifact_catalog || w.lifecycle_status !== 'completed' ||
+        fallback().metrics) return '';
+    return w.job_id + ':' + w.result_revision;
+  });
+  const [shown, setShown] = createSignal('');
+  const [retry, setRetry] = createSignal(0);
+  const [failed, setFailed] = createSignal(false);
+  createEffect(() => {
+    const ref = receipt();
+    retry();
+    setShown('');
+    setFailed(false);
+    if (!ref) return;
+    const [job, version] = ref.split(':');
+    const controller = new AbortController();
+    const denied = () => {
+      controller.abort();
+      setShown('');
+      props.lost(job);
+    };
+    onCleanup(() => controller.abort());
+    onCleanup(watchStationReceipt(job, Number(version), denied));
+    void readStationResult(job, Number(version), AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]))
+      .then(data => {
+        if (controller.signal.aborted) return;
+        if (data === null) denied();
+        else setShown(data);
+      }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
+  });
+  return <Show when={receipt()} fallback={(!namedSite && localJobJson(props.issue?.workspace)) || fallback().text}>
+    <Show when={!failed()} fallback={<button type="button" class="underline" onClick={() => setRetry(n => n + 1)}>暂时无法读取，点击重试</button>}>
+      {shown() || '正在读取结果…'}
+    </Show>
+  </Show>;
+}
 
 export function boardSummary(count: number, source: string, sites: ReturnType<BoardOverview['sources']>,
   flags: { busy: boolean; failed: boolean; partial: boolean; search: string }) {
@@ -1429,7 +1473,7 @@ export default function SymphonyWorkspace(props: {
                                     <Show when={formatAsyncResultSummary(issue().result_summary).text}>
                                       <div>
                                         <div class="mb-1.5 text-[10px] text-[#8b949e]">结果</div>
-                                        <div class="tcode-scrollbar max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[#238636]/30 bg-[#0f1913] p-3 text-[11px] text-[#9ee6bb]">{formatAsyncResultSummary(issue().result_summary).text}</div>
+                                        <div class="tcode-scrollbar max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[#238636]/30 bg-[#0f1913] p-3 text-[11px] text-[#9ee6bb]"><IssueResult issue={issue()} lost={hideUnavailableJob} /></div>
                                       </div>
                                     </Show>
                                     <Show when={issue().error_summary}>
@@ -1512,7 +1556,7 @@ export default function SymphonyWorkspace(props: {
               <Show when={formatAsyncResultSummary(selectedIssueModal()?.result_summary).text}>
                 <div>
                   <div class="text-xs text-[#8b949e] mb-1">协同队列结果（MCP）</div>
-                  <pre class="text-xs text-[#9ee6bb] whitespace-pre-wrap break-words bg-[#0d1216] border border-[#2a3136] rounded-2xl p-4">{formatAsyncResultSummary(selectedIssueModal()?.result_summary).text}</pre>
+                  <pre class="tcode-scrollbar max-h-72 overflow-auto text-xs text-[#9ee6bb] whitespace-pre-wrap break-words bg-[#0d1216] border border-[#2a3136] rounded-2xl p-4"><IssueResult issue={selectedIssueModal() ?? undefined} lost={hideUnavailableJob} /></pre>
                 </div>
               </Show>
               <Show when={selectedFinalResult()}>
@@ -1556,6 +1600,9 @@ export default function SymphonyWorkspace(props: {
               </Show>
               <Show when={trackerActions(selectedIssueModal()) && isCancellableIssue(selectedIssueModal()?.state) && !isUnresolvedSubmission(selectedIssueModal())}>
                 <div class="pt-3 border-t border-[#2a3136]">
+                  <Show when={selectedIssueModal()?.workspace?.cancellation?.state === 'pending'}>
+                    <p class="mb-2 text-xs text-[#ffe1b3]" role="status">已请求停止，正在核对。执行端尚未确认，任务仍可能完成。</p>
+                  </Show>
                   <button
                     class="rounded-full border border-[#f1a02b]/28 bg-[#f1a02b]/12 px-4 py-2 text-sm font-semibold text-[#ffe1b3]"
                     onClick={() => {
@@ -1564,7 +1611,7 @@ export default function SymphonyWorkspace(props: {
                     }}
                     disabled={cancellingIssue() === issueKey(selectedIssueModal() || ({} as SymphonyLocalIssue))}
                   >
-                    {cancellingIssue() === issueKey(selectedIssueModal() || ({} as SymphonyLocalIssue)) ? '停止中...' : '停止此任务'}
+                    {cancellingIssue() === issueKey(selectedIssueModal() || ({} as SymphonyLocalIssue)) ? '正在确认...' : selectedIssueModal()?.workspace?.cancellation?.state === 'pending' ? '重试取消' : '停止此任务'}
                   </button>
                 </div>
               </Show>

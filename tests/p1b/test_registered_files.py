@@ -39,6 +39,23 @@ def test_file_or_directory_choice_and_exact_values():
         file_fields(files, schema)
 
 
+def test_file_alternatives_distinguish_at_least_one_and_exactly_one():
+    fields = [entry("/a", "file"), entry("/b", "file"), entry("/c", "file")]
+    schema = dict(properties={k: field("artifact") for k in "abc"},
+                  anyOf=[dict(required=["a", "b"]), dict(required=["c"])])
+    values = [selected("/" + k) for k in "abc"]
+    task = SimpleNamespace(inputs=[x[1] for x in values], parameters=dict(zip("abc", [x[0] for x in values])))
+    assert valid_inputs(fields, schema, task, files_only=True)
+    schema["oneOf"] = schema.pop("anyOf")
+    assert not valid_inputs(fields, schema, task, files_only=True)
+    task.inputs.pop()
+    del task.parameters["c"]
+    assert valid_inputs(fields, schema, task, files_only=True)
+    task.inputs.pop()
+    del task.parameters["b"]
+    assert not valid_inputs(fields, schema, task, files_only=True)
+
+
 def test_list_and_single_choice_are_exclusive_scoped_and_ordered():
     files = [entry("/input", "file"), entry("/items", "file")]
     schema = dict(properties=dict(input=field("artifact"), items=dict(type="array", items=field("artifact"), maxItems=2)),

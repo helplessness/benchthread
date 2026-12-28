@@ -274,6 +274,10 @@ class Gateway(protocol.JobProtocol):
         async with self._connection(target, context, timeout, headers) as client:
             if action in ("describe", "submitTool", "cancelTool"):
                 verify_methods(mapping, await client.list_tools())
+            if action in ("describe", "submitTool") and target.discovered:
+                # The submit envelope can stay identical while an upstream
+                # changes its actual business schema. Check before send intent.
+                target.verify_declaration(await protocol.read_async_declaration(client))
             if action == "describe":
                 return target.info
             if before:

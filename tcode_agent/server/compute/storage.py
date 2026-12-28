@@ -21,6 +21,9 @@ STATION = ".tcode/site-compute.sqlite3"
 GATEWAY = ".tcode/job-protocol/tcode-jobs.sqlite3"
 PREFIX = "compute-v1:"
 TERMINAL = {"succeeded", "failed", "cancelled"}
+UNSETTLED = """(r.handoff_state!='finished' OR d.execution_id IS NULL OR d.queue_state!='done'
+                OR d.check_state!='known' OR d.execution_state NOT IN ('succeeded','failed','cancelled')
+                OR d.publication_state NOT IN ('none','published'))"""
 # A storage flush can briefly block both clients. Only read-only projections
 # may wait through it. Never replay a statement or change the writer timeout.
 BOARD_BUSY_MS = 8000

@@ -75,9 +75,9 @@ def prepare(root, control, reviewer, *, reset_admin=None):
         db.execute("UPDATE site_devices SET revoked=unixepoch(),access=NULL,refresh=NULL WHERE revoked IS NULL")
         # Pending grants for execution must be reviewed after moving, including
         # grants whose workspace key and subject are intentionally preserved.
-        db.execute("""INSERT OR IGNORE INTO site_authority (tenant,user,generation)
-                    SELECT id,'',1 FROM tenants""")
-        db.execute("UPDATE site_authority SET generation=generation+1 WHERE user=''")
+        # This is still the same site. Keep the membership generations that
+        # protect sealed job and file receipts. The new control's handoff receipt
+        # fences background work independently, after all jobs pass relocation.
         stamp = record_decision(db, action, digest(reviewer), subject)
         _integrity(db)
     values = {"site_auth": stamp, "site_shares": control.scope.get("site_shares")}

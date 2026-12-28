@@ -10,15 +10,33 @@ def test_release_requires_lazy_worker_and_rejects_stale_assets(tmp_path, monkeyp
 
     monkeypatch.setattr(release, "ROOT", tmp_path)
     prefix = "tcode_agent/server/static/assets/"
-    (tmp_path / prefix).mkdir(parents=True)
     app, worker = prefix + "app-A.js", prefix + "pdf.worker-A.mjs"
-    for name in (app, worker):
+    sdk = "packages/artifact-sdk/src/tcode_artifacts/__init__.py"
+    files = {app, worker, sdk, "tcode_agent/workflow/templates/test.json",
+             "tcode_agent/server/static/index.html", "tcode_agent/server/launcher.py"}
+    for name in files:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_bytes(b"test")
-    release._check_web_assets({app, worker, "LICENSE"}, "wheel")
-    with pytest.raises(release.ReleaseArtifactError, match="pdf.worker-A.mjs"):
-        release._check_web_assets({app}, "wheel")
+    def check(members, wrong=None):
+        return release._runtime_files(members, lambda n: b"bad" if n == wrong else b"test", "wheel")
+    assert check(files | {"LICENSE"})["runtime_count"] == len(files)
+    for name in files:
+        with pytest.raises(release.ReleaseArtifactError, match="runtime mismatch"):
+            check(files - {name})
+        with pytest.raises(release.ReleaseArtifactError, match="content mismatch"):
+            check(files, name)
     with pytest.raises(release.ReleaseArtifactError, match="app-B.js"):
-        release._check_web_assets({app, worker, prefix + "app-B.js"}, "sdist")
+        check(files | {prefix + "app-B.js"})
+
+
+def test_private_or_ambiguous_archive_members_are_rejected():
+    import pytest
+    from scripts import verify_release_artifacts as release
+
+    for name in (".tcode/auth.sqlite", "server/tasks.db-wal", "secrets.pem", "tmcp/runner.py",
+                 "src//stale.py", "folder\\hidden", "../outside"):
+        with pytest.raises(release.ReleaseArtifactError):
+            release._safe_names({name}, label="candidate")
 
 
 def test_large_hashed_assets_on_slow_connections(tmp_path):

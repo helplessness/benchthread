@@ -1,0 +1,190 @@
+"""Controlled protocol integration, distinct from the post-freeze Z01 qualification."""
+import json
+import os
+from contextlib import contextmanager
+from pathlib import Path
+import socket
+import subprocess
+import sys
+from uuid import uuid4
+
+import pytest
+
+from test_compute import call, data, file_relay, port, select, wait
+from test_site_files import operation, upload
+
+from tcode_agent.protocol.compute import input_fact
+from tcode_agent.server.compute import storage
+
+
+MODULE = """
+from pathlib import Path
+from pydantic import BaseModel
+from tcode_artifacts.compute import Tool, File
+
+class Options(BaseModel):
+    key: str
+    caps: bool = True
+
+def facts(input_config: Options) -> dict:
+    text = input_config.key
+    return dict(text=text.upper() if input_config.caps else text)
+
+def length(source: str) -> dict:
+    return dict(size=Path(source).stat().st_size)
+
+def render(text: str, *, output_dir: str):
+    Path(output_dir, 'text.txt').write_text(text)
+
+def concatenate(items: list[str], *, output_dir: str, separator: str = '|'):
+    Path(output_dir, 'text.txt').write_text(separator.join(Path(p).read_text() for p in items))
+
+TOOLS = [Tool(facts, files={}), Tool(length, files={'source': File()}),
+         Tool(render, files={}, output='artifact-bundle-v1'),
+         Tool(concatenate, files={'items': File()}, output='artifact-bundle-v1')]
+"""
+
+
+@contextmanager
+def remote(tmp_path, relay, *, personal=False):
+    root = tmp_path / "provider"
+    sdk = Path(__file__).resolve().parents[2] / "packages/artifact-sdk/src"
+    server = tmp_path / "provider.json"
+    (tmp_path / "ordinary.py").write_text(MODULE)
+    bound = port()
+    config = dict(name="examples", root=str(root), mode="async", revision="one", port=bound,
+                  stations=[dict(id="first", origin=relay.url, service="lab", token=relay.secret)])
+    if personal:
+        config["personal_service"] = "personal"
+    server.write_text(json.dumps(config))
+    server.chmod(0o600)
+    log = tmp_path / "output.log"
+    env = dict(PATH=os.environ["PATH"], HOME=str(tmp_path), TMPDIR=str(tmp_path), PYTHONPATH=str(sdk),
+               PYTHONNOUSERSITE="1", PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
+    with log.open("w") as out:
+        proc = subprocess.Popen([sys.executable, "-B", "-m", "tcode_artifacts.compute_server",
+                                 "ordinary", "--config", str(server)],
+                                cwd=tmp_path, env=env, stdout=out, stderr=out)
+        try:
+            def ready():
+                assert proc.poll() is None, log.read_text()[-380:]
+                with socket.socket() as sock:
+                    return not sock.connect_ex(("127.0.0.1", bound))
+            wait(ready, 20)
+            yield f"http://127.0.0.1:{bound}/mcp"
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def test_registered_multi_method_all_file_directions(sites, tmp_path):
+    with file_relay() as relay:
+        relay.secret = "station." + uuid4().hex
+        with remote(tmp_path, relay) as url, sites(
+                TCODE_MCP_CONFIG=str(tmp_path / "lab/mcp.json"), TCODE_SITE_FILES="lab") as site:
+            relay.client = site.client()
+            admin = site.owner()
+            admin.create("other@example.test")
+            member = site.web("other@example.test")
+            settings = dict(site_async=True, url=url, token=relay.secret, members=[admin.uid], enabled=True)
+            result = admin.call("mcp/config/examples", "PUT", **settings)
+            assert len(result["server"]["tools"]) == 4
+            assert not call(member, "targets")["targets"]
+            methods = {row["tool"]: row["target_id"] for row in call(admin, "targets")["targets"]}
+            assert len(set(methods.values())) == 4
+
+            def submit(name, args, inputs=()):
+                before = len(relay.traffic)
+                request = data(admin, name, methods[name], parameters=args, inputs=list(inputs))
+                key = call(admin, "jobs", request, status=201)["execution_id"]
+                assert call(admin, "jobs", request)["execution_id"] == key
+                wait(lambda: select(site.root / storage.STATION,
+                                    "SELECT execution_id FROM station_usage WHERE execution_id=?", key), 20)
+                row = call(admin, "jobs/" + key)
+                assert row["execution_state"] == "succeeded", (name, row, relay.traffic[before:])
+                call(member, "jobs/" + key, status=404)
+                actions = [r[0] for r in relay.traffic[before:]]
+                assert actions.count("seal") == int(name in {"concatenate", "render"})
+                assert ("read" in actions) == bool(inputs)
+                assert all(r[1] == 200 for r in relay.traffic[before:])
+                if name == "facts":
+                    assert not actions and not (site.root / ".tcode/site-files").exists()
+                print("CONTROLLED_STANDARD", json.dumps(dict(name=name, execution=key, actions=actions)))
+                return row
+
+            assert submit("facts", dict(key="Test", caps=False))["result"] == {"text": "Test"}
+            refs = [upload(admin, text, f"in-{i}.txt") for i, text in enumerate((b"hello", b"world"))]
+            binding = operation(admin, "open")["binding"]
+            facts = [operation(admin, "stat", ref=ref, binding=binding) for ref in refs]
+            short = [dict(kind="artifact", artifact_id=ref["artifact_id"]) for ref in refs]
+            row = submit("length", {"source": short[0]}, [input_fact("/source", facts[0])])
+            assert row["result"] == {"size": 5}
+            for name, args, inputs, expected in (
+                ("render", {"text": "hello"}, [], b"hello"),
+                ("concatenate", {"items": list(reversed(short))},
+                 [input_fact("/items/" + str(i), x) for i, x in enumerate(reversed(facts))], b"world|hello"),
+            ):
+                row = submit(name, args, inputs)
+                out = call(admin, "jobs/" + row["execution_id"] + "/artifacts")
+                read = operation(admin, "read", binding=binding, ref=out["ref"], index=0, offset=0)
+                assert read == expected
+            store, = (tmp_path / "provider/jobs").glob("*/jobs.sqlite")
+            assert [r["executions"] for r in select(store, "SELECT executions FROM activity")] == [1] * 4
+            assert relay.secret.encode() not in store.read_bytes()
+
+
+def test_one_process_independent_accounts_and_station(tmp_path):
+    import asyncio
+    import httpx
+    from fastmcp import Client
+    from fastmcp.client.transports import StreamableHttpTransport
+    from tcode_artifacts.personal_tokens import PersonalTokens
+
+    tokens = PersonalTokens(tmp_path / "provider/personal")
+    alice, bob = [tokens.manage("issue", n) for n in ("one", "two")]
+    tokens.manage("grant-compute", "one")
+    tokens.manage("grant-compute", "two")
+    with file_relay() as relay:
+        relay.secret = "station." + uuid4().hex
+        with remote(tmp_path, relay, personal=True) as url:
+            def client(credential):
+                return Client(StreamableHttpTransport(url, headers={"Authorization": "Bearer " + credential}))
+
+            def upload_file():
+                result = httpx.post(url.removesuffix("mcp") + "artifact/api/v1/artifacts", trust_env=False,
+                                    headers={"X-Artifact-Token": alice}, files={"file": ("a.txt", b"short")})
+                result.raise_for_status()
+                ref = result.json()["ref"]
+                return dict(kind="artifact", artifact_id=ref["artifact_id"], service_id="personal")
+
+            async def run():
+                async with client(alice) as a, client(bob) as b, client(relay.secret) as station:
+                    def facts():
+                        return dict(request_id="same", tool="facts", arguments=dict(key="both"))
+                    personal = json.loads((await a.read_resource("tcode://async-target/v1"))[0].text)
+                    public = json.loads((await station.read_resource("tcode://async-target/v1"))[0].text)
+                    assert personal.pop("computeCredential") == "account" and public == personal
+                    assert len({(await c.call_tool("submit_job", facts())).data["job_id"]
+                                for c in (a, b, station)}) == 3
+                    req = dict(request_id="personal", tool="length", arguments={"source": upload_file()})
+                    assert (await b.call_tool("submit_job", req, raise_on_error=False)).is_error
+                    job = (await a.call_tool("submit_job", req)).data["job_id"]
+                    for _ in range(60):
+                        row = (await a.call_tool("get_job_status", {"job_id": job})).data
+                        if row["status"] != "running":
+                            break
+                        await asyncio.sleep(.10)
+                    assert row["status"] == "completed" and row["executions"] == 1
+                    assert (await a.call_tool("get_job_result", {"job_id": job})).data == {"size": 5}
+                    for c in (b, station):
+                        assert (await c.call_tool("get_job_status", {"job_id": job}, raise_on_error=False)).is_error
+                    tokens.manage("revoke-compute", "one")
+                    assert (await a.call_tool("submit_job", dict(facts(), request_id="new"),
+                                              raise_on_error=False)).is_error
+                    assert (await a.call_tool("get_job_result", {"job_id": job})).data == {"size": 5}
+                    assert not relay.traffic
+            asyncio.run(run())

@@ -5,7 +5,7 @@ import type { SymphonyLocalIssue } from '../api/symphony';
 import { desktop } from './bridge';
 import { completionBanner, LOCAL_BATCH, notificationRetry, removeReminder } from './notifications';
 import { loginAgain } from './SiteConnections';
-import { marker, taskHistory, type TaskCursor } from './taskHistory';
+import { marker, taskHistory, taskStorage, type TaskCursor } from './taskHistory';
 import { projectKey } from './stationFolders';
 import { host, manage, request, usable, where, type Project, type Selection, type Site, type Workbench } from './workbench';
 
@@ -185,10 +185,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
   const downloads = new Map<string, { event: NonNullable<ReturnType<Workbench['download']>>; time: number }>();
   // Embedded storage can also be unavailable in a read-only profile. A board
   // must still open, even when it cannot persist receipts between launches.
-  const storage = (() => {
-    try { if (typeof localStorage !== 'undefined') return localStorage; } catch { /* session only */ }
-    return { getItem: () => null, setItem: () => {}, removeItem: () => {} };
-  })();
+  const storage = taskStorage();
   const enabled = () => {
     try { return storage.getItem('tcode.settings.notify') !== '0'; } catch { return false; }
   };

@@ -28,6 +28,8 @@ if ! NATIVE_EXECUTABLE="$(uv python find --managed-python "$NATIVE_PYTHON" 2>/de
 fi
 
 cd "$ROOT"
+uv build --wheel --python "$PYTHON" --out-dir "$LOCK/wheel" "$ROOT/packages/artifact-sdk"
+"$PYTHON" -IB "$ROOT/packaging/desktop_manifest.py" "$LOCK"/wheel/*.whl "$LOCK/inputs"
 "$PYTHON" -m PyInstaller \
     --noconfirm \
     --clean \
@@ -37,6 +39,8 @@ cd "$ROOT"
 
 STAGED="$LOCK/dist/tcode-backend"
 test -x "$STAGED/tcode-backend"
+shasum -a 256 "$STAGED/tcode-backend" | awk '{ print $1 }' > "$STAGED/backend.sha256"
+"$STAGED/tcode-backend" --check-release
 NATIVE_PREFIX="$(cd "$(dirname "$NATIVE_EXECUTABLE")/.." && pwd -P)"
 BUNDLED_PYTHON="$STAGED/native-python"
 mkdir -p "$BUNDLED_PYTHON/bin" "$BUNDLED_PYTHON/lib"

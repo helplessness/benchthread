@@ -304,6 +304,19 @@ def rebase_session(snapshot):
     return snapshot
 
 
+def previous_workspace(directory: Path, stored: str) -> Path | None:
+    """Accept exactly this workspace's relative location under an approved prior root."""
+    control = current()
+    if not (control and control.lease and managed() and directory.is_relative_to(control.root)):
+        return None
+    relative = directory.relative_to(control.root)
+    for previous in control.scope.get("previous_roots", []):
+        if stored == str(Path(previous) / relative):
+            scope(directory)
+            return Path(previous)
+    return None
+
+
 def locator(workdir, raw):
     """Resolve a stored attachment field against this workspace only."""
     base, _ = identity()

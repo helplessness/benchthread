@@ -218,6 +218,35 @@ class TaskConfigSnapshot:
         }
 
 
+def _moved_from(directory: Path, stored: str) -> Path | None:
+    from ..desktop_scope import managed, previous_workspace
+
+    if not managed() and Path(stored).expanduser().resolve() == directory:
+        return None
+    root = previous_workspace(directory, stored)
+    if root is None:
+        raise ValueError("config snapshot belongs to another workspace")
+    return root
+
+
+def _project_plugin_paths(config: dict, source: Path, target: Path) -> None:
+    """Map only plugin location fields in the runtime copy, after fingerprint checks."""
+    plugins = config.get("__task_snapshot_plugins__")
+    if not isinstance(plugins, dict):
+        return
+    for item in (plugins, *plugins.get("configured", []), *plugins.get("discovered", [])):
+        if not isinstance(item, dict):
+            continue
+        for key in ("config_root", "_source_root", "path"):
+            raw = item.get(key)
+            if not isinstance(raw, str) or not Path(raw).is_relative_to(source):
+                continue
+            relative = Path(raw).relative_to(source)
+            if ".." in relative.parts:
+                raise ValueError("invalid plugin path in config snapshot")
+            item[key] = str(target / relative)
+
+
 class TaskConfigSnapshotStore:
     """Capture, persist, bind and replay configuration by snapshot id."""
 
@@ -397,16 +426,20 @@ class TaskConfigSnapshotStore:
         requested_workdir = Path(workdir).expanduser().resolve()
         cached = cls._runtime.get(normalized)
         if cached is not None:
-            if Path(cached.workdir).expanduser().resolve() != requested_workdir:
-                raise ValueError("config snapshot belongs to another workspace")
-            return cached
+            if Path(cached.workdir) == requested_workdir:
+                return cached
+            # A move must re-read the sealed configuration and resolve current
+            # credentials. Never transplant a previous process's live values.
+            if _moved_from(requested_workdir, cached.workdir) is None:
+                return cached
         path = cls._path(normalized, workdir)
         payload = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict) or payload.get("snapshot_id") != normalized:
             raise ValueError("invalid config snapshot payload")
         snapshot_workdir = str(payload.get("workdir") or workdir)
-        if Path(snapshot_workdir).expanduser().resolve() != requested_workdir:
-            raise ValueError("config snapshot belongs to another workspace")
+        prior = None
+        if Path(snapshot_workdir) != requested_workdir:
+            prior = _moved_from(requested_workdir, snapshot_workdir)
         redacted = payload.get("runtime_config", {})
         if not isinstance(redacted, dict):
             raise ValueError("invalid redacted runtime config")
@@ -428,6 +461,10 @@ class TaskConfigSnapshotStore:
         ConfigManager.load(workdir)
         current = ConfigManager.get_config_copy()
         runtime_config = _restore_sensitive_values(redacted, current)
+        if prior is not None:
+            from ..desktop_scope import identity
+            _project_plugin_paths(runtime_config, prior, identity()[0])
+            snapshot_workdir = str(requested_workdir)
         snapshot = TaskConfigSnapshot(
             snapshot_id=normalized,
             created_at=str(payload.get("created_at") or ""),

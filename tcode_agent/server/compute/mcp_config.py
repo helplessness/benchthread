@@ -14,6 +14,8 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from ...maintenance.runtime import current
+from ...mcp.site_targets import same_service
+from ...providers.site_transport import mcp_endpoint
 from ..server_discovery import configured
 from .catalog import Rejected, Target, _entry, _read, require
 from .tool_policy import edit_policies, identities
@@ -112,17 +114,17 @@ def entries(path):
 
 
 def station_url(url):
-    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})/mcp", url)
-    if not match or not 1024 <= int(match[1]) <= 65535:
-        raise HTTPException(400, "请输入服务器上的 MCP 地址，如 http://127.0.0.1:8000/mcp")
-    return url
+    try:
+        return mcp_endpoint(url)
+    except ValueError:
+        raise HTTPException(400, "请填写远程 HTTPS 服务地址或同机回环地址，内网地址需由部署者授权") from None
 
 
 async def _discover(name, row):
     from ..job_protocol import _client, read_async_declaration
     from .gateway import verify_methods
 
-    # This is the same on-host, authenticated transport as job dispatch.
+    # Discovery and subsequent dispatch share the same checked transport.
     url = station_url(row["url"])
     try:
         async with asyncio.timeout(12):
@@ -176,13 +178,15 @@ async def prepare(name, payload, config, user):
     if payload.get("site_async") is not True or not isinstance(payload.get("enabled"), bool):
         raise HTTPException(400, "请使用站点 MCP 设置")
     url = str(payload.get("url") or "").strip()
+    if not old or old["url"] != url:
+        station_url(url)
     token = payload.get("token")
     if not token and old and url == old["url"]:
         token = _token(old)
     if not isinstance(token, str) or not re.fullmatch(r"[!-~]{32,512}", token):
         raise HTTPException(400, "请填写服务令牌，修改地址后需重新输入")
     if any(key != name and isinstance(row, dict) and
-           (key.lower() == name.lower() or row.get("url") == url) for key, row in config.items()):
+           (key.lower() == name.lower() or same_service(row.get("url"), url)) for key, row in config.items()):
         raise HTTPException(409, "该服务名称或地址已使用")
     site = dict(revision=uuid4().hex, members=_members(user, payload.get("members")))
     row = dict(url=url, transport="streamable-http", enabled=payload["enabled"], invocation_mode="async",
@@ -204,10 +208,18 @@ async def prepare(name, payload, config, user):
         else:
             await _discover(name, row)
         prior_tools = {tool["name"]: tool for tool in prior["declaration"]["tools"]}
-        kept = {}
+        # Retain a restrictive budget across a temporary disappearance, not an
+        # application grant. Old configurations may only have the ID mapping.
+        kept = {method: {"output_budget": policy["output_budget"], "paused": True}
+                for method, policy in policies.items()
+                if method in site["tool_ids"] and "output_budget" in policy}
         for tool in site["declaration"]["tools"]:
             method = tool["name"]
+            kept.pop(method, None)
             policy = dict(policies.get(method, {}))
+            if method in site["tool_ids"] and method not in prior_tools:
+                # Coming back under the old name is not an admin's resume action.
+                policy["paused"] = True
             if (not same or not row["enabled"] or tool != prior_tools.get(method)
                     or prior["declaration"]["execution"] != site["declaration"]["execution"]):
                 # A replaced destination or contract requires explicit new application grants.
@@ -250,12 +262,21 @@ def save(name, row, config, request, write):
         occupied = (known.readers.keys() | known.invalid) - previous.keys()
         incoming = _by_id(name, row)
         if occupied & incoming.keys() or len(occupied | incoming.keys()) > 100 or any(
-            target.mapping["url"] == row["url"] for key, target in known.readers.items() if key in occupied
+            same_service(target.mapping["url"], row["url"]) for key, target in known.readers.items() if key in occupied
         ):
             raise HTTPException(409, "服务与现有计算配置冲突或已达到上限")
     with current().compute.store.open(write=True) as db:
         if read(registry()) != config:
             raise HTTPException(409, "配置已变化，请刷新后重试")
+        if row is None and previous:
+            # Both live and retired methods need their original membership
+            # mapping for reading receipts. A board dismissal is not a purge.
+            keys = tuple(previous)
+            placeholders = ",".join("?" for _ in keys)
+            if db.execute(
+                f"SELECT 1 FROM station_request WHERE target_id IN ({placeholders}) LIMIT 1", keys,
+            ).fetchone():
+                raise HTTPException(409, "此服务仍关联任务。请暂停接单以保留历史记录，或停用服务以撤销调用权限。")
         for key, before in previous.items():
             after = incoming.get(key)
             stable = (after is not None and before.mapping == after.mapping

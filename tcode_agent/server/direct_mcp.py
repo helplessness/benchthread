@@ -12,10 +12,12 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from ..maintenance.runtime import foreground_allowed
+from ..mcp.site_targets import same_service
 from ..protocol.inference import digest
+from ..providers.site_transport import approved_mcp
 from ..types import ToolResult
 from .compute import mcp_config as registry
-from .compute.catalog import Rejected, require
+from .compute.catalog import Rejected, business_fields, require
 
 log = logging.getLogger(__name__)
 KIND = "site_direct"
@@ -43,8 +45,7 @@ async def _methods(name, client):
                 and len(name) + len(item.name) <= 59 and item.name not in methods
                 and item.name not in {"submit_job", "get_job_status", "collect_job_result", "cancel_job"})
         schema = deepcopy(_schema(item.inputSchema))
-        require(set(schema.get("properties", {})).isdisjoint(
-            {"workspace_root", "output_dir", "tenant_id", "user_id", "artifact_id", "workspace_id", "token"}))
+        business_fields(schema)
         schema["additionalProperties"] = False
         methods[item.name] = dict(name=item.name, title=(getattr(item, "title", None) or item.name)[:64],
                                   output=meta["output"], inputSchema=schema,
@@ -87,15 +88,18 @@ async def prepare(name, payload, config, user):
     if (payload.get(KIND) is not True or not isinstance(payload.get("enabled"), bool)
             or set(payload) - {KIND, "url", "token", "members", "enabled", "create_only"}):
         raise HTTPException(400, "请使用站点直连设置")
-    url = registry.station_url(str(payload.get("url") or "").strip())
-    if any(key != name and (key.casefold() == name.casefold() or isinstance(row, dict) and row.get("url") == url)
+    url = str(payload.get("url") or "").strip()
+    if not old or old["url"] != url:
+        registry.station_url(url)
+    if any(key != name and (key.casefold() == name.casefold() or isinstance(row, dict) and same_service(row.get("url"), url))
            for key, row in config.items()):
         raise HTTPException(409, "服务名称或地址已使用")
     token = payload.get("token")
     keep = not token and old and old["url"] == url
     if keep:
         token = registry._token(old)
-    if not isinstance(token, str) or not re.fullmatch(r"station\.[a-zA-Z0-9_-]{32,128}", token):
+    pattern = r"[!-~]{32,512}" if url.startswith("https://") else r"station\.[a-zA-Z0-9_-]{32,128}"
+    if not isinstance(token, str) or not re.fullmatch(pattern, token):
         raise HTTPException(400, "请填写站点服务令牌，修改地址后需重新输入")
     settings = dict(revision=uuid4().hex, members=registry._members(user, payload.get("members")))
     row = dict(url=url, transport="streamable-http", enabled=payload["enabled"], invocation_mode="direct",
@@ -125,7 +129,8 @@ def save(name, row, config, request, write):
 
 
 def _allowed(row, user):
-    if not isinstance(row, dict) or row.get("enabled") is not True or KIND not in row or "site_async" in row:
+    if (not isinstance(row, dict) or row.get("enabled") is not True or KIND not in row or "site_async" in row
+            or not approved_mcp(row.get("url"))):
         return False
     members = row[KIND]["members"].get(user.tenant_id, [])
     return isinstance(members, list) and (members == ["*"] or user.user_id in members)
@@ -217,7 +222,7 @@ async def invoke(turn, tool, args, context):
         if reply.is_error:
             return ToolResult(title, "", error="工具未能处理请求，请核对参数或稍后重试。")
         data = reply.structured_content
-        require(isinstance(data, dict) and type(data.get("ok")) is bool
+        require(isinstance(data, dict) and (type(data.get("ok")) is bool or not files and "ok" not in data)
                 and len(json.dumps(data, ensure_ascii=False, allow_nan=False).encode()) <= 1024 * 1024)
         if not files:
             require(all(block.type == "text" for block in reply.content))
