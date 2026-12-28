@@ -252,7 +252,7 @@ test('a connecting detail can re-enter the verified pool once, never for a list 
   assert.deepEqual(seen,[['GET',true],['GET',false],['GET',true],['GET',false],['GET',false],['POST',false]]);
 });
 
-test('only an entirely silent reused detail read recovers early, at most once', async t => {
+test('a silent detail read recovers once on both new and reused sockets, never after progress', async t => {
   const { PassThrough } = require('node:stream');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'studio-stalled-'));
   t.after(() => fs.rm(root, {recursive:true,force:true}));
@@ -296,6 +296,8 @@ test('only an entirely silent reused detail read recovers early, at most once', 
     read('sessions/selected', 1), read('symphony/local-issues?receipt_session_id=demo', 1),
     read('runtime/jobs/exec-' + 'a'.repeat(32), 1), read('sessions/stalled', 2),
     read('sessions/new', 1), read('sessions/partial', 1), read('sessions/body', 1),
+    read('symphony/local-issues?receipt_session_id=stalled-new', 2),
+    read('symphony/local-issues?workspace_id=stalled-new', 1),
     read('sessions/selected', 1, 'POST'), read('symphony/local-issues?workspace_id=demo', 1),
     read('sessions', 1), read('v1/workbench', 1, 'POST'),
   ]);

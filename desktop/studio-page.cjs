@@ -192,7 +192,7 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     if (summary) call.once('socket', () => { connected = performance.now(); });
     const retry = () => forward(req, out, head, signal, performance.now() - started).catch(() => problem(out, 503));
     let received = false;
-    // A reused VPN socket may look healthy well after packets stop flowing.
+    // Even a just-connected socket may stall after the TLS handshake.
     // For interactive, bodyless detail reads only, spend the existing retry
     // earlier. Never start two requests together or replay visible bytes.
     if (summary) call.once('finish', () => {
@@ -203,7 +203,7 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
       call.once('response', clear);
       call.once('close', clear);
       const channel = call.socket;
-      if (!detail || !call.reusedSocket || !channel) return;
+      if (!detail || !channel || !Number.isFinite(channel.bytesRead)) return;
       const initial = channel.bytesRead;
       const recover = () => {
         if (!received && !call.destroyed && !signal.aborted && channel.bytesRead === initial) {
@@ -211,14 +211,12 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
         }
       };
       timer = setTimeout(() => {
-        // Several in-flight reads stalled together usually indicate a busy
-        // site. Give the original response one grace period before reconnecting.
+        // A fresh socket or several slow reads may just mean a busy site.
+        // Give the original response one grace period in either case.
         const cutoff = performance.now() - 600;
-        for (const [other, at] of pendingReads) {
-          if (other !== call && at <= cutoff) {
-            timer = setTimeout(recover, 1400);
-            return;
-          }
+        if (!call.reusedSocket || [...pendingReads].some(([other, at]) => other !== call && at <= cutoff)) {
+          timer = setTimeout(recover, 1400);
+          return;
         }
         recover();
       }, 1200);
