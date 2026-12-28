@@ -8,6 +8,8 @@
     "prebuild": "node scripts/prepare-molstar.mjs",
     "dev": "vite",
     "build": "npm run typecheck && vite build",
+    "build:sync": "python ../scripts/sync_web_assets.py --write",
+    "check:static": "python ../scripts/sync_web_assets.py",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "generate:protocol": "python ../scripts/generate_web_protocol.py",
     "check:protocol": "python ../scripts/generate_web_protocol.py --check",

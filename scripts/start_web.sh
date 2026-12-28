@@ -186,11 +186,11 @@ cleanup_children() {
 }
 
 frontend_needs_build() {
-    if [ ! -f "web/dist/index.html" ]; then
+    if [ ! -f web/dist/index.html ] || [ ! -f web/dist/desktop.html ] || [ ! -f web/dist/molstar.html ]; then
         return 0
     fi
 
-    if [ -n "$(find packages/tcode-panel-sdk/index.js web/src web/scripts web/index.html web/desktop.html web/molstar.html web/package.json web/package-lock.json web/tsconfig.json web/vite.config.ts -newer web/dist/index.html -print -quit)" ]; then
+    if [ -n "$(find packages/tcode-panel-sdk/index.js web/src web/scripts web/public web/index.html web/desktop.html web/molstar.html web/package.json web/package-lock.json web/tsconfig.json web/vite.config.ts -newer web/dist/index.html -print -quit)" ]; then
         return 0
     fi
 

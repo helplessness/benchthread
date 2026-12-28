@@ -36,4 +36,6 @@ python scripts/dsh.py catalog --check
 
 发布版本以 `VERSION` 为准。运行 `python scripts/verify_release_artifacts.py --print-version` 校验 Python、Web、Desktop 和 AG-UI SDK 的版本。提交并保持工作树干净后运行 `./scripts/tag_release.sh` 创建带注释的本地标签。
 
-构建 Python 发布包前，运行 `npm --prefix web ci` 和 `npm --prefix web run build`。用 `diff -qr -x .DS_Store web/dist tcode_agent/server/static` 检查提交的前端资源是否与构建结果一致。CI 和 `scripts/validate_agui_release.sh` 使用同一检查。
+前端改动准备交付时，先确认 `web/dist` 和 `tcode_agent/server/static` 里没有手写文件，停止并发构建。运行 `npm --prefix web ci` 和 `npm --prefix web run build:sync`。后者在临时目录完成类型检查和生产构建，校验三个入口后整目录替换两处生成物。审核并一并提交相应源码与内置资源。日常 `npm --prefix web run build` 仅更新开发目录。
+
+验收或构建 Python 发布包前，在隔离的干净检出运行 `npm --prefix web ci`、`npm --prefix web run build` 和 `npm --prefix web run check:static`。最后一步只读检查已有两份产物，不能替代重新构建。CI 和 `scripts/validate_agui_release.sh` 仍独立运行 `diff -qr -x .DS_Store web/dist tcode_agent/server/static`。有未提交开发改动时，单独构建和验证开发版，勿把开发产物复制进发布检出。
