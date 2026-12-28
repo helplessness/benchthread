@@ -10,6 +10,129 @@ vi.mock('../siteSession', async importOriginal => ({
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
+it.each(['busy', 'duplicate', 'switched', 'changed', 'unavailable'])(
+  'a server run conflict owns its final snapshot even when the peer closes first (%s)', async mode => {
+    const id = 'other-client-' + mode;
+    const initial = [{ id: 'first', role: 'user', content: '原来的问题' }];
+    const winner = { id: 'other', role: 'user', content: '另一端已发送' };
+    const running = mode !== 'duplicate';
+    const sends = vi.fn(), delivery = vi.fn();
+    let reads = 0, statuses = 0;
+    class Socket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      readyState = 1;
+      onopen?: () => void;
+      onmessage?: (frame: {data: string}) => void;
+      onclose?: (event: {code: number}) => void;
+      constructor() { queueMicrotask(() => this.onopen?.()); }
+      send() {
+        sends();
+        queueMicrotask(() => {
+          this.onmessage?.({ data: JSON.stringify({ type: 'run_conflict', session_id: id, running, done: true,
+            reason: running ? 'session_busy' : 'duplicate_completed' }) });
+          this.close();
+        });
+      }
+      close() {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        this.onclose?.({ code: 1000 });
+      }
+    }
+    const row = (version: string) => ({session_id: id, metadata: {chat_version: version}} as any);
+    vi.stubGlobal('window', { location: { protocol: 'http:', host: 'localhost' } });
+    vi.stubGlobal('WebSocket', Socket);
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/chat/status/')) {
+        statuses++;
+        return Response.json({ session_id: id, running: true });
+      }
+      expect(url).toBe('/api/sessions/' + id);
+      reads++;
+      await Promise.resolve();
+      if (mode === 'unavailable') return new Response('', {status: 503});
+      if (mode === 'switched') sessionStore.setSessions([]);
+      if (mode === 'changed') sessionStore.setSessions([row('newer')]);
+      return Response.json({ ...row('next'), messages: [...initial, winner] });
+    }));
+    sessionStore.setSessions([row('initial')]);
+    sessionStore.setCurrentSessionId(id);
+    sessionStore.setMessages([...initial] as any);
+    await sendMessage('保留为草稿', {onDraftDelivery: delivery});
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect([sends.mock.calls.length, reads, statuses]).toEqual([1, 1, 0]);
+    expect(delivery.mock.calls.flat()).toEqual(['sent', 'rejected']);
+    expect(hasActiveChatSocket(id)).toBe(false);
+    expect(sessionStore.getSessionRuntimeState(id).status).not.toContain('断开');
+    if (mode === 'switched') {
+      expect(sessionStore.sessions()).toHaveLength(0);
+      expect(sessionStore.messages().some(m => m.id === 'other')).toBe(false);
+      return;
+    }
+    const discard = mode === 'changed' || mode === 'unavailable';
+    expect(sessionStore.messages().map(m => m.id)).toEqual(discard ? ['first'] : ['first', 'other']);
+    expect(sessionStore.currentSession()?.metadata?.chat_version)
+      .toBe(mode === 'changed' ? 'newer' : discard ? 'initial' : 'next');
+    expect(sessionStore.getSessionRuntimeState(id).isRunning).toBe(running);
+  },
+);
+
+it.each(['running', 'complete', 'outage', 'removed', 'newer'])(
+  'reconciles an unexpected close once and ignores superseded runtime replies (%s)', async mode => {
+    const id = 'interrupted-' + mode;
+    const row = (version: string) => ({session_id: id, metadata: {chat_version: version}} as any);
+    const sends = vi.fn(), delivery = vi.fn();
+    let reads = 0, statuses = 0;
+    class InterruptedSocket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      readyState = 1;
+      onopen?: () => void;
+      onclose?: (event: {code: number}) => void;
+      constructor() { queueMicrotask(() => this.onopen?.()); }
+      send() {
+        sends();
+        queueMicrotask(() => { this.readyState = 3; this.onclose?.({ code: 1006 }); });
+      }
+    }
+    vi.stubGlobal('window', { location: { protocol: 'http:', host: 'localhost' } });
+    vi.stubGlobal('WebSocket', InterruptedSocket);
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/chat/status/')) {
+        statuses++;
+        if (mode === 'removed') sessionStore.setSessions([]);
+        if (mode === 'outage') return new Response('', {status: 503});
+        return Response.json({ session_id: id, running: mode !== 'complete' });
+      }
+      expect(url).toBe('/api/sessions/' + id);
+      reads++;
+      if (mode === 'outage') return new Response('', {status: 503});
+      if (mode === 'newer') {
+        sessionStore.setSessions([row('fresh')]);
+        sessionStore.setSessionIsRunning(id, false);
+        sessionStore.setSessionStatus(id, '已在另一端完成');
+      }
+      return Response.json({ ...row('returned'), messages: [{id: 'found', role: 'user', content: '已收到'}] });
+    }));
+    sessionStore.setSessions([row('first')]);
+    sessionStore.setCurrentSessionId(id);
+    sessionStore.setMessages([]);
+    await sendMessage('只发一次', {onDraftDelivery: delivery});
+    expect([sends.mock.calls.length, reads, statuses]).toEqual([1, mode === 'removed' ? 0 : 1, 1]);
+    expect(delivery.mock.calls.flat()).toEqual(['sent']);
+    expect(hasActiveChatSocket(id)).toBe(false);
+    const visible = mode === 'running' || mode === 'complete';
+    expect(sessionStore.messages().some(m => m.id === 'found')).toBe(visible);
+    if (mode === 'removed') { expect(sessionStore.sessions()).toHaveLength(0); return; }
+    expect(sessionStore.currentSession()?.metadata?.chat_version)
+      .toBe(visible ? 'returned' : mode === 'newer' ? 'fresh' : 'first');
+    const runtime = sessionStore.getSessionRuntimeState(id);
+    if (mode === 'newer') expect(runtime.status).toBe('已在另一端完成');
+    expect(runtime.isRunning).toBe(mode === 'running' || mode === 'outage');
+  },
+);
+
 it.each(['draft', 'receipt', 'retained tools'])('uses the visible station version only for its receipt (%s)', async mode => {
   const resume = mode !== 'draft';
   const id = 'paired-' + mode, identifier = 'exec-' + '8'.repeat(32);

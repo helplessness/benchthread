@@ -702,6 +702,14 @@ export default function ChatView(props: ChatViewProps) {
     };
     const handleOnline = () => wake(false);
 
+    // A second client can own the turn just as this tab starts sending.
+    // Don't leave a running chat waiting on the previous 15-second idle timer.
+    createEffect(on(sessionStore.isRunning, running => {
+      if (!running || timer === undefined || consecutiveFailures) return;
+      window.clearTimeout(timer);
+      scheduleNextPoll();
+    }, {defer: true}));
+
     // Reuse the existing unread-notification poll. Only a new receipt for this
     // conversation wakes the idle view, without another timer or a page reload.
     createEffect(on(() => currentSession()?.async_completion_unread_count || 0, (count, previous) => {

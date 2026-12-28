@@ -1691,8 +1691,8 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
           acceptSiteDraft();
         } else if (submittedKey === draftKey()) {
           setCommandFeedback(rejected && proof?.status === 'not_found'
-            ? '未发送，已保留草稿。请核对最新对话后再发送。'
-            : '受理状态待核实，草稿已保留。请勿重复发送。请求号 ' + requestId);
+            ? '未发送，原文还在输入框。请核对最新对话，关闭前可存入草稿箱。'
+            : '暂时无法确认是否已发送，请勿重复发送。请求号 ' + requestId);
         }
         return;
       }

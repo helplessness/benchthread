@@ -542,7 +542,9 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     let requestSent = false;
     let admitted = false;
     let admittedUser = '';
-    let resolvingSiteError = false;
+    // A terminal frame can arrive just before the peer's normal close.
+    // Only its handler may reconcile history while that read is in flight.
+    let readingTerminalFrame = false;
     let deliveredReplyId = '';
     let ws: WebSocket;
     try {
@@ -580,9 +582,18 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     };
     activeChatRejects.set(sessionId, settleRejected);
 
+    const ownsRequest = (id: string) => !settled && activeChatRejects.get(id) === settleRejected
+      && (!namedSite || turnOwner === composerIdentity());
+    const ownsVersion = (id: string, version?: string) => ownsRequest(id) && (!namedSite ||
+      sessionStore.sessions().some(row => row.session_id === id && (row.metadata?.chat_version || version) === version));
+
     const syncSessionSnapshot = async (targetSessionId: string, current = () => true, userId = '', replace = false) => {
       if (!targetSessionId) return false;
-      const latest = await getSession(targetSessionId, { bustCache: true });
+      // Keep site reconciliation bounded even if the connection disappears
+      // between the WebSocket reply and the history request.
+      const latest = await getSession(targetSessionId, {
+        bustCache: true, signal: namedSite ? AbortSignal.timeout(8000) : undefined,
+      });
       if (!current() || !latest || latest.session_id !== targetSessionId || !Array.isArray(latest.messages)) return false;
       if (userId && (!latest.metadata?.chat_version || latest.metadata.chat_version === chatVersion ||
         !latest.messages.some(item => item.role === 'user' && item.id === userId))) return false;
@@ -645,7 +656,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     };
 
     ws.onmessage = async (event) => {
-      if (settled || resolvingSiteError) return;
+      if (settled || readingTerminalFrame) return;
       const stream = siteStreams.get(ws);
       if (stream) { stream.last = Date.now(); stream.idle = 0; }
       try {
@@ -934,10 +945,12 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             return;
           }
           case 'run_conflict': {
+            readingTerminalFrame = true;
+            siteStreams.delete(ws);
             options.onDraftDelivery?.('rejected');
             const conflictRunning = Boolean(data.running);
             closeDisposition = conflictRunning ? 'background' : 'terminal';
-            if (targetSessionId) {
+            if (targetSessionId && ownsRequest(targetSessionId)) {
               updateSessionMessages(targetSessionId, (current) =>
                 current.filter(
                   (item) =>
@@ -949,13 +962,13 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               sessionStore.setSessionStatus(
                 targetSessionId,
                 conflictRunning
-                  ? '当前会话已有任务执行中，已切换为状态同步'
+                  ? '当前会话正在处理另一条消息'
                   : '该请求已经处理完成，正在同步结果',
               );
-              await syncSessionSnapshot(targetSessionId);
+              await syncSessionSnapshot(targetSessionId, () => ownsVersion(targetSessionId, selectedVersion));
             }
-            ws.close();
             settleResolved();
+            ws.close();
             return;
           }
 
@@ -1562,14 +1575,11 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               // Never re-send a draft or adopt a version without its history.
               const conflict = unsent && data.code === 'context_stale';
               if (namedSite && targetSessionId === sessionId && (admittedUser || conflict)) {
-                resolvingSiteError = true;
+                readingTerminalFrame = true;
                 siteStreams.delete(ws);
-                const owns = () => !settled && turnOwner === composerIdentity()
-                  && activeChatSockets.get(targetSessionId) === ws;
-                await syncSessionSnapshot(targetSessionId, () => owns() &&
-                  sessionStore.sessions().some(row => row.session_id === targetSessionId &&
-                    (row.metadata?.chat_version || selectedVersion) === selectedVersion), admittedUser, conflict);
-                if (!owns()) { settleRejected(new Error(displayError)); ws.close(); return; }
+                await syncSessionSnapshot(targetSessionId, () => ownsVersion(targetSessionId, selectedVersion),
+                  admittedUser, conflict);
+                if (!ownsRequest(targetSessionId)) { settleRejected(new Error(displayError)); ws.close(); return; }
               }
               sessionStore.setSessionIsRunning(targetSessionId, false);
             }
@@ -1674,10 +1684,15 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             && selectedRuntimeId === 'tcode-native' && !options.async_continuation_id
             && finishedRun
             && data.role === 'assistant' && assistantMessageId && String(data.content || '').trim();
-          if (namedSite && finishedRun && targetSessionId) await syncSessionSnapshot(targetSessionId);
+          if (namedSite && finishedRun && targetSessionId) {
+            readingTerminalFrame = true;
+            siteStreams.delete(ws);
+            await syncSessionSnapshot(targetSessionId, () => ownsVersion(targetSessionId, selectedVersion));
+            if (!ownsRequest(targetSessionId)) { settleResolved(); ws.close(); return; }
+          }
           if (terminal?.run_id === clientRequestId && terminal.session_id === targetSessionId) options.onDraftDelivery?.('received');
-          ws.close();
           settleResolved();
+          ws.close();
           if (completedNativeReply) options.onNativeReplyCompleted?.(targetSessionId, assistantMessageId);
         }
       } catch (e) {
@@ -1686,7 +1701,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     };
 
     ws.onerror = (error) => {
-      if (settled) return;
+      if (settled || readingTerminalFrame) return;
       console.error('WebSocket error:', error);
       socketErrored = true;
       const targetSessionId = socketSessionId;
@@ -1698,7 +1713,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     };
 
     ws.onclose = async (event) => {
-      if (resolvingSiteError) return; // the terminal handler owns this snapshot
+      if (readingTerminalFrame) return;
       const targetSessionId = socketSessionId;
       unregisterChatSocket(ws);
       if (targetSessionId) contextCompactingSessions.delete(targetSessionId);
@@ -1738,10 +1753,21 @@ export async function sendMessage(message: string, options: SendMessageOptions =
         return;
       }
 
+      const version = namedSite
+        ? sessionStore.sessions().find(row => row.session_id === targetSessionId)?.metadata?.chat_version
+        : undefined;
       const runtime = targetSessionId
-        ? await getChatRuntimeStatus(targetSessionId)
+        ? await getChatRuntimeStatus(targetSessionId, namedSite ? AbortSignal.timeout(6000) : undefined)
         : null;
-      if (targetSessionId) await syncSessionSnapshot(targetSessionId);
+      if (targetSessionId) {
+        if (!ownsVersion(targetSessionId, version)) { settleResolved(); return; }
+        const merged = await syncSessionSnapshot(targetSessionId, () => ownsVersion(targetSessionId, version));
+        // A newer snapshot may have completed the task while we read history.
+        if (!ownsRequest(targetSessionId) || (!merged && !ownsVersion(targetSessionId, version))) {
+          settleResolved();
+          return;
+        }
+      }
 
       if (runtime) {
         const running = isForegroundChatRunning(runtime);
