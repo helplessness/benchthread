@@ -301,6 +301,12 @@ test('a silent detail read recovers once on both new and reused sockets, never a
     read('sessions/selected', 1, 'POST'), read('symphony/local-issues?workspace_id=demo', 1),
     read('sessions', 1), read('v1/workbench', 1, 'POST'),
   ]);
+  // Opening a finished task also looks up its viewer. A slow read-only
+  // viewer POST is a busy peer, never a candidate for an automatic retry.
+  await Promise.all([
+    read('mcp-apps/v1/job-result', 1, 'POST'),
+    read('symphony/local-issues?receipt_session_id=with-viewer', 1),
+  ]);
   // Preserve early recovery when only this one channel is silent.
   await read('sessions/isolated', 2);
 });

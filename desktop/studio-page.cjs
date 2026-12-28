@@ -195,7 +195,9 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     // Even a just-connected socket may stall after the TLS handshake.
     // For interactive, bodyless detail reads only, spend the existing retry
     // earlier. Never start two requests together or replay visible bytes.
-    if (summary) call.once('finish', () => {
+    // Opening a receipt also probes the site's viewer. Its read-only POST
+    // can signal a busy site, but only a detail GET can arm the retry timer.
+    if (summary || viewer) call.once('finish', () => {
       if (received || call.destroyed) return;
       pendingReads.set(call, performance.now());
       let timer;
