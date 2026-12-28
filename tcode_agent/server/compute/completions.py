@@ -341,8 +341,14 @@ def _busy(sid):
 def _delivery_context(service, key):
     with service.store.open() as db:
         row = find(db, key)
-        if (not row or not _final(row) or not row["request_id"].startswith("chat-")
+        if (not row or not row["request_id"].startswith("chat-")
                 or row["review_cycle"] != service.owner.state["cycle"]):
+            return
+        # The terminal event is visible one commit before Store._confirm.
+        # Its rowid won't advance again. Keep this key in the notifier's
+        # backoff list without blocking later notices or reading unsealed data.
+        require(row["protected"], 503, "protection_pending")
+        if not _final(row):
             return
         spec = json.loads(row["approved_spec_ref"])
         link = spec.get("session")

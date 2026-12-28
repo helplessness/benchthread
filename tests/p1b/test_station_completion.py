@@ -230,6 +230,54 @@ def test_same_number_two_sites_replay_and_continue_independently(rig, monkeypatc
     assert rig.count("submitTool") == 2
 
 
+def test_notice_rechecks_the_same_event_after_protection_commits(rig, monkeypatch):
+    """The event cursor can pass a sealed result before the second transaction."""
+    from threading import Event
+
+    rig.remote = "completed"
+    with rig.server() as s:
+        owner = s.owner()
+        key, sid = bind(s, owner, rig)
+        portal = s.client().portal
+        store = rig.svc.store
+        confirm, deliver = store._confirm, completions.deliver
+        scanned, retried = Event(), Event()
+        page = completions._page(rig.svc, 0)
+
+        async def observe(service, execution):
+            try:
+                await deliver(service, execution)
+            finally:
+                (retried if scanned.is_set() else scanned).set()
+
+        def between_commits(entry):
+            nonlocal watcher
+            watcher = portal.start_task_soon(completions.notify_sessions, rig.svc)
+            assert scanned.wait(5)
+            assert owner.get("async-completions")["events"] == []
+            confirm(entry)
+
+        monkeypatch.setattr(completions, "deliver", observe)
+        monkeypatch.setattr(store, "_confirm", between_commits)
+        watcher = None
+        try:
+            # Publish the same final row through the real checkpoint writer.
+            # Confirming it never creates a new station_event row.
+            with store.change(key):
+                pass
+            assert completions._page(rig.svc, 0) == page
+            assert retried.wait(6)
+        finally:
+            if watcher:
+                watcher.cancel()
+        path = "async-completions?session_id=" + sid
+        [event] = owner.get(path)["events"]
+        assert event["identifier"] == key and event["delivery_status"] == "delivered"
+        portal.call(completions.deliver, rig.svc, key)
+        assert [e["id"] for e in owner.get(path)["events"]] == [event["id"]]
+        assert len(rig.sent) == 1
+
+
 def test_deliver_resume_once_current_owner_only(rig, monkeypatch):
     rig.remote = "completed"
     with rig.server() as s:
