@@ -217,8 +217,14 @@ for (const switchUser of [false, true]) {
     await shown.promise;
     assert.equal((await f.act('list')).sites[0].status, 'authorizing');
     assert.equal(f.pages(), 1);
+    const before = f.calls.length;
     await assert.rejects(f.access(id, binding), { status: 503 });
-    await assert.rejects(f.act('mount', id, { binding }));
+    // A periodically refreshed sidebar must pause, not retire the live editor.
+    await assert.rejects(f.act('workspace', id, { binding }), { status: 503 });
+    await assert.rejects(f.act('mount', id, { binding }), { status: 503 });
+    await assert.rejects(f.act('workspace', id, { binding: 'obsolete' }), { status: 409 });
+    assert.equal(f.calls.length, before);
+    assert.equal(f.pages(), 1);
     decision.resolve(switchUser);
     if (switchUser) {
       const { sites: [next] } = await attempt;

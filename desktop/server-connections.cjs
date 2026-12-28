@@ -420,7 +420,8 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
       return !closed && next && (next.live || renewing.has(next)) &&
         inference.binding(next) === expected;
     };
-    expect(studio && !pending.has(id) && valid(), invalid);
+    expect(studio && valid(), invalid);
+    if (pending.has(id)) throw new SiteError('正在核对站点账号，请稍后重试', 503);
     const previous = [...pages.values()].find(p => p.id === id && p.binding === expected);
     if (previous) return previous.origin;
     if (openingPages.has(expected)) return openingPages.get(expected);
@@ -480,7 +481,9 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
       return snapshot();
     }
     if (action === 'workspace') {
-      expect(rows.get(id) === row && !pending.has(id), invalid);
+      // workspace() validates the binding and uses the same authorization gate
+      // as page reads. A pending account choice is a pause, not a revocation.
+      expect(rows.get(id) === row, invalid);
       const workspace = await inference.workspace(payload);
       if (rows.get(id) === row && !row.offline) workspaceSeen.set(row, clock());
       return { ...snapshot(), workspace };
