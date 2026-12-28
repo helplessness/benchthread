@@ -1504,11 +1504,14 @@ export default function App(props: AppProps) {
             }}</For>
             <For each={companionTabs().filter(isPageView)}>{tab => {
               const page=()=>companionPage(tab);
+              // A collapsed inspector remembers its tab across session changes.
+              // Keep site notifications in the shell, not a hidden board scan.
+              const taskVisible = () => companionView() === tab && (!namedSite || inspectorVisible());
               return <>
-                <WorkspaceSlot active={companionView()===tab && page()==='jobs'}><Suspense fallback={<LazyPanelFallback/>}><SymphonyWorkspace jobsOnly
-                  active={companionView()===tab && page()==='jobs'}
+                <WorkspaceSlot active={taskVisible() && page()==='jobs'}><Suspense fallback={<LazyPanelFallback/>}><SymphonyWorkspace jobsOnly
+                  active={taskVisible() && page()==='jobs'}
                   focusRequest={searchRecordFocus()?.kind==='job'?searchRecordFocus():undefined} onDismissFocus={clearJobFocus}/></Suspense></WorkspaceSlot>
-                <WorkspaceSlot active={companionView()===tab && page()==='symphony'}><Suspense fallback={<LazyPanelFallback/>}><SymphonyWorkspace active={companionView()===tab}/></Suspense></WorkspaceSlot>
+                <WorkspaceSlot active={taskVisible() && page()==='symphony'}><Suspense fallback={<LazyPanelFallback/>}><SymphonyWorkspace active={taskVisible()}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='review'} scroll><Suspense fallback={<LazyPanelFallback/>}><HumanReviewPanel active={companionView()===tab} focusRequest={reviewRequest()}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='runtime-workflow'} scroll><Suspense fallback={<LazyPanelFallback/>}><WorkflowWorkspacePanel mode="temporary" active={companionView()===tab} focusRequest={workflowRequest()}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='workflow'} scroll><Suspense fallback={<LazyPanelFallback/>}><WorkflowWorkspacePanel mode="templates" active={companionView()===tab} focusRequest={workflowRequest()}/></Suspense></WorkspaceSlot>
