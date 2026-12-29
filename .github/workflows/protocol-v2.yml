@@ -14,7 +14,7 @@ on:
       - "packages/**"
       - "evals/**"
       - "packaging/**"
-      - "docs/*.md"
+      - "docs/**"
       - "README.md"
       - "LICENSE"
       - "pyproject.toml"
@@ -28,7 +28,7 @@ on:
       - ".gitignore"
       - ".github/workflows/protocol-v2.yml"
   push:
-    branches: [main]
+    branches: [main, new]
     paths:
       - "tcode_agent/**"
       - "tests/**"
@@ -41,7 +41,7 @@ on:
       - "packages/**"
       - "evals/**"
       - "packaging/**"
-      - "docs/*.md"
+      - "docs/**"
       - "README.md"
       - "LICENSE"
       - "pyproject.toml"

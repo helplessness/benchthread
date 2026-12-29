@@ -22,6 +22,15 @@ def test_each_trigger_covers_single_file_changes(event):
         p0_ci.routing(body, p0_ci.SAMPLES)
 
 
+@pytest.mark.parametrize("branch", ["main", "new"])
+def test_push_includes_development_and_release_branches(branch):
+    body = workflow()
+    assert branch in p0_ci.routing(body, p0_ci.SAMPLES)["branches"]
+    body["on"]["push"]["branches"].remove(branch)
+    with pytest.raises(ValueError, match="push"):
+        p0_ci.routing(body, p0_ci.SAMPLES)
+
+
 @pytest.mark.parametrize("job", p0_ci.COMMANDS)
 def test_no_skipped_regression_jobs(job):
     body = workflow()

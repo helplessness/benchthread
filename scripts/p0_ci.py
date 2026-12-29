@@ -25,7 +25,7 @@ desktop/scripts/build-backend-mac.sh packages/artifact-sdk/tests/test_compute_wo
 tcode_agent/artifact_transport.py examples/third_party_mcp/server.py
 tcode_agent/cli.py tests/p0/test_entrypoints.py tests/test_runtime_boundaries.py
 plugins/paper_research_workflow/plugin.py config/templates/mcp_agent_config.example.json
-pyproject.toml requirements.lock .gitignore""".split() + [WORKFLOW] + [
+pyproject.toml requirements.lock .gitignore docs/RUNNING.md""".split() + [WORKFLOW] + [
     f"tcode_agent/{name}" for name in """
     server/launcher.py server/side_chat_context.py server/project_roots.py
     checkpoint/state.py workspace_lifecycle.py workspace/file_transfer.py
@@ -71,7 +71,9 @@ def routing(workflow, samples):
                             command + " --report build/p0-compose.json") for r in runs),
                   f"missing required command in {name}: {command}")
     rules = workflow["on"]
-    check(rules["push"].get("branches") == ["main"], "push must cover main")
+    check(set(rules["push"]) == {"branches", "paths"}
+          and set(rules["push"]["branches"]) == {"main", "new"},
+          "push must cover main and new")
     check(set(rules["pull_request"]) == {"paths"}, "unexpected PR filter")
     matched = {}
     for event in ("pull_request", "push"):
@@ -85,7 +87,7 @@ def routing(workflow, samples):
             hits = [p for p in patterns if fnmatch.fnmatchcase(path, p)]
             check(hits, f"{event} does not trigger for {path}")
             matched[event][path] = hits[0]
-    return {"events": matched, "jobs": COMMANDS}
+    return {"branches": rules["push"]["branches"], "events": matched, "jobs": COMMANDS}
 
 
 def check_collection(required, tracked, ignored, nodes):
