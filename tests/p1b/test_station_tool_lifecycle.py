@@ -79,6 +79,21 @@ def test_whole_service_delete_preserves_retired_methods_terminal_history(station
     assert call(admin, ref) == final
 
 
+def test_presentation_metadata_changes_preserve_contract_and_grants(station):
+    lab, admin, spec, _ = station
+    admin.call(PATH, "PUT", **settings())
+    configure(admin, integrations=True)
+    old, = admin.get(TARGETS)["targets"]
+    spec["toolDescriptions"] = {TOOL: "Add a list of whole numbers.", "ghost": "unknown"}
+    admin.call(PATH, "PUT", **settings(token=""))
+    current, = admin.get(TARGETS)["targets"]
+    assert current == {**old, "description": "Add a list of whole numbers."}
+    assert admin.get("mcp/config")["servers"][0]["tool_policies"][TOOL]["integrations"]
+    spec["toolDescriptions"] = {TOOL: {"unexpected": "unsupported"}}
+    admin.call(PATH, "PUT", **settings(token=""))
+    assert admin.get(TARGETS)["targets"] == [old]
+
+
 def test_one_two_one_history_and_removed_read_only(station):
     lab, admin, spec, _ = station
     admin.call(PATH, "PUT", **settings())

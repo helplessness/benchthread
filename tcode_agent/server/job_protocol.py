@@ -71,6 +71,25 @@ def _schema(value):
     return value
 
 
+def _constraint_message(error):
+    """Explain simple presence choices without exposing values or schema text."""
+    rule = error.validator
+    if rule in ("anyOf", "oneOf") and 2 <= len(error.validator_value) <= 6:
+        names = []
+        for branch in error.validator_value:
+            if not isinstance(branch, dict) or set(branch) != {"required"} or len(branch["required"]) != 1:
+                break
+            name, = branch["required"]
+            if name not in error.schema.get("properties", {}) or not re.fullmatch(r"[\w-]{1,64}", name):
+                break
+            names.append(name)
+        else:
+            if len(names) == len(set(names)):
+                choice = "只能提供其中一项" if rule == "oneOf" else "至少提供其中一项"
+                return "、".join(names) + " " + choice
+    return f"不符合 {rule} 约束"
+
+
 def _errors(schema, arguments):
     errors = []
     for error in islice(Draft202012Validator(schema).iter_errors(arguments), 20):
@@ -79,7 +98,7 @@ def _errors(schema, arguments):
             errors.extend({"field": ".".join(filter(None, (path, field))), "message": "缺少必填字段"}
                           for field in error.validator_value if field not in error.instance)
         else:
-            errors.append({"field": path or "arguments", "message": f"不符合 {error.validator} 约束"})
+            errors.append({"field": path or "arguments", "message": _constraint_message(error)})
     return errors[:20]
 
 
@@ -177,6 +196,20 @@ async def read_async_declaration(client):
     if not isinstance(declaration, dict) or declaration.get("version") != 1:
         raise ValueError("服务未发布受支持的异步声明")
     return declaration
+
+
+def tool_descriptions(declaration):
+    """Optional display data for known methods only. Never an execution input."""
+    notes = declaration.get("toolDescriptions")
+    if not isinstance(notes, dict):
+        return {}
+    result = {}
+    for tool in declaration["tools"]:
+        name = tool["name"]
+        value = notes.get(name)
+        if isinstance(value, str) and len(value) <= 240 and value.isprintable() and value.strip():
+            result[name] = value.strip()
+    return result
 
 
 def _wire(data):
@@ -372,6 +405,8 @@ class JobProtocol:
             _file_contract(name, n, tool.get("files", []))
         target.update(execution=execution, tools=tools)
         target["version"] = _digest(target)[:24]
+        if descriptions := tool_descriptions(declaration):
+            target["tool_descriptions"] = descriptions
         return target
 
     def static_targets(self, entries=None):
@@ -472,6 +507,7 @@ class JobProtocol:
             published = self.published_entries(entries).get(server)
             if published:
                 target = await self.published_target(server, published, self.scope(data))
+                descriptions = target.pop("tool_descriptions", {})
                 tool = next((t for t in target["tools"] if t["name"] == name), None)
                 if tool and _literal(tool):
                     # A new sibling, removal or reordering must not invalidate
@@ -479,6 +515,8 @@ class JobProtocol:
                     target = {k: v for k, v in target.items() if k != "version"}
                     target["tools"] = [tool]
                     target["version"] = _digest(target)[:24]
+                if tool and not submitting and name in descriptions:
+                    tool = {**tool, "description": descriptions[name]}
             elif target := self.static_targets(entries).get(server):
                 from ..mcp.personal_binding import allows_owner
                 if not allows_owner(target, *self.scope(data)[:2]):
@@ -520,8 +558,12 @@ class JobProtocol:
                 entry = self.published_entries(entries).get(server)
                 if entry:
                     target = await self.published_target(server, entry, self.scope(data))
-                    return {"ok":True, "tools":len(target["tools"]), "tool_names":[tool["name"] for tool in target["tools"]], "target_version":target["version"],
-                            "compute_authorized": bool(target.get("account_compute"))}
+                    result = {"ok": True, "tools": len(target["tools"]), "target_version": target["version"],
+                              "tool_names": [tool["name"] for tool in target["tools"]],
+                              "compute_authorized": bool(target.get("account_compute"))}
+                    if "tool_descriptions" in target:
+                        result["tool_descriptions"] = target["tool_descriptions"]
+                    return result
                 target = self.static_targets(entries).get(server)
                 if target and allows_owner(target, *self.scope(data)[:2]):
                     from ..mcp.apps import tool_is_visible_to_model
@@ -538,6 +580,8 @@ class JobProtocol:
                       "required": schema.get("required", []), "validation": {"valid": not errors, "errors": errors}}
             if data.get("detail") == "full":
                 result["input_schema"] = schema
+            if isinstance(tool.get("description"), str) and tool["description"].isprintable():
+                result["description"] = tool["description"][:240]
             if "files" in tool or "credential_binding" in target:
                 # Site-managed entries already require an explicit list at admission. Legacy
                 # personal connections have historically omitted files for JSON-only tools.

@@ -126,6 +126,26 @@ def test_station_reports_the_same_safe_field_before_admission(sites, tmp_path):
         assert not web.get("v1/compute/jobs")["jobs"]
 
 
+@pytest.mark.parametrize("rule,values,reason", [
+    ("anyOf", {}, "至少提供其中一项"),
+    ("oneOf", {"document": "private-value", "text": "private-value"}, "只能提供其中一项"),
+])
+def test_choice_errors_explain_declared_alternatives_without_echoing_input(rule, values, reason):
+    from tcode_agent.server.compute.catalog import FieldError, validate_parameters
+
+    schema = {"type": "object", "properties": {"document": {}, "text": {}},
+              rule: [{"required": ["document"]}, {"required": ["text"]}]}
+    with pytest.raises(FieldError) as exc:
+        validate_parameters(schema, values)
+    message = exc.value.public()["message"]
+    assert "document" in message and "text" in message and reason in message
+    assert "private-" not in message
+    schema[rule] = [{"required": ["undeclared"]}, {"required": ["other"]}]
+    with pytest.raises(FieldError) as exc:
+        validate_parameters(schema, {})
+    assert "undeclared" not in str(exc.value.public())
+
+
 def test_external_grants_rotate_revoke_and_cannot_use_account(sites, tmp_path):
     with sites(**registry(tmp_path)) as s:
         web = s.owner()

@@ -53,6 +53,8 @@ def _token(row):
 
 
 def _compile(name, row):
+    from ..job_protocol import tool_descriptions
+
     settings = row["site_async"]
     raw = settings["declaration"]
     require(raw["server"] == name and raw["version"] == 1 and type(raw["version"]) is int)
@@ -65,6 +67,7 @@ def _compile(name, row):
     target = dict(id="mcp", connection=endpoint, execution=raw["execution"], tools=tools)
     declaration = dict(version=1, targets=[target])
     ids = identities(name, settings)
+    descriptions = tool_descriptions(raw)
     for tool in tools:
         method = tool["name"]
         key = ids[method]
@@ -82,6 +85,8 @@ def _compile(name, row):
             require(re.fullmatch(r"[a-f0-9]{32}", policy["app_generation"]))
             mapping.update(integrations=True, app_generation=policy["app_generation"])
         compiled = _entry(mapping, declaration=declaration, bearer=_token(row))
+        if method in descriptions:
+            compiled.info["description"] = descriptions[method]
         if key != name:
             compiled.info["server"] = name
         yield compiled

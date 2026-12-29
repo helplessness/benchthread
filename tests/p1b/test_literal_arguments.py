@@ -170,6 +170,13 @@ def test_local_declaration_is_selected_per_method_and_legacy_keeps_its_grammar(m
     query = {"target_server": "math", "target_tool": "convert", "tenant_id": "t", "user_id": "u"}
     observed = asyncio.run(broker.describe(query))
     assert observed["ok"] and observed["literal_arguments"] and observed["files"] == []
+    live["toolDescriptions"] = {"convert": "Convert the supplied rows.", "unknown": "not published"}
+    assert asyncio.run(broker.describe(query)) == {**observed, "description": "Convert the supplied rows."}
+    connection_info = asyncio.run(broker.describe({**query, "target_tool": None, "detail": "connection"}))
+    assert connection_info["tool_descriptions"] == {"convert": "Convert the supplied rows."}
+    _, bound = asyncio.run(broker.tool({**query, "target_version": observed["target_version"]}, submitting=True))
+    assert "description" not in bound
+    del live["toolDescriptions"]
     live["tools"].insert(0, declaration("provider", [Tool(count, files={})], "1")["tools"][0])
     assert asyncio.run(broker.describe(query)) == observed
     live["tools"].reverse()

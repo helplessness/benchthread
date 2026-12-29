@@ -31,6 +31,12 @@ def test_push_includes_development_and_release_branches(branch):
         p0_ci.routing(body, p0_ci.SAMPLES)
 
 
+@pytest.mark.parametrize("unrelated", ["docs/notes/private.md", "requirements/archive.txt"])
+def test_ci_single_star_does_not_match_subdirectories(unrelated):
+    with pytest.raises(ValueError, match="does not trigger"):
+        p0_ci.routing(workflow(), [unrelated])
+
+
 @pytest.mark.parametrize("job", p0_ci.COMMANDS)
 def test_no_skipped_regression_jobs(job):
     body = workflow()

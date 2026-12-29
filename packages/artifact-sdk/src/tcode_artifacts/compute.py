@@ -243,9 +243,22 @@ def declaration(name, tools, revision):
             or not 0 < len(tools) <= 100 or len({t.name for t in tools}) != len(tools)):
         raise ValueError("invalid service identity or duplicate method")
     entries = []
+    descriptions = {}
     for tool in tools:
         entry = deepcopy(tool.entry)
         entry["inputSchema"]["x-tcode-arguments"] = "literal"
         entry["inputSchema"]["x-execution-revision"] = fingerprint(name, revision, entry)
         entries.append(entry)
-    return dict(version=1, server=name, execution=EXECUTION.copy(), tools=entries)
+        # Publish only the callable's public summary line, never inherited
+        # documentation, internal notes or anything in the execution digest.
+        doc = tool.fn.__doc__ if inspect.isroutine(tool.fn) else None
+        if isinstance(doc, str) and doc.strip():
+            line = " ".join(doc.strip().splitlines()[0].split())[:240]
+            if line and line.isprintable():
+                descriptions[tool.name] = line
+    manifest = dict(version=1, server=name, execution=EXECUTION.copy(), tools=entries)
+    if descriptions:
+        manifest["toolDescriptions"] = descriptions
+        if len(json.dumps(manifest)) > 262144:
+            del manifest["toolDescriptions"]
+    return manifest

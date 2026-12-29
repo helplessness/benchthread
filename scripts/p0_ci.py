@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import hashlib
 import json
 import os
@@ -12,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ".github/workflows/protocol-v2.yml"
@@ -59,6 +58,13 @@ def run(*args, cwd=ROOT, env=None):
     return subprocess.check_output(args, cwd=cwd, env=env).decode().strip()
 
 
+def _matches(path, pattern):
+    if pattern.endswith("/**"):
+        return path.startswith(pattern[:-2])
+    # An anchored path keeps a single star within one directory on every OS.
+    return PurePosixPath("/" + path).match("/" + pattern)
+
+
 def routing(workflow, samples):
     jobs = workflow["jobs"]
     for name, commands in COMMANDS.items():
@@ -81,10 +87,10 @@ def routing(workflow, samples):
         # Only the simple positive filters used here. Refuse to guess negation,
         # branch exclusions or a one-level '*' spanning a path separator.
         check(all(not p.startswith("!") and ("*" not in p or p.endswith("/**")
-                  or p == "requirements*") for p in patterns), "unsupported event pattern")
+                  or p in ("docs/*.md", "requirements*")) for p in patterns), "unsupported event pattern")
         matched[event] = {}
         for path in sorted(set(samples)):
-            hits = [p for p in patterns if fnmatch.fnmatchcase(path, p)]
+            hits = [p for p in patterns if _matches(path, p)]
             check(hits, f"{event} does not trigger for {path}")
             matched[event][path] = hits[0]
     return {"branches": rules["push"]["branches"], "events": matched, "jobs": COMMANDS}

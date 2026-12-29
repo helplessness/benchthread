@@ -7,10 +7,25 @@ import pytest
 from pydantic import BaseModel, Field, model_validator
 
 from tcode_artifacts import _job_store as receipts
-from tcode_artifacts.compute import File, Tool
+from tcode_artifacts.compute import File, Tool, declaration
 from tcode_artifacts.compute_worker import Worker
 from tcode_artifacts.personal_tokens import PersonalTokens
 from tcode_artifacts.space import Problem
+
+
+def test_callable_summary_does_not_revise_execution_or_expand_internal_notes():
+    def increment(value: int):
+        """Add one to the input.
+
+        Internal comment for maintainers.
+        """
+        return {"value": value + 1}
+
+    first = declaration("counter", [Tool(increment, files={})], "rev")
+    assert first["toolDescriptions"] == {"increment": "Add one to the input."}
+    increment.__doc__ = None
+    second = declaration("counter", [Tool(increment, files={})], "rev")
+    assert first["tools"] == second["tools"] and "toolDescriptions" not in second
 
 
 def recorded(worker, key, route="lab", owner=""):

@@ -311,6 +311,7 @@ def test_only_verified_preflight_rejection_can_report_not_sent(target, monkeypat
 
 
 def test_site_catalog_only_while_current_and_no_cross_session_or_implicit_grants(target, monkeypatch):
+    target["description"] = "Compare the provided index and source."
     monkeypatch.setattr(chat, "subject", lambda actor: ("site", "tenant", "subject"))
     monkeypatch.setattr(MCPManager, "_initialized", True)
     monkeypatch.setattr(MCPManager, "_clients", {})
@@ -338,6 +339,7 @@ def test_site_catalog_only_while_current_and_no_cross_session_or_implicit_grants
                 assert validate_tool_arguments(read, args).accepted
                 answer = await read.execute(args, ctx)
                 assert not answer.error and "compare" in answer.output
+                assert target["description"] in answer.output
             for args in (dict(route, path="/local"), dict(route, target_server="other"),
                          dict(input=route, other=True), dict(input_config=route, input=route)):
                 assert not validate_tool_arguments(read, args).accepted
