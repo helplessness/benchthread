@@ -1,6 +1,8 @@
 """No external network is needed to exercise the address policy."""
 import asyncio
 import ssl
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import certifi
 import httpx
@@ -9,6 +11,7 @@ import pytest
 from tcode_agent.mcp.site_targets import same_service
 from tcode_agent.providers.site_transport import StationTransport, mcp_endpoint, private_destination
 from tcode_agent.providers.web_model_transport import guarded_client, validate_base_url
+from test_mcp_registry import discovery, settings as job_settings
 
 
 def test_personal_ca_survives_proxy_isolation(monkeypatch, tmp_path):
@@ -52,6 +55,103 @@ def test_personal_ca_survives_proxy_isolation(monkeypatch, tmp_path):
     assert sdk().direct_tls("http://127.0.0.1") == {}
     monkeypatch.delenv("SSL_CERT_FILE")
     assert sdk().direct_tls(url) == {}
+
+
+def _during_probe(monkeypatch, module, attr, request, change):
+    """The competing write has to commit before the network wait finishes."""
+    started, finish = threading.Event(), threading.Event()
+    original = getattr(module, attr)
+
+    async def blocked(*args, **kwargs):
+        started.set()
+        assert await asyncio.to_thread(finish.wait, 10)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(module, attr, blocked)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(request)
+        try:
+            assert started.wait(3)
+            pool.submit(change).result(timeout=3)
+        finally:
+            finish.set()
+        first.result(timeout=4)
+
+
+@pytest.mark.parametrize("logout", [False, True])
+def test_model_probe_does_not_delay_rotation_or_logout(lab, monkeypatch, logout):
+    from tcode_agent.server import web_model_api
+
+    async def healthy(**options):
+        return {"ok": True, "reason": "", "tested_at": "2026-01-01T00:00:00+00:00"}
+
+    monkeypatch.setattr(web_model_api, "probe_model", healthy)
+    owner = lab.owner()
+    config = dict(name="Test", protocol="openai_compatible", base_url="https://models.example.org/v1",
+                  models=["original"])
+    owner.call("config/web-models/services", **config, api_key="old")
+    row, = owner.get("config/web-models")["services"]
+    other = lab.owner()
+    probe = dict(ref="web-model-" + row["id"] + "/original", purpose="text")
+
+    def change():
+        if logout:
+            owner.call("auth/logout")
+        else:
+            other.call("config/web-models/services", id=row["id"], **config, api_key="new")
+
+    _during_probe(monkeypatch, web_model_api, "probe_model",
+                  lambda: owner.call("config/web-models/test", **probe, status=401 if logout else 409), change)
+    latest, = other.get("config/web-models")["services"]
+    assert not latest.get("results")
+    assert other.call("config/web-models/test", **probe)["ok"]
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_slow_discovery_cannot_block_disable_or_restore_a_disabled_service(sites, tmp_path, monkeypatch, edit):
+    from tcode_agent.server import direct_mcp
+
+    async def tools(name, row):
+        return [dict(name="preview", title="preview", description="preview",
+                     inputSchema=dict(type="object", properties={}), output="json")]
+
+    monkeypatch.setattr(direct_mcp, "_discover", tools)
+    with sites(TCODE_MCP_CONFIG=str(tmp_path / "lab/mcp.json")) as lab:
+        owner, other = lab.owner(), lab.owner()
+        path = "mcp/config/new-sample"
+        settings = dict(url="http://127.0.0.1:17803/mcp", site_direct=True, members=["*"])
+        owner.call(path, "PUT", enabled=True, **settings, token="station." + "x" * 40)
+
+        def read_or_save():
+            if edit:
+                owner.call(path, "PUT", enabled=True, **settings, token="station." + "y" * 40, status=409)
+            else:
+                owner.call(path + "/test", status=409)
+
+        _during_probe(monkeypatch, direct_mcp, "_discover", read_or_save,
+                      lambda: other.call(path, "PUT", enabled=False, **settings))
+        other.call(path + "/test", status=409)
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_late_job_protocol_discovery_cannot_publish_an_old_token(sites, tmp_path, discovery, monkeypatch, edit):
+    from tcode_agent.server.compute import mcp_config
+
+    with sites(TCODE_MCP_CONFIG=str(tmp_path / "lab/mcp.json")) as lab:
+        owner, other = lab.owner(), lab.owner()
+        path = "mcp/config/sum"
+        owner.call(path, "PUT", **job_settings())
+
+        def read_or_save():
+            if edit:
+                owner.call(path, "PUT", status=409, **job_settings(token="late" * 12))
+            else:
+                owner.call(path + "/test", status=409)
+
+        _during_probe(monkeypatch, mcp_config, "_discover", read_or_save,
+                      lambda: other.call(path, "PUT", **job_settings(token="", enabled=False)))
+        assert owner.get("v1/compute/targets") == {"targets": []}
+        other.call(path + "/test", status=409)
 
 
 def test_instance_admin_can_test_saved_model_without_a_command_runner(sites, monkeypatch):

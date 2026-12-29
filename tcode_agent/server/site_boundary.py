@@ -334,6 +334,22 @@ class SiteGate:
                     # /space/renew (lookup in the POST body). Holding this lock would deadlock.
                     mutations.release()
                     acquired = False
+                elif value and (path == "/api/config/web-models/test" or path.startswith("/api/mcp/config/")):
+                    # The handler opts in only around read-only network I/O.
+                    # Admission and the version-checked write stay serialized.
+                    @contextlib.asynccontextmanager
+                    async def probe_window():
+                        nonlocal acquired
+                        require(acquired, 409, "重复的服务检查")
+                        mutations.release()
+                        acquired = False
+                        yield
+                        await mutations.acquire()
+                        acquired = True
+                        await asyncio.to_thread(value.check)
+                        require(await asyncio.to_thread(identity.is_admin, value.user))
+
+                    scope["state"]["site_probe_window"] = probe_window
             # The second admission must inspect the actual transport too. Only
             # normalize the scheme once the peer and both admissions passed.
             scope["scheme"] = "wss" if socket else "https"
@@ -395,6 +411,7 @@ class SiteGate:
             detail = exc.detail if isinstance(exc, HTTPException) else "暂时无法核对站点身份"
             await self.reject(scope, receive, send, status, detail)
         finally:
+            scope.get("state", {}).pop("site_probe_window", None)
             if stream is not None:
                 stream.close()
             if marker is not None:

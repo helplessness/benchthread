@@ -7,6 +7,7 @@ import os
 import re
 import struct
 import zlib
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from random import SystemRandom
 from urllib.parse import urlsplit
@@ -337,7 +338,7 @@ async def test_model(request: Request):
     if _test_lock.locked():
         raise HTTPException(429, "已有模型正在测试，请稍候")
     try:
-        async with _test_lock:
+        async with _test_lock, getattr(request.state, "site_probe_window", nullcontext)():
             result = await probe_model(base=base, key=key, protocol=protocol, model=model, purpose=purpose,
                                        api_mode=mode, trusted_config=service is None)
     except ValueError as exc:

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+from contextlib import nullcontext
 from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
@@ -291,8 +292,11 @@ async def discover_mcp_files(request: Request):
 
 @router.put("/{name}")
 async def put_mcp_config(name: str, request: Request):
-    # Discovery/registration now await network I/O between reading and writing.
-    # Serialize edits so another save/delete cannot be lost in that interval.
+    # Named sites use SiteGate for edits. Never hold this second lock
+    # across a discovery that must reacquire the gate to commit.
+    if hasattr(request.state, "site_probe_window"):
+        return await _put_mcp_config(name, request)
+    # Independent local configurations still serialize the whole edit.
     async with _edit_lock:
         return await _put_mcp_config(name, request)
 
@@ -314,11 +318,14 @@ async def test_mcp_service(name: str, request: Request):
     entry = effective_config(_read()).get(name)
     if name.startswith("$") or not isinstance(entry, dict):
         raise HTTPException(404, "未找到此 MCP 服务")
-    if "site_direct" in entry:
+    if "site_direct" in entry or "site_async" in entry:
         from . import direct_mcp
-        return await direct_mcp.check(name, entry, require_current_user(request))
-    if "site_async" in entry:
-        return await station_mcp.check(name, entry, require_current_user(request))
+        service = direct_mcp if "site_direct" in entry else station_mcp
+        async with getattr(request.state, "site_probe_window", nullcontext)():
+            result = await service.check(name, entry, require_current_user(request))
+        if _read().get(name) != entry:
+            raise HTTPException(409, "检查期间服务配置已变化，请刷新后重试")
+        return result
     _ordinary_edit()
     _check_binding(entry, request)
     if not personal_transport_allowed(entry):
@@ -398,11 +405,13 @@ async def _put_mcp_config(name: str, request: Request):
     config = _read()
     if "site_direct" in payload or "site_direct" in (config.get(name) or {}):
         from . import direct_mcp
-        direct = await direct_mcp.prepare(name, payload, config, require_current_user(request))
+        async with getattr(request.state, "site_probe_window", nullcontext)():
+            direct = await direct_mcp.prepare(name, payload, config, require_current_user(request))
         direct_mcp.save(name, direct, config, request, _write)
         return {"saved": True, "server": await _public_scoped(name, direct, request)}
     if "site_async" in payload or name in station_mcp.managed(config):
-        row = await station_mcp.prepare(name, payload, config, require_current_user(request))
+        async with getattr(request.state, "site_probe_window", nullcontext)():
+            row = await station_mcp.prepare(name, payload, config, require_current_user(request))
         station_mcp.save(name, row, config, request, _write)
         return {"saved": True, "server": await _public_scoped(name, row, request)}
     _ordinary_edit()
