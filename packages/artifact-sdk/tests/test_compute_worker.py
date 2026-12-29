@@ -13,6 +13,22 @@ from tcode_artifacts.personal_tokens import PersonalTokens
 from tcode_artifacts.space import Problem
 
 
+def test_matching_hint_is_not_a_new_constraint_for_existing_declarations():
+    def count(source: Path):
+        return 1
+
+    old = Tool(count, files={"source": File(extensions=(".txt",))})
+    new = Tool(count, files={"source": File(extensions=(".txt",), enforce_extensions=True)})
+    props = old.entry["inputSchema"]["properties"]["source"]
+    assert "x-enforce-file-extensions" not in props
+    assert new.entry["inputSchema"]["properties"]["source"] == {
+        **props, "x-enforce-file-extensions": True,
+    }
+    assert old.required_formats == {} and new.required_formats == {"source": (".txt",)}
+    with pytest.raises(ValueError):
+        File(enforce_extensions=True)
+
+
 def test_callable_summary_does_not_revise_execution_or_expand_internal_notes():
     def increment(value: int):
         """Add one to the input.

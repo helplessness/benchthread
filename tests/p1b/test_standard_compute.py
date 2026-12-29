@@ -39,7 +39,7 @@ def render(text: str, *, output_dir: str):
 def concatenate(items: list[str], *, output_dir: str, separator: str = '|'):
     Path(output_dir, 'text.txt').write_text(separator.join(Path(p).read_text() for p in items))
 
-text_file = File(extensions=('.txt',))
+text_file = File(extensions=('.txt',), enforce_extensions=True)
 TOOLS = [Tool(facts, files={}), Tool(length, files={'source': text_file}),
          Tool(render, files={}, output='artifact-bundle-v1'),
          Tool(concatenate, files={'items': text_file}, output='artifact-bundle-v1')]

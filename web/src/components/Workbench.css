@@ -812,6 +812,9 @@ html.studio-theme .usage-activity button[aria-pressed=true] {
   color:var(--bench-muted); font-size:13px; pointer-events:auto;
 }
 .station-chips { display:flex; align-items:center; gap:6px; overflow-x:auto }
+.station-file-use { display:flex; align-items:center; gap:7px; font-size:13px; padding:4px 0 7px; cursor:pointer }
+.station-file-use bdi { overflow-wrap:anywhere }
+.station-file-use input { flex:none; accent-color:var(--bench-accent) }
 .station-chips span { display:flex; flex:none; align-items:center; gap:4px; padding-inline:9px 2px;
   max-width:70%; border-radius:8px; background:var(--bench-hover); color:var(--bench-text) }
 .station-chips bdi,.station-pick bdi { min-width:0; white-space:nowrap; text-overflow:ellipsis; overflow:hidden }

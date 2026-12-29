@@ -166,7 +166,8 @@ class Worker:
                     if phase == "running":
                         with tempfile.TemporaryDirectory(dir=directory) as temp:
                             work = Path(temp)
-                            args = prepare(files, tool.entry["files"], data["args"], work / "inputs")
+                            args = prepare(files, tool.entry["files"], data["args"], work / "inputs",
+                                           required_formats=tool.required_formats)
                             if self.stop.is_set():
                                 return
                             out = work / "outputs"

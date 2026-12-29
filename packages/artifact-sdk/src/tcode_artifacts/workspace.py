@@ -45,14 +45,26 @@ def input_layout(fields, arguments):
     return unique, slots
 
 
-def prepare(files, fields, arguments, root):
+def prepare(files, fields, arguments, root, *, required_formats=None):
     """Only explicit references, including ordered lists. Repeated versions are read once."""
     refs, slots = input_layout(fields, arguments)
+    # A version can fill multiple roles. Check every strict role (including
+    # every directory member) before the first body read. Reuse each stat.
+    checked = {}
+    for key, extensions in (required_formats or {}).items():
+        slot = slots.get(key, [])
+        suffixes = tuple(ext.lower() for ext in extensions)
+        for index in slot if isinstance(slot, list) else (slot,):
+            if index not in checked:
+                checked[index] = files.stat(refs[index])
+            members = checked[index]['manifest']['files']
+            require(members and all(m['relative_path'].lower().endswith(suffixes) for m in members),
+                    400, 'wrong_file_format')
     root = Path(root)
     root.mkdir(mode=0o700)
     paths = []
     for index, ref in enumerate(refs):
-        receipt = files.stat(ref)
+        receipt = checked[index] if index in checked else files.stat(ref)
         leaf = name(receipt['manifest']['name'], leaf=True)
         dest = root / f'item-{index}' / leaf
         files.materialize(ref, dest)

@@ -44,13 +44,16 @@ def _error_field(error):
 
 @dataclass(frozen=True)
 class File:
-    """Only declare file roles. Cardinality and optionality come from the callable."""
+    """Declare file roles. Extensions guide chat matching unless explicitly enforced."""
 
     kind: str = "file"
     extensions: tuple[str, ...] = ()
     title: str = ""
+    enforce_extensions: bool = False
 
     def __post_init__(self):
+        if type(self.enforce_extensions) is not bool or self.enforce_extensions and not self.extensions:
+            raise ValueError("enforcing formats requires file extensions")
         if self.kind not in {"file", "directory", "file_or_directory"}:
             raise ValueError("unsupported file kind")
         if any(not re.fullmatch(r"\.[a-zA-Z0-9.]+", s) for s in self.extensions):
@@ -84,6 +87,8 @@ class File:
             ref = dict(type="array", minItems=minimum, maxItems=limit, items=ref)
         if self.extensions:
             ref["x-file-extensions"] = list(self.extensions)
+        if self.enforce_extensions:
+            ref["x-enforce-file-extensions"] = True
         if self.title:
             ref["title"] = self.title
         return ref
@@ -185,6 +190,7 @@ class Tool:
             pointers.append(dict(pointer="/" + key, kind=field.kind, transport="artifact"))
         Draft202012Validator.check_schema(schema)
         self._validator = Draft202012Validator(schema)
+        self.required_formats = {k: tuple(f.extensions) for k, f in files.items() if f.enforce_extensions}
         self.entry = dict(name=self.name, inputSchema=schema, files=pointers,
                           argumentStyle="input_config" if self.wrapper else "flat",
                           output=dict(contract=output))

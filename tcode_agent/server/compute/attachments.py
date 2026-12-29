@@ -17,6 +17,7 @@ class Slot:
     repeated: bool
     minimum: int
     maximum: int
+    enforce_extensions: bool
 
     @property
     def label(self):
@@ -52,9 +53,12 @@ def _slot(field, props):
         isinstance(x, str) and re.fullmatch(r"[.][a-zA-Z0-9.]+", x) for x in ext
     )):
         raise ValueError("invalid extension hint")
+    enforce = prop.get("x-enforce-file-extensions", base.get("x-enforce-file-extensions", False))
+    if type(enforce) is not bool or (enforce and not ext):
+        raise ValueError("invalid file format requirement")
     title = prop.get("title") or {"input_file": "文件", "input_directory": "文件夹"}.get(key, key)
     return Slot(key, str(title)[:72], field["kind"],
-                tuple(x.lower() for x in ext or ()), repeated, *file_count_bounds(prop))
+                tuple(x.lower() for x in ext or ()), repeated, *file_count_bounds(prop), enforce)
 
 
 def file_slots(target):

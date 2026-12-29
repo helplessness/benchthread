@@ -28,6 +28,23 @@ class Files:
         dest.write_text(ref['version'])
 
 
+def test_strict_manifest_checks_all_roles_and_members_before_materializing(tmp_path):
+    a = dict(kind='artifact', artifact_id='a', version='one')
+    b = dict(kind='artifact_bundle', bundle_id='b', version='three')
+    fields = [field('items'), field('last'), field('folder', 'directory')]
+    args = dict(items=[a, a], last=a, folder=b)
+    for role in ['last', 'items', 'folder']:
+        files = Files()
+        with pytest.raises(Problem) as problem:
+            prepare(files, fields, args, tmp_path / role, required_formats={role: ('.log',)})
+        assert problem.value.status == 400 and str(problem.value) == 'wrong_file_format'
+        assert all(op == 'stat' for op, _ in files.operations)
+    files = Files()
+    prepare(files, fields, args, tmp_path / 'ok', required_formats={k: ('.TXT',) for k in args})
+    assert [r for op, r in files.operations if op == 'stat'] == [a, b]
+    assert [r for op, r in files.operations if op == 'get'] == [a, b]
+
+
 def test_layout_before_materialization_order_versions_and_directory(tmp_path):
     a = dict(kind='artifact', artifact_id='a', version='one')
     b = dict(a, version='two')

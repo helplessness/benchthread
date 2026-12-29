@@ -1,4 +1,4 @@
-import { MAX_STATION_ATTACHMENTS, sameSiteObject, siteFileLabel } from '../api/computeFiles';
+import { MAX_STATION_ATTACHMENTS, mixedAttachmentSelection, sameSiteObject, siteFileLabel } from '../api/computeFiles';
 import RunningActions from './composer/RunningActions';
 import { namedSite, siteUser } from '../siteSession';
 import { switchingSession } from './sessionSources';
@@ -171,6 +171,10 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   const selectedSkills = () => composerDrafts.get(draftKey()).selectedSkills || [];
   const setSelectedSkills = (names: string[]) => composerDrafts.update(draftKey(), { selectedSkills: names });
   const attachedFiles = () => composerDrafts.get(draftKey()).files;
+  const mixedSelection = createMemo(() => namedSite ? mixedAttachmentSelection(draftKey(), attachedFiles()) : undefined);
+  const [reviewedSelection, setReviewedSelection] = createSignal('');
+  createEffect(on(() => mixedSelection()?.key, () => setReviewedSelection('')));
+  const needsFileReview = () => !!mixedSelection() && mixedSelection()?.key !== reviewedSelection();
   const structureRefs = () => composerDrafts.get(draftKey()).structureRefs || [];
   const setStructureRefs = (refs: StructureRef[]) => composerDrafts.update(draftKey(), { structureRefs: refs });
   const setAttachedFiles = (next: AttachedFile[] | ((previous: AttachedFile[]) => AttachedFile[])) => {
@@ -1444,7 +1448,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
   const localContext = () => desktop && desktopPrincipal() && sessionStore.currentSessionId() && currentWorkspaceId();
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
-    if (switchingSession()) return;
+    if (switchingSession() || needsFileReview()) return;
     const builtin = parseBuiltinCommand(input());
     if (builtin) {
       if ((builtin.name === 'skill' || builtin.name === 'skills') && builtin.arguments) {
@@ -2054,6 +2058,13 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               || selectedRuntimeId() !== 'tcode-native' || modelChangePending() || runtimeChangePending()}/>
         </Show>
         <Show when={namedSite && attachedFiles().some(file => file.siteRef)}>
+          <Show when={mixedSelection()}>{selection =>
+            <label class="station-file-use">
+              <input type="checkbox" checked={!needsFileReview()}
+                onChange={e => setReviewedSelection(e.currentTarget.checked ? selection().key : '')} />
+              <bdi title={selection().label}>{selection().label}</bdi>
+            </label>
+          }</Show>
           <div class="station-chips" aria-label="本轮本站附件">
             <For each={attachedFiles().filter(file => file.siteRef)}>{file =>
               <span><button type="button" class="station-preview" title={file.name} aria-label={`预览附件：${file.name}`}
@@ -2494,7 +2505,7 @@ export default function MessageInput(props: { onOpenSkills?: () => void; onOpenM
               fallback={
                 <ComposerSendButton compact={isMinimalComposer()}
                   disabled={
-                    switchingSession() || Boolean(modelTurnBlock())
+                    switchingSession() || needsFileReview() || Boolean(modelTurnBlock())
                     || reviewingFiles() || Boolean(siteModels.pending())
                     || permissionPending()
                     || agentChangePending()

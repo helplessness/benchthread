@@ -1,6 +1,19 @@
 import type { Target } from './compute';
 import type { Entry, Station, fileSession } from './space';
 export const MAX_STATION_ATTACHMENTS = 64;
+
+// Only the station references are offered to compute tools. Pin a mixed
+// selection to the exact draft and versions, never to the number of chips.
+export function mixedAttachmentSelection(draft: string, files: readonly {
+  id: string; name: string; siteRef?: unknown; path?: string;
+}[]) {
+  const inputs = files.filter(f => f.siteRef);
+  if (!inputs.length || inputs.length === files.length) return;
+  return {
+    key: JSON.stringify([draft, files.map(f => [f.id, f.name, f.path, f.siteRef])]),
+    label: `仅将 ${inputs.length === 1 ? inputs[0].name : inputs.length + ' 个本站附件'} 用于计算，其余 ${files.length - inputs.length} 项仅作参考`,
+  };
+}
 export type Property = { items?: Property; 'x-file-extensions'?: string[]; title?: string; type?: string };
 
 // These are candidate file types only. The server checks the precise version,

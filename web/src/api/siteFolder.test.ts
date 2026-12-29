@@ -1,7 +1,7 @@
 import {afterEach, expect, it, vi} from 'vitest';
 import {fileSession, folderSelection, type Station} from './space';
 import {readSitePreview} from './sitePreview';
-import {acceptsGenericFile, inputTypes, sameSiteObject, uploadDestinations} from './computeFiles';
+import {acceptsGenericFile, inputTypes, mixedAttachmentSelection, sameSiteObject, uploadDestinations} from './computeFiles';
 import type {Target} from './compute';
 
 vi.mock('../siteSession', async importOriginal => ({
@@ -16,6 +16,19 @@ function file(path: string) {
   return Object.defineProperty(value, 'webkitRelativePath', {value:path});
 }
 const ref = {kind:'artifact_bundle',bundle_id:'first',version:'v1',service_id:'s',space_id:'lab'};
+
+it('only asks for mixed attachments and scopes the choice to a particular draft and selection', () => {
+  const note = {id:'1', name:'note.md'};
+  const data = {id:'2', name:'data.txt', siteRef:ref};
+  for (const files of [[], [note], [data], [data, data]]) {
+    expect(mixedAttachmentSelection('a', files)).toBeUndefined();
+  }
+  const pick = mixedAttachmentSelection('a', [note, data])!;
+  expect(pick.label).toContain('data.txt');
+  expect(mixedAttachmentSelection('b', [note, data])?.key).not.toBe(pick.key);
+  expect(mixedAttachmentSelection('a', [{...note, id:'3'}, data])?.key).not.toBe(pick.key);
+  expect(mixedAttachmentSelection('a', [note, {...data, siteRef:{...ref, version:'v2'}}])?.key).not.toBe(pick.key);
+});
 
 it('does not accept hidden files, duplicate names, mixed roots or relative traversal', () => {
   for (const path of ['lab/../data', 'lab/.hidden', 'lab/DATA', 'lab//b', 'other/a', 'a'])

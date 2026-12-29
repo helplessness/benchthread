@@ -100,8 +100,8 @@ def invoke(access, op, **kw):
 
 
 def verify_inputs(access, req, target):
-    # New admissions only. An explicit binding from an API client must pass
-    # the same checks as a chat selection, using the file service's manifest.
+    # New admissions only. Legacy extension lists are matching hints for
+    # chat. Only an explicit requirement constrains an API binding.
     if not req.inputs:
         return 0
     schema = target.info["input_schema"]
@@ -115,7 +115,8 @@ def verify_inputs(access, req, target):
         require(input_fact(item.pointer, info) == item.model_dump(), 409, "input_changed")
         field = item.pointer[1:].split("/")
         manifest = info["manifest"]
-        if not slots[field[0]].accepts(manifest["name"], manifest["kind"], manifest):
+        slot = slots[field[0]]
+        if slot.enforce_extensions and not slot.accepts(manifest["name"], manifest["kind"], manifest):
             raise FieldError(schema, ".".join(field), "文件格式不符合工具声明")
         objects += info["count"]
     return objects
