@@ -101,6 +101,21 @@ def test_each_command_reserves_time_after_discovery(monkeypatch, name, plan):
     assert events == (["discover"] if plan == "during_discovery" else ["discover", "intent", "command"])
 
 
+def test_station_client_initialization_stays_inside_the_discovery_budget(monkeypatch):
+    from tcode_agent.server import job_protocol as protocol
+
+    manager = SimpleNamespace(_resolve_header_environment=lambda raw: raw)
+    monkeypatch.setattr(protocol, "_client_dependencies", lambda: (
+        lambda transport, **kw: kw, lambda url, **kw: kw, manager, lambda _: {},
+    ))
+    endpoint = {"url": "https://mcp.example.org/mcp"}
+    assert protocol._client(endpoint, timeout=30, station=True)["init_timeout"] == 30
+    assert protocol._client(endpoint, timeout=290, station=True)["init_timeout"] == 30
+    assert protocol._client(endpoint, timeout=40)["init_timeout"] == 20
+    local = {"url": "http://127.0.0.1:8080/mcp"}
+    assert protocol._client(local, timeout=40, station=True)["init_timeout"] == 20
+
+
 def test_plain_station_poll_avoids_ca_disk_io_and_keeps_redirects_off(monkeypatch):
     import ssl
     import httpx

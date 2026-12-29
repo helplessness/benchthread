@@ -96,6 +96,7 @@ def test_remote_direct_revoke_during_call_no_replay_or_new_jobs(sites, tmp_path,
     with sites(TCODE_MCP_CONFIG=str(config), TCODE_SITE_MCP_PRIVATE_ENDPOINTS=provider.url) as lab:
         owner = lab.owner()
         owner.call(PATH, "PUT", **payload)
+        assert provider.last_timeout == 30
         assert reserved("third", provider.url + "?alias")
         assert not reserved("third", provider.url + "/another")
         with active(owner) as call:

@@ -133,7 +133,8 @@ async def _discover(name, row):
     url = station_url(row["url"])
     try:
         async with asyncio.timeout(discovery_seconds(url)):
-            async with _client(dict(url=url, token=_token(row)), timeout=10, station=True) as client:
+            timeout = discovery_seconds(url, per_call=True)
+            async with _client(dict(url=url, token=_token(row)), timeout=timeout, station=True) as client:
                 raw = await read_async_declaration(client)
                 require(raw.get("server") == name)
                 row["site_async"]["declaration"] = raw

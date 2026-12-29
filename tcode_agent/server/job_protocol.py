@@ -167,11 +167,17 @@ def _client(target, context=None, timeout=20, *, station=False):
     if context is not None:
         headers.update(render(rules, supplied.get("values", {})))
     options = personal_http_transport_options(target)
+    init_timeout = 20
     if station:
         import httpx
         import ssl
         from ..providers.site_transport import StationTransport, mcp_endpoint
         endpoint = urlsplit(target["url"])
+        if endpoint.scheme == "https":
+            from .compute.catalog import discovery_seconds
+            # A shorter FastMCP handshake must not override the HTTPS discovery
+            # window. Long-running tools still have a bounded initialization.
+            init_timeout = min(timeout, discovery_seconds(target["url"]))
 
         def direct(**kw):
             if endpoint.scheme == "http":
@@ -184,7 +190,7 @@ def _client(target, context=None, timeout=20, *, station=False):
 
         options = {"httpx_client_factory": direct}
     transport = StreamableHttpTransport(target["url"], headers=headers, **options)
-    return Client(transport, timeout=timeout, init_timeout=20)
+    return Client(transport, timeout=timeout, init_timeout=init_timeout)
 
 
 async def read_async_declaration(client):

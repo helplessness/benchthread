@@ -24,7 +24,7 @@ def discovery(monkeypatch):
     @asynccontextmanager
     async def open_client(destination, context=None, *, timeout, station):
         assert context is None
-        assert station and timeout <= 12
+        assert station and 0 < timeout <= (30 if destination["url"].startswith("https://") else 12)
 
         async def read_resource(name):
             assert name == "tcode://async-target/v1"
@@ -54,6 +54,14 @@ def settings(**updates):
 
 
 def test_remote_admin_roles_and_policy_retirement_keep_other_services(sites, tmp_path, discovery, monkeypatch):
+    open_client = job_protocol._client
+    timeouts = []
+
+    def observe(*args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return open_client(*args, **kwargs)
+
+    monkeypatch.setattr(job_protocol, "_client", observe)
     dest = "https://10.50.1.8:14321/api/mcp"
     source = tmp_path.resolve() / "lab/mcp.json"
     path = "mcp/config/sum"
@@ -75,6 +83,7 @@ def test_remote_admin_roles_and_policy_retirement_keep_other_services(sites, tmp
         assert not reserved("another", dest + "2")
         discovery[0]["server"] = "other"
         admin.call("mcp/config/other", "PUT", **settings())
+        assert timeouts == [30, 10]
         # Two admin registrations in one catalog must keep separate transport budgets.
         from tcode_agent.server.compute.catalog import discovery_seconds
         catalog = Catalog()

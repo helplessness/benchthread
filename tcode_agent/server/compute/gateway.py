@@ -297,7 +297,11 @@ class Gateway(protocol.JobProtocol):
 
         execution = target.mapping["execution"]
         name = execution["resultTool"]
-        timeout = 3500 if request.probe else 25000
+        # A remote probe also initializes a new TLS client and lists tools.
+        # Keep the complete read below the shortest browser deadline (10 s).
+        timeout = 25000
+        if request.probe:
+            timeout = 8500 if target.mapping.get("url", "").startswith("https://") else 3500
         async with asyncio.timeout(timeout / 1000), self._connection(target, context, timeout) as client:
             listing = await client.list_tools()
             verify_methods(target.mapping, listing)

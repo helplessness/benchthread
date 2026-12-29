@@ -27,9 +27,11 @@ NETWORK = {"submit": 10000, "query": 10000, "cancel": 10000}
 HTTPS_NETWORK_MS = 30_000
 
 
-def discovery_seconds(url):
+def discovery_seconds(url, *, per_call=False):
     # Initialization, list_tools and the declaration may each need a TLS round trip.
-    return HTTPS_NETWORK_MS / 1000 if url.startswith("https://") else 12
+    if url.startswith("https://"):
+        return HTTPS_NETWORK_MS / 1000
+    return 10 if per_call else 12
 
 
 class Rejected(Exception):

@@ -56,7 +56,8 @@ async def _methods(name, client):
 
 async def _discover(name, row):
     try:
-        async with asyncio.timeout(discovery_seconds(row["url"])), _client(row, 10) as client:
+        timeout = discovery_seconds(row["url"], per_call=True)
+        async with asyncio.timeout(discovery_seconds(row["url"])), _client(row, timeout) as client:
             return await _methods(name, client)
     except Exception:
         raise HTTPException(502, "无法核对直连工具，请检查服务名称、地址、站点令牌和工具声明。") from None

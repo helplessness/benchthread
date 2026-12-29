@@ -302,8 +302,10 @@ def test_original_mcp_resource_bound_to_one_job_and_viewer_tools_only():
     @server.tool(meta={'ui': {'resourceUri': 'ui://other/html'}}, annotations=readonly)
     def foreign(job_id: str) -> dict:
         raise AssertionError('wrong viewer')
+    budgets = []
     @asynccontextmanager
     async def connection(*args):
+        budgets.append(args[2])
         async with Client(server) as client:
             yield client
     target = SimpleNamespace(info={'target_id': 'reports', 'tool': 'compute'},
@@ -316,7 +318,11 @@ def test_original_mcp_resource_bound_to_one_job_and_viewer_tools_only():
             return await gateway.view_result(target, {}, 'original', dict(kind='artifact_bundle', bundle_id='bundle',
                                                service_id='lab', space_id='not-public'), request)
         probe = await read(probe=True)
-        assert probe['block']['resource_uri'] == URI and not calls
+        assert probe['block']['resource_uri'] == URI and not calls and budgets == [3500]
+        target.mapping['url'] = 'https://mcp.example.org/mcp'
+        assert (await read(probe=True))['block'] == probe['block']
+        # Background discovery must fit both Web's 10 s and Desktop's 24 s windows.
+        assert 7000 <= budgets[-1] < 10000 and not calls
         with pytest.raises(Rejected):
             await read(resource_uri='ui://other/html')
         app = await read(resource_uri=URI)
