@@ -5,6 +5,17 @@ import { batchDeleteSymphonyLocalIssues, deleteSymphonyLocalIssue, getSymphonyLo
 describe('异步任务看板', () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
+  it('ages an authorized receipt from the client request, never from a late response or the server clock', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      clock.mockReturnValue(109001);
+      return Response.json({ issues: [{ id: 'job' }], readStartedAt: 109001 });
+    }).mockResolvedValueOnce(Response.json({ issues: [] }, { status: 403 })));
+    const exact = () => getSymphonyLocalIssues(10, '', { workspaceId: 'demo', query: 'job' });
+    expect((await exact()).readStartedAt).toBeUndefined();
+    expect((await exact()).readStartedAt).toBe(100000);
+  });
+
   it('keeps the selected scope and only broadens it on an explicit change', async () => {
     const fetchMock = vi.fn(async (_url: string) =>
       ({ ok: true, json: async () => ({ issues: [{ id: 'task' }], has_more: true }) }));

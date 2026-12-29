@@ -107,6 +107,8 @@ export async function getSymphonyLocalIssues(
     workspace_id: string;
   };
   issues: SymphonyLocalIssue[];
+  /** Client clock before the fetch. A prefetch may finish well before its panel opens. */
+  readStartedAt?: number;
   unavailable?: boolean;
   denied?: boolean;
 }> {
@@ -132,6 +134,7 @@ export async function getSymphonyLocalIssues(
     if (filters.account) search.set('account', 'true');
     if (filters.after) search.set('after', String(filters.after));
     const url = `${API_BASE}/api/symphony/local-issues?${search.toString()}`;
+    const readStartedAt = Date.now();
     const resp = filters.signal ? await fetch(url, {
       signal: filters.signal, priority: filters.query ? 'high' : 'low',
     }) : await fetch(url);
@@ -154,6 +157,7 @@ export async function getSymphonyLocalIssues(
           }
         : undefined,
       issues: data.issues,
+      readStartedAt,
     };
   } catch (e) {
     if (!filters.signal?.aborted) console.error('Symphony local issues error:', e);

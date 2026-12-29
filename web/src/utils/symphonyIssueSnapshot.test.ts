@@ -1,6 +1,21 @@
 import { expect, it } from 'vitest';
-import { issueListSignature, reconcileOpenIssue } from './symphonyIssueSnapshot';
+import { handoffReads, issueListSignature, reconcileOpenIssue } from './symphonyIssueSnapshot';
 import type { SymphonyLocalIssue } from '../api/symphony';
+
+it('binds a receipt check to its own execution and object, independently of the surrounding list', () => {
+  const issue = { id: 'j', workspace: { job_ref: { broker: 'tcode-site', job_id: 'j' },
+    handoff: { execution_id: 'j' } } } as SymphonyLocalIssue;
+  const copies = [{ ...issue }, { ...issue, id: 'another' }];
+  const receipt = handoffReads([issue], 91000);
+  expect(receipt.get(issue)).toBe(91000);
+  expect(receipt.get(copies[0])).toBeUndefined();
+  const next = handoffReads(copies, 96000);
+  expect(next.get(issue)).toBeUndefined();
+  expect(next.get(copies[0])).toBe(96000);
+  expect(next.get(copies[1])).toBeUndefined();
+  expect(handoffReads([issue]).size).toBe(0);
+  expect(handoffReads([{ id: 'j', workspace: { handoff: issue.workspace?.handoff } }], 96000).size).toBe(0);
+});
 
 it('replaces a stale title, session or job provider without relying on the clock', () => {
   const before = { id: 'one', title: 'first', workspace: { workspace_id: 'lab', session_id: 'a',

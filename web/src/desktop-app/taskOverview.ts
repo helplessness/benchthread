@@ -305,7 +305,9 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
         return map;
       });
       ix.failures = 0;
-      ix.due = Date.now() + (visible() ? 4000 : rows.some(j => !ready(j)) ? 15000 : 45000);
+      // Visible reads and the handoff expiry share the same start. Counting
+      // from completion skips the 5 s tick even on a healthy 1 s+ connection.
+      ix.due = visible() ? started + 4000 : Date.now() + (rows.some(j => !ready(j)) ? 15000 : 45000);
       const settled = new Map(rows.filter(j => ready(j) && !j.detached).map(j => [j.execution_id, noticeKey(j)]));
       cleanup(ix, new Set(settled.values()));
       batch(() => {
@@ -328,6 +330,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
       if (job) void launch(ix.site, job);
     } catch (err) {
       if (!current(ix)) return;
+      forgetVerification(ix);
       ix.due = Date.now() + Math.min(60000, 3000 * 2 ** Math.min(5, ix.failures++));
       replace(ix.site.id, {site: ix.site, jobs: [], error: true});
       ix.focus = undefined;
@@ -364,8 +367,11 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     if (force) setListing([...sources.values()].some(v => v.running));
     if (visible()) void loadLinks();
   };
-  const retire = (ix: Index, clear: boolean) => {
+  const forgetVerification = (ix: Index) => {
     setVerified(old => { const next = new Map(old); next.delete(location(ix.site)); return next; });
+  };
+  const retire = (ix: Index, clear: boolean) => {
+    forgetVerification(ix);
     cleanup(ix);
     ix.focus = undefined;
     for (const [url, v] of downloads)
@@ -380,7 +386,7 @@ export function createTaskOverview(hub: Workbench, identity: () => string, openL
     version++;
     for (const ix of sources.values()) cleanup(ix);
     sources.clear(); banners.clear(); downloads.clear(); loading?.abort(); loading = undefined;
-    setLinks([]); setPages(new Map()); setCopies(new Map()); setFocusSource(); show(false);
+    setLinks([]); setPages(new Map()); setCopies(new Map()); setVerified(new Map()); setFocusSource(); show(false);
   };
   createEffect(on(identity, reset, { defer: true }));
   createEffect(on(hub.groups, groups => {

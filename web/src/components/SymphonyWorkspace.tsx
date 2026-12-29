@@ -16,7 +16,7 @@ import {
 import { sessionStore } from '../stores/session';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
 import { asyncFinalForIssue, formatAsyncResultSummary, localJobJson } from '../utils/asyncResultSummary';
-import { isFinalIssueState, issueListSignature, reconcileOpenIssue, stationProgress } from '../utils/symphonyIssueSnapshot';
+import { handoffReads, isFinalIssueState, issueListSignature, reconcileOpenIssue, stationProgress } from '../utils/symphonyIssueSnapshot';
 import { hasAcceptedSubmission, isDispatchingSubmission, isUnresolvedSubmission } from '../utils/unresolvedSubmission';
 import HumanReviewPanel from './HumanReviewPanel';
 import JobWorkspacePanel from './JobWorkspacePanel';
@@ -239,14 +239,16 @@ export default function SymphonyWorkspace(props: {
     }).sort((a,b) => (Date.parse(b.updated_at || '') || 0) - (Date.parse(a.updated_at || '') || 0));
   });
   const [readError, setReadError] = createSignal(false);
-  const [verifiedAt, setVerifiedAt] = createSignal(0);
+  const [verified, setVerified] = createSignal(handoffReads([]));
+  const [selectedIssueModal, setSelectedIssueModal] = createSignal<SymphonyLocalIssue | null>(null);
+  const pageVisible = createPageVisibleSignal();
   const [now, setNow] = createSignal(Date.now());
   let listing = 0;
   let refreshing = false;
   let listRequest: AbortController | undefined;
   onCleanup(() => { listing++; listRequest?.abort(); });
   createEffect(() => {
-    if (!issues().some(issue => issue.workspace?.handoff) || !pageVisible()) return;
+    if (!pageVisible() || (!selectedIssueModal()?.workspace?.handoff && !issues().some(issue => issue.workspace?.handoff))) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     onCleanup(() => clearInterval(timer));
   });
@@ -255,9 +257,9 @@ export default function SymphonyWorkspace(props: {
     if (row?.unresolved) return '请回原站核实接管状态';
     const proof = issue.workspace?.handoff;
     if (!proof || proof.stop_origin || issue.workspace?.cancellation?.state === 'pending') return '';
-    const verified = row ? props.overview?.verifiedAt?.(row.source) : verifiedAt();
+    const started = row ? props.overview?.verifiedAt?.(row.source) : verified().get(issue);
     const current = Math.max(now(), Date.now());
-    const stale = !verified || current < verified || current - verified >= 9000 || !pageVisible();
+    const stale = !started || current < started || current - started >= 9000 || !pageVisible();
     return handoffText(handoff(proof, { stale, later: row?.later }, current));
   };
   const [issueSnapshot, setIssueSnapshot] = createSignal('');
@@ -270,7 +272,6 @@ export default function SymphonyWorkspace(props: {
     partial: partial(), search: query(),
   }));
   const [expandedIssue, setExpandedIssue] = createSignal<string | null>(null);
-  const [selectedIssueModal, setSelectedIssueModal] = createSignal<SymphonyLocalIssue | null>(null);
   const receiptSession = (id?: string) => namedSite && id && sessionStore.currentSession()?.metadata
     ?.async_completion_events?.some((event: {identifier: string}) => event.identifier === id)
     ? sessionStore.currentSessionId() || undefined : undefined;
@@ -313,6 +314,10 @@ export default function SymphonyWorkspace(props: {
       if (data.unavailable) { void showFeedback('暂时无法读取原任务，请稍后重试。'); return; }
       const issue = data.issues.find(item => (item.id === request.id || item.identifier === request.id) &&
         (!pending || item.workspace?.workspace_id === workspace && item.workspace.session_id === session));
+      if (issue && pageVisible() && props.active !== false) {
+        setVerified(handoffReads([issue], data.readStartedAt));
+        setNow(Date.now());
+      }
       setSelectedIssueModal(issue ?? null);
       // A direct link can arrive while the underlying site list is paused.
       // Keep the exact, authorized read visible and refresh the list once.
@@ -341,7 +346,6 @@ export default function SymphonyWorkspace(props: {
   const [visibleSessionIds, setVisibleSessionIds] = createSignal<Set<string>>(new Set());
   const [observedIssueTerminalState, setObservedIssueTerminalState] = createSignal<Map<string, boolean>>(new Map());
   const [completionNotices, setCompletionNotices] = createSignal<CompletionNotice[]>([]);
-  const pageVisible = createPageVisibleSignal();
   const completionNoticeTimers = new Map<string, number>();
 
   const issueKey = (issue: SymphonyLocalIssue) => remote().get(issue)?.key || (props.overview
@@ -822,6 +826,7 @@ export default function SymphonyWorkspace(props: {
         },
       );
       let data = await page();
+      const started = data.readStartedAt;
       const collected = new Map<string, SymphonyLocalIssue>();
       const cursors = new Set<number>();
       while (current() && !data.unavailable) {
@@ -834,12 +839,11 @@ export default function SymphonyWorkspace(props: {
       if (data.unavailable) {
         if (data.denied) { closeIssue(); setIssues([]); setIssueSnapshot(''); setTotal(0); }
         setReadError(true);
-        setVerifiedAt(0);
+        setVerified(new Map());
         return;
       }
       setReadError(false);
-      const seen = Date.now();
-      setVerifiedAt(seen); setNow(seen);
+      setNow(Date.now());
       const allIssues = [...collected.values()];
       const nextIssues = sortIssuesForQueue(allIssues, relatedSessionIds);
       setPartial(!!data.has_more || data.total > allIssues.length);
@@ -849,6 +853,8 @@ export default function SymphonyWorkspace(props: {
         setIssues(nextIssues);
         setIssueSnapshot(nextSnapshot);
       }
+      // An unchanged list retains its original objects and keyboard focus.
+      setVerified(handoffReads(localIssues(), started));
       if (selection) {
         const key = issueKey(selection);
         const latest = localIssues().find(row => issueKey(row) === key);
@@ -868,7 +874,7 @@ export default function SymphonyWorkspace(props: {
         setLastUpdatedAt(new Date().toLocaleTimeString());
       }
     } catch (e) {
-      if (current()) { setReadError(true); setVerifiedAt(0); }
+      if (current()) { setReadError(true); setVerified(new Map()); }
       console.error('Failed to load symphony issues:', e);
     } finally {
       if (turn === listing) {
@@ -1038,7 +1044,9 @@ export default function SymphonyWorkspace(props: {
 
   createEffect(() => {
     if (!shouldPollIssues()) return;
-    const intervalMs = activeIssues().some(issue => !awaitingStationReview(issue))
+    const detail = selectedIssueModal();
+    const intervalMs = (detail?.workspace?.handoff && !isTerminalIssue(detail.state) && !awaitingStationReview(detail))
+      || activeIssues().some(issue => !awaitingStationReview(issue))
       ? ACTIVE_ISSUES_POLL_INTERVAL_MS
       : ISSUES_POLL_INTERVAL_MS;
     const timer = window.setInterval(() => {
@@ -1063,7 +1071,7 @@ export default function SymphonyWorkspace(props: {
       if (moved && namedSite) {
         setIssueSelectionMode(false); setExpandedIssue(null);
         setIssues([]); setIssueSnapshot(''); setTotal(0); setPartial(false);
-        setReadError(false); setVerifiedAt(0); setSelectedIssueModal(null);
+        setReadError(false); setVerified(new Map()); setSelectedIssueModal(null);
       }
       if (view === 'list') {
         // Closing both the receipt and its panel should not start a scan of
@@ -1080,7 +1088,7 @@ export default function SymphonyWorkspace(props: {
         listRequest?.abort();
         refreshing = false;
         setLoading(false);
-        setVerifiedAt(0);
+        if (view === 'hidden') setVerified(new Map());
       }
     }
   ));

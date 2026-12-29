@@ -82,6 +82,35 @@ describe('task notification recovery', () => {
     } finally { timers.mockRestore(); clock.mockRestore(); }
   });
 
+  it('does not skip the next visible refresh after a slow successful read or keep proof after a failure', async () => {
+    const timers = vi.spyOn(window, 'setInterval');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
+    try {
+      results.set(a.id, [run]);
+      let finish!: () => void;
+      bridge.siteAccount.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(page(a.id)); }));
+      const state = app();
+      state.display();
+      await wait(() => !!finish);
+      const tick = timers.mock.calls.find(([,period]) => period === 5000)![0] as () => void;
+      clock.mockReturnValue(101350);
+      finish();
+      await wait(() => state.board.verifiedAt?.('site:one') === 100000);
+      await idle(state);
+      expect(bridge.siteAccount).toHaveBeenCalledTimes(1);
+      clock.mockReturnValue(105000);
+      tick();
+      expect(bridge.siteAccount).toHaveBeenCalledTimes(2);
+      await wait(() => state.board.verifiedAt?.('site:one') === 105000);
+      await idle(state);
+      bridge.siteAccount.mockRejectedValueOnce(new Error('offline'));
+      clock.mockReturnValue(110000);
+      tick();
+      await wait(() => !!state.board.sources()[0].problem);
+      expect(state.board.verifiedAt?.('site:one')).toBe(0);
+    } finally { timers.mockRestore(); clock.mockRestore(); }
+  });
+
   it('distinguishes a pending first read or rebind from a verified empty board', async () => {
     let finish!: (r: ReturnType<typeof page>) => void;
     bridge.siteAccount.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));

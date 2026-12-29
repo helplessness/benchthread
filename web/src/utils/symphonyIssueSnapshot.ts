@@ -2,6 +2,21 @@ import { preExecutionLabel } from '../api/compute';
 import type { JobWorkspace } from '../api/jobs';
 import type { SymphonyLocalIssue } from '../api/symphony';
 
+// Bind the read to the actual objects rendered from this response. An older
+// receipt (even with the same ID) must not borrow freshness from another page.
+export function handoffReads(items: readonly SymphonyLocalIssue[], startedAt?: number) {
+  const times = new Map<SymphonyLocalIssue, number>();
+  if (startedAt && Number.isSafeInteger(startedAt) && startedAt > 0) {
+    for (const item of items) {
+      const proof = item.workspace?.handoff;
+      const ref = item.workspace?.job_ref;
+      if (proof && ref?.broker === 'tcode-site' && proof.execution_id === ref.job_id &&
+        proof.execution_id === (item.identifier || item.id)) times.set(item, startedAt);
+    }
+  }
+  return times;
+}
+
 function activeStationProof(workspace: JobWorkspace) {
   const proof = workspace.handoff;
   if (workspace.job_ref?.broker === 'tcode-site' && workspace.job_ref.job_id &&
