@@ -782,8 +782,10 @@ class Station:
         filters, params = [], []
         if board is not None or overview:
             filters.append("NOT EXISTS (SELECT 1 FROM station_board_dismissal b WHERE b.execution_id=r.execution_id)")
+        focused = False
         if board is not None:
             workspace, sessions = board
+            focused = bool(q and workspace and len(sessions) == 1 and not summary)
             base = "json_extract(r.approved_spec_ref,'$.session."
             filters.append(base + "session_id') IS NOT NULL")
             if workspace:
@@ -806,8 +808,16 @@ class Station:
                 query, (*scope, authority(scope), *allowed, after, after, q, q, q, q, *params, limit + 1)
             ).fetchall()
             page = rows[:limit]
+            # Opening a specific task from All Tasks already knows its original
+            # workspace and session. Read only that completed job's recent
+            # events in the same verified snapshot. No extra reads on list,
+            # activity, partial search or external API requests.
+            selected_events = None
             for item in page:
                 self.store.verify(db, item["execution_id"])
+                if (focused and q == item["execution_id"] and item["execution_state"] == "succeeded"
+                        and item["check_state"] == "known" and item["publication_state"] != "pending"):
+                    selected_events = self.event_page(db, item, max(0, item["revision"] - 100))
             cursor = (
                 db.execute(
                     "SELECT rowid FROM station_request WHERE execution_id=?", (page[-1]["execution_id"],)
@@ -825,6 +835,9 @@ class Station:
                 if board is not None or overview:
                     job["session"] = json.loads(item["approved_spec_ref"]).get("session")
                     job["board_delete"] = self.can_dismiss(item)
+                    if selected_events is not None and q == item["execution_id"]:
+                        from .sessions import _timeline
+                        job["timeline"] = _timeline(selected_events)
                 jobs.append(job)
         self.store.guard()
         actor.check()

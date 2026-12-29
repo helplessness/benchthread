@@ -1535,6 +1535,48 @@ def test_result_session_only_on_explicit_current_owned_version(rig):
         assert not created["running"]
 
 
+def test_selected_completed_board_job_has_its_verified_timeline_without_widening_access(rig, monkeypatch):
+    from test_site_workflows import prepare
+
+    board = "symphony/local-issues?workspace_id=demo&filter_session_ids=one"
+    with rig.server() as s:
+        owner = s.owner()
+        owner.create("peer@example.test")
+        peer = s.web("peer@example.test")
+        prepare(s, owner)
+        key = submit_session_job(owner, "open-selected")
+        rig.remote = "completed"
+        rig.run(only=key)
+        rig.tick()
+        active = submit_session_job(owner, "leave-active")
+        target = board + "&q=" + key
+        original = "symphony/local-issues?workspace_id=demo&receipt_session_id=one&q=" + key
+        receipt = owner.get(original)["issues"][0]
+        expected = receipt["workspace"]["timeline"]
+        assert expected and all(set(step) == {"kind", "at"} for step in expected)
+        before = records_digest(rig.station)
+        # A detail read must stay on the verified board snapshot. In particular
+        # it must not issue a subsequent events() read under a newer revision.
+        service = rig.svc
+        monkeypatch.setattr(service, "events", lambda *a, **kw: pytest.fail("second snapshot"))
+        [picked] = owner.get(target)["issues"]
+        assert picked["workspace"]["timeline"] == expected
+        assert picked["workspace"]["result_revision"] == receipt["workspace"]["result_revision"]
+        assert "timeline" not in call(owner, "jobs/" + key)
+        for query in (board, board + "&q=" + key[:15], board + "&q=" + active,
+                      "symphony/local-issues?q=" + key, target.replace("=one", "=one,two")):
+            rows = owner.get(query)["issues"]
+            assert rows and all("timeline" not in row["workspace"] for row in rows)
+        assert not peer.get(target)["issues"]
+        assert not owner.get(target.replace("=one", "=different"))["issues"]
+        assert not owner.get(target.replace("=demo", "=other"))["issues"]
+        assert before == records_digest(rig.station)
+        owner.call("symphony/local-issue", "DELETE", id=key)
+        assert not owner.get(target)["issues"]
+        [retained] = owner.get(original)["issues"]
+        assert retained["workspace"]["timeline"] == expected
+
+
 def test_board_delete_terminal_only_preserves_receipts_and_history(rig):
     from test_site_workflows import prepare
     from test_workbench import desktop
