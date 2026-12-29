@@ -114,7 +114,7 @@ function jobsPage(result, cmd, instance) {
       file_required, stopping, detached, session, allowed_actions, target_label: label(item.target_label, 240),
       accepted_ms: when(item.accepted_ms), updated_ms: when(item.updated_ms),
       revision: integer(item.revision, 1), attempt: integer(item.attempt, 1),
-      ...(execution_state === 'failed' && check_state === 'known' && item.reason_code === 'expired_before_send'
+      ...(execution_state === 'failed' && check_state === 'known' && ['expired_before_send', 'invalid_arguments'].includes(item.reason_code)
         ? { reason_code: item.reason_code } : {}),
       ...(handoff ? { handoff } : {}),
       ...(delivery ? { delivery } : {}),

@@ -514,6 +514,43 @@ def test_user_selection_controls_mixed_exclusive_branch(target, selected_file):
     assert not valid_inputs(target["files"], schema, task)
 
 
+@pytest.mark.parametrize("selected_file", [True, False])
+def test_inclusive_file_or_value_never_becomes_exclusive(target, selected_file):
+    schema = target["input_schema"]
+    schema["required"] = []
+    schema["properties"]["note"] = {"type": "string", "minLength": 1}
+    schema["properties"]["index"]["x-file-extensions"] = [".idx"]
+    schema["anyOf"] = [{"required": ["note"]}, {"required": ["source"]}]
+    selected = {"rows.csv": item("rows.csv", "x")} if selected_file else {}
+    choice = chat.Choice(target, *chat.file_choices(target, selected))
+    assert not choice.question and "note" in choice.schema()["properties"]
+    assert ("note" in choice.schema()["required"]) != selected_file
+    task = choice.submission({"note": "keep"}, selected, "d" * 64)
+    assert valid_inputs(target["files"], schema, task)
+    assert task.parameters["note"] == "keep" and len(task.inputs) == int(selected_file)
+    task.parameters.pop("note")
+    assert valid_inputs(target["files"], schema, task) == selected_file
+    if selected_file:
+        assert "note" not in choice.submission({}, selected, "e" * 64).parameters
+    else:
+        with pytest.raises(chat.FieldError) as exc:
+            choice.submission({}, selected, "e" * 64)
+        assert exc.value.field == "note"
+    for invalid in ("", None, 0):
+        with pytest.raises(chat.FieldError):
+            choice.submission({"note": invalid}, selected, "f" * 64)
+
+
+def test_multiple_overlapping_mixed_choices_are_not_silently_overwritten(target):
+    schema = target["input_schema"]
+    schema["required"] = []
+    schema["properties"].update(note={"type": "string"}, label={"type": "string"})
+    schema["oneOf"] = [{"required": ["source"]}, {"required": ["label"]}]
+    schema["anyOf"] = [{"required": ["source"]}, {"required": ["note"]}]
+    with pytest.raises(ValueError):
+        file_fields(target["files"], schema)
+
+
 def test_all_or_none_for_unsupported_and_ambiguous_attachments(target):
     schema = target["input_schema"]
     schema["properties"]["note"] = {"type": "string"}

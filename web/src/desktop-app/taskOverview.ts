@@ -14,7 +14,7 @@ export type TaskSummary = {
   execution_id: string; target_label: string; source: 'site' | 'desktop' | 'integration';
   execution_state: 'queued' | 'dispatching' | 'running' | 'succeeded' | 'failed' | 'cancelled';
   check_state: 'unknown' | 'known'; stopping: boolean; revision: number; attempt: number;
-  reason_code?: 'expired_before_send';
+  reason_code?: import('../api/compute').PreExecutionReason;
   accepted_ms: number; updated_ms: number; publication_state: 'pending' | 'none' | 'published';
   handoff?: Omit<Handoff, 'execution_state' | 'check_state' | 'stop_origin'> & {request_key: string};
   file_required: boolean; delivery?: { version: string; count: number };

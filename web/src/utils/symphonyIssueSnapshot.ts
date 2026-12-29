@@ -1,4 +1,4 @@
-import { queueExpiryLabel } from '../api/compute';
+import { preExecutionLabel } from '../api/compute';
 import type { JobWorkspace } from '../api/jobs';
 import type { SymphonyLocalIssue } from '../api/symphony';
 
@@ -18,8 +18,8 @@ export function isFinalIssueState(state?: string) {
 export function stationProgress(workspace?: JobWorkspace, state?: string) {
   if (workspace?.job_ref?.broker !== 'tcode-site') return;
   const status = state || workspace.lifecycle_status || workspace.status || workspace.issue_state;
-  if (status === 'failed' && workspace.reason_code === 'expired_before_send')
-    return { label: queueExpiryLabel, review: false };
+  const reason = status === 'failed' && preExecutionLabel(workspace.reason_code);
+  if (reason) return { label: reason, review: false };
   if (isFinalIssueState(status)) return;
   if (workspace.transfer_state === 'publication_held') return { label: '结果待核实', review: true };
   if (workspace.transfer_state === 'publishing') return { label: '结果保存中', review: false };

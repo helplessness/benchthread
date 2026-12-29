@@ -2,6 +2,7 @@ appId: com.tcode.desktop
 productName: TCode
 artifactName: TCode-${version}-${arch}.${ext}
 asar: true
+afterPack: scripts/seal-local-mac.cjs
 asarUnpack:
   - node_modules/@trycua/**
   - node_modules/@ubjs/**

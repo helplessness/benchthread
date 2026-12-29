@@ -109,11 +109,10 @@ def _continuation(row, spec, receipt):
     status = {"succeeded": "completed"}.get(row["execution_state"], row["execution_state"])
     issue = dict(title=target["label"], state=status)
     if status == "failed":
-        issue["error_summary"] = (
-            "排队超时，未执行。可以等其他任务完成后再提交。"
-            if queue_outcome(row)
-            else "本站未能完成这次计算，请在任务详情中查看执行记录。"
-        )
+        issue["error_summary"] = {
+            "expired_before_send": "排队超时，未执行。可以等其他任务完成后再提交。",
+            "invalid_arguments": "参数未通过校验，未执行。请核对输入内容及参数组合。",
+        }.get(queue_outcome(row).get("reason_code"), "本站未能完成这次计算，请在任务详情中查看执行记录。")
     elif status == "completed":
         if spec["request"]["output_contract"] == "artifact-bundle-v1":
             files = receipt["manifest"]["files"]

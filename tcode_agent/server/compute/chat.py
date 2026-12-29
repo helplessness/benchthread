@@ -78,11 +78,11 @@ class Choice:
                       if k not in {f["pointer"][1:] for f in self.spec["files"]}}
         required = [k for k in schema.get("required", []) if k in properties]
         _, pairs = file_branches(schema, (f["pointer"][1:] for f in self.spec["files"]))
-        for key, alternative in pairs.items():
-            if key in self.fields:
-                properties.pop(alternative)
-            else:
+        for key, (alternative, operator) in pairs.items():
+            if key not in self.fields:
                 required.append(alternative)
+            elif operator == "oneOf":
+                properties.pop(alternative)
         if context := self.spec.get("call_context_schema"):
             properties["_tcode_context"] = context
             if context.get("required"):

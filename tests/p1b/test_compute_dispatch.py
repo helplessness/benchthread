@@ -205,7 +205,7 @@ def rig(sites, tmp_path, monkeypatch):
         flag = test.stop if method == "cancelTool" else test.remote
         return dict(
             job_id=args["job_id"],
-            executions=1,
+            executions=getattr(test, "execution_count", 1),
             started_ms=test.begin,
             **(flag if isinstance(flag, dict) else dict(status=flag)),
         )
@@ -213,6 +213,36 @@ def rig(sites, tmp_path, monkeypatch):
     monkeypatch.setattr(Dispatcher, "run", idle)
     monkeypatch.setattr(Gateway, "invoke", remote)
     return test
+
+
+@pytest.mark.parametrize("executions,reason,accepted", [
+    (0, "invalid_arguments", True),
+    (1, "invalid_arguments", False),
+    (False, "invalid_arguments", False),
+    (0, "provider_private_message", False),
+])
+def test_native_parameter_rejection_requires_a_confirmed_zero_count(rig, executions, reason, accepted):
+    from tcode_agent.server.compute.completions import _continuation
+    rig.remote = {"status": "failed", "reason_code": reason}
+    rig.execution_count = executions
+    with rig.server() as s:
+        who = s.owner()
+        key = call(who, "jobs", data(who), 201)["execution_id"]
+        rig.run()
+        rig.t += 2000
+        rig.run()
+        job = call(who, "jobs/" + key)
+        assert job["execution_state"] == "failed" and rig.count("submitTool") == 1
+        assert (job.get("reason_code") == "invalid_arguments") == accepted
+        spec = dict(target=dict(label="Demo", tool="summary"), session=dict(session_id="test"))
+        event = _continuation(job, spec, None)
+        assert ("参数未通过校验" in event["error_summary"]) == accepted
+        assert "provider_private_message" not in str(event)
+        assert rig.held() == 0
+        if type(executions) is int and executions == 0:
+            assert not rig.usage()
+        else:
+            assert [entry["executions"] for entry in rig.usage()] == [1]
 
 
 @pytest.mark.parametrize("cut", ["accepted", "leased", "prepared", "intent", "responded", "ack", "terminal"])

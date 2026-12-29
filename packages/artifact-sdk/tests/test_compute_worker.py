@@ -200,3 +200,66 @@ def test_undeclared_and_nested_host_paths_must_not_become_json_parameters():
     for fn in (file_tool, nested_tool):
         with pytest.raises(ValueError, match="file declaration"):
             Tool(fn, files={})
+
+
+def test_aliases_cannot_drop_declared_values_or_redirect_a_file(tmp_path):
+    class Nested(BaseModel):
+        skip: bool = Field(True, alias="skipAlias")
+
+    class Args(BaseModel):
+        source: Path = Field(alias="aliasPath")
+        depth: int = Field(4, alias="defaultDepth")
+        sub: Nested
+
+    def render(input_config: Args):
+        return dict(name=input_config.source.name, depth=input_config.depth, skip=input_config.sub.skip)
+
+    tool = Tool(render, files={"source": File()})
+    assert set(tool.entry["inputSchema"]["properties"]) == {"source", "depth", "sub"}
+    source = {"kind": "artifact", "artifact_id": "item"}
+    tool.validate(dict(source=source, sub={"skip": False}, depth=0), station=False)
+    assert tool.bind(dict(source=str(tmp_path / "note"), depth=0, sub={"skip": False}), None)() == {
+        "name": "note", "depth": 0, "skip": False}
+    with pytest.raises(ValueError):
+        tool.validate(dict(aliasPath="path", source=source, sub={}), station=False)
+
+
+def test_unknown_fields_and_native_branches_report_a_safe_location():
+    class Args(BaseModel):
+        title: str | None = None
+        total: int | None = None
+        model_config = {"json_schema_extra": {"oneOf": [{"required": ["title"]}, {"required": ["total"]}]}}
+
+    def plain(input_config: Args):
+        return {}
+
+    tool = Tool(plain, files={})
+    for value, fields in [({}, "title.*total"), ({"title": "secret", "total": 0}, "title.*total"),
+                          ({"total": 0, "typo": "secret"}, "typo")]:
+        with pytest.raises(ValueError, match=fields) as exc:
+            tool.validate(value, station=True)
+        assert "secret" not in str(exc.value)
+
+
+def test_reordering_or_removing_methods_does_not_reassign_pending_or_completed_work(tmp_path):
+    def second(words: list[str]):
+        return {"words": words}
+
+    first, last = Tool(echo, files={}), Tool(second, files={})
+    root = tmp_path / "jobs"
+    def start(tools):
+        return Worker(root, "office", tools, "same", stations={"lab": None})
+
+    worker = start([first])
+    key = submit(worker, "held")
+    worker = start([last, first])
+    worker.step(worker.directory("lab", ""))
+    assert recorded(worker, key)["status"] == "completed"
+    for value in ([first, last], [last], [first]):
+        restarted = start(value)
+        assert submit(restarted, "held") == key
+        assert recorded(restarted, key)["executions"] == 1
+        with pytest.raises(Problem):
+            restarted.submit("lab", "", "held", "second", {"words": []})
+    with pytest.raises(Problem):
+        restarted.submit("lab", "", "other", "second", {"words": []})

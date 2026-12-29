@@ -91,7 +91,7 @@ export type JobWorkspace = {
   transfer_state?: 'publishing' | 'publication_held' | 'pending' | 'downloading' | 'retry_wait' | 'ready' | 'catalog';
   artifact_catalog?: { source?: string; total_files?: number; ref?: import('./space').Entry['ref'] };
   handoff?: import('./compute').Handoff;
-  reason_code?: 'expired_before_send';
+  reason_code?: import('./compute').PreExecutionReason;
   last_observed_at?: string;
   tenant_id?: string;
   user_id?: string;

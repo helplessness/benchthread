@@ -990,6 +990,8 @@ test('P7-B task pages are bounded and reduced to a single verified principal', a
   const expired = { execution_state: 'failed', publication_state: 'none', reason_code: 'expired_before_send' };
   page(expired);
   assert.equal((await get()).workspace.jobs[0].reason_code, 'expired_before_send');
+  page({ ...expired, reason_code: 'invalid_arguments' });
+  assert.equal((await get()).workspace.jobs[0].reason_code, 'invalid_arguments');
   for (const change of [{ execution_state:'running' }, { check_state:'unknown' }, { reason_code:'internal' }]) {
     page({ ...expired, ...change });
     assert.equal((await get()).workspace.jobs[0].reason_code, undefined);

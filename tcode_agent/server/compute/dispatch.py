@@ -696,6 +696,11 @@ class Dispatcher(Station):
             observed=state,
             execution_count=fact.get("executions") if type(fact.get("executions")) is int else None,
         )
+        # Allow only this typed rejection before the provider invokes the
+        # method. Never relay an arbitrary provider error or infer zero usage.
+        if (state == "failed" and confirmation["execution_count"] == 0
+                and fact.get("reason_code") == "invalid_arguments"):
+            confirmation["reason"] = "invalid_arguments"
         if state == "publishing":
             require(
                 spec["grant"]

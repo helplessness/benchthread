@@ -78,6 +78,10 @@ describe('P4-A-12 站点接管与本机条件', () => {
     const expired = { ...current, execution_state: 'failed', reason_code: 'expired_before_send' };
     expect(jobStatus(expired)).toBe('排队超时，未执行');
     expect(jobStatus({ ...expired, check_state: 'unknown' })).not.toContain('未执行');
+    const invalid = { ...expired, reason_code: 'invalid_arguments' };
+    expect(jobStatus(invalid)).toBe('参数未通过校验，未执行');
+    expect(jobStatus({ ...invalid, check_state: 'unknown' })).toBe('待核实');
+    expect(jobStatus({ ...invalid, reason_code: 'untrusted' })).toBe('执行失败');
   });
   it('计算完成、发布和取回分开显示', () => {
     expect(jobStatus({ ...current, execution_state: 'succeeded', publication_state: 'pending' })).toBe(

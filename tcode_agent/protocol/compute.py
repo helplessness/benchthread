@@ -114,7 +114,7 @@ _KINDS = {
 
 
 def file_branches(schema, fields):
-    """Compile flat file choices and exclusive file/value pairs for the picker."""
+    """Keep the source operator for both file groups and mixed file/value pairs."""
     branches = []
     pairs = {}
     keys = set(fields)
@@ -139,10 +139,14 @@ def file_branches(schema, fields):
         else:
             # Only two disjoint singleton alternatives can be decided from
             # the selected files alone. Never infer arbitrary JSON conditions.
-            if (operator != "oneOf" or len(groups) != 2 or len(members) != 2
+            if (len(groups) != 2 or len(members) != 2
                     or any(len(g) != 1 for g in groups) or members.intersection(schema.get("required", ()))):
                 raise ValueError("mixed attachment choice")
-            pairs[next(iter(members & keys))] = next(iter(members - keys))
+            left, = members & keys
+            right, = members - keys
+            if left in pairs or any(value == right for value, _ in pairs.values()):
+                raise ValueError("overlapping attachment choices")
+            pairs[left] = (right, operator)
     return branches, pairs
 
 
@@ -193,8 +197,10 @@ def valid_inputs(files, schema, task, *, files_only=False):
             return False
         # Only inspect presence constraints here. Full validation stays on the site.
         branches, pairs = file_branches(schema, (p[1:] for p in shapes))
-        if any((left in task.parameters) == (right in task.parameters) for left, right in pairs.items()):
-            return False
+        for left, (right, operator) in pairs.items():
+            count = int(left in task.parameters) + int(right in task.parameters)
+            if not count or (operator == "oneOf" and count != 1):
+                return False
         for operator, groups in branches:
             count = sum(group <= task.parameters.keys() for group in groups)
             if not count or (operator == "oneOf" and count != 1):

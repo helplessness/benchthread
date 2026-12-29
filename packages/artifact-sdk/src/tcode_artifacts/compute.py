@@ -21,6 +21,25 @@ from .workspace import input_layout
 
 EXECUTION = dict(mode="remote-job", submitTool="submit_job", statusTool="get_job_status",
                  resultTool="get_job_result", lookupTool="lookup_job", cancelTool="cancel_job")
+_NAME_OPTIONS = ({"by_name": True, "by_alias": False}
+                 if "by_name" in inspect.signature(BaseModel.model_validate).parameters else {})
+
+
+def _error_field(error):
+    """Expose a bounded field location, never rejected input values or schema text."""
+    path = list(error.absolute_path)
+    names = []
+    if error.validator == "required":
+        names = [k for k in error.validator_value if k not in error.instance]
+    elif error.validator == "additionalProperties":
+        names = [k for k in error.instance if k not in error.schema.get("properties", {})]
+    elif error.validator in ("oneOf", "anyOf"):
+        names = [k for branch in error.validator_value if isinstance(branch, dict)
+                 for k in branch.get("required", [])]
+    if names:
+        path.append("|".join(dict.fromkeys(names[:4])))
+    field = ".".join(map(str, path))
+    return field if re.fullmatch(r"[\w.|-]{1,96}", field) else "arguments"
 
 
 @dataclass(frozen=True)
@@ -144,6 +163,8 @@ class Tool:
             arguments_model = create_model("Arguments", **fields)
         self._arguments = arguments_model
         schema = _inline(arguments_model.model_json_schema(by_alias=False))
+        if not _NAME_OPTIONS and schema != _inline(arguments_model.model_json_schema(by_alias=True)):
+            raise ValueError("aliased parameters require pydantic >= 2.11")
         props = schema["properties"]
         if (not self.wrapper and params.keys() != props.keys()) or "output_dir" in props:
             raise ValueError("parameter collision")
@@ -191,12 +212,14 @@ class Tool:
                 check[key] = [placeholder(v) for v in value] if isinstance(value, list) else placeholder(value)
         error = next(self._validator.iter_errors(check), None)
         if error:
-            raise ValueError(f"invalid {'.'.join(map(str, error.path)) or 'arguments'} ({error.validator})")
+            raise ValueError(f"invalid {_error_field(error)} ({error.validator})")
         return refs
 
     def bind(self, values, output_dir):
         """Check native types after staging files and before claiming execution."""
-        parsed = self._arguments.model_validate(values)
+        # The published schema uses native names, including in nested models.
+        # A validation alias must not ignore a supplied value and use a default.
+        parsed = self._arguments.model_validate(values, **_NAME_OPTIONS)
         # Keep native enums, Path lists and nested models intact. Omissions
         # belong to the original callable, including its own default objects.
         values = ({"input_config": parsed} if self.wrapper
