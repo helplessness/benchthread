@@ -15,6 +15,64 @@ from tcode_agent.server.compute import completions, worker
 from tcode_agent.server.compute.dispatch import Dispatcher
 
 
+@pytest.mark.parametrize("name", ["submitTool", "cancelTool"])
+@pytest.mark.parametrize("plan", ["ok", "during_discovery", "during_call"])
+def test_each_command_reserves_time_after_discovery(monkeypatch, name, plan):
+    from tcode_agent.server.compute import gateway as m
+
+    events = []
+
+    async def run():
+        # Advance the real event loop's deadlines without a timing race on slow CI.
+        loop = asyncio.get_running_loop()
+        clock, offset = loop.time, 0
+        monkeypatch.setattr(loop, "time", lambda: clock() + offset)
+
+        async def elapse(seconds):
+            nonlocal offset
+            offset += seconds
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        class Client:
+            async def __aenter__(self):
+                await elapse(2)
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def list_tools(self):
+                events.append("discover")
+                await elapse(10 if plan == "during_discovery" else 5)
+                return []
+
+            async def call_tool(self, method, args, **kwargs):
+                events.append(method)
+                await elapse(11 if plan == "during_call" else 5)
+                return {"job_id": "job-1"}
+
+        async def intent():
+            events.append("intent")
+
+        monkeypatch.setattr(m.protocol, "_client", lambda *a, **kw: Client())
+        monkeypatch.setattr(m.protocol, "_unwrap", lambda v: v)
+        monkeypatch.setattr(m, "verify_methods", lambda *_: None)
+        target = SimpleNamespace(
+            mapping={"url": "https://example.org/mcp", "rules": {}, "execution": {name: "command"}},
+            credential=lambda: "example", discovered=False,
+        )
+        gateway = object.__new__(m.Gateway)
+        return await gateway.invoke(target, {}, 10000, name, {}, before=intent)
+
+    if plan == "ok":
+        assert asyncio.run(run()) == {"job_id": "job-1"}
+    else:
+        with pytest.raises(TimeoutError):
+            asyncio.run(run())
+    assert events == (["discover"] if plan == "during_discovery" else ["discover", "intent", "command"])
+
+
 def test_plain_station_poll_avoids_ca_disk_io_and_keeps_redirects_off(monkeypatch):
     import ssl
     import httpx

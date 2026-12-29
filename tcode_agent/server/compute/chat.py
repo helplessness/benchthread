@@ -14,7 +14,7 @@ from ...protocol.compute import Submission, file_branches, input_fact
 from ...protocol.inference import digest
 from ...types import ToolResult
 from .attachments import MAX_SELECTION, file_choices
-from .catalog import Rejected, require
+from .catalog import FieldError, Rejected, require, validate_parameters
 from .station import file_access, invoke, subject
 
 log = logging.getLogger(__name__)
@@ -42,22 +42,6 @@ def selected_files(actor, refs):
         require(info["ref"] == ref and name not in selected, 409, "input_changed")
         selected[name] = info
     return selected
-
-
-class FieldError(Rejected):
-    """A safe field location from the trusted schema, never the submitted value."""
-
-    def __init__(self, error):
-        super().__init__(422, "invalid_argument")
-        field = error["field"]
-        self.field = field if re.fullmatch(r"[\w.-]{1,96}", field) else "arguments"
-        self.reason = error["message"]
-
-
-def _validate(schema, arguments):
-    from ..job_protocol import _errors
-    if errors := _errors(schema, arguments):
-        raise FieldError(errors[0])
 
 
 @dataclass
@@ -102,7 +86,7 @@ class Choice:
 
     def submission(self, args, files, stamp):
         require(not self.question)
-        _validate(self.schema(), args)
+        validate_parameters(self.schema(), args)
         facts, parameters = [], dict(args)
         target = self.spec
         extra = {}
@@ -119,7 +103,7 @@ class Choice:
                 facts.append(input_fact(f"/{key}/{idx}" if repeated else "/" + key, info))
                 refs.append({"kind": ref["kind"], oid: ref[oid]})
             parameters[key] = refs if repeated else refs[0]
-        _validate(target["input_schema"], parameters)
+        validate_parameters(target["input_schema"], parameters)
         return Submission(
             request_id="chat-" + stamp, origin_ref="src-" + stamp, target_id=target["target_id"],
             target_version=target["target_version"], digest_profile="jcs-v1",
@@ -194,7 +178,11 @@ class Turn:
             "target_tool": dict(type="string", enum=sorted({c.route[1] for c in choices})),
         }
         fields, required = dict(route), list(route)
-        labels = "；".join(f"{c.route[0]}/{c.route[1]}（{c.spec['label']}）" for c in choices)
+        labels = "；".join(
+            f"{c.route[0]}/{c.route[1]}（{c.spec['label']}）"
+            + (f" 当前不可提交：{c.question[:200]}" if c.question else "")
+            for c in choices
+        )
         # A second configured service must not turn the submission contract
         # into a free-form bag. Advertise the union, then enforce the exact
         # target schema on submission, including any supplied filenames.
@@ -226,7 +214,7 @@ class Turn:
                         + labels, route, [], stamp),
             _definition("submit_job", "通过 Job Protocol 提交一次异步任务，仅在用户明确要求时执行。"
                         "若用户明确要求多个独立任务，在同一批分别提交不同的参数，每组只调用一次。"
-                        "先核对工具及参数，缺少必要信息时询问用户。本站自动填入已匹配的附件，"
+                        "按目标工具的提示询问缺项，不得套用其他工具的文件顺序或改投其他工具。本站自动填入已匹配的附件，"
                         "只传选中工具的参数，其他工具的可选项和默认值都不要传。"
                         "文件或目录由本站匹配，勿传路径、文件内容或猜测参数。"
                         + labels, fields, required, stamp),

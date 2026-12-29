@@ -15,7 +15,7 @@ from ...protocol.compute import Action, Key, Submission
 from ...protocol.inference import Strict, decode
 from .. import site_identity
 from .api import PUBLIC_ERRORS
-from .catalog import CONFIG, Rejected, require
+from .catalog import CONFIG, FieldError, Rejected, require
 from .clients import MCP, Client
 from .mcp_config import registry
 
@@ -148,7 +148,10 @@ async def endpoint(request: Request):
         code, follow = PUBLIC_ERRORS.get(status, ("unavailable", "stop"))
         if getattr(exc, "code", "") in {"idempotency_conflict", "contract_changed", "admission_paused", "unsupported_capability"}:
             code = exc.code
-        result = content(dict(status=status, reason_code=code, next_action=follow, retryable=False), error=True)
+        body = dict(status=status, reason_code=code, next_action=follow, retryable=False)
+        if isinstance(exc, FieldError):
+            body["argument_error"] = exc.public()
+        result = content(body, error=True)
     except (ValueError, TypeError, RecursionError):
         return error(-32602, "Invalid parameters")
     except (OSError, sqlite3.Error, Blocked, ImportError):

@@ -550,6 +550,7 @@ export default function SettingsWorkspace(props: {
     const [testing, setTesting] = createSignal(false);
     const [check, setCheck] = createSignal<{ ok: boolean; message: string }>();
     async function test() {
+      if (statusSuccess()) setStatus('');
       setTesting(true); setCheck(undefined);
       try {
         const result = await testMCPConnection(server.name);

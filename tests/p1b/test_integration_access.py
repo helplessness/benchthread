@@ -103,6 +103,29 @@ def no_dispatch(monkeypatch):
     monkeypatch.setattr(Dispatcher, "claim", lambda *args, **kw: None)
 
 
+def test_station_reports_the_same_safe_field_before_admission(sites, tmp_path):
+    with sites(**registry(tmp_path)) as station:
+        web = station.owner()
+        client = connect(station, create(web))
+        spec = invoke(client, "describe_targets", target_id=NAME)
+        req = dict(request_id="bad-data", target_id=NAME, target_version=spec["target_version"],
+                   contract_digest=spec["contract_digest"], digest_profile="jcs-v1",
+                   origin_ref="input", output_contract="json", inputs=[])
+        for args, path in ((dict(numbers=[1, "private-value"]), "numbers.1"),
+                           ({"numbers": [1, 2], "private-name": "private-value"}, "arguments"),
+                           ({}, "numbers")):
+            req["parameters"] = args
+            a = invoke(client, "submit_job", fail=400, **req)
+            b = web.call("v1/compute/jobs", status=400, **req)
+            assert a["reason_code"] == b["reason_code"] == "invalid_request"
+            assert a["argument_error"] == b["argument_error"]
+            assert a["argument_error"]["field"] == path and a["argument_error"]["message"]
+            assert "private-" not in str([a, b])
+        denied = invoke(connect(station, create(web, ("files",))), "submit_job", fail=403, **req)
+        assert "argument_error" not in denied
+        assert not web.get("v1/compute/jobs")["jobs"]
+
+
 def test_external_grants_rotate_revoke_and_cannot_use_account(sites, tmp_path):
     with sites(**registry(tmp_path)) as s:
         web = s.owner()

@@ -96,6 +96,20 @@ def test_optional_file_slots_do_not_hide_a_target_or_grant_extra_inputs(target):
         choice.submission(dict(index="A.idx", source="B.csv", optional_1="C.dat"), selected, "a" * 64)
 
 
+def test_each_method_reports_its_own_attachment_question(target, monkeypatch):
+    monkeypatch.setattr(chat, "subject", lambda actor: ("site", "tenant", "subject"))
+    other = dict(target, target_id="free", tool="plain", files=[], label="无需附件",
+                 input_schema={"type": "object", "properties": {}})
+    selected = {f: {"ref": {"kind": "artifact"}} for f in ("a.csv", "b.csv")}
+    turn = chat.Turn(None, dict(session_id="s", request_id="r"), selected,
+                     SimpleNamespace(targets=lambda _: {"targets": [other, target]}))
+    for method in ("describe_target_tool", "submit_job"):
+        description = turn.definitions()["mcp_job-protocol-mcp_" + method]["description"]
+        assert "pair/compare" in description
+        assert "请核对原始文件、索引对应的附件" in description
+        assert "a.csv" not in description and "b.csv" not in description
+
+
 def test_mixed_routes_do_not_offer_another_targets_defaults(target, monkeypatch):
     monkeypatch.setattr(chat, "subject", lambda actor: ("site", "tenant", "subject"))
     def spec(name, fields):

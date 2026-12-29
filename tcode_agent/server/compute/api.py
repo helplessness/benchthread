@@ -15,7 +15,7 @@ from ...maintenance.runtime import current
 from ...protocol.compute import ROOT, Action, Submission, accepts
 from ...protocol.inference import decode
 from .. import site_identity
-from .catalog import CONFIG, Catalog, Rejected, require
+from .catalog import CONFIG, Catalog, FieldError, Rejected, require
 from .dispatch import Dispatcher
 from .mcp_config import registry
 
@@ -129,7 +129,7 @@ PUBLIC_ERRORS = {
 }
 
 
-def failure(status, reason=None, *, request_id=None):
+def failure(status, reason=None, *, request_id=None, argument_error=None):
     if status == 507:
         status = 429
     if status not in PUBLIC_ERRORS:
@@ -147,6 +147,8 @@ def failure(status, reason=None, *, request_id=None):
     elif status == 503 and reason == "recovery_required":
         code = "maintenance_restricted"
     body = dict(reason_code=code, next_action=action, retryable=False, trace_id=uuid4().hex)
+    if argument_error is not None:
+        body["argument_error"] = argument_error
     if status == 503 and reason in {"target_unavailable", "session_busy"} and request_id:
         body.update(acceptance="rejected", request_id=request_id)
     if status == 202:
@@ -164,7 +166,8 @@ async def api(request: Request, route: str):
         data, status = await perform(service, actor, request, route)
         return JSONResponse(data, status_code=status)
     except Rejected as e:
-        return failure(e.status, e.code, request_id=getattr(e, "request_id", None))
+        return failure(e.status, e.code, request_id=getattr(e, "request_id", None),
+                       argument_error=e.public() if isinstance(e, FieldError) else None)
     except HTTPException as exc:
         return failure(exc.status_code)
     except (ValueError, TypeError, RecursionError, OverflowError):

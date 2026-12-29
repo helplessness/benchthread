@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import sqlite3
-from contextlib import asynccontextmanager, closing
+from contextlib import closing
 
 from ...protocol.inference import canonical, digest
 from .. import job_protocol as protocol
@@ -255,23 +255,22 @@ class Gateway(protocol.JobProtocol):
             require(changed.rowcount == 1, 409, "version_conflict")
         return updated
 
-    @asynccontextmanager
-    async def _connection(self, target, context, timeout, headers=None):
+    def _connection(self, target, context, timeout, headers=None):
         mapping = target.mapping
         token = target.credential()
         endpoint = dict(
             url=mapping["url"], token=token, headers=headers or {}, dynamic_headers=mapping["rules"]
         )
-        async with asyncio.timeout(timeout / 1000):
-            async with protocol._client(
-                endpoint, context or None, timeout=timeout / 1000, station=True
-            ) as client:
-                yield client
+        return protocol._client(endpoint, context or None, timeout=timeout / 1000, station=True)
 
     async def invoke(self, target, context, timeout, action, arguments, *, headers=None, before=None):
         """Only Job Protocol sees credentials. A command's response never triggers a second command."""
         mapping = target.mapping
-        async with self._connection(target, context, timeout, headers) as client:
+        budget = timeout / 1000
+        async with (
+            asyncio.timeout(budget) as deadline,
+            self._connection(target, context, timeout, headers) as client,
+        ):
             if action in ("describe", "submitTool", "cancelTool"):
                 verify_methods(mapping, await client.list_tools())
             if action in ("describe", "submitTool") and target.discovered:
@@ -281,6 +280,12 @@ class Gateway(protocol.JobProtocol):
             if action == "describe":
                 return target.info
             if before:
+                # Discovery is read-only. Never spend the command's budget there,
+                # nor start a write after discovery has already timed out.
+                now = asyncio.get_running_loop().time()
+                if now >= deadline.when():
+                    raise TimeoutError
+                deadline.reschedule(now + budget)
                 await before()
             raw = await client.call_tool(mapping["execution"][action], arguments, raise_on_error=False)
             return protocol._unwrap(raw)
@@ -292,7 +297,8 @@ class Gateway(protocol.JobProtocol):
 
         execution = target.mapping["execution"]
         name = execution["resultTool"]
-        async with self._connection(target, context, 3500 if request.probe else 25000) as client:
+        timeout = 3500 if request.probe else 25000
+        async with asyncio.timeout(timeout / 1000), self._connection(target, context, timeout) as client:
             listing = await client.list_tools()
             verify_methods(target.mapping, listing)
             tools = {item.name: item for item in listing}

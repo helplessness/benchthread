@@ -32,6 +32,34 @@ class Rejected(Exception):
         self.code = code
 
 
+class FieldError(Rejected):
+    """Only expose a declared path and a schema rule, never values or arbitrary keys."""
+
+    def __init__(self, schema, field, message):
+        super().__init__()
+        path = []
+        for key in field.split("."):
+            if not isinstance(schema, dict) or not re.fullmatch(r"[\w-]{1,96}", key):
+                break
+            if key in schema.get("properties", {}):
+                schema = schema["properties"][key]
+            elif key.isdecimal() and schema.get("type") == "array":
+                schema = schema.get("items")
+            else:
+                break
+            path.append(key)
+        self.field = ".".join(path)[:96] or "arguments"
+        self.reason = message
+
+    def public(self):
+        return dict(field=self.field, message=self.reason)
+
+
+def validate_parameters(schema, arguments):
+    if errors := _errors(schema, arguments):
+        raise FieldError(schema, **errors[0])
+
+
 def require(value, status=400, reason="invalid_request"):
     if not value:
         raise Rejected(status, reason)
@@ -311,8 +339,9 @@ class Target:
             409,
             "contract_changed",
         )
-        require(req.parameters.keys() <= business_fields(info["input_schema"]).keys()
-                and not _errors(info["input_schema"], req.parameters))
+        if req.parameters.keys() - business_fields(info["input_schema"]).keys():
+            raise FieldError(info["input_schema"], "", "工具不接受未声明的参数")
+        validate_parameters(info["input_schema"], req.parameters)
         rules = self.mapping["rules"]
         if rules:
             ctx = req.call_context
