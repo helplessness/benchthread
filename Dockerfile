@@ -14,8 +14,6 @@ RUN mkdir -p /opt/lark-cli \
     fi
 COPY web/ ./
 COPY packages/tcode-panel-sdk/index.js /src/packages/tcode-panel-sdk/index.js
-# The Web type check also covers tests that import this checked-in scene fixture.
-COPY docs/IntelligentUI/examples/guided-bearing.json /src/docs/IntelligentUI/examples/
 # Rollup's production graph exceeds Node's default container heap.
 RUN NODE_OPTIONS=--max-old-space-size=4096 npm run build
 

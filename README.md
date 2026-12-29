@@ -6,24 +6,6 @@ BenchThread 是一个开源、可自托管的 AI 研究工作台。你和 Agent 
 
 [七大特色](#功能亮点) · [快速开始](#快速开始) · [工具接入](#接入自己的工具)
 
-## 2 分钟了解 BenchThread
-
-https://github.com/user-attachments/assets/a1638181-0e78-4796-879d-53e17e0eeda5
-
-[下载 1080p 纯配乐原片](docs/media/benchthread-seven.mp4?raw=true) · [章节与文字版](docs/media/README.md) · [中文字幕](docs/media/benchthread-seven.zh-CN.srt)
-
-[90 秒桌面实录](docs/media/benchthread-desktop.mp4?raw=true)使用[示例数据](docs/media/README.md#先看原始数据)。
-
-<details>
-<summary>展开 14 秒桌面实录预览：核查回答、回看原表、展开研究分支</summary>
-
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/benchthread-cover.jpg" />
-  <img src="docs/media/benchthread-preview.webp" alt="展开参考置信度，回到报告第 2 页核对 24 和 36，再沿研究地图查看两条后续路线" width="100%" />
-</picture>
-
-</details>
-
 ## 功能亮点
 
 > “周五早高峰，A 入口的骑行量比周一多了 50%。每周都这样吗？”
@@ -32,51 +14,51 @@ https://github.com/user-attachments/assets/a1638181-0e78-4796-879d-53e17e0eeda5
 
 ### 01　让研究跨越一次对话
 
-把问题确认为课题，记下假说、反例和下一步。首周观察结束后，保留原记录，分出「连续四周复测」和「排除降雨影响」两条路线。下次打开研究地图，沿着分支继续；需要交接时，可以[导出选定资料，交给同事接着做](docs/RESEARCH-SETUP.md#常用研究操作会改变什么)。研究包不包含完整计算环境。
+把问题确认为课题，记下假说、反例和下一步。首周观察结束后，保留原记录，分出「连续四周复测」和「排除降雨影响」两条路线。下次打开研究地图，沿着分支继续；需要交接时，可以导出选定资料，交给同事接着做。研究包不包含完整计算环境。
 
 ### 02　查看结果验证和参考置信度
 
 展开回答旁的**参考置信度**，查看哪些要求已经通过，哪些还缺证据。启用结果验证后，系统结合目标检查、证据覆盖、独立验证和结果一致性给出参考分数。你可以要求修改，也可以接受当前交付，原来的检查记录仍然保留。
 
-**置信度不是事实正确率。** 例如，「周五多了 50%」可以复算，「每周五都更多」仍需跨周观测。验证可关闭，或选轻量、标准、严格三档；额外模型审核会消耗 Token。[了解来源核查](docs/RESEARCH-SETUP.md#如何理解普通聊天里的证据核查)
+**置信度不是事实正确率。** 例如，「周五多了 50%」可以复算，「每周五都更多」仍需跨周观测。验证可关闭，或选轻量、标准、严格三档；额外模型审核会消耗 Token。
 
 ### 03　在 Wiki 结论和原文之间双向查证
 
 **资料库**保存论文，**证据库**保留出处，**研究 Wiki** 整理你认可的结论。在聊天回答下打开「收藏与整理」，点「收藏原文」保留原表，或点「整理到 Wiki」修改表述、选择引用并送审。只批准勾选的内容。读 Wiki 时可以沿实体链接探索，或在来源可定位时打开对应的 PDF 页；从证据库也能反查哪些结论引用了这张表。
 
-[从论文建立课题 Wiki](#从论文建立课题-wiki) · [证据收藏、测量核验与反向引用](docs/wiki/research-wiki-verification.md)
+[从论文建立课题 Wiki](#从论文建立课题-wiki)
 
 ### 04　关掉窗口，回来继续追踪同一个计算任务
 
 将批量分析交给支持持久任务的远程 MCP 服务。任务受理后，即使退出桌面端，回来也能按原任务编号查进度、取结果，点「继续此任务」回到原会话。提交回执不明确时先保留待核对状态，避免盲目重提。
 
-远端须独立执行并保留任务与产物，本地重启需沿用原数据目录和配置。仅支持阻塞调用的工具没有同样的恢复能力。[异步计算接入](docs/RESEARCH-SETUP.md#4-启用异步计算) · [文件往返示例](packages/artifact-sdk/README.md#echo_file-快速开始)
+远端须独立执行并保留任务与产物，本地重启需沿用原数据目录和配置。仅支持阻塞调用的工具没有同样的恢复能力。[异步计算接入](docs/RUNNING.md#远程异步计算) · [文件往返示例](packages/artifact-sdk/README.md#echo_file-快速开始)
 
 ### 05　在交互图表和三维视图里检查结果
 
-点开对话中的[智能交互页面](docs/workbench-sidebars.md#在对话里查看智能结果)，切换入口、查看每根柱子对应的读数，再把复测周期从两周拖到四周，试算所需工时。选中的内容可以带回输入框，确认后再发送。研究分子结构时，还能授权 Agent 在同一个 Mol* 视图中聚焦、着色和测距，保留原始文件。
+点开对话中的智能交互页面，切换入口、查看每根柱子对应的读数，再把复测周期从两周拖到四周，试算所需工时。选中的内容可以带回输入框，确认后再发送。研究分子结构时，还能授权 Agent 在同一个 Mol* 视图中聚焦、着色和测距，保留原始文件。
 
 ### 06　让实测数据决定下一轮怎么走
 
-把“周五通常更多”写成假说，同时记下什么结果会推翻它。等待新数据时暂停推进；拿到记录后，手动录入或导入 CSV / TSV，对照基线，保留更正历史，再把这一轮存为实验快照。[科研目标与数据迭代](docs/research-goal-mode.md)属于实验性目标模式，需要按实际配置启用。
+把“周五通常更多”写成假说，同时记下什么结果会推翻它。等待新数据时暂停推进；拿到记录后，手动录入或导入 CSV / TSV，对照基线，保留更正历史，再把这一轮存为实验快照。科研目标与数据迭代属于实验性目标模式，需要按实际配置启用。
 
 ### 07　把重复步骤交给 Agent，关键决定留给你
 
-让多个 Agent 分工，用工作流复用步骤。需要审批时，先看要调用的工具、文件和参数，再决定放行还是提出修改。桌面端可以接管 Agent 浏览器，完成登录后交还控制；macOS 上的本机应用操作需要单独授权。[更多功能与平台差异](docs/FEATURES.md)
+让多个 Agent 分工，用工作流复用步骤。需要审批时，先看要调用的工具、文件和参数，再决定放行还是提出修改。桌面端可以接管 Agent 浏览器，完成登录后交还控制；macOS 上的本机应用操作需要单独授权。
 
-BenchThread 原名 TCode，目前处于[开源 Alpha](docs/PUBLIC-ALPHA.md)。界面中仍可能看到 TCode；命令 `tcode`、`tcode-server` 和 Python 包名 `tcode-agent` 不变。生产多租户部署尚未验收。自托管工作台不代表所接入的模型和工具也在本机运行。
+BenchThread 原名 TCode，目前处于开源 Alpha。界面中仍可能看到 TCode；命令 `tcode`、`tcode-server` 和 Python 包名 `tcode-agent` 不变。生产多租户部署尚未验收。自托管工作台不代表所接入的模型和工具也在本机运行。
 
 ## 快速开始
 
-先选一条路线。**首聊只需一个可用的文本模型**，不需要 GPU、Docker 或私有 MCP。研究档案、Wiki、异步服务和文件传输需分别启用；视频里的案例不会随安装导入。
+先选一条路线。**首聊只需一个可用的文本模型**，不需要 GPU、Docker 或私有 MCP。研究档案、Wiki、异步服务和文件传输需分别启用。
 
 | 我想做什么 | 从这里开始 |
 | --- | --- |
-| 像视频里一样打开桌面工作台 | [macOS 桌面端](#macos-桌面端)（Apple Silicon，源码开发版） |
+| 在 Mac 上打开桌面工作台 | [macOS 桌面端](#macos-桌面端)（Apple Silicon，源码开发版） |
 | 在 Linux 上试聊或部署 | [本机免登录](#方式-a本机试聊无需登录) · [带登录启动](#方式-b带登录启动) |
-| 建立课题、追踪实验和交接资料 | [完整研究体验部署路线](docs/RESEARCH-SETUP.md) · [第一次核对一条结论](docs/RESEARCH-SETUP.md#第一次核对一条结论不需要远程计算) |
+| 建立课题、追踪实验和交接资料 | [启用研究功能](docs/RESEARCH-SETUP.md) |
 | 使用其他环境 | [Docker 基础聊天](docs/RUNNING.md#docker-本机体验) · [Windows Web（实验性）](docs/Windows-Web快速启动.md#1-首次准备) |
-| 接入已有服务 | [部署与配置](#安装与部署) · [MCP 与 SDK](#接入自己的工具) · [无模型凭据时的协议检查](docs/PUBLIC-ALPHA.md) |
+| 接入已有服务 | [部署与配置](#安装与部署) · [MCP 与 SDK](#接入自己的工具) |
 
 ### macOS 桌面端
 
@@ -231,10 +213,6 @@ TCODE_SANDBOX_EGRESS_PROXY_CONTAINER=tcode-egress-proxy
 
 4. 换到 **Web 账号**，按[方式 B](#方式-b带登录启动)启动或重启 Web，读取同一份配置，不加 `--local`。`/health` 只确认 Runner 就绪，能否执行请按上面的 Web 步骤验证。
 
-## 功能进度
-
-[完整功能、研究场景与 Roadmap](docs/FEATURES.md) · [Alpha 范围与边界](docs/PUBLIC-ALPHA.md)
-
 ## 文档与开发
 
 ### 接入自己的工具
@@ -245,12 +223,12 @@ TCODE_SANDBOX_EGRESS_PROXY_CONTAINER=tcode-egress-proxy
 | --- | --- |
 | 普通查询或同步工具调用 | [部署自己的 FastMCP 服务](tcode_agent/MCP_QUICKSTART.md#部署自己的-fastmcp-服务) |
 | 输入文件、输出文件 | [最小 FastMCP 文件示例](packages/artifact-sdk/README.md#最小-fastmcp-示例) → [`echo_file` 完整往返](packages/artifact-sdk/README.md#echo_file-快速开始) |
-| 长任务的提交、状态查询和恢复 | [纯 JSON 异步示例](examples/third_party_mcp/json-async/README.md) → [第三方异步 MCP 接入](docs/服务隔离/第三方MCP插件接入与运行.md)；需要文件时再加 Artifact SDK |
+| 长任务的提交、状态查询和恢复 | [纯 JSON 异步示例](examples/third_party_mcp/json-async/README.md) → [启用异步计算](docs/RUNNING.md#远程异步计算)。需要文件时再加 Artifact SDK |
 | 只提供共享或个人文件，不提供工具 | [独立文件服务](packages/artifact-sdk/README.md#仅启动-artifact) |
 
-**扩展工作台本身**：[插件 SDK](docs/plugin-sdk/README.md) · [React / Vue 侧栏前端 SDK](packages/tcode-panel-sdk/README.md)。纯 JSON 异步服务不需要文件 SDK；[Artifact SDK](packages/artifact-sdk/README.md) 负责文件传输，不负责任务调度或恢复。
+**扩展工作台本身**：[插件 SDK](tcode_agent/plugin_sdk/) · [React / Vue 侧栏前端 SDK](packages/tcode-panel-sdk/README.md)。纯 JSON 异步服务不需要文件 SDK；[Artifact SDK](packages/artifact-sdk/README.md) 负责文件传输，不负责任务调度或恢复。
 
-**项目维护**：[文档目录](docs/README.md) · [项目架构](docs/MAINTENANCE.md) · [贡献指南](CONTRIBUTING.md) · [安全与漏洞报告](SECURITY.md)。
+**项目维护**：[安装指南](docs/README.md) · [贡献指南](CONTRIBUTING.md) · [安全与漏洞报告](SECURITY.md)。
 
 ## 从论文建立课题 Wiki
 

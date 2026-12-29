@@ -1,0 +1,14 @@
+[
+  {"stem": "entity-links-v1", "title": "Wiki 正文实体链接"},
+  {"stem": "evidence-and-extraction-review", "title": "Wiki 抽取、来源恢复与阅读界面更新"},
+  {"stem": "evidence-center", "title": "Wiki 证据管理与来源核对"},
+  {"stem": "external-wiki-sources", "title": "用对话确认和外部资料更新 Wiki"},
+  {"stem": "generic-measurement-review", "title": "通用科研测量：抽取、核实、归属和发布"},
+  {"stem": "paper-extraction", "title": "结构化抽取导入 Wiki"},
+  {"stem": "publication", "title": "通用文献 Wiki：入库、关联与纠错"},
+  {"stem": "reader-sources", "title": "Wiki 阅读与来源预览"},
+  {"stem": "research-wiki-verification", "title": "研究 Wiki 与证据库：从引用到可追溯的结论"},
+  {"stem": "review-inbox-and-session", "title": "文献 Wiki：分级审核、局部补抽和会话回执"},
+  {"stem": "workbench-ui-acceptance", "title": "研究 Wiki、证据库与工作台审核：使用与验收"},
+  {"stem": "workspace-entity-extraction", "title": "按工作区规则抽取 Wiki 实体"}
+]

@@ -218,7 +218,7 @@
 
 配置项之所以保留 `require_human_review` 和 `auto_apply`，是为了让已有页面修改的安全边界在部署配置和审计中显式可见。唯一的自动应用路径是文献入库后首次创建页面，并且应用前会在事务内再次确认没有同 canonical key 的现有页面。
 
-部分批准由服务端基于原 Proposal 和稳定 Change ID 推导；LLM 重新生成只替换审核单；Markdown 同步使用哈希、稳定 Marker 和 Revision 乐观锁；向量索引 dirty 时 Web 异步重建，本次搜索继续使用 FTS5。完整运维示例见 `docs/wiki/配置项说明.md`。
+部分批准由服务端基于原 Proposal 和稳定 Change ID 推导；LLM 重新生成只替换审核单；Markdown 同步使用哈希、稳定 Marker 和 Revision 乐观锁；向量索引 dirty 时 Web 异步重建，本次搜索继续使用 FTS5。
 
 Wiki 向量复用当前 Workspace 顶层 `tcode.json.embeddings` 配置。Provider 禁用或不可用时会回退确定性 Hash Embedding；FAISS 本身不可用时再回退 FTS5/LIKE。Embedding 模型或端点变化会改变版本标识并触发重建，不会混用不兼容向量。
 

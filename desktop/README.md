@@ -8,7 +8,7 @@
 
 macOS arm64 独立 Python 后端和未签名 DMG 已经可以构建，不依赖用户安装 Python、Node.js 或运行时 `PYTHONPATH`。当前 DMG 适合本机开发验收；对外分发仍需 Apple Developer ID 签名和公证。
 
-后端产物位于 `build/release/backend/`，DMG 位于 `desktop/release/`。当前完整流程、配置与发布边界见 [macOS 打包指南](../docs/gui/12-macos-dmg-packaging.md)。本页历史验证记录不是当前源码重打包证明。
+后端产物位于 `build/release/backend/`，DMG 位于 `desktop/release/`。打包入口见 [package.json](package.json) 的 scripts。本页历史验证记录不是当前源码重打包证明。
 
 ## 连接有专用内网地址的自建站
 
@@ -120,9 +120,9 @@ Debian bookworm/trixie 的 amd64 与 arm64 工具链也可用 `apt_packages` 按
 
 ### 网页操作与电脑控制
 
-Agent 浏览器的连续操作、并行判断、按需识图和可选的 Jev 设置见[浏览器快速决策](../docs/gui/14-browser-decisions.md)。未配置 Jev 时，快速判断默认跟随当前主模型。
+未配置 Jev 时，快速判断默认跟随当前主模型。
 
-电脑控制的执行路径、开关、耗时统计和隔离测试见 [Computer Use 性能与验证](../docs/gui/13-computer-use-latency.md)。在仓库根目录运行 `python3 scripts/computer_latency.py` 可查看最近 100 条计时记录。
+要检查电脑控制耗时，在仓库根目录运行 `python3 scripts/computer_latency.py` 可查看最近 100 条计时记录。
 
 - **Agent 浏览器**使用 Electron 内置 Chromium。源码启动下载 Electron，DMG 自带 Electron；两者都不需要另装浏览器、ChromeDriver、Docker 或 Cua，也不要求给浏览器授予 macOS 辅助功能或屏幕录制权限。配置支持工具调用的模型后，可在新会话说「用内置浏览器打开 https://example.com，读取页面主标题」，同时检查浏览器侧栏是否出现页面。
 - **Computer Use** 用于控制其他 macOS 应用。源码启动会准备锁定版本的 Cua CLI；桌面 npm 依赖包含对应的 Node SDK。需要手动准备或重试时，在仓库根目录运行 `npm --prefix desktop run prepare:computer`，成功后重启桌面。如果提示缓存校验失败，只移走报错指出的驱动归档，再运行同一命令；如需离线准备，可用 `TCODE_COMPUTER_DRIVER_ARCHIVE=/绝对路径/归档.tar.gz` 指定同一版本、已下载的归档，仍会校验。DMG 已内置驱动和 SDK，不需要收件人在终端安装。
@@ -239,7 +239,7 @@ npm --prefix desktop run test:electron -- goal-mode-test.cjs
 | 4 | 提交去重、取消意图和检查点、重启恢复、休眠处理 | 已实现原任务核对、结果保存重试、流程检查点恢复和本地中断阻断；提交窗口缺失远程 ID 时需人工核对，尚无服务端幂等重提 |
 | 5 | 全功能回归、干净机器运行环境、签名安装包，再推进 Windows | 待实现 |
 
-详细导航见 [公开文档索引](../docs/README.md)。目标合同与历史验证不代表当前全部能力；冻结后端的本机单用户模式、源码认证差异见主打包指南。通用密钥迁移和现有数据迁移仍未作为完整功能验收。
+首次安装请参阅[安装指南](../docs/README.md)。通用密钥迁移和现有数据迁移仍未作为完整功能验收。
 
 ## 本机验证记录（2026-09-22）
 
@@ -295,7 +295,7 @@ npm --prefix desktop run test:electron -- goal-mode-test.cjs
 
 源码桌面端可以用 `./scripts/start_desktop.sh --start-hidden` 在后台启动。通过 Dock 或菜单栏打开窗口，再按需开启「允许 Computer Use」。后台审批请求不会主动把主窗口切到前台。
 
-桌面宿主将 Computer Use 限制在后台。需要前台投递、启动未运行的应用或重新启动已退出的进程时，操作会被拒绝。支持原生导航的窗口可直接操作工作表标签和文档页面。其他控件仍取决于对应应用的后台支持情况。使用纯文本主模型时，可通过 `vision_model` 指定识图模型。审批面板会显示截图接收方。详见[权限、模型分工与实测](../docs/gui/13-computer-use-latency.md)。
+桌面宿主将 Computer Use 限制在后台。需要前台投递、启动未运行的应用或重新启动已退出的进程时，操作会被拒绝。支持原生导航的窗口可直接操作工作表标签和文档页面。其他控件仍取决于对应应用的后台支持情况。使用纯文本主模型时，可通过 `vision_model` 指定识图模型。审批面板会显示截图接收方。
 
 电脑操作预览位于 TCode 主窗口右下角，随主窗口移动、隐藏和最小化。切换到其他应用时，预览遵循 TCode 主窗口的层级。返回 TCode 可继续查看当前获准的窗口。
 

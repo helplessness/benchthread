@@ -51,7 +51,7 @@ Linux 上若用 `systemd`，可让服务的 `EnvironmentFile=` 读取这个私�
 
 上面的监听地址只供本机访问。接入 BenchThread Web 时，用带 HTTPS 的反向代理将 `/mcp` 转发到该进程，并使用 **BenchThread 后端可达**的地址。将同一个令牌注入 **BenchThread 后端**的 `TCODE_MCP_TOKEN`，再按下节配置 `Authorization: Bearer ${TCODE_MCP_TOKEN}`。确认能列出工具后，调用一次 `echo_text` 核对回显。仅需本机匿名开发时，可不配置 `auth`，但不要把未鉴权的示例暴露到公网。
 
-需要收发文件时，另按 [Artifact SDK 部署与多服务配置](../packages/artifact-sdk/README.md#服务配置)配置文件服务；需要服务端持久化任务和重启恢复时，参考[第三方异步 MCP 部署](../docs/服务隔离/第三方MCP插件接入与运行.md)。
+需要收发文件时，另按 [Artifact SDK 部署与多服务配置](../packages/artifact-sdk/README.md#服务配置)配置文件服务；需要服务端持久化任务和重启恢复时，参考[第三方异步 MCP 部署](../docs/RUNNING.md#远程异步计算)。
 
 ## 配置一个服务
 
@@ -75,7 +75,7 @@ Linux 上若用 `systemd`，可让服务的 `EnvironmentFile=` 读取这个私�
 }
 ```
 
-字段解释见 [配置字段中文说明](../docs/配置字段说明.md)。只添加需要的服务，替换 URL 并设置所需环境变量。可选的普通、异步和蛋白部署配置见 [MCP 接入示例](../config/examples/README.md)。
+配置结构见 [MCP 模板](../config/templates/mcp.example.json)。只添加需要的服务，替换 URL 并设置所需环境变量。可选的普通、异步和蛋白部署配置见 [MCP 接入示例](../config/examples/README.md)。
 
 请求头支持 `${ENV_NAME}` 占位符，并在建立连接时读取环境变量。变量不存在时连接会失败，错误只显示变量名，不显示其他请求头内容。不要把真实令牌写入公开模板或提交到 Git。
 
@@ -123,4 +123,4 @@ python scripts/dsh.py smoke \
 
 真实远端 MCP 需要另外验证：连接与认证、工具发现、长任务提交、进度恢复、取消、重连和最终 Artifact 完整性。本机 Smoke 通过不能替代这些结果。
 
-Agent 可见的服务范围由 `.tcode-local/mcp_agent_config.json` 控制，模板和字段说明见 [配置字段中文说明](../docs/配置字段说明.md)。
+Agent 可见的服务范围由 `.tcode-local/mcp_agent_config.json` 控制，见 [Agent 配置模板](../config/templates/mcp_agent_config.example.json)。

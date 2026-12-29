@@ -49,7 +49,7 @@ metadata:
 ## 先选正确的产物
 
 1. 调用 `canvas(action="style", request=用户的绘图请求)`，读取当前账户风格与图形建议。界面、文字、交互沿用平台设置；用户明确允许时插图材质可有独立配色。
-2. **需要旋转的真实三维、动态遮挡、逐步装配、三维干涉检查，或修改已有三维图：使用 `canvas.compose/read/edit/spatial_check`。** 轴承逐步装配使用 `bore_fits:[{shaft_id,bore_id}]` 引用转轴与内圈，并将动画模式设为 `assemble`。为运动部件填写中文说明；装配倒序执行拆解顺序。参考仓库 `docs/IntelligentUI/examples/guided-bearing.json`。阅读本技能的设计规则改善部件搭配，不得将现有 `solid_scene` 改成纯 SVG。
+2. **需要旋转的真实三维、动态遮挡、逐步装配、三维干涉检查，或修改已有三维图：使用 `canvas.compose/read/edit/spatial_check`。** 轴承逐步装配使用 `bore_fits:[{shaft_id,bore_id}]` 引用转轴与内圈，并将动画模式设为 `assemble`。为运动部件填写中文说明；装配倒序执行拆解顺序。参考仓库 `web/src/utils/__fixtures__/guided-bearing.json`。阅读本技能的设计规则改善部件搭配，不得将现有 `solid_scene` 改成纯 SVG。
 3. **精细二维等轴测原理图同样必须保留空间装配：使用 `skill_run(skill="anatomy", action="render", arguments={scene:JSON字符串, style:当前风格, output:工作区JSON路径})`。** 使用平台回执中的 `output_path` 作为 `artifact_path`，配合 render 返回的 `artifact_digest` 调用 `canvas.check`，通过后以同一路径和摘要调用 `canvas.create` 实际展示；不要使用沙箱内部路径；无需读取或转写完整 JSON/SVG；不要只交付文件或代码块。render 产物中的 scene 是权威空间定义，平台校验后生成标准源与部件元数据；图解视图固定相机，以深度缓冲表达穿孔及遮挡，三维视图允许旋转，两者共用空间位置。style 由账户决定，不能在生成过程中改用户设置。
 4. 输出来自受控参数，无任意 JS、HTML、CSS、网络或外链。没有 Node 或沙箱权限时明确说明此绘图路径暂不可用，改用平台受控部件库；不要安装依赖、放开脚本或宣称已经运行。
 

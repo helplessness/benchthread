@@ -197,8 +197,7 @@
       "summary": "有包摘要、签名和审核实现，真实注册表发布与撤销仍待验收。",
       "evidence": [
         "tcode_agent/plugin_sdk/community.py",
-        "tcode_agent/plugin_sdk/package.py",
-        "docs/plugin-sdk/05-测试打包发布与安装.md"
+        "tcode_agent/plugin_sdk/package.py"
       ],
       "required_for_freeze": true,
       "status": "partial",
@@ -225,7 +224,7 @@
         "tcode_agent/plugins/isolation.py",
         "tcode_agent/plugins/capability_broker.py",
         "tcode_agent/plugin_sdk/worker.py",
-        "docs/plugin-sdk/07-容器隔离与受控能力调用.md"
+        "deploy/plugin-runtime/Dockerfile"
       ],
       "required_for_freeze": true,
       "status": "partial",
@@ -325,10 +324,9 @@
     {
       "id": "release_support_policy",
       "title": "发行、支持与弃用政策",
-      "summary": "维护文档规定 SDK 1.x 版本、公开签名变更与弃用期限。",
+      "summary": "贡献指南规定 SDK 1.x 版本、公开签名变更与弃用期限。",
       "evidence": [
-        "docs/plugin-sdk/README.md",
-        "docs/plugin-sdk/06-故障排查与发布检查表.md"
+        "CONTRIBUTING.md"
       ],
       "required_for_freeze": true,
       "status": "pass",

@@ -29,21 +29,21 @@ from tcode_agent.workspace.write_receipt import capture
 from tcode_agent.workflow.manager import WorkflowRunManager
 from tcode_agent.workflow.models import WorkflowStageTemplate, WorkflowTemplate
 
-DOCS = Path(__file__).resolve().parents[2] / "docs/wiki"
+PROJECT = Path(__file__).resolve().parents[2]
 
 
-def documents():
-    # Keep identifiers and first/last row assertions stable as more guides are published.
-    for stem in (
-        "entity-links-v1", "evidence-and-extraction-review", "evidence-center", "external-wiki-sources",
-        "generic-measurement-review", "paper-extraction", "publication", "reader-sources",
-        "research-wiki-verification", "review-inbox-and-session", "workbench-ui-acceptance", "workspace-entity-extraction",
-    ):
-        path = DOCS / f"{stem}.md"
-        lines = path.read_text(encoding="utf-8").splitlines()
-        headings = [line.lstrip("# ") for line in lines if line.startswith(("# ", "## "))]
-        if headings:
-            yield path, headings, next((ln for ln in lines if 24 < len(ln) < 180 and not ln.startswith(("#", "|", "    "))), headings[0])
+def documents(folder: Path):
+    # Keep filenames, order and pagination stable without reading user or release documents.
+    folder.mkdir()
+    fixture = Path(__file__).resolve().parent / "fixtures/sidebar-readings.json"
+    for i, item in enumerate(json.loads(fixture.read_text(encoding="utf-8"))):
+        title = item["title"]
+        path = folder / (item["stem"] + ".md")
+        excerpt = f"第 {i + 1} 篇阅读样例《{title}》，请逐节核对摘录、原文和对应位置。"
+        headings = [title, *(f"{title} · 第 {n} 节" for n in range(1, 13 + i))]
+        sections = "".join(f"\n## {heading}\n\n{excerpt}\n" for heading in headings[1:])
+        path.write_text(f"# {title}\n\n{excerpt}\n{sections}", encoding="utf-8")
+        yield path, headings, excerpt
 
 
 def index_headings(span, *_):
@@ -229,7 +229,7 @@ async def populate(runtime):
     owner = dict(tenant_id=entry["tenant_id"], user_id=entry["owner_user_id"], workspace_id=entry["workspace_id"])
     session = await SessionManager.create(agent_name="build", workdir=str(workspace), **owner)
     session_id = session.id
-    docs = list(documents())
+    docs = list(documents(runtime / "sidebar-readings"))
     library = workspace / "阅读材料"
     library.mkdir()
     upload = workspace / "upload"
@@ -242,7 +242,7 @@ async def populate(runtime):
         encoding="utf-8",
     )
     plugin = workspace / ".tcode/plugins/evidence-assistant"
-    shutil.copytree(DOCS.parents[1] / "examples/plugins/evidence-assistant", plugin)
+    shutil.copytree(PROJECT / "examples/plugins/evidence-assistant", plugin)
     with (workspace / ".tcode/plugins.json").open("x", encoding="utf-8") as stream:
         json.dump({"auto_discover": False, "plugins": [
             {"name": plugin.name, "path": str(plugin), "enabled": True,

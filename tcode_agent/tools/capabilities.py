@@ -27,7 +27,6 @@ class ToolCapability:
 
 # 内置工具能力元数据注册表。
 # 为 agent 引擎/门控/调度/沙箱路由提供静态能力描述，无需实际调用工具即可判断其性质。
-# 字段含义详见 docs/工具门控和调度_CAPABILITY_REFERENCE.md
 # 注意：判断"是否为辅助工具"应使用 tags 而非 side_effect_level。
 _CAPABILITY_MAP: dict[str, ToolCapability] = {
     "knowledge_search": ToolCapability("knowledge_search", side_effect_level="none", tags=("read_only", "memory")),

@@ -2,9 +2,9 @@
 
 Workflow 的源码由“模板、运行时、服务端编排、前端展示”四部分组成。不要直接修改 `.tcode/workflow/runs/*.json`：这些文件只是运行中的状态快照。
 
-完整架构见 [WORKFLOW_ARCHITECTURE.md](../../docs/WORKFLOW_ARCHITECTURE.md)，模板字段见 [workflow模板参数说明.md](../../docs/workflow模板参数说明.md)。
+工作流入口见[管理器](manager.py)，模板字段可参考[示例](templates/workflow_smoke_test.json)。
 
-业务扩展请遵循 [新增 Workflow：只修改自己的插件](../../docs/WORKFLOW_PLUGIN_EXTENSION.md)。发现依据注册的能力描述；宿主不为每个插件添加领域关键词或输入解析。
+业务扩展由插件提供。[发现逻辑](discovery.py)依据注册的能力描述；宿主不为每个插件添加领域关键词或输入解析。
 
 ## 当前模板
 

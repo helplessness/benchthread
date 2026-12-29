@@ -4,7 +4,7 @@ import {pieceGeometry,solidMotion,projectedSpan} from './solidScene';
 import type {SolidPiece,SolidScene} from '../api/canvas';
 import {assemblyDirection,assemblyStepIndex,assemblySteps} from './assemblySteps';
 import {timelineShare} from './canvasAnimation';
-import guidedBearing from '../../../docs/IntelligentUI/examples/guided-bearing.json';
+import guidedBearing from './__fixtures__/guided-bearing.json';
 const piece:SolidPiece={id:'p',label:'轴',description:'',kind:'cylinder',position:[0,0,0],size:[8,12,4],radius:6,inner_radius:3,length:10,axis:'z',material:'alloy',order:0};
 it('keeps guided steps, focus targets and continuous motion on the same boundaries',()=>{
   // Motion consumes the raw fixture's vectors; geometry defaults are applied by the server.

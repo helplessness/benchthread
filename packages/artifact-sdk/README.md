@@ -571,7 +571,7 @@ python packages/artifact-sdk/examples/mcp_server.py
 
 这个最小工具是 **blocking** 接入：桌面把它作为已有异步任务执行，但 SDK 不会让远端同步函数自动获得幂等／断线续跑。需要提交幂等性、status/result/cancel 和远端恢复时，复用仓库 `examples/third_party_mcp/remote_server.py` 与 `async-plugin/async-targets.json` 的 remote-job v1 示例。该示例的 `artifact_io.py` 已转为本 SDK 的兼容导入，不另维护第二份传输实现；任务状态机仍留在原示例／宿主。
 
-从远端进程部署到 BenchThread 目标登记的完整步骤见 [第三方异步 MCP 接入与运行](../../docs/服务隔离/第三方MCP插件接入与运行.md)。
+更多连接方式见 [第三方示例](../../examples/third_party_mcp/README.md) 和[异步服务配置](../../docs/RUNNING.md#远程异步计算)。
 
 ## 契约测试
 

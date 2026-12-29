@@ -1,6 +1,6 @@
 固定系统提示词正文位于 `templates/*.md`，由 `templates.py` 使用包资源加载。
 模型选择与动态环境仍由 `agent/agent.py` 和 `harness/prompt_builder.py` 组装。
-修改方式、打包规则和验收边界见 [系统提示词Markdown迁移.md](../../docs/上下文/系统提示词Markdown迁移.md)。
+提示词由[构建器](builder.py)和[模板](templates/)共同生成。
 
 ```mermaid
 flowchart TD

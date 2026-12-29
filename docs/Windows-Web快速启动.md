@@ -56,8 +56,8 @@ $env:TCODE_MCP_CONFIG = Join-Path $env:TCODE_CONFIG_ROOT 'mcp.json'
 ## 3. 可选：连接远程 MCP
 
 - **普通查询或文本工具：**在 **设置 → MCP 服务 → 添加 MCP** 填远程 MCP 地址及认证，按需选“直接调用”。也可以按 [MCP 配置与验证](../tcode_agent/MCP_QUICKSTART.md)编辑 `.tcode-local/mcp.json`。不需要 Job Protocol 或文件 SDK。
-- **单机内置 Job Protocol（Windows 实机待验收）：**正常启动（不加 `--local`），设置 `$env:TCODE_MANAGED_JOB_PROTOCOL = '1'` 后重启，可自动启动网关和 Bridge；存在外部网关时仍走外部。文件传输仍需要单独的 Artifact 服务。见[第三方异步 MCP 指南](服务隔离/第三方MCP插件接入与运行.md)。
-- **可恢复的异步任务：**需要已有的兼容 Job Protocol、Bridge Worker 与远端计算服务。按 [第三方异步 MCP 指南](服务隔离/第三方MCP插件接入与运行.md)将 [代理示例](../config/examples/mcp-async-broker.example.json)合并到 `.tcode-local/mcp.json`，填写实际服务地址和认证。Web 进程设置 `TCODE_ASYNC_EXECUTION_MODE=bridge`、`TCODE_ASYNC_WATCHER_ENABLED=1`、`TCODE_PLUGIN_JOB_PROTOCOL_URL`（不带 `/mcp` 的基址）和对应的 `TMCP_TARGET_REGISTRY_TOKEN`。仅启动 `tcode-server` **不会**自动启动 Bridge Worker、Job Protocol 或 Artifact 服务。
+- **单机内置 Job Protocol（Windows 实机待验收）：**正常启动（不加 `--local`），设置 `$env:TCODE_MANAGED_JOB_PROTOCOL = '1'` 后重启，可自动启动网关和 Bridge；存在外部网关时仍走外部。文件传输仍需要单独的 Artifact 服务。见[第三方异步 MCP 指南](RUNNING.md#远程异步计算)。
+- **可恢复的异步任务：**需要已有的兼容 Job Protocol、Bridge Worker 与远端计算服务。按 [第三方异步 MCP 指南](RUNNING.md#远程异步计算)将 [代理示例](../config/examples/mcp-async-broker.example.json)合并到 `.tcode-local/mcp.json`，填写实际服务地址和认证。Web 进程设置 `TCODE_ASYNC_EXECUTION_MODE=bridge`、`TCODE_ASYNC_WATCHER_ENABLED=1`、`TCODE_PLUGIN_JOB_PROTOCOL_URL`（不带 `/mcp` 的基址）和对应的 `TMCP_TARGET_REGISTRY_TOKEN`。仅启动 `tcode-server` **不会**自动启动 Bridge Worker、Job Protocol 或 Artifact 服务。
 - **Bridge Worker：**Web 和 Worker 设置同一个 `TCODE_TRACKER_API_TOKEN`；Worker 另设 `TCODE_TRACKER_API_BASE`（例如同机的 `http://127.0.0.1:8080`）和 `TCODE_BRIDGE_MCP_CONFIG`（含 Job Protocol 条目的清单绝对路径）。在另一个 PowerShell 窗口设置相同的工作目录和配置路径；确认 Worker 能发现该工作区，或显式设置 `TCODE_TRACKER_SCOPES=租户ID:用户ID:工作区ID`，再运行 `& .\.venv\Scripts\python.exe .\scripts\shared_tracker_bridge_worker.py`。
 
 ## 4. 可选：让自定义异步 MCP 收发文件
@@ -72,8 +72,4 @@ $env:TCODE_MCP_CONFIG = Join-Path $env:TCODE_CONFIG_ROOT 'mcp.json'
 
 上传源须在本地固定 NTFS 卷上；不支持 UNC、网络盘或经目录联接绕行的路径。每个文件或目录参数按自己的读取授权核对；发现对象不匹配、目录成员发生变化或缺少 SDK 时，不会绕过检查入队。原生文件测试见 [Artifact SDK 的 Windows 说明](../packages/artifact-sdk/README.md#windows手动安装与验证不依赖-ci)。
 
-首次验收建议先用一个普通文本 MCP 验证连接和调用。若要验收异步文件传输，再提交一个无敏感内容的小文件，仅提交一次；核对回传文件，重启后继续查询原任务，确认没有重复提交。
-
-## 任务预览
-
-升级后若之前打开的预览提示票据失效，重新打开预览即可，无需重提任务。Windows 上未显式配置 `TCODE_JOB_PREVIEW_SECRET` 或 `TCODE_PREVIEW_SECRET` 时，Web 进程重启也会使旧票据失效。需要跨进程验证时，为各进程注入同一个高强度 `TCODE_JOB_PREVIEW_SECRET`。
+如需远程工具，请先确认能连接服务。异步任务可在原会话查看进度与结果。重启时沿用原运行目录，无需重新提交。

@@ -23,7 +23,7 @@ JSON_ASYNC_DB="$PWD/.tcode/json-async-jobs.sqlite" .venv-json-mcp/bin/python exa
 
 ## 2. 接入 BenchThread
 
-1. 按[接入指南](../../../docs/服务隔离/第三方MCP插件接入与运行.md)启用内置 Job Protocol 和后台执行。可在 BenchThread 启动环境设置 `TCODE_MANAGED_JOB_PROTOCOL=1`；Web 不要使用纯聊天的 `--local`。本例需使用支持 JSON 异步声明的当前源码。
+1. 按[接入指南](../../../docs/RUNNING.md#远程异步计算)启用内置 Job Protocol 和后台执行。可在 BenchThread 启动环境设置 `TCODE_MANAGED_JOB_PROTOCOL=1`；Web 不要使用纯聊天的 `--local`。本例需使用支持 JSON 异步声明的当前源码。
 2. 在 BenchThread 的 Python 环境中运行 `python scripts/plugin.py validate examples/third_party_mcp/json-async/plugin`。将以下条目合并进实际生效的 `plugins.json` 的 `plugins` 数组，替换为实际绝对路径；按现有插件信任和隔离策略加载，不覆盖其他条目。
 
    ```json

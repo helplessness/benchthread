@@ -164,8 +164,8 @@ SOURCE_GATES = (
     ),
     ReadinessGate(
         "release_support_policy", "发行、支持与弃用政策",
-        "维护文档规定 SDK 1.x 版本、公开签名变更与弃用期限。",
-        ("docs/plugin-sdk/README.md", "docs/plugin-sdk/06-故障排查与发布检查表.md"),
+        "贡献指南规定 SDK 1.x 版本、公开签名变更与弃用期限。",
+        ("CONTRIBUTING.md",),
         status="pass",
     ),
     ReadinessGate(
@@ -194,14 +194,13 @@ SOURCE_GATES = (
     ReadinessGate(
         "community_registry_supply_chain", "社区注册表与供应链",
         "有包摘要、签名和审核实现，真实注册表发布与撤销仍待验收。",
-        ("tcode_agent/plugin_sdk/community.py", "tcode_agent/plugin_sdk/package.py",
-         "docs/plugin-sdk/05-测试打包发布与安装.md"),
+        ("tcode_agent/plugin_sdk/community.py", "tcode_agent/plugin_sdk/package.py"),
     ),
     ReadinessGate(
         "isolated_community_worker", "未知社区插件隔离 Worker",
         "有 Worker 及宿主能力代理，目标平台的隔离行为需要各自验收。",
         ("tcode_agent/plugins/isolation.py", "tcode_agent/plugins/capability_broker.py",
-         "tcode_agent/plugin_sdk/worker.py", "docs/plugin-sdk/07-容器隔离与受控能力调用.md"),
+         "tcode_agent/plugin_sdk/worker.py", "deploy/plugin-runtime/Dockerfile"),
     ),
     ReadinessGate(
         "stable_release_observation", "发布后的稳定性观察",

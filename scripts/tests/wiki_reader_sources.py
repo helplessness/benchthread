@@ -33,7 +33,7 @@ def extraction_example(directory: Path):
     directory.mkdir(parents=True, exist_ok=False)
     pdf = directory / "reading.pdf"
     source_pdf(pdf)
-    template = Path(__file__).resolve().parents[2] / "docs/wiki/examples/reading-extraction.json"
+    template = Path(__file__).resolve().parent / "fixtures/reading-extraction.json"
     payload = json.loads(template.read_text(encoding="utf-8"))
     payload["source"]["sha256"] = hashlib.sha256(pdf.read_bytes()).hexdigest()
     result = directory / "reading.json"

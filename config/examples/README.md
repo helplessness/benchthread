@@ -3,7 +3,7 @@
 需要复制到 `.tcode-local/` 的主模板统一位于相邻的 `../templates/`；本目录只放不会参与一一对应初始化的用途样例。
 
 - `local-demo/` 是可以直接复制并加载的最小配置，不启用插件和 MCP，也不包含密钥或私网地址。
-- 字段中文说明集中在 [配置字段说明](../../docs/配置字段说明.md)，不再维护单独的 JSONC 讲解文件。
+- 模型和服务配置见[配置指南](../../docs/CONFIGURATION.md)，普通 MCP 的字段和连接方式见 [MCP 快速开始](../../tcode_agent/MCP_QUICKSTART.md)。
 - `sandbox_production.env.example` 与其余 `sandbox_*.example.json` 用于多人部署和隔离执行器，不适合直接作为本地体验配置。
 
 运行最小模板的完整步骤见[Docker 本机体验](../../docs/RUNNING.md#docker-本机体验)。源码部署可运行 `scripts/init_local_config.sh`，把可编辑配置放入 Git 忽略的 `.tcode-local/`；生产部署也可以使用仓库外目录，并通过 `TCODE_CONFIG_ROOT` 指向它。服务地址和凭据应由环境变量或密钥系统提供。

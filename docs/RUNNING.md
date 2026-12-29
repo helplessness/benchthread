@@ -1,6 +1,6 @@
 # 运行指南
 
-首次部署希望体验首页研究功能，请从[完整研究体验路线](RESEARCH-SETUP.md)开始；本页按组件提供详细步骤。`--full` 仅安装可选依赖，不是全功能部署开关。
+首次部署希望体验首页研究功能，请从[启用研究功能](RESEARCH-SETUP.md)开始；本页按组件提供详细步骤。`--full` 仅安装可选依赖，不是全功能部署开关。
 
 ## Windows Web
 
@@ -137,7 +137,7 @@ TCODE_SITE_ORIGIN=https://192.168.1.20:8080 python -m tcode_agent.maintenance mo
 | Agent 内置浏览器 | `tcode-browser:playwright`（`deploy/sandbox-base/browser`） | 出口代理容器和宿主机上的 Sandbox Runner；浏览器容器由 Runner 按需创建 |
 | 通用容器隔离执行 | [`tcode-executor:py312`](#通用执行器和-blast-镜像) | 使用 Runner 部署时启动 Sandbox Runner；不手动启动执行容器 |
 | 本地沙箱 BLAST | [先构建 executor，再构建 `tcode-tools-blast:latest`](#通用执行器和-blast-镜像) | 沿用执行沙箱，不单独启动 BLAST 服务 |
-| 容器隔离的 Python 插件 | `tcode-plugin-runtime:py312`（`deploy/plugin-runtime`） | 启动 Sandbox Runner，由它创建插件 Worker；见[插件容器部署](plugin-sdk/07-容器隔离与受控能力调用.md#8-生产部署) |
+| 容器隔离的 Python 插件 | `tcode-plugin-runtime:py312`（`deploy/plugin-runtime`） | 启动 Sandbox Runner，由它创建插件 Worker，镜像定义见 [Dockerfile](../deploy/plugin-runtime/Dockerfile) |
 
 如果只想把 **Web 本身**跑进容器，使用仓库根目录的 Compose，见 [Docker 本机体验](#docker-本机体验)。它与工具沙箱是两套独立的启动方式。
 
@@ -242,7 +242,7 @@ curl -fsS http://127.0.0.1:19092/health
 
 1. **安装与启动执行端**：先用[纯 JSON 异步求和示例](../examples/third_party_mcp/json-async/README.md#1-启动第三方服务)验证。它用独立 Python 环境安装 FastMCP，在回环地址启动一个可恢复的示例服务，不需要私有 TMCP 或文件 SDK。
 2. **选择网关，再启动 Web**：
-   - **已有外部网关**：保留原网关、任务库和配置，先确保网关及它对应的后台执行与结果跟踪进程已运行。按[异步 MCP 接入指南](服务隔离/第三方MCP插件接入与运行.md#1-先确认-benchthread-侧的服务就绪)核对地址、认证和后台配置，再按本机配置方式启动 Web。即使网关配置的是 `127.0.0.1`，只要已指定地址，Web 也会复用它，不会自动拉起一个替代服务。
+   - **已有外部网关**：保留原网关、任务库和配置，先确保网关及它对应的后台执行与结果跟踪进程已运行。核对网关地址、认证和后台配置，再按本机配置方式启动 Web。即使网关配置的是 `127.0.0.1`，只要已指定地址，Web 也会复用它，不会自动拉起一个替代服务。
    - **新建单机内置网关**：在 Web 的 Python 环境补装 `.[desktop]` 可选依赖（提供 FastMCP，不安装 Electron）。只用于回环地址、不开 reload 的单进程 Web；若任一生效配置已指定外部网关，仍会优先用外部。完成[首次启用 Web 登录](#首次启用-web-登录)和本机配置后，从仓库根目录运行：
 
      ```bash
@@ -261,7 +261,7 @@ curl -fsS http://127.0.0.1:19092/health
 
 1. **准备服务**：已有兼容 Artifact HTTP 服务就直接复用；没有的话，安装 [SDK 的可选服务端](../packages/artifact-sdk/README.md#启动-artifact-服务端)，在第三方 MCP 主机上同端口启动，或在两端都能访问的主机上独立运行 `tcode-artifact serve`。BenchThread 和基础 Compose 不会自动启动它，普通 SDK 客户端也不会占用端口。已有独立 TMCP 部署仍可沿用 [TMCP 兼容启动脚本](../scripts/start_artifact_server.sh)，该脚本需要 `tmcp.artifact_server`。
 2. **配置两端**：在 Web「设置 → 远端服务」添加 Artifact 基础地址、服务 ID 和凭据环境变量名，在绑定字段填写对应 MCP 名称，保存后重启 Web。若改用 `.tcode-local/local.env` 配置单个服务，同时设置 `TMCP_ARTIFACT_SERVICE_URL`、`TMCP_ARTIFACT_SERVICE_ID` 和服务要求的 `TMCP_ARTIFACT_API_TOKEN`。对 SDK 服务端，ID 必须与启动时的 `--service-id`（或 `/health` 返回值）一致，否则带 ID 的结果引用可能无法取回。第三方 MCP 也要使用相同 ID，见 [SDK 连接配置](../packages/artifact-sdk/README.md#服务配置)。已有桌面配置不变；文件服务令牌与 MCP 连接令牌分开设置。Web 向 SDK 服务端上传目录时，配置[可信文件包写入](../packages/artifact-sdk/README.md#可信文件包写入)。
-3. **验收文件往返**：按[第三方异步 MCP 文件示例](服务隔离/第三方MCP插件接入与运行.md#2-在计算主机安装-sdk-并启动示例)启动示例并[登记和验证](服务隔离/第三方MCP插件接入与运行.md#3-在-benchthread-中登记并验证)。用一份无敏感内容的小文件做输入，核对回传产物；仅能连接服务不等于上传、下载和结果回收都正常。
+3. **验收文件往返**：按 [SDK 文件回传示例](../packages/artifact-sdk/README.md#echo_file-快速开始)启动服务并登记目标。用一份无敏感内容的小文件做输入，核对回传产物；仅能连接服务不等于上传、下载和结果回收都正常。
 
 #### 不绑定 MCP 使用 Artifact
 
@@ -318,7 +318,7 @@ tcode-artifact serve --port 18081 --data-dir ./lab-store-data --service-id lab-s
 
 ## macOS 桌面开发版
 
-Apple Silicon 用户按[桌面首次启动](../desktop/README.md#打开方式)准备依赖、进入本机工作区、配置模型并发送第一条消息，不需要 Web 的 bootstrap 密码。桌面使用自己的本机后端与运行数据目录，不用先启动 Web。打包见 [macOS 打包](gui/12-macos-dmg-packaging.md)。
+Apple Silicon 用户按[桌面首次启动](../desktop/README.md#打开方式)准备依赖、进入本机工作区、配置模型并发送第一条消息，不需要 Web 的 bootstrap 密码。桌面使用自己的本机后端与运行数据目录，不用先启动 Web。打包步骤见[桌面端说明](../desktop/README.md)。
 
 ## Docker 本机体验
 
@@ -349,18 +349,6 @@ docker compose up -d
 - 若本机端口已被占用，可用 `TCODE_DOCKER_PORT=18080 docker compose up -d`。Windows PowerShell 的环境变量语法不同；首次配置也可用文件管理器复制模板。
 - 这是本机聊天配置，不包含飞书 CLI、桌面应用、Agent 浏览器沙箱、Job Protocol、远端 MCP 或文件服务，不要直接对外开放。
 
-## 不连接远端服务的验证
-
-暂时没有可用模型或 MCP 服务，也可在已安装依赖的仓库根目录运行真实入口验收：
-
-```bash
-python scripts/dsh.py smoke \
-  --scenario-timeout-seconds 45 --total-timeout-seconds 120 \
-  --report build/test-reports/real-entry-smoke.json
-```
-
-该命令用临时目录和本机 LLM/MCP 协议桩检查 WebSocket 对话、插件、CLI 与 Worker 入口。它验证集成链路，不代表真实模型效果或远端计算可用。
-
 ## 启动排查
 
 | 现象 | 检查 |
@@ -368,6 +356,6 @@ python scripts/dsh.py smoke \
 | 启动时报 `TCODE_BOOTSTRAP_PASSWORD` | 首次开启登录时，确认启动进程拿到了自定义的强密码；见[首次启用 Web 登录](#首次启用-web-登录)。 |
 | 页面提示未构建或显示旧界面 | 从源码构建时重新运行 `npm --prefix web run build` 并刷新；用安装包启动时更新包内前端后再启动。 |
 | 8080 已被占用 | 更改 `--port`；Docker Web 改 `TCODE_DOCKER_PORT`，Vite 开发模式同时调整代理目标。 |
-| 找不到 MCP 或插件工具 | 新生成的 MCP 清单为空。按[普通 MCP 配置](../tcode_agent/MCP_QUICKSTART.md#配置一个服务)、[异步计算](#远程异步计算)或[插件 SDK](plugin-sdk/README.md)启用所需工具。 |
+| 找不到 MCP 或插件工具 | 新生成的 MCP 清单为空。按[普通 MCP 配置](../tcode_agent/MCP_QUICKSTART.md#配置一个服务)、[异步计算](#远程异步计算)或[插件配置模板](../config/templates/plugins.example.json)启用所需工具。 |
 | 沙箱执行器不可用 | 基础聊天可不配置执行器；需要隔离的工具按[工具沙箱部署](#linux-web-可选容器部署)配置，不能退回宿主绕过隔离。 |
 | 模型列表为空或发送失败 | 按[模型配置排查](CONFIGURATION.md#模型不显示或无法发送)核对。 |

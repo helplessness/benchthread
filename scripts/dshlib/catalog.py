@@ -13,8 +13,8 @@ from .transcript import default_fixture_root, fixture_summary
 
 
 SCHEMA = "tcode.dsh-current-catalog.v1"
-DEFAULT_JSON_PATH = Path("docs/dsh/generated/current-catalog.json")
-DEFAULT_MARKDOWN_PATH = Path("docs/dsh/generated/current-catalog.md")
+DEFAULT_JSON_PATH = Path("docs_my/dsh/generated/current-catalog.json")
+DEFAULT_MARKDOWN_PATH = Path("docs_my/dsh/generated/current-catalog.md")
 
 
 def _combined_digest(components: dict[str, dict[str, Any]]) -> str:

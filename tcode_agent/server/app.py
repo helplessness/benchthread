@@ -2,7 +2,6 @@
 
 Domain routers own their endpoints. Existing native adapters and Python callers
 can still import entry points here; new code should import the owning module.
-See docs/MAINTENANCE.md for the module map.
 """
 
 if __name__ == "__main__":

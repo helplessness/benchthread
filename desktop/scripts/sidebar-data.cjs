@@ -7,8 +7,9 @@ exports.configure = profile => {
   const config = profile.environment.TCODE_DESKTOP_FIXTURE_DIR;
   fs.mkdirSync(config,{recursive:true});
   const services = { $desktop: { managed_job_protocol:true } };
-  for (const file of fs.readdirSync(path.join(project,'docs/wiki')).filter(f=>f.endsWith('.md'))) {
-    const key = 'document-index-'+file.slice(0,-3);
+  const readings = require('../../scripts/tests/fixtures/sidebar-readings.json');
+  for (const {stem} of readings) {
+    const key = 'document-index-'+stem;
     services[key] = {url:'http://127.0.0.1:1/offline/'+key+'/mcp',enabled:false,invocation_mode:'direct'};
   }
   fs.writeFileSync(path.join(config,'desktop-mcp.json'),JSON.stringify(services),{flag:'wx'});
