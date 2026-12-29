@@ -1,3 +1,4 @@
+import { namedSite } from '../siteSession';
 import { sourceExperimentPages } from '../utils/sourceExperimentPages';
 import { researchStatusLabel, userFacingTitle } from '../utils/userFacingLabels';
 import ResearchRecordDetails from './ResearchRecordDetails';
@@ -323,7 +324,7 @@ export default function ImportedResearchPackCard(props: Props) {
         <Show when={experimentState() === 'loading'}><p role="status">正在读取来源实验…</p></Show>
         <Show when={experimentState() === 'error'}><p role="alert">来源实验暂时无法读取。 <button type="button" onClick={() => void loadExperiments()}>重试</button></p></Show>
         <Show when={experimentState() === 'ready' && !sourceExperiments().length}><p>资料包中没有可复现的实验。</p></Show>
-        <div class="research-scroll-content mt-3 space-y-2"><Show when={sourceExperiments().length}><For each={sourceExperiments()}>{(item) => <div class="flex items-center justify-between gap-3 rounded-lg border border-[#293238] bg-[#11171b] p-3"><div><div class="text-xs font-semibold text-[#bdc8d1]">{readableSourceLabel(item.title, '来源实验')}</div><div class="mt-1 text-[10px] text-[#71808a]">{researchStatusLabel(item.status)} · {researchStatusLabel(item.decision,'判断未说明')}</div></div><button class="rounded-md border border-[#c4a7ff]/30 px-2.5 py-1 text-xs text-[#d8c8ff] disabled:opacity-50" disabled={!props.onReproduce || reproducing() === item.experiment_id} onClick={() => void reproduce(String(item.experiment_id), readableSourceLabel(item.title, '来源实验'))}>{reproducing() === item.experiment_id ? '处理中…' : '创建并尝试启动复现…'}</button></div>}</For></Show></div>
+        <div class="research-scroll-content mt-3 space-y-2"><Show when={sourceExperiments().length}><For each={sourceExperiments()}>{(item) => <div class="flex items-center justify-between gap-3 rounded-lg border border-[#293238] bg-[#11171b] p-3"><div><div class="text-xs font-semibold text-[#bdc8d1]">{readableSourceLabel(item.title, '来源实验')}</div><div class="mt-1 text-[10px] text-[#71808a]">{researchStatusLabel(item.status)} · {researchStatusLabel(item.decision,'判断未说明')}</div></div><button class="rounded-md border border-[#c4a7ff]/30 px-2.5 py-1 text-xs text-[#d8c8ff] disabled:opacity-50" disabled={namedSite || !props.onReproduce || reproducing() === item.experiment_id} onClick={() => void reproduce(String(item.experiment_id), readableSourceLabel(item.title, '来源实验'))}>{reproducing() === item.experiment_id ? '处理中…' : '创建并尝试启动复现…'}</button></div>}</For></Show></div>
         <Show when={experimentState() === 'ready' && experimentCursor()}><button type="button" onClick={() => void loadExperiments()}>加载更多来源实验</button></Show>
       </details>
 
@@ -365,7 +366,7 @@ export default function ImportedResearchPackCard(props: Props) {
         <summary class="cursor-pointer text-xs font-semibold text-[#9faeb7]">按内容检索与分块浏览</summary>
         <div class="mt-3">
           <div class="flex flex-col gap-2 sm:flex-row">
-            <input
+            <input disabled={namedSite}
               class="min-w-0 flex-1 rounded-lg border border-[#30383e] bg-[#11171b] px-3 py-2 text-xs text-[#d8dee4] outline-none focus:border-[#38bdf8]/50"
               value={searchQuery()}
               onInput={(event) => setSearchQuery(event.currentTarget.value)}
@@ -374,14 +375,14 @@ export default function ImportedResearchPackCard(props: Props) {
             />
             <button
               class="rounded-lg border border-[#38bdf8]/35 bg-[#38bdf8]/10 px-3 py-2 text-xs font-semibold text-[#8ed5ff] disabled:opacity-40"
-              disabled={!searchQuery().trim() || searching()}
+              disabled={namedSite || !searchQuery().trim() || searching()}
               onClick={() => void runSearch()}
             >
               {searching() ? '检索中…' : '检索'}
             </button>
             <button
               class="rounded-lg border border-[#30383e] px-3 py-2 text-xs text-[#8b99a4] disabled:opacity-40"
-              disabled={indexRebuilding()}
+              disabled={namedSite || indexRebuilding()}
               onClick={() => void rebuildIndex()}
             >
               {indexRebuilding() ? '重建中…' : '重建索引'}
@@ -496,7 +497,7 @@ export default function ImportedResearchPackCard(props: Props) {
         </button>
         <button
           class="rounded-lg border border-[#38b46a]/35 bg-[#38b46a]/10 px-3 py-2 text-xs font-semibold text-[#9ee6bb] disabled:cursor-not-allowed disabled:opacity-40"
-          disabled={conflict().blocked}
+          disabled={namedSite || conflict().blocked}
           title={conflict().blocked ? '存在未解决冲突，暂时不能再次导出' : ''}
           onClick={() => props.onReexport(props.asset)}
         >

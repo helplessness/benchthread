@@ -11,7 +11,8 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..ontology_host import (open_store, load_core, platform_knowledge_root, plugin_root, ontology_model_settings,
-                             ontology_model_options, ontology_model_runtime, ontology_source_policy, update_ontology_source_policy)
+                             ontology_model_options, ontology_model_runtime, ontology_source_policy,
+                             SourcePolicyConflict, update_ontology_source_policy)
 from ..ontology_core.extraction import ModelRequestError
 from .auth import require_current_user
 from .workspace_scope import (
@@ -110,6 +111,7 @@ class SchemaRevisionBody(StrictBody):
 class SourcePolicyBody(StrictBody):
     public: bool
     private: bool
+    expected_version: int | None = Field(default=None, ge=0, strict=True)
 
 
 class ManualEntity(StrictBody):
@@ -301,17 +303,23 @@ def schema(request: Request, version: int | None = None):
 
 @router.get('/source-policy')
 def source_policy(request: Request):
-    authorize(request)
-    context = _workspace_context_from_request(request)
-    return ontology_source_policy(ServerState.get_workdir(), (context.tenant_id, context.user_id, context.workspace_id))
+    context, _ = authorize(request)
+    try:
+        return ontology_source_policy(ServerState.get_workdir(), (context.tenant_id, context.user_id, context.workspace_id))
+    except ValueError as exc:
+        raise HTTPException(503, '暂时无法读取本体知识源，请检查工作区设置') from exc
 
 
 @router.post('/source-policy')
 def set_source_policy(body: SourcePolicyBody, request: Request):
-    authorize(request)
-    context = _workspace_context_from_request(request)
-    return update_ontology_source_policy(ServerState.get_workdir(),
-        (context.tenant_id, context.user_id, context.workspace_id), **body.model_dump())
+    context, _ = authorize(request)
+    try:
+        return update_ontology_source_policy(ServerState.get_workdir(),
+            (context.tenant_id, context.user_id, context.workspace_id), **body.model_dump())
+    except SourcePolicyConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(503, '知识源保存失败，请先核对当前设置') from exc
 
 
 @router.post('/schema/revisions')

@@ -7,6 +7,7 @@ import os
 import sqlite3
 from pathlib import Path
 
+from .atomic_storage import atomic_write_json, file_transaction
 from .workspace_lifecycle import managed_workspace_owner_from_path, managed_workspace_storage_root, assert_managed_workspace_creation_allowed
 
 
@@ -22,7 +23,6 @@ def load_core():
 def platform_knowledge_root(server_root):
     """Return the platform-owned system bundle; domain packages never replace it."""
     from . import desktop_scope
-    from .ontology_core.bundle import canonical, digest, file_digest
     if desktop_scope.managed():
         base, _ = desktop_scope.identity()
         desktop_scope.require(base == Path(server_root).resolve())
@@ -33,17 +33,31 @@ def platform_knowledge_root(server_root):
             return Path(explicit).expanduser().resolve()
         key = hashlib.sha256(str(Path(server_root).resolve()).encode()).hexdigest()[:20]
         root = Path(os.environ.get('TCODE_ONTOLOGY_SYSTEM_ROOT') or Path.home() / '.tcode/ontology-system').expanduser().resolve() / key
+    # A view opens reviews, jobs and schema concurrently. Keep first publication
+    # and version checks together, separate from the release writer's own lock.
+    with file_transaction(root / 'entity_manifest.json'):
+        return _ensure_platform_bundle(root)
+
+
+def _ensure_platform_bundle(root):
+    from .ontology_core.bundle import digest, file_digest, write_json
+
+    manifest_path = root / 'entity_manifest.json'
     release = root / 'public/releases/generic-v1'
     database = release / 'entities.sqlite'
     ontology_file = release / 'ontology.json'
-    if not database.is_file():
+    if not manifest_path.exists():
+        # Never replace an existing release after a lost manifest or an
+        # interrupted installation. Recovery must retain the published history.
+        if manifest_path.is_symlink() or (release.parent.exists() and any(release.parent.iterdir())):
+            raise ValueError('公共本体缺少发布清单，请先核对现有版本')
         release.mkdir(parents=True, exist_ok=True)
         ontology = {
             'ontology_version': '1.0.0',
             'classes': [{'id': 'Entity'}, {'id': 'Document'}],
             'predicates': [{'id': 'related_to', 'domains': ['Entity', 'Document'], 'ranges': ['Entity', 'Document']}],
         }
-        ontology_file.write_bytes(canonical(ontology) + b'\n')
+        write_json(ontology_file, ontology)
         db = sqlite3.connect(database)
         try:
             db.executescript('''
@@ -76,7 +90,7 @@ INSERT INTO meta VALUES('2.0','public',0);
                     'release_id': 'generic-v1', 'schema_version': '2.0',
                     'statistics': {'assertions': 0, 'entities': 0, 'evidence': 0, 'source_cards': 0}, 'storage_format': 'sqlite-v2'}
         manifest['bundle_digest'] = digest(manifest)
-        (root / 'entity_manifest.json').write_bytes(canonical(manifest) + b'\n')
+        write_json(manifest_path, manifest)
     # Installed domain bundles contribute through the same validated immutable
     # release path. Their directories are never used as the active system root.
     from .ontology_registry import registered_ontology_packages
@@ -267,26 +281,34 @@ def ontology_source_policy(server_root, owner):
     root, _ = private_root(server_root, owner)
     path = root / 'source-policy.json'
     try:
-        value = json.loads(path.read_text())
-        return {'public': value.get('public') is not False, 'private': value.get('private') is not False,
-                'version': int(value.get('version', 1))}
-    except (OSError, TypeError, ValueError) as exc:
-        from . import desktop_scope
-        if desktop_scope.managed() and not isinstance(exc, FileNotFoundError):
-            raise ValueError("本体来源策略不可用") from exc
+        if path.is_symlink():
+            raise ValueError('unsafe policy path')
+        value = json.loads(path.read_text(encoding='utf-8'))
+        version = value.get('version', 1) if isinstance(value, dict) else None
+        if (type(version) is not int or version < 0
+                or not all(isinstance(value.get(k), bool) for k in ('public', 'private'))):
+            raise ValueError('invalid policy')
+        return {'public': value['public'], 'private': value['private'], 'version': version}
+    except FileNotFoundError:
         return {'public': True, 'private': True, 'version': 0}
+    except (OSError, ValueError) as exc:
+        raise ValueError('本体来源策略不可用') from exc
 
 
-def update_ontology_source_policy(server_root, owner, *, public, private):
+class SourcePolicyConflict(ValueError):
+    """The caller edited a previous version of this workspace's source policy."""
+
+
+def update_ontology_source_policy(server_root, owner, *, public, private, expected_version=None):
     root, _ = private_root(server_root, owner)
-    root.mkdir(parents=True, exist_ok=True)
-    current = ontology_source_policy(server_root, owner)
-    value = {'public': bool(public), 'private': bool(private), 'version': current['version'] + 1}
     path = root / 'source-policy.json'
-    temporary = path.with_suffix('.tmp')
-    temporary.write_text(json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n')
-    temporary.replace(path)
-    return value
+    with file_transaction(path):
+        current = ontology_source_policy(server_root, owner)
+        if expected_version is not None and expected_version != current['version']:
+            raise SourcePolicyConflict('知识源已在其他窗口修改，请核对后重试')
+        value = {'public': bool(public), 'private': bool(private), 'version': current['version'] + 1}
+        atomic_write_json(path, value, trailing_newline=True)
+        return value
 
 
 class OntologyReadCapability:

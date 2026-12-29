@@ -1,6 +1,8 @@
 """Synthetic K02-K04. Verify content, not just distinct filenames."""
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -300,6 +302,78 @@ def test_ontology_sources_change_only_current_workspace_not_schema_or_another_ac
     b.call("ontology/schema/revisions?workspace_id=demo", status=403)
     assert a.get(setting) == original
     assert b.get(setting) == updated
+    b.call(setting, status=409, public=True, private=False, expected_version=original["version"])
+    assert b.get(setting) == updated
+    assert b.call(setting, public=False, private=False, expected_version=updated["version"]) == {
+        "public": False, "private": False, "version": updated["version"] + 1,
+    }
+    assert a.get(setting) == original
+
+
+def test_ontology_cold_readers_only_observe_a_published_bundle(tmp_path, monkeypatch):
+    from tcode_agent.ontology_core.system_admin import active
+
+    monkeypatch.delenv("TCODE_ONTOLOGY_KNOWLEDGE_ROOT", raising=False)
+    monkeypatch.setenv("TCODE_ONTOLOGY_SYSTEM_ROOT", str(tmp_path / "shared"))
+    monkeypatch.setenv("TCODE_ONTOLOGY_DISABLE_DOMAIN_PLUGINS", "1")
+    gate = Barrier(8)
+
+    def open_first(_):
+        gate.wait(timeout=10)
+        root = ontology_host.platform_knowledge_root(tmp_path)
+        return root, active(root)[1]["bundle_digest"]
+
+    with ThreadPoolExecutor(8) as pool:
+        readers = list(pool.map(open_first, range(gate.parties)))
+    assert len(set(readers)) == 1
+    root, _ = readers[0]
+    manifest = root / "entity_manifest.json"
+    published = manifest.read_bytes()
+    # An older generic seed must not replace a published revision if it is absent.
+    (root / "public/releases/generic-v1/entities.sqlite").unlink()
+    ontology_host.platform_knowledge_root(tmp_path)
+    assert manifest.read_bytes() == published
+
+
+def test_policy_writer_serializes_two_clients_on_one_revision(tmp_path, monkeypatch):
+    monkeypatch.setenv("TCODE_ONTOLOGY_PRIVATE_ROOT", str(tmp_path / "private"))
+    owner = ("lab", "alice", "work")
+    gate = Barrier(2)
+
+    def save(public):
+        gate.wait(timeout=5)
+        try:
+            return ontology_host.update_ontology_source_policy(
+                tmp_path, owner, public=public, private=not public, expected_version=0)
+        except ontology_host.SourcePolicyConflict:
+            return None
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(save, [True, False]))
+    assert results.count(None) == 1
+    winner = next(r for r in results if r is not None)
+    assert winner["version"] == 1 and ontology_host.ontology_source_policy(tmp_path, owner) == winner
+    assert ontology_host.ontology_source_policy(tmp_path, ("lab", "bob", "work"))["version"] == 0
+
+
+def test_policy_guard_preserves_unreadable_policy_and_prevents_failed_replacement(tmp_path, monkeypatch):
+    monkeypatch.setenv("TCODE_ONTOLOGY_PRIVATE_ROOT", str(tmp_path / "private"))
+    owner = ("lab", "alice", "work")
+    root, _ = ontology_host.private_root(tmp_path, owner)
+    root.mkdir(parents=True, exist_ok=True)
+    policy = root / "source-policy.json"
+    policy.write_text('{"public":false,')
+    with pytest.raises(ValueError):
+        ontology_host.update_ontology_source_policy(tmp_path, owner, public=True, private=True)
+    assert policy.read_text() == '{"public":false,'
+    policy.write_text('{"public":false,"private":true,"version":3}')
+    with monkeypatch.context() as patch:
+        def fail(*args):
+            raise OSError("interrupted publish")
+        patch.setattr("os.replace", fail)
+        with pytest.raises(OSError, match="interrupted publish"):
+            ontology_host.update_ontology_source_policy(tmp_path, owner, public=True, private=False, expected_version=3)
+    assert ontology_host.ontology_source_policy(tmp_path, owner) == {"public": False, "private": True, "version": 3}
 
 
 def test_registered_site_snapshot_can_only_read_its_private_project(runner, lab):

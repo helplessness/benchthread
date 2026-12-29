@@ -1,3 +1,4 @@
+import { namedSite } from '../siteSession';
 import { researchStatusLabel, researchFieldLabel, researchValueText, userFacingTitle, toolDisplayLabel } from '../utils/userFacingLabels';
 import { continuationNotice, continuationBudgetExhausted, formatKnownCost } from '../utils/runBudget';
 import ExperimentInputs, { type InputPlan } from './ExperimentInputs';
@@ -59,6 +60,7 @@ const SnapshotSummary = (props: { experiment: ResearchExperiment }) => {
 };
 
 export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; reading?: SessionReading; researchId: string; workspaceId?: string; readOnly?: boolean; onNavigateTab?: (tab: ResearchSessionTab) => void; onChanged?: () => void; onOpenStructure?: () => void }) {
+  const readOnly = () => namedSite || props.readOnly;
   const [provenance, setProvenance] = createSignal<ResearchProjectProvenance | null>(null);
   const [checkpoint, setCheckpoint] = createSignal<ResearchCheckpoint | null>(null);
   const [continuation, setContinuation] = createSignal<ResearchContinuation | null>(null);
@@ -251,7 +253,7 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
     setTestPlan(item?.test_plan || ''); setFalsification(item?.falsification_condition || ''); setShowHypothesisForm(true);
   };
   const saveHypothesis = async () => {
-    if (props.readOnly) return;
+    if (readOnly()) return;
     if (!statement().trim()) return;
     setSaving(true); setError('');
     const payload = { statement: statement().trim(), rationale: rationale().trim(), test_plan: testPlan().trim(), falsification_condition: falsification().trim() };
@@ -263,14 +265,14 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
     finally { setSaving(false); }
   };
   const changeHypothesisStatus = async (item: ResearchHypothesis, status: string) => {
-    if (props.readOnly) return;
+    if (readOnly()) return;
     setSaving(true); setError('');
     try { await setResearchHypothesisStatus(item.hypothesis_id, status, props.workspaceId); await loadHypotheses(); props.onChanged?.(); }
     catch (cause) { setError(cause instanceof Error ? cause.message : '更新假说失败'); }
     finally { setSaving(false); }
   };
   const generateHypotheses = async () => {
-    if (props.readOnly) return;
+    if (readOnly()) return;
     setSaving(true); setError('');
     try { await generateResearchHypotheses(props.researchId, 3, props.workspaceId); await loadHypotheses(); props.onChanged?.(); }
     catch (cause) { setError(cause instanceof Error ? cause.message : '生成候选假说失败'); }
@@ -283,7 +285,7 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
     setRunOptions([]); void loadRuns();
   };
   const saveExperiment = async () => {
-    if (props.readOnly) return;
+    if (readOnly()) return;
     if (!experimentTitle().trim() || !experimentHypothesisId() || !inputPlan().ready) return;
     setSaving(true); setError('');
     try {
@@ -294,7 +296,7 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
     finally { setSaving(false); }
   };
   const finishExperiment = async (item: ResearchExperiment, decision: string) => {
-    if (props.readOnly) return;
+    if (readOnly()) return;
     if (!await confirmAction(`将“${item.title}”标记完成并冻结，判断为“${researchStatusLabel(decision) || decision}”？后续修改需要新建路线。Git 隔离模式可能提交文件变更；“纳入研究”不执行 Git 合并。此操作不启动计算。`)) return;
     setSaving(true); setError('');
     try {
@@ -316,7 +318,7 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
     catch (cause) { if (current()) setError(cause instanceof Error ? cause.message : '复现差异加载失败'); }
   };
   const changeContinuation = async (action: 'start' | 'pause' | 'resume') => {
-    if (props.readOnly) return;
+    if (readOnly()) return;
     setSaving(true); setError('');
     try {
       const result = action === 'start'
@@ -331,7 +333,7 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
   const buttonClass = 'rounded-lg border border-[#35434c] px-3 py-1.5 text-xs text-[#b9c6cf] hover:border-[#5ba8d8] hover:text-[#e6f4ff] disabled:opacity-50';
 
   return <div class="research-session-panel mx-auto w-full max-w-5xl px-1 py-6">
-    <Show when={props.readOnly}><p role="status" class="mb-4 text-sm">已归档课题，只供查看；恢复课题后可继续修改。</p></Show>
+    <Show when={readOnly()}><p role="status" class="mb-4 text-sm">{namedSite ? '本站可查看研究记录，编辑和自动续跑未开放。' : '已归档课题，只供查看；恢复课题后可继续修改。'}</p></Show>
     <Show when={props.onNavigateTab}><nav aria-label="课题操作" class="mb-4 flex flex-wrap gap-3">
       <button type="button" class={buttonClass} onClick={() => props.onNavigateTab?.('hypotheses')}>提出研究假说 / 查看历史</button>
       <button type="button" class={buttonClass} onClick={() => props.onNavigateTab?.('experiments')}>创建实验 / 查看分支</button>
@@ -353,19 +355,19 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
         </summary>
           <div class="flex items-center justify-between gap-4"><div><h3 class="text-sm font-semibold text-[#d7dee4]">持续研究</h3><p class="mt-1 text-xs leading-5 text-[#71808a]">设置自动续跑的停止条件。运行次数和持续时间必须填写；可选预算填 0 表示不单独限制。</p></div><span class="research-status-pill shrink-0 text-xs text-[#8ed5ff]">{continuation()?researchStatusLabel(continuation()?.status):'未启用'}</span></div>
           <Show when={continuation()} fallback={
-            <div class="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+            <fieldset disabled={readOnly()} class="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
               <label class="research-budget-field"><span>最多运行次数</span><small>达到后不再创建下一轮</small><input class={inputClass} type="number" min="1" value={maxRuns()} onInput={(e) => setMaxRuns(Number(e.currentTarget.value))}/></label>
               <label class="research-budget-field"><span>最长持续时间（分钟）</span><small>到期后不再创建下一轮，暂停也计时</small><input class={inputClass} type="number" min="1" value={maxMinutes()} onInput={(e) => setMaxMinutes(Number(e.currentTarget.value))}/></label>
               <label class="research-budget-field"><span>模型用量上限（令牌数）</span><small>所有续跑累计用量，0 为不限</small><input class={inputClass} type="number" min="0" value={maxTokens()} onInput={(e) => setMaxTokens(Number(e.currentTarget.value))}/></label>
               <label class="research-budget-field"><span>工具调用上限</span><small>累计调用工具次数，0 为不限</small><input class={inputClass} type="number" min="0" value={maxToolCalls()} onInput={(e) => setMaxToolCalls(Number(e.currentTarget.value))}/></label>
               <label class="research-budget-field"><span>已记录费用上限（美元）</span><small>仅依据已上报费用，未知费用无法据此限额；0 为不限</small><input class={inputClass} type="number" min="0" step="0.01" value={maxCost()} onInput={(e) => setMaxCost(Number(e.currentTarget.value))}/></label>
               <label class="research-budget-field"><span>允许失败次数</span><small>累计失败达到次数后不再创建下一轮</small><div class="flex gap-2"><input class={inputClass} type="number" min="0" value={maxFailures()} onInput={(e) => setMaxFailures(Number(e.currentTarget.value))}/><button class={`${buttonClass} shrink-0 px-4`} disabled={saving()} onClick={() => changeContinuation('start')}>启动</button></div></label>
-            </div>
-          }>{(item) => <div class="mt-3 rounded-xl bg-[#171c20] p-3"><div class="flex flex-wrap items-center justify-between gap-2"><div class="text-xs text-[#9faeb7]">运行 {item().runs_started}/{item().max_runs} · 模型用量 {item().tokens_used}/{item().max_tokens || '∞'} · 工具 {item().tool_calls_used}/{item().max_tool_calls || '∞'} · 失败 {item().failures_used}/{item().max_failures || '∞'} · 费用 {formatKnownCost(item().cost_used_micros / 1_000_000, item().cost_status || 'unknown')} / 上限 {item().max_cost_micros ? `$${(item().max_cost_micros / 1_000_000).toFixed(2)}` : '不限'}<Show when={item().stop_reason}> · {researchStatusLabel(item().stop_reason,'停止原因尚未说明')}</Show></div><Show when={item().status === 'running'} fallback={<button class={buttonClass} disabled={saving() || continuationBudgetExhausted(item())} title={continuationBudgetExhausted(item()) ? '预算已达上限，恢复不会追加预算；请明确调整续跑预算后再继续。' : undefined} onClick={() => changeContinuation('resume')}>恢复续跑</button>}><button class={buttonClass} disabled={saving()} onClick={() => changeContinuation('pause')}>暂停续跑</button></Show></div><p class="mt-2 text-xs text-[#9faeb7]" role="status">{continuationNotice(item())}</p><Show when={item().cost_status !== 'known'}><p class="mt-2 text-xs text-[#9faeb7]">费用信息不完整，当前费用上限无法保证总支出；请同时限制轮次与时间。</p></Show><Show when={item().final_summary}><div class="mt-2 text-xs text-[#9ee6bb]">最佳交付：{item().final_summary}</div></Show></div>}</Show>
+            </fieldset>
+          }>{(item) => <div class="mt-3 rounded-xl bg-[#171c20] p-3"><div class="flex flex-wrap items-center justify-between gap-2"><div class="text-xs text-[#9faeb7]">运行 {item().runs_started}/{item().max_runs} · 模型用量 {item().tokens_used}/{item().max_tokens || '∞'} · 工具 {item().tool_calls_used}/{item().max_tool_calls || '∞'} · 失败 {item().failures_used}/{item().max_failures || '∞'} · 费用 {formatKnownCost(item().cost_used_micros / 1_000_000, item().cost_status || 'unknown')} / 上限 {item().max_cost_micros ? `$${(item().max_cost_micros / 1_000_000).toFixed(2)}` : '不限'}<Show when={item().stop_reason}> · {researchStatusLabel(item().stop_reason,'停止原因尚未说明')}</Show></div><Show when={item().status === 'running'} fallback={<button class={buttonClass} disabled={readOnly() || saving() || continuationBudgetExhausted(item())} title={continuationBudgetExhausted(item()) ? '预算已达上限，恢复不会追加预算；请明确调整续跑预算后再继续。' : undefined} onClick={() => changeContinuation('resume')}>恢复续跑</button>}><button class={buttonClass} disabled={readOnly() || saving()} onClick={() => changeContinuation('pause')}>暂停续跑</button></Show></div><p class="mt-2 text-xs text-[#9faeb7]" role="status">{continuationNotice(item())}</p><Show when={item().cost_status !== 'known'}><p class="mt-2 text-xs text-[#9faeb7]">费用信息不完整，当前费用上限无法保证总支出；请同时限制轮次与时间。</p></Show><Show when={item().final_summary}><div class="mt-2 text-xs text-[#9ee6bb]">最佳交付：{item().final_summary}</div></Show></div>}</Show>
         </details></Show>
       </div></Show>
 
-      <Show when={props.tab === 'hypotheses'}><fieldset disabled={props.readOnly} class="rounded-2xl border border-[#2a3136] bg-[#11171b] p-5">
+      <Show when={props.tab === 'hypotheses'}><fieldset disabled={readOnly()} class="rounded-2xl border border-[#2a3136] bg-[#11171b] p-5">
         <div class="flex items-center justify-between gap-3"><div><h2 class="text-lg font-semibold text-[#f1f5f9]">研究假说</h2><p class="mt-1 text-xs text-[#71808a]">Agent 可提出草案，只有用户批准的假说才能进入实验。</p></div><div class="flex gap-2"><button class={buttonClass} disabled={saving()} onClick={generateHypotheses}>从检查点提取候选</button><button class={buttonClass} onClick={() => openHypothesisForm()}>新增假说</button></div></div>
         <Show when={showHypothesisForm()}><div class="mt-4 grid gap-3 rounded-xl border border-[#355264] bg-[#121b20] p-4">
           <label>假说陈述（必填）<input class={inputClass} value={statement()} onInput={(e) => setStatement(e.currentTarget.value)} placeholder="可验证的假说陈述"/></label>
@@ -378,13 +380,13 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
 
       <Show when={props.tab === 'hypotheses' || props.tab === 'experiments'}><section class="mb-4 rounded-2xl border border-[#355264] p-4">
         <h2 class="text-sm font-semibold">用对话推进研究</h2><p class="mt-2 text-xs leading-6">先描述想验证什么、这次改变什么。Agent 查询记录并给出确认预览；创建实验只建立记录，启动计算需要另行确认。</p>
-        <div class="mt-3 flex flex-wrap gap-2"><button type="button" class={buttonClass} onClick={() => talkAboutResearch('请列出当前假说和实验路线，说明已做过什么、哪些失败、下一步有哪些选择。只读取，不修改。')}>在对话中查看路线</button><button type="button" class={buttonClass} disabled={props.readOnly} onClick={() => talkAboutResearch('我想提出一个研究假说，请先帮我澄清假说、验证计划和证伪条件，再生成待确认的假说创建预览。不要自动批准。')}>在对话中提出假说</button><button type="button" class={buttonClass} disabled={props.readOnly} onClick={() => talkAboutResearch('我想尝试另一条实验路线，请先列出可作为起点的已冻结实验，让我选择并说明改动，然后生成创建记录的确认预览。不要启动计算。')}>在对话中尝试另一条路线</button><button type="button" class={buttonClass} onClick={() => talkAboutResearch('请列出实验让我选择两个，比较本次改变、输入、产物、指标和结果，说明缺少哪些信息；只读取，不修改或运行计算。')}>在对话中比较结果</button></div>
+        <div class="mt-3 flex flex-wrap gap-2"><button type="button" class={buttonClass} onClick={() => talkAboutResearch('请列出当前假说和实验路线，说明已做过什么、哪些失败、下一步有哪些选择。只读取，不修改。')}>在对话中查看路线</button><button type="button" class={buttonClass} disabled={readOnly()} onClick={() => talkAboutResearch('我想提出一个研究假说，请先帮我澄清假说、验证计划和证伪条件，再生成待确认的假说创建预览。不要自动批准。')}>在对话中提出假说</button><button type="button" class={buttonClass} disabled={readOnly()} onClick={() => talkAboutResearch('我想尝试另一条实验路线，请先列出可作为起点的已冻结实验，让我选择并说明改动，然后生成创建记录的确认预览。不要启动计算。')}>在对话中尝试另一条路线</button><button type="button" class={buttonClass} onClick={() => talkAboutResearch('请列出实验让我选择两个，比较本次改变、输入、产物、指标和结果，说明缺少哪些信息；只读取，不修改或运行计算。')}>在对话中比较结果</button></div>
       </section></Show>
       <Show when={notice()}><p role="status" class="mb-3 text-sm">{notice()}</p></Show>
       <Show when={props.tab === 'experiments'}><div class="space-y-4"><section class="rounded-2xl border border-[#2a3136] bg-[#11171b] p-5">
-        <div class="flex items-center justify-between gap-3"><div><h2 class="text-lg font-semibold text-[#f1f5f9]">{hasExperimentBranches() ? '实验路线与分支' : '实验记录'}</h2><p class="mt-1 text-xs text-[#9faeb7]">先创建记录，再独立准备并启动计算，最后关联运行与结果。完成后冻结，后续尝试保留为新路线。</p></div><button class={buttonClass} disabled={props.readOnly || !approvedHypotheses().length} onClick={() => openExperimentForm()}>新建实验记录</button></div>
+        <div class="flex items-center justify-between gap-3"><div><h2 class="text-lg font-semibold text-[#f1f5f9]">{hasExperimentBranches() ? '实验路线与分支' : '实验记录'}</h2><p class="mt-1 text-xs text-[#9faeb7]">先创建记录，再独立准备并启动计算，最后关联运行与结果。完成后冻结，后续尝试保留为新路线。</p></div><button class={buttonClass} disabled={readOnly() || !approvedHypotheses().length} onClick={() => openExperimentForm()}>新建实验记录</button></div>
         <Show when={sectionErrors().hypotheses}>{retrySection('假说列表')}</Show>
-        <Show when={showExperimentForm() && !sectionErrors().hypotheses}><fieldset disabled={props.readOnly} class="mt-4 grid gap-3 rounded-xl border border-[#355264] bg-[#121b20] p-4">
+        <Show when={showExperimentForm() && !sectionErrors().hypotheses}><fieldset disabled={readOnly()} class="mt-4 grid gap-3 rounded-xl border border-[#355264] bg-[#121b20] p-4">
           <label>已批准假说<select class={inputClass} value={experimentHypothesisId()} disabled={!!parentExperimentId()} onChange={(e) => setExperimentHypothesisId(e.currentTarget.value)}><option value="">选择已批准假说</option><For each={approvedHypotheses()}>{item => <option value={item.hypothesis_id}>{item.statement}</option>}</For></select></label>
           <label>实验名称（必填）<input class={inputClass} value={experimentTitle()} onInput={(e) => setExperimentTitle(e.currentTarget.value)}/></label>
           <label>本次改变与验证目的<textarea class={inputClass} value={experimentReason()} onInput={(e) => setExperimentReason(e.currentTarget.value)}/></label>
@@ -399,8 +401,8 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
           <div class="flex justify-end gap-2"><button class={buttonClass} onClick={() => setShowExperimentForm(false)}>取消</button><button class={buttonClass} disabled={saving() || !inputPlan().ready || !experimentTitle().trim() || !experimentHypothesisId()} onClick={saveExperiment}>仅创建实验记录</button></div></fieldset></Show>
         <Show when={experiments().length} fallback={sectionErrors().experiments ? retrySection('实验列表') : <p class="mt-4 text-sm text-[#9faeb7]">当前还没有实验。先批准一个假说，再创建首个实验记录；创建不会启动计算。</p>}><div ref={recordList} class="research-scroll-content mt-4 space-y-3"><For each={experiments()}>{(item) => <article class="rounded-xl border border-[#30383e] p-4" style={{ 'margin-left': `${Math.min(experimentDepth(item), 4) * 20}px` }}>
           <div class="flex flex-wrap items-start justify-between gap-3"><div class="min-w-0"><h3 class="text-sm font-semibold">{item.title}</h3><p class="mt-1 text-xs">{researchStatusLabel(item.status)} · 假说第 {item.hypothesis_revision} 版 · {item.frozen_at ? '已冻结，继续需新建路线' : '可整理记录'}<Show when={item.decision}> · {researchStatusLabel(item.decision)}</Show></p></div>
-            <div class="flex flex-wrap gap-2"><button type="button" class={buttonClass} disabled={props.readOnly} onClick={() => talkAboutResearch(`请查看实验“${item.title}”。${item.frozen_at ? '我想基于它尝试另一条路线，请询问本次改动，展示新记录的创建预览。' : '请帮我整理结果或关联已有计算运行，先展示对应操作预览，不要直接冻结。'}`)}>{item.frozen_at ? '对话中尝试另一条路线' : '对话中整理这次尝试'}</button>
-            <Show when={item.source_experiment_id}><button class={buttonClass} onClick={() => runReproductionComparison(item)}>原始/复现差异</button></Show><Show when={item.frozen_at}><button class={buttonClass} disabled={props.readOnly} onClick={() => openExperimentForm(item)}>手动创建后续记录</button></Show></div></div>
+            <div class="flex flex-wrap gap-2"><button type="button" class={buttonClass} disabled={readOnly()} onClick={() => talkAboutResearch(`请查看实验“${item.title}”。${item.frozen_at ? '我想基于它尝试另一条路线，请询问本次改动，展示新记录的创建预览。' : '请帮我整理结果或关联已有计算运行，先展示对应操作预览，不要直接冻结。'}`)}>{item.frozen_at ? '对话中尝试另一条路线' : '对话中整理这次尝试'}</button>
+            <Show when={item.source_experiment_id}><button class={buttonClass} onClick={() => runReproductionComparison(item)}>原始/复现差异</button></Show><Show when={item.frozen_at}><button class={buttonClass} disabled={readOnly()} onClick={() => openExperimentForm(item)}>手动创建后续记录</button></Show></div></div>
           <p class="mt-3 text-xs leading-6">验证：{hypothesisById().get(item.hypothesis_id)?.statement || '查看对应假说版本'}<br/>本次改变与目的：{item.reason || '尚未记录，可在对话中补充说明'}<br/>基于：{item.parent_experiment_id ? experiments().find(e => e.experiment_id === item.parent_experiment_id)?.title || '历史实验' : '首个尝试 / 独立路线'}<br/>计算：{item.workflow_run_id || item.protein_runs?.length ? '已关联运行；实际执行状态以运行详情为准' : '未关联运行；该记录不能证明计算已启动'}</p>
           <ResearchExperimentRecords item={item} workspaceId={props.workspaceId} reading={props.reading}/>
           <Show when={item.result_summary}><p class="mt-2 rounded-lg bg-[#171c20] p-2 text-xs">结果与理由：{item.result_summary}</p></Show>
@@ -422,14 +424,14 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
                     </Show>
                   </div>
                 </Show>}</For>
-                <Show when={!item.frozen_at && !props.readOnly && run.lifecycle_status === 'completed'}>
+                <Show when={!item.frozen_at && !readOnly() && run.lifecycle_status === 'completed'}>
                   <button type="button" class={buttonClass} onClick={() => talkAboutResearch(`基于实验“${item.title}”中选定的运行准备下一轮。等我指定新主输入文件后，先展示变更，不要直接提交。`, {research_id:props.researchId, experiment_id:item.experiment_id, run_id:run.run_id})}>对话中换文件继续</button>
                 </Show>
               </div>}</For>
             </details>
           </Show>
           <details class="mt-3 text-xs"><summary>输入、产物、指标与高级操作</summary><p class="mt-2">输入引用 {item.input_artifacts?.length || 0} · 输出产物 {item.output_artifacts?.length || 0}</p><ResearchRecordDetails value={{输入:item.input_artifacts || [],产物:item.output_artifacts || [],指标:item.metrics || {}}}/><SnapshotSummary experiment={item}/>
-            <Show when={!item.frozen_at}><p class="mt-3">以下操作均会完成并冻结记录；不会启动计算。</p><div class="mt-2 flex flex-wrap gap-2"><For each={['recommended', 'retained', 'rejected', 'merged']}>{decision => <button type="button" class={buttonClass} disabled={props.readOnly || saving()} onClick={() => finishExperiment(item, decision)}>完成并冻结 · {researchStatusLabel(decision)}</button>}</For></div></Show>
+            <Show when={!item.frozen_at}><p class="mt-3">以下操作均会完成并冻结记录；不会启动计算。</p><div class="mt-2 flex flex-wrap gap-2"><For each={['recommended', 'retained', 'rejected', 'merged']}>{decision => <button type="button" class={buttonClass} disabled={readOnly() || saving()} onClick={() => finishExperiment(item, decision)}>完成并冻结 · {researchStatusLabel(decision)}</button>}</For></div></Show>
           </details>
         </article>}</For></div></Show>
       </section>
@@ -470,7 +472,7 @@ export default function ResearchSessionPanel(props: { tab: ResearchSessionTab; r
         </Show>
       </Show>
       <Show when={props.tab === 'findings'}>
-        <FindingReviews researchId={props.researchId} workspaceId={props.workspaceId} readOnly={props.readOnly}
+        <FindingReviews researchId={props.researchId} workspaceId={props.workspaceId} readOnly={readOnly()}
           findings={findings()} listRef={recordList} onDraft={talkAboutResearch} onReload={() => setReloadRevision(n => n + 1)}/>
       </Show>
     </Show>

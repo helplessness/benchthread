@@ -1,4 +1,20 @@
 export type OntologyCondition = { key: string; value: string };
+export type OntologySources = { public: boolean; private: boolean; version: number };
+
+export async function ontologySources(workspace: string, edit?: {
+  previous: OntologySources; key: 'public' | 'private'; enabled: boolean;
+}): Promise<OntologySources> {
+  const body = edit && {
+    public: edit.previous.public, private: edit.previous.private,
+    [edit.key]: edit.enabled, expected_version: edit.previous.version,
+  };
+  const policy = await ontologyRequest<OntologySources>(workspace, '/source-policy', body);
+  if (!policy || typeof policy.public !== 'boolean' || typeof policy.private !== 'boolean'
+      || !Number.isSafeInteger(policy.version) || policy.version < 0) {
+    throw new Error('无法核对当前知识源设置');
+  }
+  return policy;
+}
 
 // Numeric and boolean values retain their type; units and other text stay literal.
 export function ontologyQualifierFilters(conditions: OntologyCondition[]): Record<string, string | number | boolean> {

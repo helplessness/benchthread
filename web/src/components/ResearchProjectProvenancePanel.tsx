@@ -1,3 +1,4 @@
+import { namedSite } from '../siteSession';
 import {researchAgentLabel} from '../utils/userFacingLabels';
 import MarkdownContent from './MarkdownContent';
 import {readableResearchMarkdown} from '../utils/researchMarkdown';
@@ -246,7 +247,7 @@ export default function ResearchProjectProvenancePanel(props: Props) {
                 </div>
                 <button
                   class="mt-3 rounded border border-[#303539] px-2.5 py-1.5 text-[11px] text-[#bdc8d1] disabled:opacity-50"
-                  disabled={!item.origin_candidates.length || busy() === 'rename'}
+                  disabled={namedSite || !item.origin_candidates.length || busy() === 'rename'}
                   onClick={() => void renameProject()}
                 >
                   {busy() === 'rename' ? '修改中…' : '修改课题名称'}
@@ -345,7 +346,7 @@ export default function ResearchProjectProvenancePanel(props: Props) {
                           <Show when={source.can_exclude}>
                             <button
                               class="shrink-0 rounded border border-[#ef4444]/20 px-2 py-1 text-[10px] text-[#fca5a5] disabled:opacity-50"
-                              disabled={busy() === `exclude:${source.event_id}`}
+                              disabled={namedSite || busy() === `exclude:${source.event_id}`}
                               onClick={() => void excludeSource(source.event_id)}
                             >
                               移出课题

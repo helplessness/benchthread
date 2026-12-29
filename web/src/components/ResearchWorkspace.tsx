@@ -1,3 +1,4 @@
+import { namedSite } from '../siteSession';
 import { researchStatusLabel, researchFieldLabel, researchValueText, userFacingTitle, toolDisplayLabel, researchAgentLabel } from '../utils/userFacingLabels';
 import { promptAction } from './FeedbackDialog';
 import { readResearchSections, confirmResearchReproduction } from '../utils/researchReads';
@@ -1191,7 +1192,7 @@ export default function ResearchWorkspace(props: Props) {
           <div class="mt-1">{categoryLabel(eventCategory(event))} · {actorLabel(event.actor_type)} · {formatTime(event.occurred_at)}</div>
         </details>
         <div class="mt-3 flex flex-wrap items-center gap-2">
-          <select
+          <select disabled={namedSite}
             class="h-8 min-w-[180px] rounded-lg border border-[#303539] bg-[#0d1216] px-2 text-xs text-[#bdc8d1] outline-none focus:border-[#7bd0ff]/50"
             value={targetForEvent(event.event_id)}
             onChange={(target) => setTargetForEvent(event.event_id, target.currentTarget.value)}
@@ -1202,14 +1203,14 @@ export default function ResearchWorkspace(props: Props) {
           </select>
           <button
             class="h-8 rounded-lg border border-[#38bdf8]/30 bg-[#38bdf8]/10 px-3 text-xs font-semibold text-[#8ed5ff] disabled:opacity-50"
-            disabled={busy() === `event:${event.event_id}` || assignableCandidates().length === 0}
+            disabled={namedSite || busy() === `event:${event.event_id}` || assignableCandidates().length === 0}
             onClick={() => void includeEvent(event.event_id, included)}
           >
             {included ? '移动到候选' : '纳入候选'}
           </button>
           <button
             class="h-8 rounded-lg border border-[#ef4444]/25 bg-[#ef4444]/8 px-3 text-xs font-semibold text-[#fca5a5] disabled:opacity-50"
-            disabled={busy() === `event:${event.event_id}`}
+            disabled={namedSite || busy() === `event:${event.event_id}`}
             onClick={() => void excludeEvent(event.event_id)}
           >
             排除
@@ -1344,7 +1345,7 @@ export default function ResearchWorkspace(props: Props) {
       </Show>
 
       <div class="mt-4 flex flex-wrap items-center gap-2">
-        <select
+        <select disabled={namedSite}
           class="h-9 min-w-[220px] flex-1 rounded-lg border border-[#303539] bg-[#0d1216] px-2 text-xs text-[#bdc8d1] outline-none focus:border-[#7bd0ff]/50"
           value={targetForEvent(activity.activity_id)}
           onChange={(target) => setTargetForEvent(activity.activity_id, target.currentTarget.value)}
@@ -1355,14 +1356,14 @@ export default function ResearchWorkspace(props: Props) {
         </select>
         <button
           class="h-9 rounded-lg border border-[#38bdf8]/30 bg-[#38bdf8]/10 px-4 text-xs font-semibold text-[#8ed5ff] disabled:opacity-50"
-          disabled={busy() === `activity:${activity.activity_id}` || assignableCandidates().length === 0}
+          disabled={namedSite || busy() === `activity:${activity.activity_id}` || assignableCandidates().length === 0}
           onClick={() => void includeActivity(activity)}
         >
           整体纳入
         </button>
         <button
           class="h-9 rounded-lg border border-[#ef4444]/25 bg-[#ef4444]/8 px-4 text-xs font-semibold text-[#fca5a5] disabled:opacity-50"
-          disabled={busy() === `activity:${activity.activity_id}`}
+          disabled={namedSite || busy() === `activity:${activity.activity_id}`}
           onClick={() => void excludeActivity(activity)}
         >
           整体排除
@@ -1384,8 +1385,8 @@ export default function ResearchWorkspace(props: Props) {
 
         <Show when={!loading() && !unavailable().includes('课题') && tab() === 'projects'}>
           <Show when={activeProjects()[0]} fallback={<section class="space-y-3"><h2 class="text-base font-semibold">课题可以随着研究逐步形成</h2><p class="text-sm">可以继续提问、查看资料，或选择候选核对依据。不必先确认课题才能开始研究。</p>
-            <div class="flex flex-wrap gap-3"><button type="button" class="rounded-lg border p-3 text-sm" onClick={() => setTab('import')}>查看资料与成果</button><button type="button" class="rounded-lg border p-3 text-sm" onClick={() => setShareTarget({mode:'workspace_period',title:'当前工作区的研究经历'})}>分享一段研究经历</button><Show when={archivedProjects().length}><button type="button" class="rounded-lg border p-3 text-sm" onClick={() => setTab('history')}>查看历史课题</button></Show></div>
-            <Show when={!unavailable().includes('候选') && !candidatePool().length}><p class="text-xs">暂时没有待确认候选。可以开始研究，或在高级菜单重新扫描已有记录。</p></Show>
+            <div class="flex flex-wrap gap-3"><button type="button" class="rounded-lg border p-3 text-sm" onClick={() => setTab('import')}>查看资料与成果</button><button type="button" class="rounded-lg border p-3 text-sm" disabled={namedSite} onClick={() => setShareTarget({mode:'workspace_period',title:'当前工作区的研究经历'})}>分享一段研究经历</button><Show when={archivedProjects().length}><button type="button" class="rounded-lg border p-3 text-sm" onClick={() => setTab('history')}>查看历史课题</button></Show></div>
+            <Show when={!unavailable().includes('候选') && !candidatePool().length}><p class="text-xs">{namedSite ? '暂时没有待确认候选。' : '暂时没有待确认候选。可以开始研究，或在高级菜单重新扫描已有记录。'}</p></Show>
             <For each={candidatePool()}>{candidate => <button type="button" class="block w-full rounded-xl border border-[#30383e] p-4 text-left" onClick={() => {selectCandidate(candidate.candidate_id); setTab('candidates');}}><strong>{candidate.suggested_title}</strong><p class="mt-2 text-xs">{candidate.goal_summary || '查看记录并确认研究范围'}</p></button>}</For>
           </section>}>{project => <ResearchStatePanel onEvidenceMap={p=>{setSelectedProjectId(p.research_id);setTab('evidence');}} workspaceId={workspaceId()} projects={projects()} initialResearchId={project().research_id} view="overview"
             onShare={p => setShareTarget({mode:'project', researchId:p.research_id, title:p.title})} onProjectChanged={() => load()} />}</Show>
@@ -1402,19 +1403,19 @@ export default function ResearchWorkspace(props: Props) {
         <Show when={!loading() && tab() === 'advanced'}>
           <section class="space-y-4"><h2 class="text-base font-semibold">研究管理与诊断</h2>
             <p class="text-xs">已记录 {health()?.event_count || 0} 条研究事件，正式课题 {activeProjects().length} 项。</p>
-            <button type="button" class="rounded-lg border p-3 text-sm" disabled={!topicsEnabled() || Boolean(busy())} onClick={() => void runDiscovery()}>重新扫描研究候选</button>
+            <button type="button" class="rounded-lg border p-3 text-sm" disabled={namedSite || !topicsEnabled() || Boolean(busy())} onClick={() => void runDiscovery()}>重新扫描研究候选</button>
             <button type="button" class="ml-3 rounded-lg border p-3 text-sm" onClick={() => setTab('history')}>切换与管理历史课题</button>
-            <button type="button" class="ml-3 rounded-lg border p-3 text-sm" onClick={() => setShareTarget({mode:'workspace_period', title:'当前工作区的研究经历'})}>分享一段研究经历</button>
+            <button type="button" class="ml-3 rounded-lg border p-3 text-sm" disabled={namedSite} onClick={() => setShareTarget({mode:'workspace_period', title:'当前工作区的研究经历'})}>分享一段研究经历</button>
             <details onToggle={event => {if (event.currentTarget.open) void loadRemoved();}}><summary>已移除资料与记录（可恢复）</summary>
               <p class="mt-2 text-xs">删除仅移出使用列表，审计及来源保留。可在这里恢复；本地生成副本不会被删除。</p>
               <h3 class="mt-3 text-sm">已删除资料</h3>
               <div class="research-scroll-list mt-2 space-y-2" aria-label="已删除资料列表" tabIndex={0}>
-                <For each={removedAssets()}>{asset => <div class="flex items-center justify-between gap-3"><span>{asset.title}</span><button type="button" disabled={Boolean(busy())} onClick={() => void removeListing(asset.asset_id, 'asset', true)}>恢复资料</button></div>}</For>
+                <For each={removedAssets()}>{asset => <div class="flex items-center justify-between gap-3"><span>{asset.title}</span><button type="button" disabled={namedSite || Boolean(busy())} onClick={() => void removeListing(asset.asset_id, 'asset', true)}>恢复资料</button></div>}</For>
                 <Show when={!removedAssets().length}><p>没有已删除的资料。</p></Show>
               </div>{listingPager('asset', true)}
               <h3 class="mt-3 text-sm">已删除导入记录</h3>
               <div class="research-scroll-list mt-2 space-y-2" aria-label="已删除导入记录列表" tabIndex={0}>
-                <For each={removedImports()}>{item => <div class="flex items-center justify-between gap-3"><span>{item.archive_name}</span><button type="button" disabled={Boolean(busy())} onClick={() => void removeListing(item.import_id, 'import', true)}>恢复记录</button></div>}</For>
+                <For each={removedImports()}>{item => <div class="flex items-center justify-between gap-3"><span>{item.archive_name}</span><button type="button" disabled={namedSite || Boolean(busy())} onClick={() => void removeListing(item.import_id, 'import', true)}>恢复记录</button></div>}</For>
                 <Show when={!removedImports().length}><p>没有已删除的导入记录。</p></Show>
               </div>{listingPager('import', true)}
             </details>
@@ -1430,7 +1431,7 @@ export default function ResearchWorkspace(props: Props) {
                 </div>
                 <button
                   class="h-8 shrink-0 rounded-lg border border-[#f1a02b]/30 bg-[#f1a02b]/10 px-3 text-xs font-semibold text-[#ffc176] disabled:opacity-40"
-                  disabled={mergeSelected().size < 2 || busy() === 'merge'}
+                  disabled={namedSite || mergeSelected().size < 2 || busy() === 'merge'}
                   onClick={() => void mergeCandidates()}
                 >
                   合并所选
@@ -1453,7 +1454,7 @@ export default function ResearchWorkspace(props: Props) {
                       <input
                         type="checkbox"
                         aria-label={`选择合并：${candidate.suggested_title}`}
-                        disabled={candidate.state === 'confirmed'}
+                        disabled={namedSite || candidate.state === 'confirmed'}
                         checked={mergeSelected().has(candidate.candidate_id)}
                         onClick={(event) => event.stopPropagation()}
                         onChange={(event) => toggleMergeCandidate(candidate.candidate_id, event.currentTarget.checked)}
@@ -1491,7 +1492,7 @@ export default function ResearchWorkspace(props: Props) {
                           </For>
                         </div>
                         <div class="mt-3 flex flex-wrap gap-2">
-                          <button
+                          <button disabled={namedSite}
                             class="rounded-lg border border-[#303539] px-2.5 py-1.5 text-[11px] text-[#bdc8d1]"
                             onClick={(event) => { event.stopPropagation(); void renameCandidate(candidate); }}
                           >
@@ -1500,7 +1501,7 @@ export default function ResearchWorkspace(props: Props) {
                           <Show when={candidate.state !== 'confirmed'}>
                             <button
                               class="rounded-lg border border-[#38b46a]/30 bg-[#38b46a]/8 px-2.5 py-1.5 text-[11px] text-[#9ee6bb] disabled:cursor-not-allowed disabled:opacity-40"
-                              disabled={activeProjects().length >= projectLimit()}
+                              disabled={namedSite || activeProjects().length >= projectLimit()}
                               title={activeProjects().length >= projectLimit() ? `当前 Workspace 已达到 ${projectLimit()} 个正式课题上限；新的研究可保留为待归属研究记录` : ''}
                               onClick={(event) => { event.stopPropagation(); void confirmCandidate(candidate); }}
                             >
@@ -1508,7 +1509,7 @@ export default function ResearchWorkspace(props: Props) {
                             </button>
                           </Show>
                           <Show when={candidate.state !== 'confirmed'}>
-                            <button
+                            <button disabled={namedSite}
                               class="rounded-lg border border-[#ef4444]/20 px-2.5 py-1.5 text-[11px] text-[#fca5a5]"
                               onClick={(event) => { event.stopPropagation(); void dismissCandidate(candidate); }}
                             >
@@ -1718,7 +1719,7 @@ export default function ResearchWorkspace(props: Props) {
                   <div class="mt-3 text-[11px] text-[#71808a]">更新于 {formatTime(project.updated_at)}</div>
                   <button
                     class="mt-4 rounded-lg border border-[#303539] px-3 py-1.5 text-xs text-[#bdc8d1] disabled:opacity-50"
-                    disabled={busy() === `project:${project.research_id}`}
+                    disabled={namedSite || busy() === `project:${project.research_id}`}
                     onClick={() => void changeProjectStatus(project)}
                   >
                     归档课题
@@ -1744,7 +1745,7 @@ export default function ResearchWorkspace(props: Props) {
                   </button>
                   <button
                     class="ml-2 mt-4 rounded-lg border border-[#38b46a]/35 bg-[#38b46a]/8 px-3 py-1.5 text-xs font-semibold text-[#9ee6bb]"
-                    onClick={() => setShareTarget({
+                    disabled={namedSite} onClick={() => setShareTarget({
                       mode: 'project',
                       researchId: project.research_id,
                       title: project.title,
@@ -1754,7 +1755,7 @@ export default function ResearchWorkspace(props: Props) {
                   </button>
                   <button
                     class="ml-2 mt-4 rounded-lg border border-[#f85149]/30 px-3 py-1.5 text-xs text-[#ff9b96] disabled:opacity-50"
-                    disabled={busy() === `project-delete:${project.research_id}`}
+                    disabled={namedSite || busy() === `project-delete:${project.research_id}`}
                     onClick={() => void permanentlyDeleteProject(project)}
                   >永久删除课题</button>
                 </article>
@@ -1787,13 +1788,13 @@ export default function ResearchWorkspace(props: Props) {
                       <div class="mt-3 flex flex-wrap gap-2">
                         <button
                           class="rounded-lg border border-[#303539] px-2.5 py-1.5 text-[11px] text-[#bdc8d1] disabled:opacity-40"
-                          disabled={activeProjects().length >= 1 || busy() === `project:${project.research_id}`}
+                          disabled={namedSite || activeProjects().length >= 1 || busy() === `project:${project.research_id}`}
                           title={activeProjects().length >= 1 ? '请先归档当前课题，再恢复历史课题' : ''}
                           onClick={() => void changeProjectStatus(project)}
                         >恢复课题</button>
                         <button class="rounded-lg border border-[#38bdf8]/25 px-2.5 py-1.5 text-[11px] text-[#8ed5ff]" onClick={() => { setSelectedProjectId(project.research_id); setStateView('overview'); setTab('state'); }}>只读查看</button>
-                        <button class="rounded-lg border border-[#38b46a]/25 px-2.5 py-1.5 text-[11px] text-[#9ee6bb]" onClick={() => setShareTarget({ mode: 'project', researchId: project.research_id, title: project.title })}>导出分享</button>
-                        <button class="rounded-lg border border-[#f85149]/30 px-2.5 py-1.5 text-[11px] text-[#ff9b96] disabled:opacity-50" disabled={busy() === `project-delete:${project.research_id}`} onClick={() => void permanentlyDeleteProject(project)}>永久删除</button>
+                        <button class="rounded-lg border border-[#38b46a]/25 px-2.5 py-1.5 text-[11px] text-[#9ee6bb]" disabled={namedSite} onClick={() => setShareTarget({ mode: 'project', researchId: project.research_id, title: project.title })}>导出分享</button>
+                        <button class="rounded-lg border border-[#f85149]/30 px-2.5 py-1.5 text-[11px] text-[#ff9b96] disabled:opacity-50" disabled={namedSite || busy() === `project-delete:${project.research_id}`} onClick={() => void permanentlyDeleteProject(project)}>永久删除</button>
                       </div>
                     </article>
                   )}
@@ -1815,7 +1816,7 @@ export default function ResearchWorkspace(props: Props) {
                     来源项目只是资料包内部视图。Agent 会按问题渐进读取；相关后续研究自动记录在本地接力记录中。
                   </p>
                 </div>
-                <button type="button" class="rounded-lg border border-[#30383e] px-3 py-2 text-xs" onClick={() => setTab('upload')}>检查并导入研究资料</button>
+                <button disabled={namedSite} type="button" class="rounded-lg border border-[#30383e] px-3 py-2 text-xs" onClick={() => setTab('upload')}>检查并导入研究资料</button>
               </div>
               <Show when={!unavailable().includes('研究资料') && packAssets().length === 0}>
                 <div class="mt-4 rounded-xl border border-dashed border-[#34404a] p-8 text-center text-sm text-[#71808a]">
@@ -1836,7 +1837,7 @@ export default function ResearchWorkspace(props: Props) {
                         assetId: item.asset_id,
                         title: item.title,
                       })}
-                    /><button type="button" class="mt-2 rounded border px-3 py-2 text-xs" disabled={Boolean(busy())} onClick={() => void removeListing(asset.asset_id, 'asset')}>移除资料（可恢复）</button></div>
+                    /><button type="button" class="mt-2 rounded border px-3 py-2 text-xs" disabled={namedSite || Boolean(busy())} onClick={() => void removeListing(asset.asset_id, 'asset')}>移除资料（可恢复）</button></div>
                   )}
                 </For>
               </div>
@@ -1868,7 +1869,7 @@ export default function ResearchWorkspace(props: Props) {
                   class="hidden"
                   type="file"
                   accept=".zip,.researchpack.zip,application/zip"
-                  disabled={!packImportEnabled() || busy() === 'pack-inspect' || busy() === 'pack-import'}
+                  disabled={namedSite || !packImportEnabled() || busy() === 'pack-inspect' || busy() === 'pack-import'}
                   onChange={(event) => {
                     const file = event.currentTarget.files?.[0];
                     void inspectPack(file);
@@ -1921,7 +1922,7 @@ export default function ResearchWorkspace(props: Props) {
                     </Show>
                     <label class="mt-4 block text-xs text-[#9faeb7]">
                       资料包显示名称
-                      <input
+                      <input disabled={namedSite}
                         class="mt-1 h-9 w-full rounded-lg border border-[#303539] bg-[#0d1216] px-3 text-sm text-[#e6edf3] outline-none focus:border-[#c4a7ff]/50"
                         value={packImportTitle()}
                         maxlength={160}
@@ -1931,7 +1932,7 @@ export default function ResearchWorkspace(props: Props) {
                     <div class="mt-4 flex flex-wrap gap-2">
                       <button
                         class="rounded-lg border border-[#38b46a]/35 bg-[#38b46a]/10 px-3 py-2 text-xs font-semibold text-[#9ee6bb] disabled:opacity-40"
-                        disabled={busy() === 'pack-import'}
+                        disabled={namedSite || busy() === 'pack-import'}
                         onClick={() => void commitPackImport('copy')}
                       >
                         {busy() === 'pack-import' ? '导入中…' : '导入为研究资料'}
@@ -1939,7 +1940,7 @@ export default function ResearchWorkspace(props: Props) {
                       <Show when={duplicate?.already_imported}>
                         <button
                           class="rounded-lg border border-[#38bdf8]/30 bg-[#38bdf8]/8 px-3 py-2 text-xs font-semibold text-[#8ed5ff] disabled:opacity-40"
-                          disabled={busy() === 'pack-import'}
+                          disabled={namedSite || busy() === 'pack-import'}
                           onClick={() => void commitPackImport('open_existing')}
                         >
                           打开已有资料
@@ -1947,7 +1948,7 @@ export default function ResearchWorkspace(props: Props) {
                       </Show>
                       <button
                         class="rounded-lg border border-[#30383e] px-3 py-2 text-xs text-[#9faeb7] disabled:opacity-40"
-                        disabled={busy() === 'pack-import'}
+                        disabled={namedSite || busy() === 'pack-import'}
                         onClick={() => void commitPackImport('cancel')}
                       >
                         取消并清理暂存文件
@@ -1974,7 +1975,7 @@ export default function ResearchWorkspace(props: Props) {
                         <div class={item.status === 'completed' ? 'text-[#9ee6bb]' : item.status === 'failed' ? 'text-[#fca5a5]' : 'text-[#ffc176]'}>{researchStatusLabel(item.status)}</div>
                         <div>{formatTime(item.imported_at || item.inspected_at)}</div>
                       </div>
-                      <button type="button" disabled={Boolean(busy()) || item.status === 'importing'} onClick={() => void removeListing(item.import_id, 'import')}>移除记录（可恢复）</button>
+                      <button type="button" disabled={namedSite || Boolean(busy()) || item.status === 'importing'} onClick={() => void removeListing(item.import_id, 'import')}>移除记录（可恢复）</button>
                     </div>
                   )}
                 </For>
@@ -2007,14 +2008,14 @@ export default function ResearchWorkspace(props: Props) {
       <header class="border-b border-[#2a3136] bg-[#0d1216]/90 px-5 py-4">
         <div class="flex flex-wrap items-start justify-between gap-4">
           <div>
-            <h1 class="mt-1 text-xl font-semibold text-[#f7fafc]">研究中心</h1>
+            <h1 class="mt-1 text-xl font-semibold text-[#f7fafc]">研究中心<Show when={namedSite}><span class="ml-2 text-xs font-normal opacity-70">本站只读</span></Show></h1>
           </div>
           <div class="flex flex-wrap gap-2">
             <button type="button" class="h-9 rounded-lg border px-3 text-xs" onClick={() => setTab('history')}>当前课题与历史</button>
             <details ref={moreMenu} class="research-more" onKeyDown={event=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation();event.currentTarget.open=false;event.currentTarget.querySelector('summary')?.focus();}}}><summary>更多</summary><div class="research-more-actions" role="group" aria-label="研究中心更多操作" onClick={event=>{if((event.target as HTMLElement).closest('button')){moreMenu!.open=false;moreMenu!.querySelector('summary')?.focus();}}}>
               <button type="button" onClick={() => setTab('candidates')}><span>课题候选与依据</span><small>查看候选课题及发现依据</small></button>
               <button type="button" onClick={() => setTab('pending')}><span>可选整理</span><small>查看待整理的研究内容</small></button>
-              <button type="button" onClick={() => setShareTarget({mode:'workspace_period',title:'当前工作区的研究经历'})}><span>分享一段研究经历</span><small>选择并分享工作区的研究经历</small></button>
+              <button type="button" disabled={namedSite} onClick={() => setShareTarget({mode:'workspace_period',title:'当前工作区的研究经历'})}><span>分享一段研究经历</span><small>选择并分享工作区的研究经历</small></button>
               <button type="button" onClick={() => setTab('advanced')}><span>高级诊断与移除恢复</span><small>检查记录或恢复已移除资料</small></button>
             </div></details>
             <button
