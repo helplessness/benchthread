@@ -21,6 +21,7 @@ from ...providers.site_transport import approved_mcp, mcp_endpoint
 from ..job_protocol import _digest, _errors, _file_contract, _schema
 
 CONFIG = "TCODE_SITE_COMPUTE"
+MAX_TARGETS = 100
 DEFAULTS = {"queue_ms": 60000, "run_ms": 300000, "total_ms": 420000}
 NETWORK = {"submit": 10000, "query": 10000, "cancel": 10000}
 
@@ -106,24 +107,28 @@ def _read(path):
 
 # Remember only successful checks of immutable declaration content. Never retain
 # credentials, policy, a live target, or schema objects handed out to callers.
-_checked = {}
+_checked: dict[bytes, set[tuple[str, str]]] = {}
 _checked_lock = threading.Lock()
 
 
 def _checked_tool(raw, plugin_target, name):
     encoded = json.dumps(raw, separators=(",", ":"), allow_nan=False).encode()
-    key = (hashlib.sha256(encoded).digest(), plugin_target, name)
+    key = hashlib.sha256(encoded).digest()
+    method = (plugin_target, name)
     with _checked_lock:
-        known = key in _checked
-    if not known:
+        checked = _checked.get(key)
+        known = checked is not None and method in checked
+    if checked is None:
         _async_target_validator().validate(raw)
     (target,) = [t for t in raw["targets"] if t["id"] == plugin_target]
     (tool,) = [t for t in target["tools"] if t["name"] == name]
     if not known:
         _schema(tool["inputSchema"])
         with _checked_lock:
-            _checked[key] = None
-            if len(_checked) > 64:
+            # One declaration can contain many methods. Each input schema
+            # still needs its own check. Fit a full registry across one edit.
+            _checked.setdefault(key, set()).add(method)
+            if len(_checked) > MAX_TARGETS * 2:
                 _checked.pop(next(iter(_checked)))
     return target, tool
 
@@ -375,7 +380,7 @@ class Catalog:
             self.entries = {}
             self.readers = {}
             self.invalid = set()
-            require(isinstance(data["targets"], list) and len(data["targets"]) <= 100)
+            require(isinstance(data["targets"], list) and len(data["targets"]) <= MAX_TARGETS)
             for row in data["targets"]:
                 name = row["id"]
                 require(re.fullmatch(KEY, name) and name not in self.entries and name not in self.invalid)
@@ -392,7 +397,7 @@ class Catalog:
             if source := registry():
                 for target in entries(source):
                     name = target.info["target_id"]
-                    require(name not in self.readers and name not in self.invalid and len(self.readers) < 100)
+                    require(name not in self.readers and name not in self.invalid and len(self.readers) < MAX_TARGETS)
                     self.readers[name] = target
                     if target.config["enabled"]:
                         self.entries[name] = target

@@ -1191,6 +1191,59 @@ def test_shutdown_during_durable_intent_does_not_send_or_reissue(rig, monkeypatc
         assert rig.held() == 1 and rig.rows()[0]["check_state"] == "unknown"
 
 
+def test_confirmed_running_after_cancel_does_not_consume_unknown_retries(rig):
+    limits = dict(queue_ms=30000, run_ms=120000, total_ms=160000)
+    rig.setup(time_limits=limits)
+    rig.stop = "running"
+    with rig.server() as s:
+        owner = s.owner()
+        key = call(owner, "jobs", data(owner, time_limits=limits), 201)["execution_id"]
+        rig.run()
+        rig.run(step=500)
+        original = rig.rows()[0]["run_deadline_ms"]
+        route = "jobs/" + key + "/actions"
+        op = action(call(owner, "requests/req-1"))
+        assert call(owner, route, op)["decision"] == "pending"
+        rig.run()
+        for _ in range(12):
+            rig.run(step=5000)
+            [row] = rig.rows()
+            assert row["reason_code"] == "cancel_pending" and row["check_state"] == "unknown"
+            assert row["retries"] == 0 and row["next_ms"] is not None
+            assert row["run_deadline_ms"] == original and rig.held() == 1
+        rig.remote = "completed"
+        rig.run(step=5000)
+        assert rig.rows()[0]["execution_state"] == "succeeded"
+        assert rig.count("submitTool") == rig.count("cancelTool") == 1
+        assert rig.held() == 0 and len(rig.usage()) == 1
+
+
+@pytest.mark.parametrize("cause", ["deadline", "no_status"])
+def test_cancel_loses_proof_or_expires_still_stops_automatically(rig, cause):
+    from tcode_agent.server.compute.dispatch import RETRY_LIMIT
+
+    rig.stop = "running"
+    with rig.server() as s:
+        owner = s.owner()
+        key = call(owner, "jobs", data(owner), 201)["execution_id"]
+        rig.run()
+        rig.run(step=500)
+        now = call(owner, "requests/req-1")
+        call(owner, "jobs/" + key + "/actions", action(now))
+        rig.run()
+        if cause == "no_status":
+            rig.remote = "unknown"
+        else:
+            rig.t = rig.rows()[0]["run_deadline_ms"]
+        for i in range(RETRY_LIMIT):
+            rig.t = max(rig.t, rig.rows()[0]["next_ms"])
+            rig.run()
+            assert rig.rows()[0]["retries"] == i + 1
+        assert not rig.run(step=90000, required=False)
+        assert rig.count("submitTool") == rig.count("cancelTool") == 1
+        assert rig.held() == 1 and not rig.usage()
+
+
 def test_long_running_task_coalesces_tracking_writes_but_cancel_wakes_immediately(rig):
     limits = dict(queue_ms=30000, run_ms=120000, total_ms=160000)
     rig.setup(time_limits=limits)

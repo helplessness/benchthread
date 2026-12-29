@@ -15,6 +15,23 @@ from tcode_agent.server.compute import chat
 from tcode_agent.tools.base import ToolContext
 
 
+def test_local_broker_explains_flat_parameters_only_for_open_proxy_envelope():
+    server = "job-protocol-mcp"
+    spec = {"type": "object", "properties": {"input": {"type": "object", "additionalProperties": True}},
+            "required": ["input"]}
+    tool = MCPTool(server, "submit_job", "Submit.", spec)
+    assert "target_server" in tool.description and "target_tool" in tool.description
+    assert "同层" in tool.description and "arguments" in tool.description
+    assert tool.parameters.model_json_schema() == spec
+    declared = {**spec, "properties": {"input": {"type": "object", "properties": {"arguments": {"type": "object"}}}}}
+    for other in (
+        MCPTool("custom", "submit_job", "Submit.", spec),
+        MCPTool(server, "submit_job", "Submit.", spec, {"siteTurn": "bound"}),
+        MCPTool(server, "submit_job", "Submit.", declared),
+    ):
+        assert "同层" not in other.description
+
+
 def item(name, oid):
     return {
         "size": 6,

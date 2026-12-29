@@ -15,6 +15,34 @@ from tcode_agent.server.compute import completions, worker
 from tcode_agent.server.compute.dispatch import Dispatcher
 
 
+def test_client_reads_skip_cancel_scan_but_cancel_always_rechecks_capabilities():
+    from tcode_agent.server.compute import mcp_api
+    from tcode_agent.server.compute.catalog import Rejected
+
+    actor = SimpleNamespace(permissions={"cancel"})
+    main = threading.get_ident()
+    scans = []
+    actions = ["cancel"]
+
+    def targets(who, *, existing):
+        assert existing and actor is who and threading.get_ident() != main
+        scans.append(list(actions))
+        return {"targets": [{"actions": list(actions)}]}
+
+    service = SimpleNamespace(targets=targets, job=lambda who, key: key)
+
+    async def run():
+        assert "cancel_job" in await mcp_api.methods(actor, service)
+        actions.clear()
+        assert await mcp_api.invoke(service, actor, "get_job", {"execution_id": "exec-test"}) == "exec-test"
+        assert scans == [["cancel"]]
+        with pytest.raises(Rejected) as blocked:
+            await mcp_api.invoke(service, actor, "cancel_job", {})
+        assert blocked.value.status == 403 and scans == [["cancel"], []]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("name", ["submitTool", "cancelTool"])
 @pytest.mark.parametrize("plan", ["ok", "during_discovery", "during_call"])
 def test_each_command_reserves_time_after_discovery(monkeypatch, name, plan):
@@ -191,7 +219,8 @@ def test_poll_keeps_mcp_on_the_loop_and_moves_the_commit_off_it():
         assert method == "statusTool" and threading.get_ident() == main
         return dict(status="running", job_id="original")
 
-    def track(lease, job, *, complete):
+    def track(lease, job, *, complete, observed_active):
+        assert observed_active and job["observed"] == "running"
         seen.append((lease["execution_id"], job["remote_id"], complete, threading.get_ident() != main))
 
     service = SimpleNamespace(

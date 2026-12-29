@@ -17,7 +17,7 @@ from ...maintenance.runtime import current
 from ...mcp.site_targets import same_service
 from ...providers.site_transport import mcp_endpoint
 from ..server_discovery import configured
-from .catalog import Rejected, Target, _entry, _read, require
+from .catalog import MAX_TARGETS, Rejected, Target, _entry, _read, require
 from .tool_policy import edit_policies, identities
 
 
@@ -266,7 +266,7 @@ def save(name, row, config, request, write):
         known = Catalog()
         occupied = (known.readers.keys() | known.invalid) - previous.keys()
         incoming = _by_id(name, row)
-        if occupied & incoming.keys() or len(occupied | incoming.keys()) > 100 or any(
+        if occupied & incoming.keys() or len(occupied | incoming.keys()) > MAX_TARGETS or any(
             same_service(target.mapping["url"], row["url"]) for key, target in known.readers.items() if key in occupied
         ):
             raise HTTPException(409, "服务与现有计算配置冲突或已达到上限")

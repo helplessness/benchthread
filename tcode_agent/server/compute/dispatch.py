@@ -52,32 +52,53 @@ def duration(spec):
 
 
 class Dispatcher(Station):
+    _seal_hint = object()
+    _checked_hint = None
+
+    def publication_changed(self):
+        # A successful seal only wakes the dispatcher. Never trust its caller
+        # for the owner, status, output, or a decision to retry a submission.
+        self._seal_hint = object()
+
     def _resume_confirmed_closures(self):
-        """A maintenance decision can commit at the gateway just before station accounting stops."""
-        if getattr(self, "_closures_checked", False) or getattr(self.owner, "compute_review", False):
+        """Recover a committed no-send decision or an independently sealed result."""
+        hint = self._seal_hint
+        if self._checked_hint is hint or getattr(self.owner, "compute_review", False):
             return
+        startup = self._checked_hint is None
         with self.store.open() as db:
             rows = db.execute(
                 JOIN
                 + """WHERE r.protected=1 AND d.review_cycle=? AND d.queue_state='reconcile'
-                            AND d.next_ms IS NULL AND d.downstream_ref IS NOT NULL""",
-                (self.owner.state["cycle"],),
+                            AND d.next_ms IS NULL AND d.downstream_ref IS NOT NULL
+                            AND (? OR (d.execution_state='succeeded' AND d.publication_state='pending'
+                                       AND d.reason_code='publication_pending'))""",
+                (self.owner.state["cycle"], startup),
             ).fetchall()
         for raw in rows:
             row = dict(raw)
+            spec = json.loads(row["approved_spec_ref"])
             ref = json.loads(row["downstream_ref"])
-            if ref != self.gateway.reference(row, json.loads(row["approved_spec_ref"])):
+            if ref != self.gateway.reference(row, spec):
                 continue
             job = self.gateway.lookup_submission(ref)
-            if job and job["send_phase"] == "not_sent" and job["status"] in FINAL and job.get("evidence"):
-                with self.store.open(write=True) as db:
-                    self.store.verify(db, row["execution_id"])
-                    db.execute(
-                        """UPDATE dispatch_attempt SET next_ms=?,revision=revision+1
-                                  WHERE execution_id=? AND revision=? AND next_ms IS NULL""",
-                        (self.clock(), row["execution_id"], row["dispatch_revision"]),
-                    )
-        self._closures_checked = True
+            if not job or job["status"] not in FINAL:
+                continue
+            if (job["send_phase"] == "ack" and job["status"] == row["execution_state"] == "succeeded"
+                    and row["publication_state"] == "pending" and row["reason_code"] == "publication_pending"
+                    and spec["request"]["output_contract"] == "artifact-bundle-v1" and spec["grant"]):
+                if self._published_result(row, spec) is None:
+                    continue
+            elif job["send_phase"] != "not_sent" or not job.get("evidence"):
+                continue
+            with self.store.open(write=True) as db:
+                self.store.verify(db, row["execution_id"])
+                db.execute(
+                    """UPDATE dispatch_attempt SET next_ms=?,revision=revision+1
+                              WHERE execution_id=? AND revision=? AND next_ms IS NULL""",
+                    (self.clock(), row["execution_id"], row["dispatch_revision"]),
+                )
+        self._checked_hint = hint
 
     def claim(self, *, only=None):
         """Read the due set without holding the write lock across authority checks."""
@@ -269,22 +290,28 @@ class Dispatcher(Station):
                 access.check()
         return target
 
-    def defer(self, lease, reason=None):
+    def defer(self, lease, reason=None, *, confirmed_active=False):
         """Unknown work keeps its slot. Tracking never goes back to the new submission path."""
         key = lease["execution_id"]
         now = self.clock()
         row = self.current(lease)
         uncertain = bool(reason)
-        tries = min(row["retries"] + 1, RETRY_LIMIT) if uncertain else 0
+        tries = min(row["retries"] + 1, RETRY_LIMIT) if uncertain and not confirmed_active else 0
         if reason in WITHDRAWN or reason in POISON or tries >= RETRY_LIMIT:
             proven = not row["downstream_ref"]
             if not proven and (reason in POISON or tries >= RETRY_LIMIT):
                 original = self.gateway.lookup_submission(json.loads(row["downstream_ref"]))
                 proven = bool(original and original["send_phase"] == "prepared")
             dead = proven and reason not in WITHDRAWN and not row["stop_origin"]
-            return self.block(row, reason, dead=dead, retries=tries)
+            self.block(row, reason, dead=dead, retries=tries)
+            if reason == "publication_pending":
+                # Seal may have raced the final failed read and this commit.
+                self.publication_changed()
+            return
         delay = 300
-        if uncertain:
+        if confirmed_active:
+            delay = 2000
+        elif uncertain:
             upper = min(RETRY_CAP_MS, 250 * (2**tries))
             delay = upper - secrets.randbelow(upper // 2 + 1)
         elif (row["execution_state"] == "running" and row["handoff_state"] == "independent"
@@ -341,7 +368,7 @@ class Dispatcher(Station):
             queue = (
                 close_queue()
                 if not pending
-                else dict(queue_state="tracking", holder=None, lease_until_ms=None, next_ms=now + 500)
+                else dict(queue_state="tracking", holder=None, lease_until_ms=None, next_ms=now + 500, retries=0)
             )
             final = change_state(
                 db,
@@ -368,11 +395,14 @@ class Dispatcher(Station):
             if state != "succeeded" or not publishes:
                 self.unpin(db, final)
 
-    def track(self, lease, job, *, complete=False):
+    def track(self, lease, job, *, complete=False, observed_active=False):
         """Only the original job's persistent facts advance a visible state."""
         row = self.current(lease)
         if row["stop_origin"] and job["stop_phase"] != "confirmed":
-            return self.defer(lease, "cancel_pending")
+            # A fresh status for the original remote ID proves it is still
+            # active, even if the cancellation decision is not yet known.
+            active = observed_active and not self.expired(json.loads(row["approved_spec_ref"]), self.clock(), job)
+            return self.defer(lease, "cancel_pending", confirmed_active=active)
         state = job["status"]
         if state not in ("dispatching", "running"):
             return self.defer(lease, "outcome_unknown")
@@ -687,7 +717,7 @@ class Dispatcher(Station):
             )
             if not can_cancel and self.expired(spec, now, job):
                 return await station_io(self.defer, lease, "deadline_unconfirmed")
-            return await station_io(self.track, lease, job, complete=True)
+            return await station_io(self.track, lease, job, complete=True, observed_active=True)
 
         confirmation = dict(
             started_ms=started,
@@ -727,27 +757,32 @@ class Dispatcher(Station):
         self.before("terminal", key)
         return await station_io(self.settle, lease, job, spec)
 
+    def _published_result(self, row, spec):
+        from ...artifact_sdk import sdk
+
+        sdk()
+        from tcode_artifacts.space import Problem
+
+        try:
+            self.check(row, spec)
+            # Verify the exact sealed receipt before crediting it. Ordinary
+            # member and worker file reads require that credit already.
+            grant = spec["grant"]
+            receipt = site_files.inspect_output(
+                None, grant, publication_id(grant, row["execution_id"]), task_owner=ownership(row)[1:]
+            )
+            return registered_output(receipt)
+        except (ValueError, Problem, HTTPException, Rejected, OSError, sqlite3.Error):
+            return None
+
     def settle(self, lease, job, spec):
         row = self.current(lease)
         state = job["status"]
         result = job.get("result")
-        grant = spec["grant"]
         executed = job["send_phase"] == "ack" and job.get("execution_count") != 0
         if state == "succeeded" and spec["request"]["output_contract"] == "artifact-bundle-v1":
-            from ...artifact_sdk import sdk
-
-            sdk()
-            from tcode_artifacts.space import Problem
-
-            try:
-                self.check(row, spec)
-                # Verify the exact sealed receipt before crediting it. Ordinary
-                # member and worker file reads require that credit already.
-                receipt = site_files.inspect_output(
-                    None, grant, publication_id(grant, row["execution_id"]), task_owner=ownership(row)[1:]
-                )
-                result = registered_output(receipt)
-            except (ValueError, Problem, HTTPException, Rejected, OSError):
+            result = self._published_result(row, spec)
+            if result is None:
                 if row["execution_state"] == "succeeded":
                     return self.defer(lease, "publication_pending")
                 return self.terminal(

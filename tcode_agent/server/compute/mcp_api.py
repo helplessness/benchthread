@@ -48,19 +48,19 @@ TOOLS = {
 }
 
 
-def methods(actor, service):
+async def methods(actor, service, *, check_cancel=True):
     names = ["describe_targets", "lookup_submission", "get_job"]
     if "submit" in actor.permissions:
         names.append("submit_job")
-    if "cancel" in actor.permissions and any(
-        "cancel" in t["actions"] for t in service.targets(actor, existing=True)["targets"]
-    ):
-        names.append("cancel_job")
+    if check_cancel and "cancel" in actor.permissions:
+        info = await asyncio.to_thread(service.targets, actor, existing=True)
+        if any("cancel" in t["actions"] for t in info["targets"]):
+            names.append("cancel_job")
     return names
 
 
 async def invoke(service, actor, name, arguments):
-    require(name in methods(actor, service), 403, "forbidden")
+    require(name in await methods(actor, service, check_cancel=name == "cancel_job"), 403, "forbidden")
     values = TOOLS[name][0].model_validate(arguments)
     if name == "describe_targets":
         info = await asyncio.to_thread(service.targets, actor, values.target_id)
@@ -134,7 +134,7 @@ async def endpoint(request: Request):
             result = {"tools": [
                 {"name": name, "description": TOOLS[name][1], "inputSchema": TOOLS[name][0].model_json_schema(),
                  "annotations": {"readOnlyHint": name not in ("submit_job", "cancel_job")}}
-                for name in methods(actor, service)
+                for name in await methods(actor, service)
             ]}
         elif method == "tools/call":
             name = params.get("name")

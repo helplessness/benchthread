@@ -335,5 +335,10 @@ async def files(action: str, request: Request):
                                 Path(os.environ["TCODE_SITE_EXCHANGE_ROOT"]))
         except (Problem, KeyError, ValueError):
             raise HTTPException(503, "站内文件挂载配置无效") from None
-    return await respond(request, action, lambda: _resolve(principal, token, listing=action == "list"),
-                         exchange=exchange)
+    response = await respond(request, action, lambda: _resolve(principal, token, listing=action == "list"),
+                             exchange=exchange)
+    if token and action == "seal" and response.status_code == 200:
+        station = getattr(current(), "compute", None)
+        if station is not None:
+            station.publication_changed()
+    return response

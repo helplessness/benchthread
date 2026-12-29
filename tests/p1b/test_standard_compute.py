@@ -17,6 +17,46 @@ from tcode_agent.protocol.compute import input_fact
 from tcode_agent.server.compute import storage
 
 
+def test_catalog_warm_read_covers_all_methods_without_caching_live_objects(monkeypatch):
+    from copy import deepcopy
+    from tcode_agent.server.compute import catalog
+
+    calls = []
+    checked = catalog._schema
+
+    class CountingValidator:
+        def validate(self, data):
+            calls.append("declaration")
+
+    monkeypatch.setattr(catalog, "_checked", {})
+    monkeypatch.setattr(catalog, "_async_target_validator", CountingValidator)
+    def count_method(value):
+        calls.append("method")
+        return checked(value)
+
+    monkeypatch.setattr(catalog, "_schema", count_method)
+    fixtures = []
+    for index in range(10):
+        tools = [{"name": f"case_{index}_{n}", "inputSchema": {"type": "object"}} for n in range(10)]
+        fixtures.append({"targets": [{"id": "mcp", "tools": tools}]})
+    for _ in range(2):
+        for raw in deepcopy(fixtures):
+            for tool in raw["targets"][0]["tools"]:
+                _, current = catalog._checked_tool(raw, "mcp", tool["name"])
+                assert current is tool
+    assert calls.count("method") == 100 and calls.count("declaration") == 10
+
+    # Validating one method cannot clear another, or trust changed content.
+    raw = fixtures[0]
+    tools = raw["targets"][0]["tools"]
+    tools[1]["inputSchema"] = {"type": "string"}
+    catalog._checked_tool(raw, "mcp", tools[0]["name"])
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            catalog._checked_tool(raw, "mcp", tools[1]["name"])
+    assert calls.count("method") == 103
+
+
 MODULE = """
 from pathlib import Path
 from pydantic import BaseModel
@@ -107,9 +147,17 @@ def test_registered_multi_method_all_file_directions(sites, tmp_path):
                                     "SELECT execution_id FROM station_usage WHERE execution_id=?", key), 20)
                 row = call(admin, "jobs/" + key)
                 assert row["execution_state"] == "succeeded", (name, row, relay.traffic[before:])
+                produces_file = name in ("concatenate", "render")
+                if produces_file:
+                    # Usage can predate the seal. Observe only the same receipt
+                    # before counting traffic. Never retry a failed read.
+                    if row["publication_state"] == "pending":
+                        wait(lambda: call(admin, "jobs/" + key)["publication_state"] != "pending", 20)
+                        row = call(admin, "jobs/" + key)
+                    assert row["publication_state"] == "published" and row["result_available"], row
                 call(member, "jobs/" + key, status=404)
                 actions = [r[0] for r in relay.traffic[before:]]
-                assert actions.count("seal") == int(name in {"concatenate", "render"})
+                assert actions.count("seal") == int(produces_file)
                 assert ("read" in actions) == bool(inputs)
                 assert all(r[1] == 200 for r in relay.traffic[before:])
                 if name == "facts":
@@ -145,7 +193,8 @@ def test_registered_multi_method_all_file_directions(sites, tmp_path):
                  [input_fact("/items/" + str(i), x) for i, x in enumerate(reversed(facts))], b"world|hello"),
             ):
                 row = submit(name, args, inputs)
-                out = call(admin, "jobs/" + row["execution_id"] + "/artifacts")
+                detail = "jobs/" + row["execution_id"]
+                out = call(admin, detail + "/artifacts")
                 read = operation(admin, "read", binding=binding, ref=out["ref"], index=0, offset=0)
                 assert read == expected
             store, = (tmp_path / "provider/jobs").glob("*/jobs.sqlite")

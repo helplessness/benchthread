@@ -420,6 +420,40 @@ def test_file_worker_finishes_before_first_read(sites, tmp_path, monkeypatch):
             assert len(select(db, "SELECT * FROM activity")) == 1
 
 
+@pytest.mark.parametrize("restart", [False, True])
+def test_late_seal_confirms_only_original_pending_output(sites, tmp_path, monkeypatch, restart):
+    from tcode_agent.server.compute import dispatch
+
+    monkeypatch.setattr(dispatch, "RETRY_LIMIT", 1)
+    with file_relay() as relay, service(tmp_path, relay) as (bound, db):
+        settings = file_config(tmp_path, relay, bound)
+        with sites(**settings) as s:
+            relay.client = s.client()
+            relay.block = "seal"
+            device = Device(s, s.owner()).connect()
+            key = call(device, "jobs", filedata(device, delay=0), 201)["execution_id"]
+            wait(lambda: select(
+                s.root / storage.STATION,
+                """SELECT 1 FROM dispatch_attempt WHERE execution_id=? AND execution_state='succeeded'
+                   AND publication_state='pending' AND queue_state='reconcile' AND next_ms IS NULL""", key
+            ))
+            assert not published(s, key)
+            if restart:
+                # Leave worker access open but lose the in-process wakeup.
+                monkeypatch.setattr(runtime.current().compute, "_resume_confirmed_closures", lambda: None)
+            relay.block = None
+            wait(lambda: select(db, "SELECT 1 FROM jobs WHERE status='completed'"))
+            if not restart:
+                wait(lambda: published(s, key), timeout=4)
+            else:
+                assert not published(s, key)
+        with sites(**settings) as restored:
+            wait(lambda: published(restored, key), timeout=4)
+            [usage] = select(restored.root / storage.STATION, "SELECT * FROM station_usage")
+            assert usage["execution_id"] == key and usage["executions"] == 1 and usage["output_bytes"] > 0
+            assert select(db, "SELECT executions FROM activity") == [{"executions": 1}]
+
+
 @pytest.mark.parametrize("drop", ["read", "part", "seal"])
 def test_worker_recovers_interrupted_phase(sites, tmp_path, drop):
     from test_site_files import operation

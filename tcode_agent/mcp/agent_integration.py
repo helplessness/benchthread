@@ -116,6 +116,17 @@ class MCPTool(Tool):
         self._wire_input_schema = input_schema
         self._description = self._simplify_description(contract_summary(input_schema) or description)
         if server_name.lower() == 'job-protocol-mcp' and tool_name == 'submit_job':
+            # The local proxy accepts the target's literal fields. Its worker
+            # transport only advertises an open object, not that calling convention.
+            props = input_schema.get('properties') or {}
+            envelope = props.get('input') if set(props) == {'input'} else None
+            if (not (metadata or {}).get('siteTurn') and isinstance(envelope, dict)
+                    and envelope.get('type') == 'object' and not envelope.get('properties')
+                    and envelope.get('additionalProperties', True) is True):
+                self._description += (
+                    ' 在 input 内将 target_server、target_tool 和选中工具的业务字段写在同层。'
+                    '不要额外包 arguments。若工具本身声明了 arguments，则按其原定义传值。'
+                )
             self._description += ' 提交前先用 describe_target_tool 查看目标的 call_context_schema；仅当目标返回 call_context_schema 时，才按其声明从用户明确需求提取变量并填入 _tcode_context。目标没有此声明时省略该字段。必填变量缺失或有歧义时先询问。'
         from .custom_targets import host_input_schema
         from .dynamic_headers import augment_schema, rules_for
