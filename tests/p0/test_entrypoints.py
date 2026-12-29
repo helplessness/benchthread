@@ -70,6 +70,24 @@ if os.name != "nt":
     )
 
 
+@pytest.mark.skipif(os.name == "nt", reason="desktop negotiation uses fd 3")
+@pytest.mark.parametrize("entry", [(*PY, *DESKTOP), CASES["packaging"]])
+def test_occupied_desktop_root_reports_reason_before_log_creation(station, child, entry):
+    station.mkdir()
+    (station / "notes.txt").write_text("preserve this directory")
+    registry = station.parent / "registry"
+    registry.mkdir(mode=0o700)
+    env = {
+        "TCODE_DESKTOP_NEGOTIATE": "1", "TCODE_DESKTOP_RUNTIME": str(station),
+        "TCODE_HOST_REGISTRY": str(registry), "TCODE_DESKTOP_ENV_FILE": os.devnull,
+    }
+    before = _files(station)
+    result = child("bash", "-c", 'exec 3>&1; exec "$@"', "desktop", *entry, env=env, expect=None)
+    assert result.returncode != 0 and _files(station) == before
+    assert result.stdout.strip(), result.stderr[-520:]
+    assert json.loads(result.stdout) == {"type": "blocked", "reason": "desktop_empty_root_required"}
+
+
 @pytest.mark.parametrize("entry", CASES)
 def test_r0_real_entry_no_writes_children_or_network(station, child, monkeypatch, entry):
     observe = arm(station)

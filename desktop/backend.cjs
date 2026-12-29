@@ -167,6 +167,9 @@ function startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecut
         const message = JSON.parse(line);
         if (message.type === 'blocked') {
           const reason = /^[a-z_]{2,80}$/.test(message.reason) ? message.reason : 'unavailable';
+          if (reason === 'desktop_empty_root_required') {
+            throw new Error(`本机目录已有数据，暂时无法确认归属。请保留原目录，首次启动请使用空目录。\n${runtimeRoot}`);
+          }
           throw new Error(`无法安全打开本机目录 ${runtimeRoot}（${reason}）。请检查目录占用、归属和恢复状态。旧目录请保留原件，首次启动请选择新空目录。`);
         }
         if (message.type === 'identity' && message.protocol === 2 && !identified &&

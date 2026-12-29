@@ -115,6 +115,24 @@ test('a backend that exits before ready fails promptly', async () => {
   }
 });
 
+test('a refused data root explains what to preserve before opening any log', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-occupied-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const logPath = path.join(root, 'backend.log');
+  const backendExecutable = path.join(root, 'backend');
+  fs.writeFileSync(backendExecutable,
+    `#!/bin/bash\necho '{"type":"blocked","reason":"desktop_empty_root_required"}' >&3\nexit 1\n`,
+    { mode: 0o700 });
+  const backend = startBackend({ projectRoot: root, runtimeRoot: root, logPath, backendExecutable });
+  try {
+    await assert.rejects(backend.ready, /本机目录已有数据.*保留原目录.*空目录/);
+    assert.equal(backend.logOpened, false);
+    assert.equal(fs.existsSync(logPath), false);
+  } finally {
+    await backend.stop();
+  }
+});
+
 test('packaged backend executable starts without bash or Python', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-packaged-backend-test-'));
   const executable = path.join(root, 'backend');

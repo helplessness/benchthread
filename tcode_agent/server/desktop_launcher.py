@@ -401,7 +401,7 @@ async def _serve(token, project, runtime, computer, browser, stack, sock):
         sock.close()
 
 
-def main():
+def _launch():
     if sys.version_info < (3, 12):
         raise RuntimeError("TCode Desktop requires Python 3.12+")
     import argparse
@@ -441,10 +441,18 @@ def main():
             signal.signal(signal.SIGTERM, previous)
 
 
-if __name__ == "__main__":
+def main():
+    # The packaged executable imports this entry point instead of running -m.
     try:
-        main()
+        _launch()
     except maintenance.Blocked as exc:
         if os.environ.get("TCODE_DESKTOP_NEGOTIATE") == "1":
-            os.write(3, (json.dumps({"type": "blocked", "reason": str(exc)}) + "\n").encode())
+            try:
+                os.write(3, (json.dumps({"type": "blocked", "reason": str(exc)}) + "\n").encode())
+            except OSError:
+                pass  # The desktop may have closed during the ownership check.
         raise
+
+
+if __name__ == "__main__":
+    main()
