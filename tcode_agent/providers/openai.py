@@ -32,6 +32,9 @@ class OpenAIProvider(LLMProvider):
     ):
         super().__init__(api_key or (os.environ.get("OPENAI_API_KEY", "") if use_env_key else ""))
         self._base_url = base_url or os.environ.get("OPENAI_BASE_URL")
+        if http_client is None and base_url:
+            from .desktop_transport import model_client
+            http_client = model_client(base_url, openai)
         self._model = model
         self._session_id = session_id
         raw_timeout = timeout_seconds

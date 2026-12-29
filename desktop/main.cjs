@@ -722,6 +722,7 @@ function closeBridges() {
 async function start({ coldStart = false } = {}) {
   if (starting || quitting) return false;
   starting = true;
+  let attempt;
   try {
     origin = undefined;
     projectLoginEpoch++;
@@ -767,6 +768,7 @@ async function start({ coldStart = false } = {}) {
         recovery?.schedule('backend-exit');
       }
     } });
+    attempt = backend;
     origin = await backend.ready;
     await window.webContents.session.cookies.set({
       url: origin, name: 'tcode_desktop_gate', value: backend.token,
@@ -858,7 +860,10 @@ async function start({ coldStart = false } = {}) {
     await closeBridges();
     if (backend) await backend.stop();
     origin = undefined;
-    await showStatus('TCode 启动失败', `${error.message}\n\n日志：${logPath}\n可从应用菜单查看日志或重试。`);
+    const help = attempt?.logOpened
+      ? `日志：${logPath}\n可从应用菜单查看日志或重试。`
+      : '本次尚未建立启动日志。请保留现有数据，可从应用菜单重试。';
+    await showStatus('TCode 启动失败', `${error.message}\n\n${help}`);
     if (backgroundTest || smoke) console.error(error.message);
     if (smoke) { process.exitCode = 1; app.quit(); }
     else if (!quitting) recovery?.schedule('startup-failure');

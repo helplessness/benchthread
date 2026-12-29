@@ -32,6 +32,9 @@ class AnthropicProvider(LLMProvider):
         # (local proxies, self-hosted relays). Without this the client always
         # targets api.anthropic.com.
         resolved_base_url = base_url or os.environ.get("ANTHROPIC_BASE_URL") or None
+        if http_client is None and base_url:
+            from .desktop_transport import model_client
+            http_client = model_client(base_url, anthropic)
         client_kwargs: dict[str, Any] = {
             "api_key": self._api_key or "local-anthropic"
         }

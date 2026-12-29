@@ -146,7 +146,7 @@ function startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecut
     // The authoritative session projection alone can take ~58s on a cold
     // 2.7GB runtime. Keep the host alive long enough for the subsequent
     // bounded startup hooks instead of killing a healthy backend at 60s.
-    const timer = setTimeout(() => finish(new Error('本地后端在 120 秒内未就绪，请查看启动日志')), 120000);
+    const timer = setTimeout(() => finish(new Error('本地后端在 120 秒内未就绪')), 120000);
     const lines = readline.createInterface({ input: child.stdio[3] });
     let finished = false;
     const finish = (error, value) => {
@@ -214,7 +214,7 @@ function startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecut
     });
     child.once('error', error => finish(error));
     child.once('exit', (code, signal) => {
-      finish(new Error(`本地后端已退出（${signal || code}），请查看启动日志`));
+      finish(new Error(`本地后端已退出（${signal || code}）`));
       if (!stopped) {
         void stop();
         onExit?.(code, signal);
@@ -253,7 +253,9 @@ function startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecut
     });
     return stopPromise;
   }
-  return { ready, stop, token, child };
+  // A previous launch's log may exist even if this instance never acquired
+  // the directory. Only offer a log after this launch actually opened it.
+  return { ready, stop, token, child, get logOpened() { return Boolean(log); } };
 }
 
 module.exports = { desktopAssets, backendEnvironment, startBackend, validateReady, isLocalNavigation, isExternalLink };

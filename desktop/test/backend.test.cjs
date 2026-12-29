@@ -57,6 +57,7 @@ test('backend readiness and shutdown work with a real owned process', async () =
   const backend = startBackend({ projectRoot: root, runtimeRoot: root, logPath: path.join(root, 'backend.log'), python: '/unused' });
   try {
     assert.equal(await backend.ready, 'http://127.0.0.1:54321');
+    assert.equal(backend.logOpened, true);
     const pid = backend.child.pid;
     await backend.stop();
     await backend.stop();
@@ -98,9 +99,16 @@ test('a backend that exits before ready fails promptly', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-desktop-test-'));
   fs.mkdirSync(path.join(root, 'desktop'));
   fs.writeFileSync(path.join(root, 'desktop/backend.sh'), '#!/bin/bash\nexit 7\n');
+  fs.writeFileSync(path.join(root, 'backend.log'), 'previous launch');
   const backend = startBackend({ projectRoot: root, runtimeRoot: root, logPath: path.join(root, 'backend.log'), python: '/unused' });
   try {
-    await assert.rejects(backend.ready, /7/);
+    await assert.rejects(backend.ready, error => {
+      assert.match(error.message, /7/);
+      assert.doesNotMatch(error.message, /查看启动日志/);
+      return true;
+    });
+    assert.equal(backend.logOpened, false);
+    assert.equal(fs.readFileSync(path.join(root, 'backend.log'), 'utf8'), 'previous launch');
   } finally {
     await backend.stop();
     fs.rmSync(root, { recursive: true });

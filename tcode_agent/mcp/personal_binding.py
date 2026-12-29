@@ -40,7 +40,8 @@ def personal_transport_allowed(entry):
 
 def personal_http_transport_options(entry):
     if not is_personal(entry):
-        return {}
+        from ..providers.desktop_transport import mcp_client_options
+        return mcp_client_options(entry.get("url"))
 
     import httpx
     from ..artifact_sdk import sdk
