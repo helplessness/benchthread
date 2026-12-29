@@ -39,9 +39,10 @@ def render(text: str, *, output_dir: str):
 def concatenate(items: list[str], *, output_dir: str, separator: str = '|'):
     Path(output_dir, 'text.txt').write_text(separator.join(Path(p).read_text() for p in items))
 
-TOOLS = [Tool(facts, files={}), Tool(length, files={'source': File()}),
+text_file = File(extensions=('.txt',))
+TOOLS = [Tool(facts, files={}), Tool(length, files={'source': text_file}),
          Tool(render, files={}, output='artifact-bundle-v1'),
-         Tool(concatenate, files={'items': File()}, output='artifact-bundle-v1')]
+         Tool(concatenate, files={'items': text_file}, output='artifact-bundle-v1')]
 """
 
 
@@ -117,10 +118,25 @@ def test_registered_multi_method_all_file_directions(sites, tmp_path):
                 return row
 
             assert submit("facts", dict(key="Test", caps=False))["result"] == {"text": "Test"}
-            refs = [upload(admin, text, f"in-{i}.txt") for i, text in enumerate((b"hello", b"world"))]
+            refs = [upload(admin, text, title) for text, title in ((b"hello", "a.TXT"), (b"world", "b.txt"))]
             binding = operation(admin, "open")["binding"]
             facts = [operation(admin, "stat", ref=ref, binding=binding) for ref in refs]
             short = [dict(kind="artifact", artifact_id=ref["artifact_id"]) for ref in refs]
+            # A caller can bind the right kind of reference to the wrong file.
+            # Check the pinned manifest before accepting or reading any bytes.
+            other = upload(admin, b"unrelated", "private.txt.md")
+            invalid = dict(kind="artifact", artifact_id=other["artifact_id"])
+            proof = operation(admin, "stat", ref=other, binding=binding)
+            before = len(relay.traffic)
+            for method, args, proofs, field in (
+                ("length", {"source": invalid}, [input_fact("/source", proof)], "source"),
+                ("concatenate", {"items": [short[0], invalid]},
+                 [input_fact("/items/0", facts[0]), input_fact("/items/1", proof)], "items.1"),
+            ):
+                invalid_request = data(admin, "invalid-" + method, methods[method], parameters=args, inputs=proofs)
+                rejected = call(admin, "jobs", invalid_request, status=400)
+                assert rejected["argument_error"]["field"] == field and "private" not in str(rejected)
+            assert len(relay.traffic) == before
             row = submit("length", {"source": short[0]}, [input_fact("/source", facts[0])])
             assert row["result"] == {"size": 5}
             for name, args, inputs, expected in (

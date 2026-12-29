@@ -57,6 +57,11 @@ def _slot(field, props):
                 tuple(x.lower() for x in ext or ()), repeated, *file_count_bounds(prop))
 
 
+def file_slots(target):
+    props = target["input_schema"]["properties"]
+    return {f["pointer"][1:]: _slot(f, props) for f in target["files"]}
+
+
 def file_choices(target, selected):
     """Return exactly one complete binding, or a question. No partial grants.
 
@@ -70,11 +75,11 @@ def file_choices(target, selected):
     if not isinstance(props, dict) or len(target["files"]) > MAX_SELECTION:
         return None
     try:
-        slots = [_slot(field, props) for field in target["files"]]
-        groups, pairs = file_branches(schema, (slot.key for slot in slots))
+        by_key = file_slots(target)
+        slots = list(by_key.values())
+        groups, pairs = file_branches(schema, by_key)
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
-    by_key = {slot.key: slot for slot in slots}
     required = set(schema.get("required", ())) & by_key.keys()
     alternatives = set().union(*(branch for _, group in groups for branch in group))
     if isinstance(selected, dict):

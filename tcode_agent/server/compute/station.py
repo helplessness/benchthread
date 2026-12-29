@@ -20,7 +20,8 @@ from ...protocol.compute import Action, Submission, input_fact
 from ...protocol.inference import digest
 from .. import auth, site_files, site_identity
 from ..server_discovery import site
-from .catalog import Catalog, Rejected, require
+from .attachments import file_slots
+from .catalog import Catalog, FieldError, Rejected, require
 from .gateway import Gateway, public_result
 from .clients import Client
 from .storage import JOIN, STATION, TERMINAL, Store, encoded, find, station_io
@@ -98,11 +99,24 @@ def invoke(access, op, **kw):
         raise Rejected(exc.status, "file_unavailable") from None
 
 
-def verify_inputs(access, req):
+def verify_inputs(access, req, target):
+    # New admissions only. An explicit binding from an API client must pass
+    # the same checks as a chat selection, using the file service's manifest.
+    if not req.inputs:
+        return 0
+    schema = target.info["input_schema"]
+    try:
+        slots = file_slots(target.info)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise Rejected(409, "contract_changed") from None
     objects = 0
     for item in req.inputs:
         info = invoke(access, "stat", ref=item.ref)
         require(input_fact(item.pointer, info) == item.model_dump(), 409, "input_changed")
+        field = item.pointer[1:].split("/")
+        manifest = info["manifest"]
+        if not slots[field[0]].accepts(manifest["name"], manifest["kind"], manifest):
+            raise FieldError(schema, ".".join(field), "文件格式不符合工具声明")
         objects += info["count"]
     return objects
 
@@ -423,7 +437,7 @@ class Station:
             require(actor.allows(target) and "submit" in actor.permissions, 403, "forbidden")
         target.validate(req)
         if req.inputs:
-            verify_inputs(file_access(scope, actor=actor), req)
+            verify_inputs(file_access(scope, actor=actor), req, target)
         return None, target
 
     async def submit(self, actor, req: Submission, *, session=None):
@@ -531,7 +545,7 @@ class Station:
                     WHERE publication_state='pending' """).fetchone()[0]
             size = slots = 0
             if access:
-                count = verify_inputs(access, req)
+                count = verify_inputs(access, req, target)
                 size, slots = output_budget(req, count, target.mapping.get("output_budget"))
             required = 4 * 1024 * 1024 + reserved + size
             require(
