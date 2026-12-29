@@ -17,7 +17,7 @@ from ..protocol.inference import digest
 from ..providers.site_transport import approved_mcp
 from ..types import ToolResult
 from .compute import mcp_config as registry
-from .compute.catalog import Rejected, business_fields, require
+from .compute.catalog import Rejected, business_fields, discovery_seconds, require
 
 log = logging.getLogger(__name__)
 KIND = "site_direct"
@@ -56,7 +56,7 @@ async def _methods(name, client):
 
 async def _discover(name, row):
     try:
-        async with asyncio.timeout(12), _client(row, 10) as client:
+        async with asyncio.timeout(discovery_seconds(row["url"])), _client(row, 10) as client:
             return await _methods(name, client)
     except Exception:
         raise HTTPException(502, "无法核对直连工具，请检查服务名称、地址、站点令牌和工具声明。") from None
@@ -214,7 +214,7 @@ async def invoke(turn, tool, args, context):
         # Leave time for the bounded MCP response, never for another call.
         timeout = 290 if files else 40
         async with asyncio.timeout(timeout + 10), _client(row, timeout) as client:
-            async with asyncio.timeout(12):
+            async with asyncio.timeout(discovery_seconds(row["url"])):
                 require(await _methods(name, client) == row[KIND]["tools"], 409)
             guard()
             reply = await client.call_tool(info["tool"], args, raise_on_error=False)

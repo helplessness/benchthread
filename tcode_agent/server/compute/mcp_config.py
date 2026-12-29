@@ -17,7 +17,7 @@ from ...maintenance.runtime import current
 from ...mcp.site_targets import same_service
 from ...providers.site_transport import mcp_endpoint
 from ..server_discovery import configured
-from .catalog import MAX_TARGETS, Rejected, Target, _entry, _read, require
+from .catalog import MAX_TARGETS, Rejected, Target, _entry, _read, discovery_seconds, require
 from .tool_policy import edit_policies, identities
 
 
@@ -132,7 +132,7 @@ async def _discover(name, row):
     # Discovery and subsequent dispatch share the same checked transport.
     url = station_url(row["url"])
     try:
-        async with asyncio.timeout(12):
+        async with asyncio.timeout(discovery_seconds(url)):
             async with _client(dict(url=url, token=_token(row)), timeout=10, station=True) as client:
                 raw = await read_async_declaration(client)
                 require(raw.get("server") == name)

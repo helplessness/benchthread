@@ -75,6 +75,12 @@ def test_remote_admin_roles_and_policy_retirement_keep_other_services(sites, tmp
         assert not reserved("another", dest + "2")
         discovery[0]["server"] = "other"
         admin.call("mcp/config/other", "PUT", **settings())
+        # Two admin registrations in one catalog must keep separate transport budgets.
+        from tcode_agent.server.compute.catalog import discovery_seconds
+        catalog = Catalog()
+        assert catalog.network_for(catalog.entries["sum"])["query"] == 30_000
+        assert catalog.network_for(catalog.entries["other"])["query"] == 10_000
+        assert discovery_seconds(dest) == 30 and discovery_seconds(settings()["url"]) == 12
         monkeypatch.delenv("TCODE_SITE_MCP_PRIVATE_ENDPOINTS")
         catalog = Catalog()
         assert set(catalog.entries) == {"other"} and set(catalog.readers) == {"sum", "other"}

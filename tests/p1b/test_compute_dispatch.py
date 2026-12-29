@@ -215,6 +215,33 @@ def rig(sites, tmp_path, monkeypatch):
     return test
 
 
+@pytest.mark.parametrize("scheme,override,expected", [
+    ("http://127.0.0.1:10231", {}, (10000, 10000, 10000)),
+    ("https://compute.example", {}, (30000, 30000, 30000)),
+    ("https://compute.example", {"query": 4000, "cancel": 6200}, (4000, 30000, 6200)),
+    ("https://compute.example", {"submit": 10000}, (30000, 10000, 30000)),
+])
+def test_endpoint_network_budget_is_frozen_at_acceptance(rig, scheme, override, expected):
+    # A remote discovery involves several requests before there can be a send intent.
+    rig.setup(url=scheme + "/mcp")
+    config = json.loads(rig.path.read_text())
+    config["network_ms"] = override
+    rig.path.write_text(json.dumps(config))
+    with rig.server() as s:
+        who = s.owner()
+        body = data(who)
+        key = call(who, "jobs", body, 201)["execution_id"]
+        assert rig.events[0][0] == "describe" and rig.events[0][-1] == expected[0]
+        limits = json.loads(rig.rows()[0]["approved_spec_ref"])["limits"]
+        assert limits["network_ms"] == dict(zip(("query", "submit", "cancel"), expected))
+        config["network_ms"] = {"submit": 5100, "query": 3300}
+        rig.path.write_text(json.dumps(config))
+        rig.run()
+        assert rig.events[-1][0] == "submitTool" and rig.events[-1][-1] == expected[1]
+        assert call(who, "jobs", body)["execution_id"] == key
+        assert rig.count("describe") == rig.count("submitTool") == 1
+
+
 @pytest.mark.parametrize("executions,reason,accepted", [
     (0, "invalid_arguments", True),
     (1, "invalid_arguments", False),

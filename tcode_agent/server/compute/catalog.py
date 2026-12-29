@@ -24,6 +24,12 @@ CONFIG = "TCODE_SITE_COMPUTE"
 MAX_TARGETS = 100
 DEFAULTS = {"queue_ms": 60000, "run_ms": 300000, "total_ms": 420000}
 NETWORK = {"submit": 10000, "query": 10000, "cancel": 10000}
+HTTPS_NETWORK_MS = 30_000
+
+
+def discovery_seconds(url):
+    # Initialization, list_tools and the declaration may each need a TLS round trip.
+    return HTTPS_NETWORK_MS / 1000 if url.startswith("https://") else 12
 
 
 class Rejected(Exception):
@@ -373,9 +379,10 @@ class Catalog:
             self.user_parallel = _number(data.get("user_parallel", 1), self.parallel)
             self.policy = data["revision"]
             require(re.fullmatch(KEY, self.policy))
-            self.network = {**NETWORK, **data.get("network_ms", {})}
-            require(set(self.network) == set(NETWORK))
-            for n in self.network.values():
+            self._network_overrides = data.get("network_ms", {})
+            require(isinstance(self._network_overrides, dict))
+            require(self._network_overrides.keys() <= NETWORK.keys())
+            for n in self._network_overrides.values():
                 _number(n, 30000)
             self.entries = {}
             self.readers = {}
@@ -406,6 +413,12 @@ class Catalog:
             require(path or source)
         except (Rejected, KeyError, TypeError, OSError, ValueError, RecursionError, SchemaError, ValidationError):
             raise Rejected(503, "site_unavailable") from None
+
+    def network_for(self, target):
+        # Only new admissions use these defaults. Dispatch reads the accepted snapshot.
+        remote = target.mapping["url"].startswith("https://")
+        defaults = dict.fromkeys(NETWORK, HTTPS_NETWORK_MS) if remote else NETWORK
+        return {**defaults, **self._network_overrides}
 
     def get(self, target, scope, device, *, existing=False):
         require(target not in self.invalid, 409, "contract_changed")
