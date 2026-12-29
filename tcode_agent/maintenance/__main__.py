@@ -121,6 +121,11 @@ def main(argv=None) -> int:
             return 0
         enroll = args.command == "enroll"
         with Control(root).hold(create=enroll, adopt=enroll, inspect_only=inspect_only) as control:
+            # A terminated owner can leave an R4 record with a dirty runtime
+            # marker. Only the offline path holds this root without a live
+            # owner. Report the same admission decision as the next startup.
+            if args.command == "status" and control.state["admission"] == "normal":
+                control.require_normal()
             if args.command in {"move-desktop", "move-site"}:
                 from .relocate import move
                 reset = None

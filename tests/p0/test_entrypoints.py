@@ -151,18 +151,26 @@ def test_worker_cannot_claim_without_live_supervisor(station, child, entry):
 
 
 def test_early_startup_interruption_and_restore_missing_owner(station, child):
+    status = ("-m", "tcode_agent.maintenance", "status", "--entry", "direct", "--workdir", str(station))
     child(code="""
 import os
 from tcode_agent.maintenance.runtime import running
 with running(os.environ["TCODE_WORKDIR"]):
     os._exit(33)
 """, expect=33)
+    before = _files(station.parent)
+    result = child(*status, expect=2)
+    assert not result.stdout
+    assert json.loads(result.stderr) == {"reason_code": "unclean_shutdown", "admission": "closed"}
+    assert _files(station.parent) == before
     with pytest.raises(Blocked, match="unclean_shutdown"), runtime.running(station):
         pytest.fail("restarted with no proof")
     with Control(station).hold() as c:
         assert c.scope["dirty"]
         capture(c, freeze=True)
         assert not c.scope["dirty"] and c.state["mode"] == "R0"
+    frozen = json.loads(child(*status).stdout)
+    assert (frozen["mode"], frozen["admission"]) == ("R0", "closed")
     with pytest.raises(Blocked, match="maintenance_active"), runtime.running(station):
         pytest.fail("restarted while frozen")
 
