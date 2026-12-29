@@ -161,6 +161,33 @@ def _mount(path, sources):
     return (Path(label) / relative).as_posix()
 
 
+def _native_tracker_copy(db, path, name, sources):
+    """Identify a legacy private input by its job marker AND its original partition."""
+    if not re.fullmatch(
+        r"data/\.tcode/native-jobs/native-[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}"
+        r"/work/tmp/shared_tracker\.sqlite", name,
+    ):
+        return None
+    from ..workspace_lifecycle import managed_workspace_storage_root
+
+    rows = db.execute("SELECT scope_id,workdir FROM task_runtime_imports LIMIT 2").fetchall()
+    if len(rows) != 1:
+        return None
+    scope, original = rows[0]
+    try:
+        marker = read_json(path.parents[2].with_suffix(".json"))
+        base = managed_workspace_storage_root(sources["data"])
+        workdir = Path(original)
+        if not base or not workdir.is_absolute() or workdir != workdir.resolve():
+            return None
+        owner = workdir.relative_to(base).parts
+        if len(owner) != 3 or marker != dict(zip(("tenant_id", "user_id", "workspace_id"), owner)):
+            return None
+        return _mount(workdir, sources), scope, original
+    except (Blocked, ValueError):
+        return None
+
+
 def _tasks(db, name, sources, partitions, counts, issues):
     from ..runtime.shared_tracker import SharedTracker
     from ..runtime import task_runtime_db as store
@@ -292,6 +319,7 @@ def inventory(root: Path, sources: dict, files: dict, *, previous=None,
 
     counts, issues = Counter(), set()
     parts, owners, published, services = {}, {}, {}, {}
+    native_copies = []
     site_services, file_registries = {}, {}
     if (control and control.scope.get('site_compute')) or 'data/.tcode/site-compute.sqlite3' in files:
         if control:
@@ -316,9 +344,14 @@ def inventory(root: Path, sources: dict, files: dict, *, previous=None,
         counts["databases"] += 1
         with immutable(path) as db:
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            mirror = None
             if "task_runtime_imports" in tables:
-                _tasks(db, name, sources, parts, counts, issues)
-            if "tracker_tasks" in tables:
+                mirror = _native_tracker_copy(db, path, name, sources)
+                if mirror:
+                    native_copies.append(mirror)
+                else:
+                    _tasks(db, name, sources, parts, counts, issues)
+            if "tracker_tasks" in tables and not mirror:
                 counts["tracker_tasks"] += db.execute("SELECT count(*) FROM tracker_tasks").fetchone()[0]
                 for table in ("tracker_task_events", "tracker_reviews"):
                     counts[table] += db.execute("SELECT count(*) FROM " + table).fetchone()[0]
@@ -363,6 +396,14 @@ def inventory(root: Path, sources: dict, files: dict, *, previous=None,
                 issues.add("session_recovery_required")
     if published:
         issues.add("orphan_private_template")
+    # File order is arbitrary. Never use a job input as a replacement for a
+    # missing or re-created tracker. Snapshot integrity covers all physical copies.
+    for key, scope, original in native_copies:
+        primary = parts.get(key)
+        if not primary or primary["scope"] != scope or primary["original"] != original:
+            issues.add("partition_conflict")
+        else:
+            counts["native_tracker_copies"] += 1
     previous = previous or {}
     for key, identity in previous.get("services", {}).items():
         if services.get(key) != identity:

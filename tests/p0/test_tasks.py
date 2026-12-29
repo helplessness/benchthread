@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -107,6 +108,82 @@ def test_two_workspaces_same_runtime_distinct_owners_and_receipts(station, monke
         with pytest.raises(Blocked, match="copy_mismatch"):
             check.check_copy(candidate)
         assert db.exists()
+
+
+def _native_copy(station):
+    job = "native-00000000000040008000000000000001"
+    work = station / "workdirs/lab/a/ws-a"
+    owner = seed_task(work, "a")
+    primary = Tracker.db_path(str(work))
+    sandbox = station / ".tcode/native-jobs" / job
+    mirror = sandbox / "work/tmp/shared_tracker.sqlite"
+    mirror.parent.mkdir(parents=True)
+    marker = sandbox.with_suffix(".json")
+    marker.write_text(json.dumps(dict(zip(("tenant_id", "user_id", "workspace_id"), owner))))
+    with closing(sqlite3.connect(primary)) as source, closing(sqlite3.connect(mirror)) as target:
+        source.backup(target)
+    return work, owner, primary, mirror, marker
+
+
+def test_native_job_copy_is_preserved_but_not_another_partition(station):
+    with Control(station).hold(create=True) as c:
+        work, owner, primary, mirror, _ = _native_copy(station)
+        Runtime.record_event(runtime_id="same", runtime_kind="mcp_job", status="completed",
+                             session_id="session-a", workdir=str(work))
+        before = _files(station)
+        token = capture(c, freeze=True)
+        assert not inspect_snapshot(c, token)["issues"]
+        manifest = verified(c)[1]
+        counts = manifest["inventory"]["counts"]
+        assert counts["partitions"] == counts["tasks"] == counts["tracker_tasks"] == 1
+        assert counts["native_tracker_copies"] == 1 and counts["events"] == 3
+        candidate = restore_copy(c, station.parent / "staged")
+        assert (candidate / "data" / mirror.relative_to(station)).is_file()
+        record = read_task(candidate, manifest, owner=owner, runtime_id="same",
+                           workspace=candidate / "data" / work.relative_to(station))["record"]
+        assert record["status"] == "completed"
+        assert primary.exists() and before == _files(station)
+
+
+@pytest.mark.parametrize("fault", ["unmarked", "wrong_owner", "unrelated", "missing", "scope"])
+def test_native_job_copy_cannot_replace_an_authoritative_tracker(station, fault):
+    with Control(station).hold(create=True) as c:
+        _, _, primary, mirror, marker = _native_copy(station)
+        if fault == "unmarked":
+            marker.unlink()
+        elif fault == "wrong_owner":
+            marker.write_text(marker.read_text().replace('"a"', '"b"'))
+        elif fault == "unrelated":
+            mirror.rename(station / "spare.sqlite")
+        elif fault == "missing":
+            primary.unlink()
+        elif fault == "scope":
+            with closing(sqlite3.connect(mirror)) as db, db:
+                for table in ("imports", "records", "references", "events"):
+                    db.execute(f"UPDATE task_runtime_{table} SET scope_id=scope_id+1")
+        token = capture(c, freeze=True)
+        assert "partition_conflict" in inspect_snapshot(c, token)["issues"]
+
+
+def test_managed_native_input_excludes_only_the_runtime_tracker(station, monkeypatch):
+    from tcode_agent.runtime.sandbox.macos_native import copy_tree
+
+    work = station / "workdirs/lab/a/ws-a"
+    (work / "tmp").mkdir(parents=True)
+    reserved = {"tmp/shared_tracker.sqlite" + suffix for suffix in ("", "-wal", "-shm", "-journal")}
+    user_files = {"tmp/result.txt", "tmp/shared_tracker.sqlite.txt", "nested/tmp/shared_tracker.sqlite"}
+    for name in reserved | user_files:
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / name).write_text("data")
+    for label, managed, expected in (("project", False, user_files | reserved),
+                                     ("managed", True, user_files),
+                                     ("custom", True, user_files | reserved)):
+        if label == "custom":
+            monkeypatch.setenv("TCODE_SHARED_TRACKER_DB_PATH", str(station / "db/tracker.sqlite"))
+        out = station.parent / label
+        out.mkdir()
+        assert set(copy_tree(work, out, managed_workspace=managed)) == expected
+        assert {p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()} == expected
 
 
 def test_legacy_is_never_imported_by_query_or_initialization(station):

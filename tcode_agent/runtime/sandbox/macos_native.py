@@ -413,8 +413,19 @@ def copy_tree(
     preserve_executable: bool = False,
     setup_links: dict[str, str] | None = None,
     ignored_setup_links: frozenset[str] = frozenset(),
+    managed_workspace: bool = False,
 ) -> dict[str, str]:
     """Copy using directory descriptors; reject links/devices and bound inputs."""
+    # The live task store and its journals are not inputs. Never reserve
+    # names in user-selected project roots, skills or exported results.
+    internal = set()
+    if managed_workspace and isinstance(source, Path):
+        from ..shared_tracker import SharedTracker
+
+        tracker = SharedTracker.db_path(str(source))
+        if tracker != source and tracker.is_relative_to(source):
+            name = tracker.relative_to(source)
+            internal = {name.with_name(name.name + suffix) for suffix in ("", "-wal", "-shm", "-journal")}
     hashes: dict[str, str] = {}
     total = 0
     entries = 0
@@ -436,6 +447,8 @@ def copy_tree(
         inside_devcontainer = ".devcontainer" in relative.parts
 
         def included(name):
+            if internal and relative / name in internal:
+                return False
             if inside_devcontainer:
                 return name in {"devcontainer.json", "system-packages.txt", "Dockerfile"} or (
                     not name.startswith(".") and
@@ -905,7 +918,7 @@ class MacOSNativeRuntime:
                     native_project = None
             if native_project and (managed_artifact or spec.metadata.get("managed_input")):
                 bound = None
-                hashes = copy_tree(workspace, work, relative_paths={project_file})
+                hashes = copy_tree(workspace, work, relative_paths={project_file}, managed_workspace=True)
                 native_project = None
             elif native_project:
                 live = native_project.execution_path
@@ -929,7 +942,8 @@ class MacOSNativeRuntime:
                 if selected and not (workspace / selected).is_file():
                     raise ValueError("找不到托管输入文件，请核对原路径")
                 hashes = copy_tree(workspace, work, relative_paths={selected} if selected else None,
-                                   preserve_executable=bool(prepared_project))
+                                   preserve_executable=bool(prepared_project),
+                                   managed_workspace=workspace == expected)
                 if shell_tool and session_id:
                     # Restore recent outputs into this private copy. Read from
                     # the validated snapshot and keep the published paths intact.
