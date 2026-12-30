@@ -40,6 +40,22 @@ export TCODE_SITE_MCP_CA_FILE=/srv/trust/tools-ca.pem
 - 自建站无需官方账号或额外的计算仓库。提供者可保留原协议或选用[声明式执行扩展](../../packages/artifact-sdk/README.md#compute)。服务名、地址或凭据变化应单独核对。不要将同一入口同时登记为普通工具和受管目标。
 - 排障时区分部署策略、证书错误、服务凭据、声明不一致及成员授权。先暂停受影响方法。保留历史记录，核实在途任务和结果后再更换连接。紧急撤权先关闭权限，恢复时重新验证。回退时先停新增，保留读旧记录所需的兼容版本，禁止转投其他服务。
 
+### 远程交互结果加载慢
+
+若任务已经完成，文件可下载，但交互界面偶尔超时，先查看原任务的 `/api/mcp-apps/v1/job-result` 请求。查询入口、读取界面和读取选中项各自计时。远程 HTTPS 界面文档的 40 秒包含连接、列出工具和读取资源。网络中断时可从原任务重新打开，无需重新提交计算。若返回 409，请核对原服务、任务归属和文件授权。
+
+对于由你维护、每次请求只返回一个完整事件的无状态 MCP，可在其专用 HTTPS 反向代理的 `location` 内启用压缩，减少内嵌脚本的传输量。以下为 Nginx 片段，保留原有 TLS、访问控制和上游配置。
+
+```nginx
+proxy_buffering off;
+gzip on;
+gzip_types text/event-stream;
+gzip_comp_level 4;
+gzip_vary on;
+```
+
+只在确认响应适合压缩时启用。不要把这段配置放在全站、持续推送事件的 SSE 接口或混合凭据与用户输入的接口。对比同一任务在代理日志里的 `$upstream_response_length`、`$body_bytes_sent` 和 `$sent_http_content_encoding`，验证界面可以交互且任务执行次数不变。若出现事件延迟，撤回该入口的压缩配置，保留原任务和结果。
+
 ## 连接独立应用
 
 自建站使用私有 CA 时，请从管理员处取得并核对该站的公开 CA 证书。在子命令前加 `--ca-file /path/to/ca.pem`，例如 `python site_client.py https://lab.example.org --ca-file /path/to/ca.pem targets`。该设置只对本次调用生效，仍会验证主机名。使用公信证书时无需此选项。
