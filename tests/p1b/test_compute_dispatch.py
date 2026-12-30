@@ -246,6 +246,9 @@ def test_endpoint_network_budget_is_frozen_at_acceptance(rig, scheme, override, 
     (0, "invalid_arguments", True),
     (1, "invalid_arguments", False),
     (False, "invalid_arguments", False),
+    (0, "file_grant_unavailable", True),
+    (1, "file_grant_unavailable", False),
+    (False, "file_grant_unavailable", False),
     (0, "provider_private_message", False),
 ])
 def test_native_parameter_rejection_requires_a_confirmed_zero_count(rig, executions, reason, accepted):
@@ -260,10 +263,11 @@ def test_native_parameter_rejection_requires_a_confirmed_zero_count(rig, executi
         rig.run()
         job = call(who, "jobs/" + key)
         assert job["execution_state"] == "failed" and rig.count("submitTool") == 1
-        assert (job.get("reason_code") == "invalid_arguments") == accepted
+        assert (job.get("reason_code") == reason) == accepted
         spec = dict(target=dict(label="Demo", tool="summary"), session=dict(session_id="test"))
         event = _continuation(job, spec, None)
-        assert ("参数未通过校验" in event["error_summary"]) == accepted
+        label = "未能取得本站文件授权" if reason == "file_grant_unavailable" else "参数未通过校验"
+        assert (label in event["error_summary"]) == accepted
         assert "provider_private_message" not in str(event)
         assert rig.held() == 0
         if type(executions) is int and executions == 0:

@@ -54,7 +54,7 @@ class Worker:
         require(isinstance(request, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", request))
         return "remote-" + fingerprint(route, owner, request)[:32]
 
-    def submit(self, route, owner, request, method, arguments, execution=""):
+    def submit(self, route, owner, request, method, arguments, execution="", *, revision=None):
         key = self.identifier(route, owner, request)
         directory = self.directory(route, owner)
         signature = fingerprint(method, arguments)
@@ -66,7 +66,7 @@ class Worker:
                 saved = json.loads(row[0])
                 require((saved["signature"], saved["execution"], saved["request"]) ==
                         (signature, execution, request), 409, "request_conflict")
-                return dict(job_id=key, status="running" if row[1] == "computing" else row[1])
+                return dict(job_id=key, status=store.public_status(row[1]))
             tool = self.tools.get(method)
             require(tool is not None, 409, "unknown_method")
             refs = tool.validate(arguments, station=bool(route))
@@ -79,9 +79,9 @@ class Worker:
                     require(re.fullmatch(r"exec-[a-f0-9]{32}", execution), 403, "missing_grant")
                     issuer = self.stations[route]
                     require(issuer is not None, 403, "no_files")
-                    binding = issuer.ticket(execution, request, signature)["assignment"]
-                    require(binding.get("method_revision") == self.versions[method],
-                            409, "execution_revision_changed")
+                    # Reserve the exact method before any reverse HTTPS call. Until
+                    # we persist a matching assignment this receipt is not runnable.
+                    require(revision == self.versions[method], 409, "execution_revision_changed")
                     output = execution
                 else:
                     require(not execution, 403, "unexpected_grant")
@@ -94,7 +94,8 @@ class Worker:
             data = dict(route=route, owner=owner, request=request, method=method, args=arguments,
                         execution=execution, signature=signature, version=self.versions[method], binding=binding,
                         permission=permission)
-            db.execute("INSERT INTO jobs VALUES (?,?,'running',?,'')", (key, encode(data), time.time()))
+            status = "authorizing" if execution else "running"
+            db.execute("INSERT INTO jobs VALUES (?,?,?,?,'')", (key, encode(data), status, time.time()))
             db.execute("INSERT INTO activity(id,request_id,output,started_ms) VALUES (?,?,?,?)",
                        (key, request, output, now()))
         return dict(job_id=key, status="running")
@@ -110,7 +111,8 @@ class Worker:
         # replace an earlier decision or terminate an active invocation.
         with store.database(directory) as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT arguments FROM jobs WHERE id=? AND status='running'", (key,)).fetchone()
+            row = db.execute("SELECT arguments FROM jobs WHERE id=? AND status IN ('authorizing','running')",
+                             (key,)).fetchone()
             if row:
                 data = json.loads(row[0])
                 if not route and data["binding"]:
@@ -130,10 +132,24 @@ class Worker:
                     self.personal.tokens.compute_grant(data["owner"]) == data["permission"],
                     409, "grant_changed")
 
+    def _authorize(self, directory, key, data):
+        self._check_pending(data)
+        issuer = self.stations.get(data["route"])
+        require(issuer is not None and data["execution"] and data["binding"] is None, 409, "binding_changed")
+        ticket = issuer.ticket(data["execution"], data["request"], data["signature"])
+        binding = ticket["assignment"]
+        require(binding.get("method_revision") == data["version"], 409, "execution_revision_changed")
+        # Never store the short-lived bearer. A cancellation while the
+        # callback was in flight must win over this late response.
+        with store.database(directory) as db:
+            db.execute("UPDATE jobs SET arguments=?,status='running' WHERE id=? AND status='authorizing'",
+                       (encode(dict(data, binding=binding)), key))
+
     def _lease(self, data, key):
         self._check_pending(data)
         binding = data["binding"]
         if not binding:
+            require(not data["execution"], 409, "missing_grant")
             return None, nullcontext(None)
         if not data["route"]:
             require(self.personal is not None, 403)
@@ -145,7 +161,7 @@ class Worker:
     def _ready(self, directory):
         with closing(sqlite3.connect((directory / "jobs.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             return db.execute("""SELECT id,arguments,status FROM jobs
-                WHERE status IN ('running','publishing') AND ready_at<=? ORDER BY ready_at LIMIT 1""",
+                WHERE status IN ('authorizing','running','publishing') AND ready_at<=? ORDER BY ready_at LIMIT 1""",
                               (time.time(),)).fetchone()
 
     def step(self, directory):
@@ -160,6 +176,9 @@ class Worker:
                     and self.identifier(route, owner, data["request"]) == key
                     and fingerprint(method, data["args"]) == data["signature"]
                     and self.versions.get(method) == data["version"], 409, "binding_changed")
+            if phase == "authorizing":
+                self._authorize(directory, key, data)
+                return
             tool = self.tools[method]
             retained = directory / key
             ref, client = self._lease(data, key)
@@ -218,6 +237,8 @@ class Worker:
                 if phase != "computing" and (isinstance(exc, httpx.HTTPError)
                         or isinstance(exc, Problem) and (exc.status >= 500 or exc.status == 403)):
                     store.defer_file_access(db, key, phase)
+                elif phase == "authorizing":
+                    store.authorization_failed(db, key)
                 else:
                     db.execute("UPDATE jobs SET status='unknown' WHERE id=? AND status=?", (key, phase))
 

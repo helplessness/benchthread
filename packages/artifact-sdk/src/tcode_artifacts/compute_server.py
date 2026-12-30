@@ -56,7 +56,8 @@ def remote_jobs(worker, auth=None):
             require(tool in worker.versions and
                     headers.get("x-tcode-execution-revision") == worker.versions[tool],
                     409, "execution_revision_changed")
-        return worker.submit(route, owner, request_id, tool, arguments, execution)
+        return worker.submit(route, owner, request_id, tool, arguments, execution,
+                             revision=headers.get("x-tcode-execution-revision"))
 
     @server.tool
     def get_job_status(job_id: str) -> dict:

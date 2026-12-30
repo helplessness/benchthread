@@ -111,6 +111,7 @@ def _continuation(row, spec, receipt):
         issue["error_summary"] = {
             "expired_before_send": "排队超时，未执行。可以等其他任务完成后再提交。",
             "invalid_arguments": "参数未通过校验，未执行。请核对输入内容及参数组合。",
+            "file_grant_unavailable": "未能取得本站文件授权，任务未执行。请核对站点连接和文件权限。",
         }.get(queue_outcome(row).get("reason_code"), "本站未能完成这次计算，请在任务详情中查看执行记录。")
     elif status == "completed":
         if spec["request"]["output_contract"] == "artifact-bundle-v1":

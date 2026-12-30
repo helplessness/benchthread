@@ -737,8 +737,8 @@ class Dispatcher(Station):
         # Allow only this typed rejection before the provider invokes the
         # method. Never relay an arbitrary provider error or infer zero usage.
         if (state == "failed" and confirmation["execution_count"] == 0
-                and fact.get("reason_code") == "invalid_arguments"):
-            confirmation["reason"] = "invalid_arguments"
+                and fact.get("reason_code") in ("invalid_arguments", "file_grant_unavailable")):
+            confirmation["reason"] = fact["reason_code"]
         if state == "publishing":
             require(
                 spec["grant"]

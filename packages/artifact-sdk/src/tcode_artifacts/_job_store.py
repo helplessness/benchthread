@@ -26,6 +26,10 @@ def database(directory):
         db.close()
 
 
+def public_status(status):
+    return "running" if status in ("authorizing", "computing") else status
+
+
 def record(directory, job_id):
     # No CREATE, polling-triggered work, or elapsed-time inference in the read path.
     path = directory / "jobs.sqlite"
@@ -38,14 +42,21 @@ def record(directory, job_id):
                 activity = db.execute(
                     "SELECT started_ms,computed_ms,executions FROM activity WHERE id=?", (job_id,)
                 ).fetchone()
-                status = "running" if row[0] == "computing" else row[0]
+                status = public_status(row[0])
                 info = {"job_id": job_id, "status": status}
-                if status == "failed" and row[1] == "invalid_arguments":
+                if status == "failed" and row[1] in ("invalid_arguments", "file_grant_unavailable"):
                     info["reason_code"] = row[1]
                 if activity:
                     info.update(zip(("started_ms", "computed_ms", "executions"), activity))
                 return info, row[1]
     raise ValueError("job not found")
+
+
+def authorization_failed(db, identifier):
+    # Only a preflight reservation is proof that no computation began.
+    if db.execute("""UPDATE jobs SET status='failed', result='file_grant_unavailable'
+                     WHERE id=? AND status='authorizing'""", (identifier,)).rowcount:
+        db.execute("UPDATE activity SET finished_ms=? WHERE id=?", (time.time_ns() // 1_000_000, identifier))
 
 
 def defer_file_access(db, identifier, phase, *, clock=time.time):
@@ -60,6 +71,9 @@ def defer_file_access(db, identifier, phase, *, clock=time.time):
         ON CONFLICT(id,phase) DO UPDATE SET failures=failures+1""", (identifier, phase))
     failures, = db.execute("SELECT failures FROM file_retries WHERE id=? AND phase=?", (identifier, phase)).fetchone()
     if failures >= 8:
+        if phase == "authorizing":
+            authorization_failed(db, identifier)
+            return False
         # The worker cannot prove a final outcome from an authorization or
         # transport failure. Preserve the receipt and any prepared output.
         db.execute("UPDATE jobs SET status='unknown' WHERE id=?", (identifier,))

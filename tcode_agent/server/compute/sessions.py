@@ -57,7 +57,7 @@ def _stamp(ms):
 def queue_outcome(job):
     # Only definitive outcomes recorded by the dispatcher. No provider text.
     if (job["execution_state"] == "failed" and job["check_state"] == "known"
-            and job.get("reason_code") in ("expired_before_send", "invalid_arguments")):
+            and job.get("reason_code") in ("expired_before_send", "invalid_arguments", "file_grant_unavailable")):
         return {"reason_code": job["reason_code"]}
     return {}
 
