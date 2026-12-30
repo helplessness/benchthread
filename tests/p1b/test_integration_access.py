@@ -365,6 +365,56 @@ def test_only_one_registered_manifest_can_be_reported(sites, tmp_path, monkeypat
         assert not inspect()["result_available"]
 
 
+def test_nested_member_names_require_the_same_sealed_input(monkeypatch):
+    from tcode_agent.server.compute import station
+
+    row = dict(instance_id="site", tenant_id="lab", user_id="one")
+    actor = object()
+    manifest = dict(name="folder", kind="artifact_bundle",
+                    files=[dict(relative_path="reports/notes.txt", size=1, sha256="a" * 64)])
+    ref = dict(kind="artifact_bundle", bundle_id="b1", version="v1")
+    receipt = dict(ref=ref, manifest=manifest, size=1)
+    item = input_fact("/folder", receipt)
+    spec = dict(grant={"scope": "pinned"}, request=dict(inputs=[item]))
+    calls = []
+
+    def access(scope, **options):
+        assert scope == ("site", "lab", "one") and options == dict(actor=actor, expected=spec["grant"])
+        return "permitted"
+
+    def stat(handle, method, **kw):
+        assert handle == "permitted" and method == "stat" and kw == dict(ref=ref)
+        calls.append(1)
+        return receipt
+
+    monkeypatch.setattr(station, "file_access", access)
+    monkeypatch.setattr(station, "invoke", stat)
+    project = lambda data: station.checked_json_result(row, spec, data, actor)
+    data = {"reports": ["reports/notes.txt"] * 2}
+    assert project({"count": 1}) == {"count": 1} and not calls
+    assert project(data) == data and len(calls) == 1
+    for bad in (data, {"reports/notes.txt": True}, {"path": "reports/notes.txt"},
+                {"reports": ["not-authorized/notes.txt"]}):
+        with pytest.raises(Rejected):
+            public_result(bad)
+        if bad != data:
+            with pytest.raises(Rejected):
+                project(bad)
+    for bad in ("/absolute", "../bad", "d:/bad", r"dir\file", "dir//file", "https://x", "Bearer a/b"):
+        with pytest.raises(Rejected):
+            public_result({"reports": [bad]}, input_member=lambda _: True)
+    receipt["ref"] = {**ref, "version": "v2"}
+    with pytest.raises(Rejected):
+        project(data)
+    receipt["ref"] = ref
+    manifest["files"][0]["sha256"] = "b" * 64
+    with pytest.raises(Rejected):
+        project(data)
+    spec["request"]["inputs"] = []
+    with pytest.raises(Rejected):
+        project(data)
+
+
 def test_json_tools_cannot_self_certify_evidence():
     assert public_result({"sum": 19})["sum"] == 19
     for field in ("verified", "verification", "ORIGINAL_VERIFIED", "evidence_verified", "verified_by"):

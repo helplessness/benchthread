@@ -26,9 +26,8 @@ from .. import site_files, site_history, site_identity, site_policy
 from ..session_lifecycle import _SESSION_DELETE_PENDING
 from ..state import ServerState
 from .catalog import Catalog, Rejected, require
-from .gateway import public_result
 from .sessions import queue_outcome
-from .station import file_access, invoke, ownership, registered_output, reviewed_result
+from .station import checked_json_result, file_access, invoke, ownership, registered_output, reviewed_result
 from .storage import TERMINAL, find
 
 log = logging.getLogger(__name__)
@@ -88,7 +87,7 @@ def _receipt(row, spec, actor=None):
     require(row["result_ref"] is not None, 409)
     data = json.loads(row["result_ref"])
     if spec["request"]["output_contract"] != "artifact-bundle-v1":
-        return public_result(data)
+        return checked_json_result(row, spec, data, actor)
     require(row["publication_state"] == "published", 409)
     receipt = site_files.inspect_output(actor, spec["grant"], data["publication"],
                                         task_owner=ownership(row)[1:])

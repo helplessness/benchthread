@@ -99,6 +99,29 @@ def invoke(access, op, **kw):
         raise Rejected(exc.status, "file_unavailable") from None
 
 
+def checked_json_result(row, spec, value, actor=None):
+    """Validate embedded member names against this job only, on receipt and on read."""
+    names = None
+
+    def member(name):
+        nonlocal names
+        if names is None:
+            names = set()
+            access = None
+            for item in spec["request"]["inputs"]:
+                if item["ref"]["kind"] != "artifact_bundle":
+                    continue
+                if access is None:
+                    require(spec.get("grant"), 409, "invalid_result")
+                    access = file_access(ownership(row), actor=actor, expected=spec["grant"])
+                info = invoke(access, "stat", ref=item["ref"])
+                require(input_fact(item["pointer"], info) == item, 409, "input_changed")
+                names.update(entry["relative_path"] for entry in info["manifest"]["files"])
+        return name in names
+
+    return public_result(value, input_member=member)
+
+
 def verify_inputs(access, req, target):
     # New admissions only. Legacy extension lists are matching hints for
     # chat. Only an explicit requirement constrains an API binding.
@@ -773,7 +796,7 @@ class Station:
                             and not row["reason_code"] and self.binding_active(row, spec, catalog)):
                         result["continuation_ready"] = True
                 else:
-                    result["result"] = public_result(value)
+                    result["result"] = checked_json_result(row, spec, value, actor)
             except (Rejected, HTTPException, OSError, sqlite3.Error, ValueError, KeyError, TypeError, RecursionError):
                 result["result_available"] = False
         return result

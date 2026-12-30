@@ -14,12 +14,13 @@ from fastapi import HTTPException
 from ...protocol.compute import Action, Submission
 from .. import job_protocol, site_files
 from .catalog import Catalog, Rejected, require
-from .gateway import FINAL, outcome, payload, public_result
+from .gateway import FINAL, outcome, payload
 from .station import (
     Station,
     authority,
     cancel_record,
     change_state,
+    checked_json_result,
     close_queue,
     file_access,
     ownership,
@@ -759,7 +760,7 @@ class Dispatcher(Station):
                 409,
                 "outcome_unknown",
             )
-            confirmation["result"] = public_result(result)
+            confirmation["result"] = await station_io(checked_json_result, row, spec, result)
         job = await station_io(self.gateway.update, job, status=state, **confirmation)
         self.before("terminal", key)
         return await station_io(self.settle, lease, job, spec)

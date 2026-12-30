@@ -74,8 +74,8 @@ def outcome(fact):
     }.get(fact.get("status"), "unknown")
 
 
-def public_result(value):
-    """Only the public JSON payload. Never pass through an MCP envelope, path or credential."""
+def public_result(value, *, input_member=None):
+    """Only public JSON. A nested input name must match its authorized manifest."""
     require(isinstance(value, dict) and len(canonical(value)) <= 128 * 1024, 502, "invalid_result")
 
     # A tool supplies application data, never the site's evidence or verification state.
@@ -87,14 +87,19 @@ def public_result(value):
                 isinstance(k, str) and k.casefold() not in reserved and not re.search(
                     r"(?:token|credential|cookie|password|authorization|secret|workdir|path|url)", k, re.I
                 )
-                and safe(k)
+                and "/" not in k and safe(k)
                 and safe(v)
                 for k, v in x.items()
             )
         if isinstance(x, list):
             return all(safe(v) for v in x)
         if isinstance(x, str):
-            return not re.search(r"(?:[/\\]|work\.[0-9a-f]{32,}|(?:bearer|basic)\s+\S+)", x, re.I)
+            if re.search(r"(?:\\|work\.[0-9a-f]{32,}|(?:bearer|basic)\s+\S+)", x, re.I):
+                return False
+            if "/" in x:
+                return (input_member is not None and ":" not in x
+                        and not {"", ".", ".."}.intersection(x.split("/")) and input_member(x))
+            return True
         return True
 
     require(safe(value), 502, "invalid_result")
