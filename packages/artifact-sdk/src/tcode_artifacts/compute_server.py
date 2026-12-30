@@ -48,7 +48,14 @@ def remote_jobs(worker, auth=None):
         route, owner = identity()
         if not route:
             require(worker.personal.tokens.can_submit(), 403, "not_authorized")
-        execution = get_http_headers().get("x-tcode-output", "") if route else ""
+        headers = get_http_headers() if route else {}
+        execution = headers.get("x-tcode-output", "")
+        if route:
+            # Discovery and the write may hit different builds. Do not mint
+            # the receipt or take a lease if the approved method changed.
+            require(tool in worker.versions and
+                    headers.get("x-tcode-execution-revision") == worker.versions[tool],
+                    409, "execution_revision_changed")
         return worker.submit(route, owner, request_id, tool, arguments, execution)
 
     @server.tool
@@ -137,16 +144,38 @@ def run(package, config):
             station.run(**options)
 
 
+def load_config(path):
+    """Read the operator's file once, before importing any workload package."""
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024 * 1024
+            or os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077)):
+        raise ValueError("expected a private deployment configuration")
+    with path.open("rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("configuration changed during startup")
+        return json.load(stream)
+
+
+def run_installed(config, *, name, package):
+    """Dispatch an explicitly installed package. Never resolve modules from an RPC."""
+    if (not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", name)
+            or name != config.get("name") or not isinstance(package, str)
+            or not re.fullmatch(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*", package, re.ASCII)):
+        raise ValueError("expected the configured service and an installed module")
+    if config.get("module", package) != package:
+        raise ValueError("configured module does not match")
+    if config.get("mode") not in {"direct", "async"}:
+        raise ValueError("unsupported execution mode")
+    run(import_module(package), config)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", help="trusted, installed module with TOOLS or DIRECT")
     parser.add_argument("--config", type=Path, required=True)
     args = parser.parse_args()
-    info = args.config.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024 * 1024
-            or os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077)):
-        raise ValueError("expected a private deployment configuration")
-    run(import_module(args.package), json.loads(args.config.read_text()))
+    config = load_config(args.config)
+    run_installed(config, name=config.get("name"), package=args.package)
 
 
 if __name__ == "__main__":

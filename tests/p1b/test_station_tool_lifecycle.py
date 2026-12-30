@@ -94,6 +94,22 @@ def test_presentation_metadata_changes_preserve_contract_and_grants(station):
     assert admin.get(TARGETS)["targets"] == [old]
 
 
+def test_revision_change_pauses_only_replaced_method_until_review(station):
+    _, admin, spec, _ = station
+    spec["tools"].append(dict(spec["tools"][0], name="another"))
+    admin.call(PATH, "PUT", **settings())
+    keys = ids(admin)
+    configure(admin, integrations=True)
+    old = spec["tools"][0]
+    spec["tools"][0] = dict(old, inputSchema={**old["inputSchema"], "x-execution-revision": "b" * 64})
+    admin.call(PATH, "PUT", **settings(token=""))
+    assert ids(admin) == {"another": keys["another"]}
+    assert admin.get(API)["targets"] == []
+    configure(admin, paused=False)
+    assert ids(admin) == keys
+    assert admin.get(API)["targets"] == []
+
+
 def test_one_two_one_history_and_removed_read_only(station):
     lab, admin, spec, _ = station
     admin.call(PATH, "PUT", **settings())
@@ -102,6 +118,9 @@ def test_one_two_one_history_and_removed_read_only(station):
     call(admin, "jobs/" + row["execution_id"] + "/actions", action(row))
     spec["tools"].insert(0, dict(spec["tools"][0], name="other"))
     admin.call(PATH, "PUT", **settings(token=""))
+    assert ids(admin) == {TOOL: "sum"}
+    assert admin.get("mcp/config")["servers"][0]["tool_policies"]["other"]["paused"]
+    configure(admin, "other", paused=False)
     mapping = ids(admin)
     assert mapping[TOOL] == "sum"
     assert call(admin, "jobs", first)["execution_id"] == row["execution_id"]

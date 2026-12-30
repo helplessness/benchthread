@@ -94,7 +94,8 @@ def business_fields(schema):
     props = schema.get("properties", {})
     require(isinstance(props, dict) and all(
         not key.casefold().startswith("_tcode_") and key.removeprefix("__").casefold() not in _HOST_FIELDS
-        for key in props
+        and (not isinstance(value, dict) or value.get("x-tmcp-source", "agent") == "agent")
+        for key, value in props.items()
     ), 422, "reserved_parameter")
     return props
 
@@ -158,6 +159,11 @@ def _entry(entry, config=None, *, declaration=None, bearer=""):
     # receiver that invokes a native method applies its input_config wrapper.
     require(isinstance(files, list) and tool.get("argumentStyle", "flat") in ("flat", "input_config"))
     business_fields(schema)
+    if "x-tcode-dispatch" in schema:
+        require(schema["x-tcode-dispatch"] == "revision-v1"
+                and isinstance(schema.get("x-execution-revision"), str)
+                and re.fullmatch("[a-f0-9]{64}", schema["x-execution-revision"]),
+                409, "contract_changed")
     publishes = tool["output"]["contract"] == "artifact-bundle-v1"
     meta = _file_contract(entry["id"].lower(), tool["name"], files)
     try:
@@ -323,6 +329,13 @@ class Target:
             return False
         files = [f for f in previous["files"] if f["pointer"] not in pointers]
         schema = dict(previous["inputSchema"], properties={k: v for k, v in old.items() if k not in removed})
+        # A sealed output was produced by its original build. A revision
+        # upgrade cannot rebind execution, but it need not hide the sealed
+        # reference from the very same authenticated result reader.
+        live = current["inputSchema"]
+        if live.get("x-tcode-dispatch") == "revision-v1":
+            for key in ("x-tcode-dispatch", "x-execution-revision"):
+                schema[key] = live[key]
         projected = dict(original, tool=dict(previous, files=files, inputSchema=schema))
         # A new reservation cap can neither rewrite a sealed output nor
         # authorize another input lease. Keep every other mapping field exact.
@@ -421,6 +434,30 @@ class Catalog:
         remote = target.mapping["url"].startswith("https://")
         defaults = dict.fromkeys(NETWORK, HTTPS_NETWORK_MS) if remote else NETWORK
         return {**defaults, **self._network_overrides}
+
+    def retired_publication(self, row, spec, scope):
+        """Read only a sealed receipt on the original still-authorized service.
+
+        Retired entries have no transport. Resolve a reader for this call only
+        via a live sibling on the identical deployment and credential epoch.
+        Never put the historical method back in the dispatch catalog.
+        """
+        key = row["target_id"]
+        retired = self.readers.get(key)
+        require(retired and retired.config.get("retired") and retired.permits(scope, False),
+                409, "contract_changed")
+        original = spec["mapping"]
+        require(retired.info["tool"] == original["tool"]["name"] and not original["rules"]
+                and original["instance"] == retired.info["server"], 409, "contract_changed")
+        for sibling in self.entries.values():
+            if (not sibling.discovered or not sibling.permits(scope, False)
+                    or any(sibling.mapping.get(k) != original.get(k)
+                           for k in ("instance", "version", "url", "execution", "rules", "token_name"))):
+                continue
+            reader = Target(spec["target"], original, dict(retired.config, paused=True), sibling.credential())
+            require(reader.preserves_publication(row, spec), 409, "contract_changed")
+            return reader
+        raise Rejected(409, "contract_changed")
 
     def get(self, target, scope, device, *, existing=False):
         require(target not in self.invalid, 409, "contract_changed")

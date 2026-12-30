@@ -1,4 +1,4 @@
-"""One execution owner for trusted synchronous tools, behind remote-job v1.
+"""One execution owner for trusted final-result functions, behind remote-job v1.
 
 Native asynchronous servers keep their own queues. This worker uses the same
 job receipt store, SDK files and publication protocol as the public example.
@@ -80,6 +80,8 @@ class Worker:
                     issuer = self.stations[route]
                     require(issuer is not None, 403, "no_files")
                     binding = issuer.ticket(execution, request, signature)["assignment"]
+                    require(binding.get("method_revision") == self.versions[method],
+                            409, "execution_revision_changed")
                     output = execution
                 else:
                     require(not execution, 403, "unexpected_grant")

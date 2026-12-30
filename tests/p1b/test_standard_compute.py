@@ -216,8 +216,8 @@ def test_one_process_independent_accounts_and_station(tmp_path):
     with file_relay() as relay:
         relay.secret = "station." + uuid4().hex
         with remote(tmp_path, relay, personal=True) as url:
-            def client(credential):
-                return Client(StreamableHttpTransport(url, headers={"Authorization": "Bearer " + credential}))
+            def client(credential, **extra):
+                return Client(StreamableHttpTransport(url, headers={"Authorization": "Bearer " + credential, **extra}))
 
             def upload_file():
                 result = httpx.post(url.removesuffix("mcp") + "artifact/api/v1/artifacts", trust_env=False,
@@ -233,8 +233,15 @@ def test_one_process_independent_accounts_and_station(tmp_path):
                     personal = json.loads((await a.read_resource("tcode://async-target/v1"))[0].text)
                     public = json.loads((await station.read_resource("tcode://async-target/v1"))[0].text)
                     assert personal.pop("computeCredential") == "account" and public == personal
-                    assert len({(await c.call_tool("submit_job", facts())).data["job_id"]
-                                for c in (a, b, station)}) == 3
+                    revision = next(t["inputSchema"]["x-execution-revision"] for t in public["tools"]
+                                    if t["name"] == "facts")
+                    assert (await station.call_tool("submit_job", facts(), raise_on_error=False)).is_error
+                    header = "X-TCode-Execution-Revision"
+                    async with client(relay.secret, **{header: "0" * 64}) as stale:
+                        assert (await stale.call_tool("submit_job", facts(), raise_on_error=False)).is_error
+                    async with client(relay.secret, **{header: revision}) as pinned:
+                        assert len({(await c.call_tool("submit_job", facts())).data["job_id"]
+                                    for c in (a, b, pinned)}) == 3
                     req = dict(request_id="personal", tool="length", arguments={"source": upload_file()})
                     assert (await b.call_tool("submit_job", req, raise_on_error=False)).is_error
                     job = (await a.call_tool("submit_job", req)).data["job_id"]

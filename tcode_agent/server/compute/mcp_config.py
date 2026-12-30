@@ -99,8 +99,8 @@ def _readers(name, row):
     for method, key in identities(name, settings).items():
         if method not in active:
             # Never supply a transport, token or live contract for retired methods.
-            yield Target(dict(target_id=key, tool=method, external=False), {"url": row["url"]},
-                         dict(enabled=False, members=settings["members"]))
+            yield Target(dict(target_id=key, tool=method, server=name, external=False), {"url": row["url"]},
+                         dict(enabled=False, retired=True, members=settings["members"]))
 
 
 def _by_id(name, row):
@@ -223,11 +223,13 @@ async def prepare(name, payload, config, user):
             method = tool["name"]
             kept.pop(method, None)
             policy = dict(policies.get(method, {}))
-            if method in site["tool_ids"] and method not in prior_tools:
-                # Coming back under the old name is not an admin's resume action.
+            changed = (tool != prior_tools.get(method)
+                       or prior["declaration"]["execution"] != site["declaration"]["execution"])
+            if changed:
+                # Rediscovery is not an authorization to expose a new, replaced
+                # or returning method to every existing member of the service.
                 policy["paused"] = True
-            if (not same or not row["enabled"] or tool != prior_tools.get(method)
-                    or prior["declaration"]["execution"] != site["declaration"]["execution"]):
+            if not same or not row["enabled"] or changed:
                 # A replaced destination or contract requires explicit new application grants.
                 policy.pop("app_generation", None)
             if "app_generation" in policy and site["members"] != prior["members"]:

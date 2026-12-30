@@ -113,6 +113,65 @@ def test_optional_file_slots_do_not_hide_a_target_or_grant_extra_inputs(target):
         choice.submission(dict(index="A.idx", source="B.csv", optional_1="C.dat"), selected, "a" * 64)
 
 
+@pytest.mark.parametrize("text", [
+    "a.csv 是原始文件，b.csv 是索引。",
+    "请把 a.csv 作为原始文件，b.csv 用作索引，继续。",
+    "use a.csv as source, b.csv as index",
+    "索引是“b.csv”，原始文件是“a.csv”",
+])
+def test_explicit_roles_only_narrow_authorized_options(target, text):
+    for selected in (["a.csv", "b.csv"], ["b.csv", "a.csv"]):
+        assert chat.file_choices(target, selected)[1]
+        matched, question = chat.file_choices(target, selected, text=text)
+        assert not question and matched == {"source": ("原始文件", "a.csv"), "index": ("索引", "b.csv")}
+
+
+@pytest.mark.parametrize("text", [
+    "a.csv 是原始文件", "a.csv 是原始文件，c.csv 是索引",
+    "a.csv 不是原始文件，b.csv 是索引", "a.csv 是索引，b.csv 是索引",
+    "a.csv 是原始文件，b.csv 是索引，a.csv 是索引",
+    "/workspace/a.csv 是原始文件，b.csv 是索引", "a.csv b.csv",
+    "a.csv 是原始文件，b.csv 是索引，暂不提交", "a.csv 是原始文件，b.csv 是索引？",
+])
+def test_partial_or_invalid_clarification_never_grants_a_reference(target, text):
+    fields, notice = chat.file_choices(target, ["a.csv", "b.csv"], text=text)
+    assert not fields and notice
+
+
+def test_clarify_only_previous_visible_user_turn_and_recheck_every_ref(target, monkeypatch):
+    from tcode_agent.server import site_turns
+    from tcode_agent.session.manager import SessionManager
+    from tcode_agent.server import direct_mcp
+    monkeypatch.setattr(chat, "subject", lambda _: ("site", "tenant", "subject"))
+    monkeypatch.setattr(direct_mcp, "definitions", lambda *a: {})
+    service = SimpleNamespace(targets=lambda _: {"targets": [target]}, enabled=True)
+    monkeypatch.setattr(chat, "current", lambda: SimpleNamespace(compute=service))
+    session = SimpleNamespace(id="s")
+    origin = dict(session_id="s", request_id="req")
+    messages = [SimpleNamespace(id="prior", role="user"), SimpleNamespace(role="assistant", tool_calls=[])]
+    monkeypatch.setattr(SessionManager, "visible_messages", lambda _: messages)
+    refs = {"a.csv": {"kind": "artifact", "version": "a"}, "b.csv": {"kind": "artifact", "version": "b"}}
+    monkeypatch.setattr(site_turns, "attachments", lambda s, i: refs if i == "prior" else {})
+    reads = []
+    def select(actor, supplied):
+        reads.append(supplied)
+        return {name: {"ref": value} for name, value in refs.items() if value in supplied}
+    monkeypatch.setattr(chat, "selected_files", select)
+    text = "a.csv 是原始文件，b.csv 是索引"
+    def turn(t):
+        return chat.catalog(None, origin, [], session=session, text=t)
+    assert turn(text).choices[("pair", "compare")].fields["index"][1] == "b.csv"
+    assert reads == [list(refs.values())]
+    assert not turn("两份资料继续处理").selected
+    assert not turn("a.csv 是原始文件，c.csv 是索引").selected
+    messages[-1].tool_calls.append(SimpleNamespace(tool_name="mcp_job-protocol-mcp_submit_job",
+                                                 metadata={"accepted_async": True}))
+    assert not turn(text).selected
+    messages[-1].tool_calls.clear()
+    messages.append(SimpleNamespace(id="other", role="user"))
+    assert not turn(text).selected
+
+
 def test_each_method_reports_its_own_attachment_question(target, monkeypatch):
     monkeypatch.setattr(chat, "subject", lambda actor: ("site", "tenant", "subject"))
     other = dict(target, target_id="free", tool="plain", files=[], label="无需附件",

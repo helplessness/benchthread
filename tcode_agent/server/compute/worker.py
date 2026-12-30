@@ -157,6 +157,9 @@ def _renew(raw, signature):
                           run_deadline_ms=job["run_deadline_ms"],
                           run_ms=spec["limits"]["run_ms"], run_origin=spec["limits"]["run_origin"],
                           budget=grant["reserved_bytes"], members=max(0, grant["objects"] - 1))
+        schema = spec["target"]["input_schema"]
+        if schema.get("x-tcode-dispatch") == "revision-v1":
+            assignment["method_revision"] = schema["x-execution-revision"]
         access = file_access(ownership(row), expected=grant)
         state = invoke(access, "job", id=grant["id"])
         if state["state"] == "published":

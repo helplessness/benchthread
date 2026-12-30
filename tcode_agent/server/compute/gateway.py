@@ -265,6 +265,7 @@ class Gateway(protocol.JobProtocol):
 
     async def invoke(self, target, context, timeout, action, arguments, *, headers=None, before=None):
         """Only Job Protocol sees credentials. A command's response never triggers a second command."""
+        require(not target.config.get("retired"), 409, "contract_changed")
         mapping = target.mapping
         budget = timeout / 1000
         async with (

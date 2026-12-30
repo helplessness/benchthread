@@ -5,7 +5,11 @@ the execution host only. All callables are supplied by that host, never RPC.
 """
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
+import hashlib
+import marshal
+from types import CodeType
 from dataclasses import dataclass
 import inspect
 import json
@@ -131,6 +135,41 @@ def _host_path(schema):
                    for v in schema.get(k, [])))
 
 
+def _business_schema(node):
+    """Only explicit ownership metadata can hide a field, not a display hint.
+
+    A bound runtime/deployment value must already have a trusted local default.
+    Projecting an unsatisfied condition or accepting it from the wire is unsafe.
+    """
+    if not isinstance(node, dict):
+        return
+    props = node.get("properties", {})
+    hidden = set()
+    for name, prop in props.items():
+        if not isinstance(prop, dict):
+            continue
+        source = prop.get("x-tmcp-source", "agent")
+        if source in ("deployment", "runtime"):
+            hidden.add(name)
+        elif source != "agent":
+            raise ValueError("unsupported parameter ownership")
+        else:
+            _business_schema(prop)
+    if hidden:
+        if (hidden.intersection(node.get("required", ())) or
+                node.keys() & {"if", "then", "else", "allOf", "oneOf", "anyOf", "not",
+                               "dependentRequired", "dependentSchemas", "patternProperties"}):
+            raise ValueError("host fields require local defaults and independent validation")
+        node["additionalProperties"] = False
+        for name in hidden:
+            del props[name]
+    for key in ("items", "additionalProperties"):
+        _business_schema(node.get(key))
+    for key in ("oneOf", "anyOf", "allOf", "prefixItems"):
+        for value in node.get(key, ()):
+            _business_schema(value)
+
+
 class Tool:
     """One original native function. A typed input_config model is also supported.
 
@@ -144,9 +183,9 @@ class Tool:
         self.publishes = output == "artifact-bundle-v1"
         if (not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,100}", self.name)
                 or output not in {"json", "artifact-bundle-v1"} or not isinstance(files, dict)
-                or inspect.iscoroutinefunction(fn) or inspect.isgeneratorfunction(fn)
+                or inspect.isgeneratorfunction(fn)
                 or inspect.isasyncgenfunction(fn)):
-            raise ValueError("expected a synchronous native tool with an explicit file declaration")
+            raise ValueError("expected a final-result function with an explicit file declaration")
         params = dict(inspect.signature(fn).parameters)
         hints = get_type_hints(fn, include_extras=True)
         self._output_path = hints.get("output_dir") is Path
@@ -173,6 +212,7 @@ class Tool:
         props = schema["properties"]
         if (not self.wrapper and params.keys() != props.keys()) or "output_dir" in props:
             raise ValueError("parameter collision")
+        _business_schema(schema)
         if not files.keys() <= props.keys():
             raise ValueError("unknown file field")
         if any(_host_path(v) for k, v in props.items() if k not in files):
@@ -234,13 +274,49 @@ class Tool:
             values["output_dir"] = output_dir if self._output_path else str(output_dir)
 
         def invoke():
-            result = self.fn(**values)
+            # The worker invokes this closure in its own execution thread. A
+            # coroutine returns the final value, not a second job receipt.
+            if inspect.iscoroutinefunction(self.fn):
+                result = asyncio.run(self.fn(**values))
+            else:
+                result = self.fn(**values)
+                if inspect.isawaitable(result) or inspect.isasyncgen(result):
+                    if inspect.iscoroutine(result):
+                        result.close()
+                    raise ValueError("unexpected deferred result")
             if not self.publishes:
                 if not isinstance(result, dict) or len(json.dumps(result, allow_nan=False).encode()) > 128 * 1024:
                     raise ValueError("expected a bounded JSON object")
                 return result
 
         return invoke
+
+
+def _implementation(fn):
+    """Bind the loaded method body independently of sibling order and install path.
+
+    The operator revision still identifies external assets, closures and
+    dependencies. No executing, serializing or importing objects from the wire.
+    """
+    def stable(code):
+        constants = tuple(stable(v) if isinstance(v, CodeType) else v for v in code.co_consts)
+        return code.replace(co_filename="", co_firstlineno=1, co_consts=constants)
+
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        raise ValueError("a versioned Python function is required")
+    return hashlib.sha256(marshal.dumps(stable(code), 2)).hexdigest()
+
+
+def bind_execution(entry, revision):
+    """Mark the station handshake on an independent copy. Personal calls keep their own protocol."""
+    item = deepcopy(entry)
+    schema = item["inputSchema"]
+    if "x-execution-revision" in schema or "x-tcode-dispatch" in schema:
+        raise ValueError("execution identity is reserved")
+    schema["x-tcode-dispatch"] = "revision-v1"
+    schema["x-execution-revision"] = fingerprint(revision, item)
+    return item
 
 
 def declaration(name, tools, revision):
@@ -253,8 +329,7 @@ def declaration(name, tools, revision):
     for tool in tools:
         entry = deepcopy(tool.entry)
         entry["inputSchema"]["x-tcode-arguments"] = "literal"
-        entry["inputSchema"]["x-execution-revision"] = fingerprint(name, revision, entry)
-        entries.append(entry)
+        entries.append(bind_execution(entry, [name, revision, _implementation(tool.fn)]))
         # Publish only the callable's public summary line, never inherited
         # documentation, internal notes or anything in the execution digest.
         doc = tool.fn.__doc__ if inspect.isroutine(tool.fn) else None

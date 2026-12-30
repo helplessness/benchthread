@@ -88,7 +88,7 @@ def test_each_command_reserves_time_after_discovery(monkeypatch, name, plan):
         monkeypatch.setattr(m, "verify_methods", lambda *_: None)
         target = SimpleNamespace(
             mapping={"url": "https://example.org/mcp", "rules": {}, "execution": {name: "command"}},
-            credential=lambda: "example", discovered=False,
+            credential=lambda: "example", discovered=False, config={},
         )
         gateway = object.__new__(m.Gateway)
         return await gateway.invoke(target, {}, 10000, name, {}, before=intent)

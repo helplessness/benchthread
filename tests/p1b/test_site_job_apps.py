@@ -219,6 +219,34 @@ def test_narrowing_optional_uploads_preserves_only_sealed_app_reads(monkeypatch)
         return Dispatcher.check(dispatcher, row, spec, catalog=catalog, **opts)
 
     assert verify(read_publication=True) is current
+    with monkeypatch.context() as patch:
+        # A method removed from a live service has a result reader, never a
+        # runnable transport. It may not borrow a different URL or grant.
+        retired = deepcopy(prior)
+        retired.info["server"] = "reports"
+        retired.config.update(enabled=False, retired=True)
+        patch.setitem(spec, "target", prior.info)
+        patch.setattr(catalog, "readers", {"report": retired}, raising=False)
+        patch.setattr(catalog, "invalid", {"report"})
+        patch.setattr(catalog, "entries", {"remaining": current})
+        reader = verify(read_publication=True)
+        assert reader.config["retired"] and not reader.accepting and reader.mapping == prior.mapping
+        with pytest.raises(Rejected):
+            verify()
+        with pytest.raises(Rejected):
+            verify(before_send=True, read_publication=True)
+        for mapping, key, value in (
+            (current.mapping, "version", "new-epoch"),
+            (current.mapping, "instance", "other-server"),
+            (current.mapping, "url", "http://127.0.0.1:1234/mcp"),
+            (retired.config, "members", {"lab": ["two"]}),
+            (row, "queue_state", "tracking"), (row, "check_state", "unknown"),
+            (row, "publication_state", "pending"),
+        ):
+            with monkeypatch.context() as change:
+                change.setitem(mapping, key, value)
+                with pytest.raises(Rejected):
+                    verify(read_publication=True)
     # Future reservations alone must not orphan the App for a sealed result.
     with monkeypatch.context() as patch:
         budget_only = deepcopy(prior)

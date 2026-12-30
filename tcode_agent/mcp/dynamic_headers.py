@@ -9,7 +9,8 @@ _FORBIDDEN = {'authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'h
               'content-length', 'content-type', 'accept', 'connection', 'transfer-encoding',
               'mcp-session-id', 'mcp-protocol-version', 'x-tmcp-service-token',
               'x-job-protocol-token', 'x-target-registry-token', 'x-tcode-job-worker-token', 'uid', 'x-openclaw-uid',
-              'x-api-key', 'api-key', 'x-auth-token', 'x-user-id', 'x-tenant-id'}
+              'x-api-key', 'api-key', 'x-auth-token', 'x-user-id', 'x-tenant-id',
+              'x-tcode-execution-revision'}
 
 
 def validate_rules(rules, headers=None):

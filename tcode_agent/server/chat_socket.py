@@ -1180,7 +1180,8 @@ async def websocket_chat(websocket: WebSocket):
                 refs = request.get("site_attachments", [])
                 try:
                     tools = await asyncio.to_thread(
-                        chat_catalog, websocket.state.site_principal, active_origin.get(), refs)
+                        chat_catalog, websocket.state.site_principal, active_origin.get(), refs,
+                        text=message, session=resource_persisted)
                 except Exception as exc:
                     logging.getLogger(__name__).warning("Station catalog unavailable (%s)", type(exc).__name__)
                     if refs or not isinstance(refs, list):
@@ -1188,7 +1189,8 @@ async def websocket_chat(websocket: WebSocket):
                         return
                     tools = None
                 try:
-                    attachments = {name: data["ref"] for name, data in tools.selected.items()} if refs else None
+                    attachments = ({name: data["ref"] for name, data in tools.selected.items()}
+                                   if tools and tools.selected else None)
                     await site_send.admit(resource_persisted, active_origin.get()["message_id"],
                                           message, session_workspace_owner, attachments=attachments)
                     if guidance and guidance.applying:

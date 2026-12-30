@@ -269,7 +269,11 @@ class Dispatcher(Station):
         require(self.clock() >= max(row["accepted_ms"], row["updated_ms"]), 503, "untrusted_clock")
         require(authority(scope) == row["authority_ref"], 403, "authorization_changed")
         device = before_send and spec["device"] and not spec.get("client_id")
-        target = (catalog or Catalog()).get(row["target_id"], scope, device, existing=True)
+        catalog = catalog or Catalog()
+        if read_publication and not before_send and row["target_id"] in catalog.invalid:
+            target = catalog.retired_publication(row, spec, scope)
+        else:
+            target = catalog.get(row["target_id"], scope, device, existing=True)
         require(
             (target.mapping == spec["mapping"] and target.info["contract_digest"] == row["contract_digest"])
             or (read_publication and not before_send and target.preserves_publication(row, spec)),
@@ -547,6 +551,9 @@ class Dispatcher(Station):
         headers = {}
         if grant:
             headers = {"X-TCode-Output": row["execution_id"]}
+        schema = target.mapping["tool"]["inputSchema"]
+        if schema.get("x-tcode-dispatch") == "revision-v1":
+            headers["X-TCode-Execution-Revision"] = schema["x-execution-revision"]
         key = row["execution_id"]
 
         def record_intent():

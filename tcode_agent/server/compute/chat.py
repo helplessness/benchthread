@@ -133,7 +133,7 @@ class Turn:
     """Bind direct tools and Job Protocol to one authenticated message."""
     active = True
 
-    def __init__(self, actor, origin, selected, service):
+    def __init__(self, actor, origin, selected, service, *, text="", clarification=False):
         self.actor, self.origin = actor, origin
         self.selected, self.service = selected, service
         self.stamp = turn_stamp(actor, origin["session_id"], origin["request_id"])
@@ -144,7 +144,13 @@ class Turn:
         self._replay_only = False
         self.choices = {}
         for spec in service.targets(actor)["targets"] if service else ():
-            assignment = file_choices(spec, selected)
+            assignment = file_choices(spec, selected, text=text)
+            if clarification and spec["files"]:
+                original = file_choices(spec, selected)
+                # Never carry attachments into a different, already unambiguous
+                # operation, or a question that has not actually been resolved.
+                if not original or not original[1] or not assignment or assignment[1] or not assignment[0]:
+                    assignment = file_choices(spec, {})
             if assignment is not None:
                 choice = Choice(spec, *assignment)
                 require(choice.route not in self.choices, 409, "contract_changed")
@@ -329,7 +335,29 @@ class Turn:
             return stop("本站受理结果待核实，请打开“远程计算”查看。请勿重复提交。")
 
 
-def catalog(actor, origin, refs):
+def _previous_selection(session, origin, text):
+    """A single adjacent, still-visible turn may be clarified by exact display names."""
+    if (not session or session.id != origin["session_id"] or not text or len(text) > 32768
+            or not re.search(r"作为|用|对应|是|为|[:：=]|\bas\b|\bis\b", text, re.I)):
+        return {}
+    from ...session.manager import SessionManager
+    from ..site_turns import attachments
+
+    for message in reversed(SessionManager.visible_messages(session)):
+        if message.role == "user":
+            previous = attachments(session, message.id)
+            if (previous and len(previous) <= MAX_SELECTION
+                    and all(name and name in text for name in previous)):
+                return previous
+            break
+        for call in message.tool_calls or ():
+            if (call.tool_name == "mcp_job-protocol-mcp_submit_job"
+                    and (call.metadata or {}).get("submission_state") != "submission_not_sent"):
+                return {}
+    return {}
+
+
+def catalog(actor, origin, refs, *, text="", session=None):
     service = getattr(current(), "compute", None)
     if not service or not service.enabled:
         require(not refs, 403, "site_unavailable")
@@ -337,4 +365,12 @@ def catalog(actor, origin, refs):
         if not available():
             return None
         service = None
-    return Turn(actor, origin, selected_files(actor, refs), service)
+    if service and refs == [] and text and session:
+        prior = _previous_selection(session, origin, text)
+        if prior:
+            selected = selected_files(actor, list(prior.values()))
+            require(prior == {name: data["ref"] for name, data in selected.items()}, 409, "input_changed")
+            turn = Turn(actor, origin, selected, service, text=text, clarification=True)
+            if any(choice.fields for choice in turn.choices.values()):
+                return turn
+    return Turn(actor, origin, selected_files(actor, refs), service, text=text)

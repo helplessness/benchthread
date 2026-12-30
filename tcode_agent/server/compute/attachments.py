@@ -66,7 +66,41 @@ def file_slots(target):
     return {f["pointer"][1:]: _slot(f, props) for f in target["files"]}
 
 
-def file_choices(target, selected):
+# Only parse explicit associations in the current user's own words. Never
+# treat file content, model arguments or the order of a selection as consent.
+_LINK = re.compile(r"作为|用作|对应|选用|使用|用|是|为|[:：=]|\bas\b|\bis\b", re.I)
+_BREAK = re.compile(r"[,，;；。\n]|\s+and\s+|[、]|(?:以及|并且|然后)")
+
+
+def explicit_roles(slots, names, text):
+    if not text or not names or len(text) > 32768:
+        return {}
+    # A correction, denial, or hesitation must not implicitly reuse the
+    # attachments from a preceding message.
+    if re.search(r"不(?:要|是|用|能|再|作为|提交)|暂[停缓不]|别(?:用|提交|执行)|取消|改成|[?？]|\b(?:not|cancel|stop|instead)\b", text, re.I):
+        return {}
+    roles = {}
+    for slot in slots:
+        for label in (slot.title, slot.key):
+            roles.setdefault(label.casefold(), set()).add(slot.key)
+    associations = {}
+    for clause in _BREAK.split(text):
+        parts = _LINK.split(clause.strip(), maxsplit=2)
+        if len(parts) != 2:
+            continue
+        left = re.sub(r"^(?:请)?(?:把|将|use\s+)", "", parts[0], flags=re.I)
+        left, right = (p.strip(" \t\"'\x60“”‘’「」") for p in (left, parts[1]))
+        if (left in names) == (right in names):
+            continue
+        name, role = (left, right) if left in names else (right, left)
+        keys = roles.get(role.casefold(), set())
+        if len(keys) != 1 or name in associations:
+            return {}
+        associations[name] = next(iter(keys))
+    return associations if associations.keys() == names.keys() else {}
+
+
+def file_choices(target, selected, *, text=""):
     """Return exactly one complete binding, or a question. No partial grants.
 
     The station has already compiled the schema. Only flat references and lists
@@ -159,9 +193,20 @@ def file_choices(target, selected):
 
     if len(order) <= MAX_SELECTION:
         visit(0)
-    if len(solutions) > 1:
-        roles = "、".join(s.title for s in slots if solutions[0].get(s.key) != solutions[1].get(s.key))
-        return {}, f"请核对{roles}对应的附件，再一起发送。尚未提交。"
-    if budget < 0 or not solutions:
+    if len(solutions) > 1 or budget < 0:
+        # For ambiguous attachments only restrict the original set of options.
+        # Repeat the same validation, including kind, cardinality and branches.
+        pins = explicit_roles(slots, kinds, text)
+        if pins:
+            options = {name: [s for s in candidates if s.key == pins[name]]
+                       for name, candidates in options.items()}
+            solutions.clear()
+            budget = 4096
+            visit(0)
+            if len(solutions) == 1 and budget >= 0:
+                return solutions[0], ""
+        roles = "、".join(s.title for s in slots if any(s in opts for opts in options.values()))
+        return {}, f"请核对{roles or '各项'}对应的附件。直接回复每个文件的用途即可，例如“文件名 是 用途”。尚未提交。"
+    if not solutions:
         return {}, "附件用途不明确，请核对选择的文件或目录。尚未提交。"
     return solutions[0], ""
