@@ -149,7 +149,9 @@ def test_result_route_requires_owner_web_or_workspace_and_never_dispatches(rig, 
         monkeypatch.setattr(completions, 'view_result', unavailable)
         probing = d.client.post('/api/' + PATH, headers=headers, json={**request, 'probe': True})
         assert probing.status_code == 503 and 'private' not in probing.text
-        owner.call(PATH, **request, resource_uri=URI, status=409)
+        for opts in ({}, {'call': {'name': 'summary', 'arguments': {'job_id': key}}}):
+            failed = d.client.post('/api/' + PATH, headers=headers, json={**request, 'resource_uri': URI, **opts})
+            assert failed.status_code == 503 and 'private' not in failed.text
         seen = []
         async def read(session, actor, body):
             from tcode_agent.maintenance.runtime import current
@@ -354,6 +356,7 @@ def test_original_mcp_resource_bound_to_one_job_and_viewer_tools_only():
         with pytest.raises(Rejected):
             await read(resource_uri='ui://other/html')
         app = await read(resource_uri=URI)
+        assert 35000 <= budgets[-1] <= 40000
         assert 'not-public' not in str(app)
         assert [t['name'] for t in app['tools']] == ['summary']
         assert calls == ['html'] and not app['resourceMeta']
@@ -363,5 +366,8 @@ def test_original_mcp_resource_bound_to_one_job_and_viewer_tools_only():
                 await read(resource_uri=URI, call=dict(name=name, arguments={'job_id': 'original', **overrides}))
         ok = await read(resource_uri=URI, call=dict(name='summary', arguments={'job_id': 'original'}))
         assert ok == {'content': [], 'structuredContent': {'text': 'ok'}}
-        assert calls == ['html', 'original']
+        assert calls == ['html', 'original'] and budgets[-1] == 25000
+        target.mapping['url'] = 'http://127.0.0.1:8765/mcp'
+        await read(resource_uri=URI)
+        assert calls == ['html', 'original', 'html'] and budgets[-1] == 25000
     asyncio.run(run())

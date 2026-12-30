@@ -206,11 +206,12 @@ async def access_job_app(payload: JobAppBody, request: Request):
             logging.getLogger(__name__).info("Optional job viewer unavailable (%s)", type(exc).__name__)
             # No station error can fall through to the local tracker, or send a
             # transport diagnostic (potentially including secrets) to the renderer.
+            # A slow document is not a permissions conflict. Only discovery
+            # may be retried by the client. Document and tool reads are manual.
+            if isinstance(exc, (TimeoutError, ConnectionError, httpx.TransportError)):
+                detail = "暂时无法查询交互结果入口" if payload.probe else "暂时无法连接交互结果服务"
+                raise HTTPException(503, detail) from None
             if payload.probe:
-                # A transient discovery error must not look like a result with
-                # no viewer. Keep authorization failures and absent Apps opaque.
-                if isinstance(exc, (TimeoutError, ConnectionError, httpx.TransportError)):
-                    raise HTTPException(503, "暂时无法查询交互结果入口") from None
                 return {"block": None}
             raise HTTPException(409, "无法打开此任务的交互结果，请核对原服务和文件是否仍可用。") from None
     if payload.probe:

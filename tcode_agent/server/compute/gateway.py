@@ -303,11 +303,16 @@ class Gateway(protocol.JobProtocol):
 
         execution = target.mapping["execution"]
         name = execution["resultTool"]
-        # A remote probe also initializes a new TLS client and lists tools.
-        # Keep the complete read below the shortest browser deadline (10 s).
-        timeout = 25000
+        remote_https = target.mapping.get("url", "").startswith("https://")
         if request.probe:
-            timeout = 8500 if target.mapping.get("url", "").startswith("https://") else 3500
+            # Discovery must finish within the browser's 10 s probe window.
+            timeout = 8500 if remote_https else 3500
+        elif remote_https and request.call is None and request.resource_uri:
+            # One deadline includes the TLS setup, tools/list and the bundled
+            # viewer document. Leave 5 s for delivery within readJobApp's 45 s.
+            timeout = 40000
+        else:
+            timeout = 25000
         async with asyncio.timeout(timeout / 1000), self._connection(target, context, timeout) as client:
             listing = await client.list_tools()
             verify_methods(target.mapping, listing)
