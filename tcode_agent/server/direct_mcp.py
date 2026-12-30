@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 import json
 import logging
@@ -10,11 +11,12 @@ import re
 from uuid import uuid4
 
 from fastapi import HTTPException
+import httpx
 
 from ..maintenance.runtime import foreground_allowed
 from ..mcp.site_targets import same_service
 from ..protocol.inference import digest
-from ..providers.site_transport import approved_mcp
+from ..providers.site_transport import HandshakeInterrupted, approved_mcp
 from ..types import ToolResult
 from .compute import mcp_config as registry
 from .compute.catalog import Rejected, business_fields, discovery_seconds, require
@@ -54,11 +56,68 @@ async def _methods(name, client):
     return [methods[key] for key in sorted(methods)]
 
 
+_FIRST_ATTEMPT_SECONDS = 8
+
+
+@asynccontextmanager
+async def _ready(name, row, timeout, recheck):
+    """Allow one fresh HTTPS session during read-only discovery, never across yield."""
+    url = row["url"]
+    if not url.startswith("https://"):
+        async with _client(row, timeout) as client:
+            async with asyncio.timeout(discovery_seconds(url)):
+                methods = await _methods(name, client)
+            yield client, methods
+        return
+
+    clock = asyncio.get_running_loop().time
+    start = clock()
+    deadline = start + discovery_seconds(url)
+    for attempt, end in enumerate((min(start + _FIRST_ATTEMPT_SECONDS, deadline), deadline), 1):
+        if attempt > 1:
+            recheck()
+        phase = "initialize"
+        try:
+            async with AsyncExitStack() as session:
+                async with asyncio.timeout_at(end):
+                    client = await session.enter_async_context(_client(row, timeout))
+                    phase = "list"
+                    methods = await _methods(name, client)
+                phase = "ready"
+                yield client, methods
+                return
+        except Exception as exc:
+            # A failed list can also surface when FastMCP closes the session.
+            # Once handed to the caller, even teardown errors must not reconnect.
+            if phase == "ready" or asyncio.current_task().cancelling():
+                raise
+            cause = exc.__cause__ if isinstance(exc, RuntimeError) and exc.__cause__ else exc
+            transient = isinstance(cause, (TimeoutError, HandshakeInterrupted, httpx.TimeoutException,
+                                           httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError))
+            retry = attempt == 1 and transient and clock() < deadline
+            log.warning("Direct MCP %s attempt=%d elapsed_ms=%d cause=%s retry=%s",
+                        phase, attempt, (clock() - start) * 1000, type(cause).__name__, retry)
+            if not retry:
+                raise
+
+
 async def _discover(name, row):
+    from .site_identity import is_admin, principal
+
+    def recheck():
+        actor = principal.get()
+        if not actor or not is_admin(actor.check()) or not available():
+            raise HTTPException(403, "请重新核对管理权限")
+        if registry.read(registry.registry()).get(name) != previous:
+            raise HTTPException(409, "检查期间服务配置已变化，请刷新后重试")
+
     try:
+        previous = registry.read(registry.registry()).get(name) if row["url"].startswith("https://") else None
         timeout = discovery_seconds(row["url"], per_call=True)
-        async with asyncio.timeout(discovery_seconds(row["url"])), _client(row, timeout) as client:
-            return await _methods(name, client)
+        async with asyncio.timeout(discovery_seconds(row["url"])), _ready(name, row, timeout, recheck) as (_, methods):
+            return methods
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(502, "无法核对直连工具，请检查服务名称、地址、站点令牌和工具声明。") from None
 
@@ -183,11 +242,12 @@ def _fresh(turn, name, revision):
 
 
 async def invoke(turn, tool, args, context):
-    """One list check and one tools/call, never a retry or a Job Protocol submission."""
+    """Revalidate before issuing at most one tools/call. No Job Protocol submission."""
     from .job_protocol import _errors
     from ..mcp.site_targets import current_catalog
 
     title = "站点工具"
+    attempted = False
     try:
         info = turn.direct.get(tool.id)
         require(info and current_catalog() is turn and context.session_id == turn.origin["session_id"]
@@ -214,10 +274,10 @@ async def invoke(turn, tool, args, context):
         # Stations allow up to 270 s for an actively streaming PDF batch.
         # Leave time for the bounded MCP response, never for another call.
         timeout = 290 if files else 40
-        async with asyncio.timeout(timeout + 10), _client(row, timeout) as client:
-            async with asyncio.timeout(discovery_seconds(row["url"])):
-                require(await _methods(name, client) == row[KIND]["tools"], 409)
+        async with asyncio.timeout(timeout + 10), _ready(name, row, timeout, guard) as (client, methods):
+            require(methods == row[KIND]["tools"], 409)
             guard()
+            attempted = True
             reply = await client.call_tool(info["tool"], args, raise_on_error=False)
         guard()
         if reply.is_error:
@@ -230,10 +290,12 @@ async def invoke(turn, tool, args, context):
             return ToolResult(title, json.dumps(data, ensure_ascii=False))
         from .direct_output import store
         return await store(access, reply, guard)
-    except TimeoutError:
-        return ToolResult(title, "", error="站点工具响应超时。请稍后再试。")
     except (HTTPException, Rejected, KeyError, StopIteration):
+        if attempted:
+            return ToolResult(title, "", error="无法核对结果或访问权限。请先核实，勿重复调用。")
         return ToolResult(title, "", error="工具、文件权限或登录状态已变化。请核对后重试。")
     except Exception as error:
-        log.warning("Direct MCP call failed (%s)", type(error).__name__)
-        return ToolResult(title, "", error="未能核对本站工具的返回结果，请检查连接或文件空间。")
+        log.warning("Direct MCP failed (attempted_call=%s, cause=%s)", attempted, type(error).__name__)
+        if attempted:
+            return ToolResult(title, "", error="未能确认本站工具的执行结果。请先核实，勿重复调用。")
+        return ToolResult(title, "", error="暂时无法连接或核对本站工具，尚未执行。请稍后再试。")

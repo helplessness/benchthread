@@ -139,6 +139,10 @@ def private_ca(kind):
     return _context(path, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
 
 
+class HandshakeInterrupted(httpx.ConnectError):
+    """Transport EOF/reset before HTTP. FastMCP flattens the original TLS cause."""
+
+
 class StationTransport(httpx.AsyncHTTPTransport):
     """One station client, one endpoint, no redirects or environment proxies."""
 
@@ -158,7 +162,20 @@ class StationTransport(httpx.AsyncHTTPTransport):
                 outbound = await pin_request(request, public_address)
         except (OSError, TimeoutError, ValueError):
             raise httpx.ConnectError("无法连接已授权的站点 MCP 地址", request=request) from None
-        response = await super().handle_async_request(outbound)
+        try:
+            response = await super().handle_async_request(outbound)
+        except httpx.ConnectError as exc:
+            # Tag only positive evidence of a lost connection. Certificate,
+            # endpoint policy and redirect errors must never authorize a retry.
+            cause = exc.__cause__
+            for _ in range(5):
+                if cause is None or isinstance(cause, ssl.SSLCertVerificationError):
+                    break
+                if isinstance(cause, (ssl.SSLEOFError, ConnectionResetError, ConnectionAbortedError)):
+                    raise HandshakeInterrupted("MCP handshake interrupted", request=request) from exc
+                # AnyIO may report an EOF with the underlying TLS error as context.
+                cause = cause.__cause__ or cause.__context__
+            raise
         if response.is_redirect:
             await response.aclose()
             raise httpx.ConnectError("站点 MCP 地址不能重定向", request=request)
