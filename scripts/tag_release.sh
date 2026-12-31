@@ -9,6 +9,7 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
+"${PYTHON_BIN:-python}" -B scripts/public_release.py --tree HEAD
 VERSION="$("${PYTHON_BIN:-python}" scripts/verify_release_artifacts.py --print-version)"
 TAG="v$VERSION"
 if git show-ref --verify --quiet "refs/tags/$TAG"; then
