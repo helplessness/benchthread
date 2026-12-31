@@ -1,5 +1,6 @@
 """Authenticated, read-only Artifact view over an administrator's published directory."""
 import hashlib
+import heapq
 import os
 import sqlite3
 import stat
@@ -138,12 +139,11 @@ def shared_directory_app(data_dir, service_id, source, readers, max_file_bytes, 
         return {'status': 'ok', 'mode': 'restricted', 'service_id': service_id, 'read_only': True,
                 'auth_mode': 'personal-tokens'}
 
-    @app.get('/api/v1/files')
-    def listing(directory_path: str = Query('', alias='directory', max_length=1024),
-                offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)):
-        entries = []
+    def visible_children(directory_path, name_prefix):
         with directory(directory_path) as fd, os.scandir(fd) as children:
             for entry in children:
+                if not entry.name.startswith(name_prefix):
+                    continue
                 path = f'{directory_path}/{entry.name}' if directory_path else entry.name
                 try:
                     checked(path)
@@ -151,15 +151,25 @@ def shared_directory_app(data_dir, service_id, source, readers, max_file_bytes, 
                     if stat.S_ISDIR(info.st_mode):
                         with directory(path):
                             pass
-                        entries.append(dict(path=path, kind='directory'))
+                        yield dict(path=path, kind='directory')
                     else:
-                        entries.append(dict(path=path, kind='file', artifact_id=version(path, info), size=info.st_size))
+                        yield dict(path=path, kind='file', artifact_id=version(path, info), size=info.st_size)
                 except (FileNotFoundError, HTTPException):
                     continue
-        entries.sort(key=lambda e: (e['kind'], e['path']))
+    @app.get('/api/v1/files')
+    def listing(directory_path: str = Query('', alias='directory', max_length=1024),
+                offset: int = Query(0, ge=0, le=2**31-1), limit: int = Query(50, ge=1, le=100),
+                name_prefix: str = Query('', max_length=255)):
+        if '/' in name_prefix or '\\' in name_prefix or not name_prefix.isprintable():
+            raise HTTPException(400, 'Invalid file name prefix')
+        # A live filesystem has no sorted index. Only keep enough candidates
+        # for this page plus the sentinel, and register references for this page alone.
+        entries = heapq.nsmallest(offset + limit + 1, visible_children(directory_path, name_prefix),
+                                  key=lambda e: (e['kind'], e['path']))
         page = entries[offset:offset+limit]
         remember(page)
-        return {'entries': page, 'next_offset': offset+limit if offset+limit < len(entries) else None}
+        return {'entries': page, 'next_offset': offset+limit if offset+limit < len(entries) else None,
+                **({'name_prefix': name_prefix} if name_prefix else {})}
 
     def read(path, expected=None, *, content=False):
         parent, _, name = checked(path).rpartition('/')

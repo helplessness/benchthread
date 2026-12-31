@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 from contextvars import ContextVar
 from contextlib import ExitStack, closing, contextmanager
+from itertools import chain, islice
 from pathlib import Path
 from uuid import uuid4
 
@@ -80,6 +81,10 @@ class _Store:
                        UNIQUE(bundle_id, relative_path))''')
             db.execute('''CREATE TABLE IF NOT EXISTS named_files (
                        path TEXT PRIMARY KEY, artifact_id TEXT NOT NULL UNIQUE REFERENCES files(artifact_id))''')
+            db.execute('CREATE INDEX IF NOT EXISTS file_names ON files(filename,artifact_id) WHERE bundle_id IS NULL')
+            db.execute('CREATE INDEX IF NOT EXISTS member_paths ON files(relative_path,artifact_id) WHERE relative_path IS NOT NULL')
+            db.execute("CREATE INDEX IF NOT EXISTS nested_names ON named_files(path) WHERE instr(path,'/')>0")
+            db.execute("CREATE INDEX IF NOT EXISTS nested_members ON files(relative_path,bundle_id) WHERE instr(relative_path,'/')>0")
             row = db.execute('SELECT id FROM identity').fetchone()
             self.service_id = row['id'] if row else service_id or f'artifact-{uuid4().hex}'
             if service_id is not None and service_id != self.service_id:
@@ -189,38 +194,60 @@ class _Store:
               AND ((f.bundle_id IS NULL AND f.filename=?) OR (b.ready=1 AND f.relative_path=?))
             LIMIT 2''', (path, path)).fetchall()
 
-    def _visible_files(self, db, *, artifact_id=None):
+    def _visible_file(self, db, artifact_id):
         return db.execute('''SELECT f.artifact_id, f.size,
             COALESCE(n.path, f.relative_path, f.filename) AS path
             FROM files f LEFT JOIN bundles b ON b.id=f.bundle_id
             LEFT JOIN named_files n ON n.artifact_id=f.artifact_id
             WHERE (f.bundle_id IS NULL OR b.ready=1)
-              AND (? IS NULL OR f.artifact_id=?)''', (artifact_id, artifact_id))
+              AND f.artifact_id=?''', (artifact_id,)).fetchone()
 
-    def list_files(self, directory, offset, limit):
+    def list_files(self, directory, offset, limit, name_prefix=''):
         prefix = self._checked_path(directory) + '/' if directory else ''
-        folders, entries = set(), []
+        if '/' in name_prefix or '\\' in name_prefix or not name_prefix.isprintable():
+            raise _Problem(400, 'Invalid file name prefix')
+        start = prefix + name_prefix
+        # Range scans use SQLite's binary path ordering. Treat '%' and '_' as literal characters.
+        params = {'low': start, 'high': start + chr(0x10ffff), 'child': len(prefix) + 1,
+                  'root': not directory, 'take': offset + limit + 1}
         with self._connection() as db:
-            # ponytail: the store caps total objects. Build one directory page from its bounded index.
-            for row in self._visible_files(db):
-                path = row['path']
-                if not path.startswith(prefix):
-                    continue
-                name, slash, _ = path[len(prefix):].partition('/')
-                if slash:
-                    folders.add(prefix + name)
-                elif name:
-                    entries.append({**dict(row), 'kind': 'file'})
-        entries.extend({'path': path, 'kind': 'directory'} for path in folders)
-        entries.sort(key=lambda item: (item['kind'], item['path'], item.get('artifact_id', '')))
-        end = offset + limit
-        return {'entries': entries[offset:end], 'next_offset': end if end < len(entries) else None}
+            # A plain upload has no parent path. Only named files and published
+            # bundle members can contribute folders. Never enumerate blob contents.
+            def nested(folders=False):
+                # Only these fixed fragments vary. User input stays bound in params.
+                return f'''
+                SELECT path,artifact_id FROM named_files WHERE path>=:low AND path<:high
+                  {"AND instr(path,'/')>0" if folders else ""}
+                UNION ALL
+                SELECT relative_path AS path,artifact_id FROM files f
+                WHERE relative_path>=:low AND relative_path<:high
+                  {"AND instr(relative_path,'/')>0" if folders else ""}
+                  AND EXISTS (SELECT 1 FROM bundles b WHERE b.id=f.bundle_id AND b.ready=1)
+                '''
+            folders = db.execute(f'''WITH nested AS ({nested(True)})
+                SELECT DISTINCT substr(path,1,:child+instr(substr(path,:child),'/')-2) AS folder
+                FROM nested WHERE instr(substr(path,:child),'/')>0
+                ORDER BY folder LIMIT :take''', params)
+            files = db.execute(f'''WITH nested AS ({nested()})
+                SELECT n.path AS path,n.artifact_id AS artifact_id,f.size AS size
+                FROM nested n JOIN files f ON f.artifact_id=n.artifact_id
+                WHERE instr(substr(n.path,:child),'/')=0
+                UNION ALL
+                SELECT filename,artifact_id,size FROM files f INDEXED BY file_names
+                WHERE :root AND bundle_id IS NULL AND filename>=:low AND filename<:high
+                  AND NOT EXISTS (SELECT 1 FROM named_files n WHERE n.artifact_id=f.artifact_id)
+                ORDER BY path,artifact_id LIMIT :take''', params)
+            rows = chain(folders, files)
+            page = [dict(kind='directory', path=row[0]) if len(row) == 1 else dict(kind='file', **row)
+                    for row in islice(rows, offset, offset + limit + 1)]
+        return {'entries': page[:limit], 'next_offset': offset + limit if len(page) > limit else None,
+                **({'name_prefix': name_prefix} if name_prefix else {})}
 
     def file_by_path(self, value, artifact_id=None):
         path = self._checked_path(value)
         if artifact_id:
             with self._connection() as db:
-                match = self._visible_files(db, artifact_id=artifact_id).fetchone()
+                match = self._visible_file(db, artifact_id)
             if match is None or match['path'] != path:
                 raise _Problem(404, 'File selection does not match the path')
             return self.file(artifact_id)
@@ -451,9 +478,9 @@ def _artifact_app(data_dir, service_id, token, max_file_bytes, max_store_bytes, 
         return store.file_by_path(path, artifact_id)
 
     @app.get('/api/v1/files')
-    def list_files(directory: str = Query('', max_length=1024), offset: int = Query(0, ge=0),
-                   limit: int = Query(50, ge=1, le=100)):
-        return store.list_files(directory, offset, limit)
+    def list_files(directory: str = Query('', max_length=1024), offset: int = Query(0, ge=0, le=2**31-1),
+                   limit: int = Query(50, ge=1, le=100), name_prefix: str = Query('', max_length=255)):
+        return store.list_files(directory, offset, limit, name_prefix)
 
     @app.put('/api/v1/files/by-path', status_code=201)
     def create_named_file(path: str, file: UploadFile = File(...)):
