@@ -1,6 +1,6 @@
 # 最小异步 MCP：整数求和（只收发 JSON）
 
-[server.py](server.py) 只依赖 FastMCP：提交先存到 SQLite 并返回任务 ID，后台循环再计算总和。BenchThread 侧的 [插件声明](plugin/async-targets.json) 将提交、按原号查回、状态和结果四个工具映射到异步流程。不需要文件 SDK、Artifact 服务或私有 TMCP。
+[server.py](server.py) 只依赖 FastMCP：提交先存到 SQLite 并返回任务 ID，后台循环再计算总和。BenchThread 侧的 [插件声明](plugin/async-targets.json) 映射提交、按原号查回、查询状态、读取结果和取消。不需要文件 SDK、Artifact 服务或私有 TMCP。
 
 ## 1. 启动第三方服务
 
@@ -16,10 +16,11 @@ JSON_ASYNC_DB="$PWD/.tcode/json-async-jobs.sqlite" .venv-json-mcp/bin/python exa
 
 - `submit_sum(request_id, tool, arguments)`：接收业务工具名 `sum_numbers` 和 `{"numbers":[1,2,3]}`，立即返回 `job_id`。重复的请求 ID 和参数只返回原任务 ID。
 - `lookup_sum(request_id)` 按原请求号取回同一个任务 ID，未查到时不提交。
-- `get_sum_status(job_id)`：返回 `queued` 或 `completed`。
+- `get_sum_status(job_id)` 返回 `queued`、`completed` 或 `cancelled`。
+- `cancel_sum(job_id)` 取消尚未执行的任务。可在启动时设置 `JSON_ASYNC_DELAY_SECONDS=45` 留出体验取消的时间，默认立即执行。
 - `get_sum_result(job_id)`：完成后读取已保存的结果 `{"sum":6}`，不会再次计算。
 
-重启时沿用数据库路径即可按原 ID 查询。SQLite 只是演示存储，实际可以复用已有任务系统。本例不实现取消和按请求 ID 找回丢失的受理回执；真实长计算应交给独立执行器，不要放在 SQLite 事务里。
+交互结果页只读取对应任务的数字与合计。重启时沿用数据库路径即可按原任务号或请求号查询。SQLite 用于演示，实际长计算应交给独立执行器。
 
 ## 2. 接入 BenchThread
 

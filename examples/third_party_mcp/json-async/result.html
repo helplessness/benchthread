@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>整数求和</title>
+  <style>
+    body { margin: 0; padding: 22px; font: 16px/1.6 system-ui, sans-serif; color: #152d24 }
+    header { color: #4a6b60; font-size: 14px } output { font-size: 42px; display: block; font-weight: 620 }
+    button { min-height: 46px; padding: 0 18px; border-radius: 24px; font: inherit; border: none; color: #07553f; background: #e3f3eb; margin-top: 18px }
+    button:disabled { opacity: .5 } p { color: #465f56; overflow-wrap: anywhere }
+  </style>
+</head>
+<body>
+  <header>整数求和 · 合计</header>
+  <output id="total">…</output>
+  <button id="show" disabled>查看原始数据</button>
+  <p id="inputs" role="status"></p>
+  <script>
+    const show = document.getElementById('show'), inputs = document.getElementById('inputs');
+    let job, initialized = false;
+    function send(request) { parent.postMessage({jsonrpc:'2.0', ...request}, '*'); }
+    function init() {
+      if (!initialized) send({id:1, method:'ui/initialize', params:{appInfo:{name:'Sum',version:'1.0.0'}, appCapabilities:{}, protocolVersion:'2026-01-26'}});
+    }
+    window.addEventListener('message', ({source, data}) => {
+      if (source !== parent || data?.jsonrpc !== '2.0') return;
+      if (data.id === 1 && data.result && !initialized) {
+        initialized = true;
+        clearInterval(retry);
+        send({method:'ui/notifications/initialized', params:{}});
+      } else if (data.method === 'ui/notifications/tool-input') {
+        job = data.params?.arguments?.job_id;
+        show.disabled = !job;
+      } else if (data.method === 'ui/notifications/tool-result') {
+        const value = data.params?.structuredContent?.sum;
+        document.getElementById('total').textContent = Number.isInteger(value) ? String(value) : '暂无结果';
+      } else if (data.id === 2 && (data.result || data.error)) {
+        const values = data.result?.structuredContent?.values;
+        inputs.textContent = Array.isArray(values) ? values.join(' + ') + ' = ' + document.getElementById('total').textContent : '无法读取数据，请核对原任务';
+        show.disabled = false;
+        show.textContent = '收起数据';
+      } else if (data.method === 'ui/resource-teardown') {
+        send({id:data.id, result:{}});
+      }
+    });
+    show.addEventListener('click', () => {
+      if (inputs.textContent) { inputs.textContent=''; show.textContent='查看原始数据'; return; }
+      show.disabled = true;
+      send({id:2, method:'tools/call', params:{name:'sum_inputs', arguments:{job_id:job}}});
+    });
+    const retry = setInterval(init, 1000);
+    init();
+  </script>
+</body>
+</html>
