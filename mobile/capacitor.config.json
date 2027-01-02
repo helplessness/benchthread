@@ -1,0 +1,13 @@
+{
+  "appId": "com.benchthread.mobile",
+  "appName": "BenchThread",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": false,
+    "adjustMarginsForEdgeToEdge": "disable",
+    "backgroundColor": "#F6F9F7",
+    "useLegacyBridge": false
+  },
+  "loggingBehavior": "none"
+}

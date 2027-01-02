@@ -1,0 +1,19 @@
+{
+  "name": "benchthread-mobile",
+  "private": true,
+  "version": "1.0.0",
+  "description": "BenchThread Android client for paired desktop sessions",
+  "scripts": {
+    "assets": "python3 bundle.py",
+    "sync": "npm run assets && cap sync android",
+    "build": "npm run sync && cd android && ./gradlew assembleRelease",
+    "postbuild": "python3 -B ../scripts/public_release.py --apk android/app/build/outputs/apk/release/*.apk"
+  },
+  "dependencies": {
+    "@capacitor/core": "7.6.11",
+    "@capacitor/android": "7.6.11"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "7.6.11"
+  }
+}

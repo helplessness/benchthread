@@ -1,0 +1,13 @@
+/node_modules/
+/.wrangler/
+/.dev.vars*
+/.env*
+/wrangler.deploy.json*
+/.route-*
+/dist/
+/worker.json
+/route.json
+/cloudflare.token
+/wrangler*.log
+/oauth*
+/local/
