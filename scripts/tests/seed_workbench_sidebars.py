@@ -294,7 +294,7 @@ async def populate(runtime):
     saved = PageStore(str(workspace), **owner).action(page["page_id"], session_id=session_id,
         revision_id=page["revision_id"], button_id="next", selections={"counts": 3, "guide": 1})
     saved.pop("request")
-    # A second reply with four independent, readable results exercises disclosure.
+    # More than three independent results in one reply, followed by two live views.
     pages = PageStore(str(workspace), **owner)
     supplementary = []
     for path, headings, excerpt in docs[:4]:
@@ -303,6 +303,24 @@ async def populate(runtime):
         })
         supplementary.append(page_block(pages.save(session_id=session_id, document=document,
                                                   request_id="guide-" + path.stem, style="manual")))
+    series = dict(id="chapters", type="chart", title="章节", unit="节",
+                  points=[dict(label=f"第{i}篇", value=len(titles)) for i, (_, titles, _) in enumerate(docs, 1)])
+    chart = {}
+    for kind in ("line", "bar"):
+        view = PageDocument.model_validate({"title": "各篇章节数", "sections": [dict(series, chart_type=kind)]})
+        chart = pages.save(session_id=session_id, document=view, request_id="chapters-" + kind, style="manual",
+                           page_id=chart.get("page_id", ""), base_revision_id=chart.get("revision_id", ""))
+    estimate = PageDocument.model_validate({
+        "title": "预计阅读时间",
+        "sections": [dict(id="reading", type="visualize", title="调整每篇分钟数",
+            html='<label>每篇分钟数<input id="minutes" type="range" min="1" max="30" value="5"></label>'
+                 '<label>本地备注<input id="comment" type="text" value="仅在此处预览"></label>'
+                 '<input id="extra" type="range" aria-label="隐藏参数" hidden>'
+                 '<p>阅读时间 <output id="duration">计算中</output></p>',
+            script=f"return {{text:{{duration:Number(values.minutes)*{len(docs)}+' 分钟'}}}};")],
+    })
+    views = [page_block(chart), page_block(pages.save(session_id=session_id, document=estimate,
+                                                     request_id="reading-time", style="manual"))]
     await SessionManager.bind_research_project(session_id, research_id=project, mode_source="user_confirmed", **owner)
 
     def attach(current):
@@ -316,7 +334,9 @@ async def populate(runtime):
         current.add_message("user", "把工作台文档按章节整理，我要对照原文。")
         current.add_message("assistant", "以下目录来自工作台的 Wiki 使用说明。", content_blocks=blocks)
         current.add_message("user", "单独看前四篇的摘要。")
-        current.add_message("assistant", "每一项都可以单独打开。", content_blocks=supplementary)
+        current.add_message("assistant", "这四篇的摘要如下。", content_blocks=supplementary)
+        current.add_message("user", "对比各篇章节数，再试算总阅读时间。")
+        current.add_message("assistant", "可以点选文档，或调整每篇所需的分钟数。", content_blocks=views)
         return True
 
     if not await SessionManager.mutate(session_id, attach, **owner):

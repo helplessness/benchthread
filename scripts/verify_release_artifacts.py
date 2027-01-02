@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import configparser
 import hashlib
 import json
 import stat
@@ -16,6 +17,13 @@ from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 
 from packaging.version import InvalidVersion, Version
+
+if __package__:
+    from .public_artifacts import Rejected, Scan
+    from .sync_web_assets import check_sources
+else:
+    from public_artifacts import Rejected, Scan
+    from sync_web_assets import check_sources
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,7 +102,13 @@ def verify_metadata() -> dict[str, str]:
     _require(project.get("license") == "MIT", "Python package license must be MIT")
     _require(project.get("readme") == "README.md", "Python package README metadata is missing")
     _require({"Documentation", "Issues", "Source"} <= set(project.get("urls") or {}), "Python project URLs are incomplete")
-    _require({"tcode", "tcode-server", "tcode-plugin"} <= set(project.get("scripts") or {}), "Python console scripts are incomplete")
+    _require({"tcode", "benchthread", "tcode-server", "tcode-plugin"} <= set(project.get("scripts") or {}), "Python console scripts are incomplete")
+    _require(all(project["scripts"][name] == "tcode_agent.cli:main" for name in ("tcode", "benchthread")),
+             "CLI aliases must use the shared entrypoint")
+    allowed = {"!.tcode/skills/" + name for name in json.loads((ROOT / "tcode_agent/skill/bundled.json").read_bytes())}
+    rules = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    _require({line for line in rules if line.startswith("!.tcode")} == allowed,
+             "Docker built-in skill exceptions must match bundled.json exactly")
 
     _require(npm.get("license") == "MIT", "npm package license must be MIT")
     _require(npm.get("sideEffects") is False, "npm package must declare sideEffects=false")
@@ -156,7 +170,8 @@ def _safe_names(names: set[str], *, label: str) -> None:
 def _runtime_files(names: Collection[str], read, label: str) -> dict[str, object]:
     """Compare every runtime module and asset, including lazy chunks and the vendored SDK."""
     expected = set()
-    prefixes = ("tcode_agent/server/static/", "tcode_agent/workflow/templates/",
+    prefixes = ("tcode_agent/server/static/", "tcode_agent/server/mobile/worker/",
+                "tcode_agent/workflow/templates/",
                 "packages/artifact-sdk/src/tcode_artifacts/")
     for prefix in prefixes:
         files = {p.relative_to(ROOT).as_posix() for p in (ROOT / prefix).rglob("*")
@@ -164,7 +179,11 @@ def _runtime_files(names: Collection[str], read, label: str) -> dict[str, object
         _require(bool(files), f"missing reference files in {prefix}")
         expected.update(files)
     expected.update(p.relative_to(ROOT).as_posix() for p in (ROOT / "tcode_agent").rglob("*.py"))
-    actual = {name for name in names if name.startswith(prefixes)
+    registry = "tcode_agent/skill/bundled.json"
+    bundled = "tcode_agent/skill/bundled/skills/"
+    expected.update({registry, "tcode.py"})
+    expected.update(bundled + name for name in json.loads((ROOT / registry).read_bytes()))
+    actual = {name for name in names if name.startswith((*prefixes, "tcode_agent/skill/bundled/")) or name in {registry, "tcode.py"}
               or (name.startswith("tcode_agent/") and name.endswith(".py"))}
     _require(actual == expected,
              f"{label} runtime mismatch: missing {sorted(expected - actual)}, extra {sorted(actual - expected)}")
@@ -173,7 +192,7 @@ def _runtime_files(names: Collection[str], read, label: str) -> dict[str, object
     for name in names:
         if name not in actual:
             continue
-        source = ROOT / name
+        source = ROOT / (".tcode/skills/" + name[len(bundled):] if name.startswith(bundled) else name)
         data = source.read_bytes()
         _require(not source.is_symlink() and data == read(name),
                  f"{label} content mismatch: {name}")
@@ -181,8 +200,20 @@ def _runtime_files(names: Collection[str], read, label: str) -> dict[str, object
     return {"runtime_count": len(actual), "runtime_sha256": hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()}
 
 
+def _public_contents(path: Path, kind: str) -> None:
+    scan = Scan()
+    try:
+        scan.archive(path, kind)
+        scan.finish()
+    except Rejected as exc:
+        raise ReleaseArtifactError(str(exc)) from None
+    except (OSError, ValueError, RuntimeError, tarfile.TarError, zipfile.BadZipFile, EOFError) as exc:
+        raise ReleaseArtifactError(f"cannot read {kind} safely ({type(exc).__name__})") from None
+
+
 def verify_wheel(path: Path, expected_version: str) -> dict[str, object]:
     _require(path.is_file() and path.suffix == ".whl", f"wheel does not exist: {path}")
+    _public_contents(path, "wheel")
     with zipfile.ZipFile(path) as archive:
         members = [m for m in archive.infolist() if not m.is_dir()]
         names = {m.filename for m in members}
@@ -192,10 +223,20 @@ def verify_wheel(path: Path, expected_version: str) -> dict[str, object]:
         metadata = [name for name in names if name.endswith(".dist-info/METADATA")]
         _require(len(metadata) == 1, "wheel must contain one METADATA file")
         _check_python_version("wheel", BytesParser().parsebytes(archive.read(metadata[0])).get("Version", ""), expected_version)
+        entrypoints = metadata[0].removesuffix("METADATA") + "entry_points.txt"
+        _require(entrypoints in names, "wheel console scripts are missing")
+        commands = configparser.ConfigParser(interpolation=None)
+        commands.read_string(archive.read(entrypoints).decode("utf-8"))
+        _require(all(commands.get("console_scripts", script, fallback="") == "tcode_agent.cli:main"
+                     for script in ("tcode", "benchthread")), "wheel CLI aliases are incomplete")
         runtime = _runtime_files(names, archive.read, "wheel")
 
     required = {
+        "tcode.py",
         "tcode_agent/__init__.py",
+        "tcode_agent/__main__.py",
+        "tcode_agent/cli.py",
+        "tcode_agent/acp/server.py",
         "tcode_agent/runtime/pdf_validation.py",
         "tcode_agent/protocol/schema/web-protocol-v1.schema.json",
         "tcode_agent/protocol/v2/schema/protocol.schema.json",
@@ -203,6 +244,9 @@ def verify_wheel(path: Path, expected_version: str) -> dict[str, object]:
         "tcode_agent/plugin_sdk/templates/python-plugin/plugin.json",
         "tcode_agent/server/static/index.html",
         "tcode_agent/server/static/desktop.html",
+        "tcode_agent/server/static/molstar.html",
+        "tcode_agent/server/static/phone.html",
+        "tcode_agent/server/mobile/gateway.py",
         "tcode_agent/external_harness/runtimes/opencode/README.md",
         "tcode_agent/external_harness/schema/harness-runtime-v2.schema.json",
         "tcode_agent/external_harness/provider.py",
@@ -235,6 +279,7 @@ def _strip_archive_root(names: set[str]) -> set[str]:
 
 def verify_sdist(path: Path, expected_version: str) -> dict[str, object]:
     _require(path.is_file() and path.name.endswith(".tar.gz"), f"sdist does not exist: {path}")
+    _public_contents(path, "sdist")
     with tarfile.open(path, mode="r:*") as archive:
         raw_names = _tar_names(archive)
         _safe_names(raw_names, label="sdist")
@@ -248,6 +293,8 @@ def verify_sdist(path: Path, expected_version: str) -> dict[str, object]:
         def contents(name):
             with archive.extractfile(entries[name]) as stream:
                 return stream.read()
+        _require("scripts/skill_build.py" in entries and contents("scripts/skill_build.py") ==
+                 (ROOT / "scripts/skill_build.py").read_bytes(), "sdist skill builder mismatch")
         runtime = _runtime_files(entries.keys(), contents, "sdist")
     names = _strip_archive_root(raw_names)
     required = {
@@ -255,6 +302,10 @@ def verify_sdist(path: Path, expected_version: str) -> dict[str, object]:
         "README.md",
         "VERSION",
         "pyproject.toml",
+        "tcode.py",
+        "tcode_agent/__main__.py",
+        "tcode_agent/cli.py",
+        "tcode_agent/acp/server.py",
         "tcode_agent/runtime/pdf_validation.py",
         "tcode_agent/protocol/v2/schema/protocol.schema.json",
         "tcode_agent/server/static/index.html",
@@ -266,6 +317,7 @@ def verify_sdist(path: Path, expected_version: str) -> dict[str, object]:
 
 def verify_npm_tarball(path: Path, expected_version: str) -> dict[str, object]:
     _require(path.is_file() and path.suffix == ".tgz", f"npm tarball does not exist: {path}")
+    _public_contents(path, "npm")
     required = {
         "package/package.json",
         "package/README.md",
@@ -295,6 +347,11 @@ def main() -> int:
     parser.add_argument("--npm-tarball", type=Path)
     parser.add_argument("--print-version", action="store_true", help="only print the validated release version")
     args = parser.parse_args()
+    if args.wheel or args.sdist:
+        try:
+            check_sources(ROOT)
+        except ValueError as exc:
+            raise ReleaseArtifactError(str(exc)) from exc
 
     metadata = verify_metadata()
     report: dict[str, object] = {"schema": "tcode.release-artifacts.v1", "metadata": metadata}

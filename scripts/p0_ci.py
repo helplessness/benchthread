@@ -15,29 +15,39 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ".github/workflows/protocol-v2.yml"
+# Test dependencies outside pytest's default test_*.py collection.
+PUBLIC_TEST_INPUTS = """
+tests/conftest.py tests/p1a/fixtures/phone-window.cjs
+mobile/route_directory.py mobile/worker/worker.example.json
+scripts/public_artifacts.py scripts/public_release.py scripts/install_public_hooks.py
+scripts/tests/research_schedule_benchmark.py scripts/tests/research_test_channel.py
+evals/graders/research_decision.py evals/research_discovery.py
+""".split()
 # One-file changes exercise both event filters independently.
-SAMPLES = """compose.yaml Dockerfile scripts/start_web.sh scripts/load_tcode_env.sh
+SAMPLES = PUBLIC_TEST_INPUTS + """compose.yaml Dockerfile scripts/start_web.sh scripts/load_tcode_env.sh
 scripts/p0_ci.py desktop/main.cjs web/src/api/sessions.ts desktop/test/p0.test.cjs
 tcode_agent/server/static/index.html packages/artifact-sdk/pyproject.toml
 packaging/desktop_manifest.py packaging/tcode-backend.spec
 desktop/scripts/build-backend-mac.sh packages/artifact-sdk/tests/test_compute_worker.py
-tcode_agent/artifact_transport.py examples/third_party_mcp/server.py
+tcode_agent/artifact_transport.py examples/third_party_mcp/remote_server.py
 tcode_agent/cli.py tests/p0/test_entrypoints.py tests/test_runtime_boundaries.py
 plugins/paper_research_workflow/plugin.py config/templates/mcp_agent_config.example.json
 pyproject.toml requirements.lock .gitignore docs/RUNNING.md""".split() + [WORKFLOW] + [
     f"tcode_agent/{name}" for name in """
     server/launcher.py server/side_chat_context.py server/project_roots.py
-    checkpoint/state.py workspace_lifecycle.py workspace/file_transfer.py
-    mcp/manager_auto.py protocol/events.py runtime/task_runtime_db.py
+    checkpoint/manager.py workspace_lifecycle.py workspace/file_transfer.py
+    mcp/manager_auto.py protocol/models.py runtime/task_runtime_db.py
     runtime/shared_tracker.py tools/builtin/context_expand.py maintenance/guard.py
     agent/agent.py swarm/builder.py session/events.py research/pack_importer.py
-    memory/scoped.py learning/store.py evidence/store.py ontology_host.py
-    ontology_core/store.py skill/loader.py context/manager.py team/store.py
-    harness/prompt_builder.py scheduled_tasks/service.py workflow/engine.py""".split()
+    memory/scoped.py learning/manager.py evidence/store.py ontology_host.py
+    ontology_core/bundle.py skill/manager.py context/engine.py team/registry.py
+    harness/prompt_builder.py scheduled_tasks/service.py workflow/executor.py""".split()
 ]
 COMMANDS = {
     "contract": ("python scripts/p0_ci.py preflight", "python scripts/p0_ci.py compose",
-                 "python -m pytest -q", "python scripts/generate_web_protocol.py --check"),
+                 "python -m pytest -q", "python scripts/p0_ci.py acceptance",
+                 "python scripts/generate_web_protocol.py --check",
+                 "python scripts/dsh.py contracts --check"),
     "web": ("npm run check:stage4", "npm test", "npm run build",
             "diff -qr -x .DS_Store dist ../tcode_agent/server/static"),
     "desktop": ("npm test",),
@@ -101,9 +111,17 @@ def check_collection(required, tracked, ignored, nodes):
     check(not required - tracked, f"untracked inputs: {sorted(required - tracked)}")
     check(nodes, "empty collection")
     collected = {n.split("::", 1)[0] for n in nodes}
-    missing = {p for p in required if Path(p).name.startswith("test_")} - collected
+    missing = {p for p in required if p.startswith("tests/") and Path(p).name.startswith("test_")} - collected
     check(not missing, f"not collected: {sorted(missing)}")
     check(not collected - tracked, f"local-only tests: {sorted(collected - tracked)}")
+
+
+def acceptance_paths():
+    tools = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]
+    paths = tools["benchthread"]["tests"]["acceptance"]
+    check({"tests/p1a", "tests/p1b", "tests/acceptance", "tests/test_cli_acp.py"} <= set(paths),
+          "missing desktop, site, scenario or CLI acceptance")
+    return paths
 
 
 def preflight():
@@ -112,15 +130,14 @@ def preflight():
     workflow = yaml.load((ROOT / WORKFLOW).read_text(), Loader=yaml.BaseLoader)
     paths = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["pytest"]["ini_options"]["testpaths"]
     check("tests/p0" in paths, "P0 directory missing from pytest defaults")
-    required = {p for p in paths if p.endswith(".py")}
+    acceptance = acceptance_paths()
+    required = {p for p in paths + acceptance if p.endswith(".py")}
     required.update(f"tests/p0/{p}.py" for p in (
         "conftest", "test_ci", "test_entrypoints", "test_inventory", "test_recovery",
         "test_research", "test_sessions", "test_tasks", "test_lifecycle",
     ))
-    check("tests/p1a" in paths, "desktop acceptance missing from pytest defaults")
-    check("tests/p1b" in paths, "site acceptance missing from pytest defaults")
-    for suite in ("p0", "p1a", "p1b"):
-        required.update(str(p.relative_to(ROOT)) for p in (ROOT / "tests" / suite).glob("*.py"))
+    for suite in ("p0", "p1a", "p1b", "acceptance"):
+        required.update(p.relative_to(ROOT).as_posix() for p in (ROOT / "tests" / suite).glob("*.py"))
     required.update(f"tests/p1a/{p}.py" for p in (
         "conftest", "test_local", "test_bridges", "test_drafts", "test_knowledge",
         "test_memory", "test_relocate", "test_workflows",
@@ -133,6 +150,21 @@ def preflight():
         "desktop_authorization", "registration", "server_discovery", "site_boundary",
         "site_history", "site_identity", "site_policy", "site_wiki",
     ))
+    required.update(PUBLIC_TEST_INPUTS)
+    required.update([
+        "scripts/dsh.py", "scripts/generate_web_protocol.py", "tests/p0/test_dsh.py",
+        "scripts/public_policy.py", "scripts/dshlib/common.py", "scripts/dshlib/sdk_readiness.py",
+        "scripts/dshlib/test_runner.py", "scripts/sync_web_assets.py",
+        "examples/agent-backend-adapter/test_backend.py", "examples/harness-adapter/tests/test_adapter.py",
+        "evals/run_eval.py", "evals/run_general_agent_eval.py", "evals/run_team_orchestration_eval.py",
+        "evals/datasets/source_receipts_smoke.jsonl", "evals/datasets/approval_trace_smoke.jsonl",
+        "tcode_agent/plugins/contracts/plugin_api_v1.json",
+        "tcode_agent/plugins/contracts/plugin_sdk_v1_readiness.json",
+        "tcode_agent/plugins/contracts/provider_api_internal_v1.json",
+        "tcode_agent/protocol/schema/web-protocol-v1.schema.json",
+        "tcode_agent/protocol/v2/schema/protocol.schema.json",
+        "web/src/api/generated/protocol.ts", "web/src/protocol/generated.ts",
+    ])
     required.update(["desktop/server-connections.cjs",
                      "desktop/site-store.cjs", "desktop/site-transport.cjs",
                      "desktop/test/site-connections.test.cjs", "web/src/siteSession.ts",
@@ -154,6 +186,8 @@ def preflight():
                      "desktop/test/p0.test.cjs", "desktop/backend.sh", "desktop/backend.cjs",
                      "desktop/scripts/p0-recovery.cjs", "desktop/scripts/p0-restart.cjs",
                      "desktop/scripts/workspace-isolation-e2e.cjs"])
+    missing = sorted(p for p in required if not (ROOT / p).is_file())
+    check(not missing, f"missing inputs: {missing}")
     tracked = set(run("git", "ls-files").splitlines())
     result = subprocess.run(["git", "check-ignore", "--no-index", "-v", "--", *sorted(required)],
                             cwd=ROOT, capture_output=True, text=True)
@@ -163,8 +197,13 @@ def preflight():
     subprocess.run(["bash", "-n", "scripts/start_web.sh"], cwd=ROOT, check=True)
     subprocess.run(["bash", "-n", "scripts/load_tcode_env.sh"], cwd=ROOT, check=True)
     subprocess.run(["bash", "-n", "scripts/start_desktop.sh"], cwd=ROOT, check=True)
-    nodes = [line for line in run(sys.executable, "-m", "pytest", "--collect-only", "-q").splitlines()
-             if line.startswith("tests/") and "::" in line]
+    def collect(*targets):
+        output = run(sys.executable, "-m", "pytest", "--collect-only", "-q", *targets)
+        return [line for line in output.splitlines() if line.startswith("tests/") and "::" in line]
+
+    default, extra = collect(), collect(*acceptance)
+    check(default and extra and not set(default).intersection(extra), "empty or overlapping CI suites")
+    nodes = default + extra
     check_collection(required, tracked, ignored, nodes)
     return {**routing(workflow, SAMPLES + list(required)), "collection": nodes, "count": len(nodes),
             "tracked": {p: sha((ROOT / p).read_bytes()) for p in sorted(required)}}
@@ -244,9 +283,11 @@ def compose():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["preflight", "compose"])
+    parser.add_argument("mode", choices=["preflight", "compose", "acceptance"])
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
+    if args.mode == "acceptance":
+        raise SystemExit(subprocess.call([sys.executable, "-m", "pytest", "-q", *acceptance_paths()], cwd=ROOT))
     revision = run("git", "rev-parse", "HEAD")
     base = run("git", "rev-list", "--parents", "-n", "1", "HEAD").split()
     diff = subprocess.check_output(["git", "diff", "--no-ext-diff", "--binary",

@@ -20,15 +20,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Sequence
 
-if __package__:
-    from .common import atomic_write_text, repo_root
-else:
-    from common import atomic_write_text, repo_root
+if not __package__:
+    # The unittest discovery worker also runs this file directly.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from scripts.dshlib.common import atomic_write_text, repo_root
 
 
 REPORT_SCHEMA = "tcode.bounded-unittest-report.v1"
-_WORKER_LIST_PREFIX = "TCODE_BOUNDED_TEST_IDS="
 _OUTPUT_TAIL_CHARS = 16_000
+TIERS = ("quick", "core", "full")
+_QUICK = ("tests.p0.test_ci", "tests.p0.test_dsh", "tests.p0.test_public_release")
+# Only the indicated modules are imported for an opt-in run. The matching
+# pytest mark selects the cases within them, leaving ordinary tests alone.
+_SPECIAL = {
+    "upgrade_snapshot": (
+        ("tests.p0.test_research_upgrade",),
+        ("RESEARCH_COMPAT_ROOT", "RESEARCH_R4_ROOT", "RESEARCH_R8_ROOT",
+         "RESEARCH_R12_ROOT", "RESEARCH_R16_ROOT", "RESEARCH_R20_ROOT"),
+    ),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,22 +62,38 @@ class ProcessOutcome:
 def _discover_test_modules(
     project_root: Path, *, framework: str, includes: Sequence[str],
 ) -> list[str]:
-    """静态发现有界运行目标，pytest 默认使用仓库配置的测试路径。"""
-    if framework == "unittest":
-        return [
-            f"tests.{path.stem}"
-            for path in sorted((project_root / "tests").glob("test_*.py"))
-            if path.is_file()
-        ]
-
+    """两个框架共用公开测试清单。只有明确点名模块时才允许加载本地测试。"""
     settings = project_root / "pyproject.toml"
-    paths = ["tests"]
+    paths: list[str] = []
     if settings.is_file():
         with settings.open("rb") as stream:
-            options = tomllib.load(stream).get("tool", {}).get("pytest", {}).get("ini_options", {})
-        paths = list(options.get("testpaths") or paths)
-    if any(pattern.startswith("tests.") for pattern in includes):
-        paths.append("tests")
+            tools = tomllib.load(stream).get("tool", {})
+        paths.extend(tools.get("pytest", {}).get("ini_options", {}).get("testpaths") or [])
+        paths.extend(tools.get("benchthread", {}).get("tests", {}).get("acceptance", []))
+    if not paths and not includes:
+        raise ValueError("pyproject.toml 缺少公开测试路径 testpaths")
+    for pattern in includes:
+        parts = pattern.split(".")
+        if parts[0] != "tests":
+            continue
+        # unittest 可以在完整模块名后指定类和方法。
+        for end, part in enumerate(parts[1:], 2):
+            if not part.isidentifier():
+                break
+            if framework != "unittest" and end != len(parts):
+                continue
+            if not (part.startswith("test_") or part.endswith("_test")):
+                continue
+            candidate = Path(*parts[:end]).with_suffix(".py")
+            if (project_root / candidate).is_file():
+                paths.append(candidate.as_posix())
+                break
+
+    # A full run must not silently lose modules from the configured suite.
+    if not includes:
+        missing = [p for p in paths if not (project_root / p).exists()]
+        if missing:
+            raise ValueError(f"pytest 配置的测试路径缺失：{', '.join(missing)}")
 
     files: set[Path] = set()
     for location in paths:
@@ -93,8 +120,8 @@ def _select_modules(
 ) -> list[str]:
     """应用 include/exclude 规则选择待加载测试模块。
 
-    include 可直接指向模块，也可指向该模块下的类或方法；后者在 test
-    粒度展开后会再次精确过滤。exclude 若直接命中模块则跳过整个模块。
+    test 粒度下先选择方法所属模块，展开后再对方法进行精确过滤。
+    exclude 若直接命中模块则跳过整个模块。
     """
 
     selected: list[str] = []
@@ -269,6 +296,7 @@ def _target_command(
     target: str,
     module: str,
     project_root: Path,
+    marker: str = "",
 ) -> list[str]:
     """构造 unittest 或 pytest 的无 shell 隔离执行命令。
 
@@ -277,6 +305,7 @@ def _target_command(
         target: unittest 模块名或具体测试标识。
         module: 目标所属的 Python 测试模块名。
         project_root: 用于解析 pytest 文件路径的仓库根目录。
+        marker: pytest 用例筛选表达式。
 
     返回:
         可直接交给 ``subprocess`` 的命令参数列表。
@@ -284,13 +313,18 @@ def _target_command(
 
     if framework == "pytest":
         module_path = project_root.joinpath(*module.split(".")).with_suffix(".py")
-        return [sys.executable, "-m", "pytest", "-q", str(module_path)]
+        selector = ["-m", marker] if marker else []
+        return [sys.executable, "-m", "pytest", "-q", *selector, str(module_path)]
     return [sys.executable, "-m", "unittest", "-v", target]
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     """登记有界测试协调器的参数。"""
 
+    parser.add_argument("--tier", choices=(*TIERS, *_SPECIAL),
+                        help="pytest 默认 quick，单独用 --include 仅运行指定模块，完整回归用 full")
+    parser.add_argument("--list", action="store_true", dest="list_only",
+                        help="只列出模块和筛选条件，不导入测试或启动子进程")
     parser.add_argument(
         "--granularity",
         choices=("module", "test"),
@@ -300,20 +334,20 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--framework",
         choices=("unittest", "pytest"),
-        default="unittest",
-        help="pytest 仅支持 module 粒度，并要求当前 Python 已安装 pytest",
+        default="pytest",
+        help="默认使用 pytest 的 module 粒度。使用 unittest 时需通过 --include 选择目标",
     )
     parser.add_argument(
         "--include",
         action="append",
         default=[],
-        help="可重复提供的 shell 风格包含模式",
+        help="匹配测试模块的 shell 模式，test 粒度也可匹配方法。每个模式都须命中目标",
     )
     parser.add_argument(
         "--exclude",
         action="append",
         default=[],
-        help="可重复提供的 shell 风格排除模式",
+        help="从 --include 选定的模块中排除匹配目标，可重复提供",
     )
     parser.add_argument("--target-timeout-seconds", type=float, default=180.0)
     parser.add_argument("--discovery-timeout-seconds", type=float, default=30.0)
@@ -334,6 +368,50 @@ def _validate_positive_timeout(value: float, name: str) -> float:
     return normalized
 
 
+def _test_plan(project_root: Path, args: argparse.Namespace) -> tuple[str, list[str], str]:
+    """Resolve public tiers before discovery. A named tier may never be silently narrowed."""
+    if args.exclude and not args.include:
+        raise ValueError("--exclude 必须配合 --include 使用，避免意外运行全部模块")
+    if args.framework == "unittest":
+        if args.tier:
+            raise ValueError("--tier 仅适用于 pytest")
+        if not args.include:
+            raise ValueError("unittest 需要通过 --include 选择测试目标")
+        tier = "unittest"
+    else:
+        tier = args.tier or ("targeted" if args.include else "quick")
+    if args.tier and args.exclude:
+        raise ValueError("分级回归不能用 --exclude 缩小范围，请改用 --include 指定模块")
+    if tier in ("full", *_SPECIAL) and args.include:
+        raise ValueError(f"{tier} 不能与 --include 一起使用")
+
+    explicit = args.include if tier in ("targeted", "unittest") else ()
+    available = _discover_test_modules(project_root, framework=args.framework, includes=explicit)
+    marker = ""
+    if tier in _SPECIAL:
+        includes, variables = _SPECIAL[tier]
+        missing = [name for name in variables if not os.environ.get(name)]
+        if not args.list_only and missing:
+            if len(missing) == len(variables):
+                raise ValueError(f"{tier} 需要设置至少一个环境变量：{', '.join(variables)}")
+            print(f"[dsh:test] 缺少以下历史快照，对应用例会跳过：{', '.join(missing)}", file=sys.stderr)
+        marker = tier
+    elif tier in ("quick", "core", "targeted"):
+        base = {"quick": _QUICK, "core": ("tests.p0.*",), "targeted": ()}[tier]
+        includes = (*base, *args.include)
+        marker = f"not ({' or '.join(_SPECIAL)})"
+    else:
+        includes = tuple(args.include)
+    modules = _select_modules(available, includes=includes, excludes=args.exclude)
+    if args.granularity == "module":
+        unmatched = [p for p in includes if not any(fnmatch.fnmatchcase(m, p) for m in modules)]
+        if unmatched:
+            raise ValueError(f"未匹配到测试模块：{', '.join(unmatched)}")
+    if not modules:
+        raise ValueError("没有匹配的测试模块")
+    return tier, modules, marker
+
+
 def _run_coordinator(args: argparse.Namespace) -> int:
     """按指定粒度协调隔离测试、总截止时间和最终报告。"""
 
@@ -349,11 +427,11 @@ def _run_coordinator(args: argparse.Namespace) -> int:
     total_timeout = _validate_positive_timeout(
         args.total_timeout_seconds, "total timeout"
     )
-    modules = _select_modules(
-        _discover_test_modules(project_root, framework=args.framework, includes=args.include),
-        includes=tuple(args.include),
-        excludes=tuple(args.exclude),
-    )
+    tier, modules, marker = _test_plan(project_root, args)
+    print(f"[dsh:test] tier={tier} modules={len(modules)} marker={marker or 'all'}", flush=True)
+    if args.list_only:
+        print("\n".join(modules))
+        return 0
     started_wall = datetime.now(timezone.utc)
     started_monotonic = time.monotonic()
     deadline = started_monotonic + total_timeout
@@ -392,18 +470,26 @@ def _run_coordinator(args: argparse.Namespace) -> int:
                     continue
                 targets.append((module, test_id))
 
+    # Discovery errors and timeouts already have their own report.
+    if args.granularity == "test" and args.include and not records and not stopped_by_total_timeout:
+        selected = {name for pair in targets for name in pair}
+        unmatched = [p for p in args.include if not any(fnmatch.fnmatchcase(name, p) for name in selected)]
+        if unmatched:
+            raise ValueError(f"--include 未匹配到 {args.granularity} 粒度的测试目标：{', '.join(unmatched)}")
+
     for module, target in targets:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             stopped_by_total_timeout = True
             break
-        print(f"[bounded-unittest] running {target}", flush=True)
+        print(f"[dsh:test] running {target}", flush=True)
         outcome = _run_process(
             _target_command(
                 framework=args.framework,
                 target=target,
                 module=module,
                 project_root=project_root,
+                marker=marker,
             ),
             cwd=project_root,
             timeout_seconds=min(target_timeout, remaining),
@@ -434,6 +520,7 @@ def _run_coordinator(args: argparse.Namespace) -> int:
         "schema": REPORT_SCHEMA,
         "success": success,
         "framework": args.framework,
+        "tier": tier,
         "granularity": args.granularity,
         "started_at": started_wall.isoformat(),
         "finished_at": finished_wall.isoformat(),
@@ -447,6 +534,7 @@ def _run_coordinator(args: argparse.Namespace) -> int:
         "filters": {
             "include": list(args.include),
             "exclude": list(args.exclude),
+            "marker": marker,
         },
         "selected_module_count": len(modules),
         "scheduled_target_count": len(targets),
@@ -462,7 +550,7 @@ def _run_coordinator(args: argparse.Namespace) -> int:
         report_path = project_root / report_path
     atomic_write_text(report_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     print(
-        "[bounded-unittest] "
+        f"[dsh:test] tier={tier} unit={args.granularity} "
         f"success={success} passed={counts['passed']} failed={counts['failed']} "
         f"timeout={counts['timeout']} report={report_path}",
         flush=True,
@@ -489,16 +577,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--worker-output", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.worker_list:
+        if args.worker_output is None:
+            parser.error("--worker-list requires --worker-output")
         try:
             test_ids = _list_test_ids(str(args.worker_list))
         except Exception as exc:
             print(f"测试枚举失败: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
         payload = json.dumps(test_ids, ensure_ascii=False)
-        if args.worker_output is None:
-            print(f"{_WORKER_LIST_PREFIX}{payload}", flush=True)
-        else:
-            args.worker_output.write_text(payload, encoding="utf-8")
+        args.worker_output.write_text(payload, encoding="utf-8")
         return 0
     return run(args)
 

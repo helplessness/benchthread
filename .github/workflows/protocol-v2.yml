@@ -7,6 +7,8 @@ on:
       - "tests/**"
       - "web/**"
       - "desktop/**"
+      - "mobile/route_directory.py"
+      - "mobile/worker/worker.example.json"
       - "plugins/**"
       - "config/**"
       - "scripts/**"
@@ -34,6 +36,8 @@ on:
       - "tests/**"
       - "web/**"
       - "desktop/**"
+      - "mobile/route_directory.py"
+      - "mobile/worker/worker.example.json"
       - "plugins/**"
       - "config/**"
       - "scripts/**"
@@ -90,6 +94,8 @@ jobs:
       - run: python scripts/dsh.py contracts --check
       - name: Check public Python regressions
         run: python -m pytest -q
+      - name: Check desktop, site, CLI and scenario acceptance
+        run: python scripts/p0_ci.py acceptance
       - run: >-
           PYTHONPATH=.:examples/agent-backend-adapter
           python examples/agent-backend-adapter/test_backend.py
@@ -131,6 +137,7 @@ jobs:
       - run: npm run check:stage4
       - run: npm test
       - run: npm run build
+      - run: python -B ../scripts/public_release.py --directory dist
       - run: diff -qr -x .DS_Store dist ../tcode_agent/server/static
 
   desktop:

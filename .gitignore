@@ -31,6 +31,9 @@ build/release/
 dist/tcode-backend/
 desktop/release/
 desktop/assets/icon.icns
+# Local logo palette originals and previews (not the active app icons).
+/desktop/brand/
+/docs/brand/
 
 # IDE
 .idea/
@@ -63,6 +66,25 @@ node_modules/
 *.key
 *.p12
 *.pfx
+*.jks
+*.keystore
+*.mobileprovision
+*.sqlite-journal
+*.sqlite3-journal
+*.db-journal
+.dev.vars
+.dev.vars.*
+.wrangler/
+.envrc
+.netrc
+.pypirc
+.npmrc
+credentials.json
+service-account.json
+service_account.json
+signing.properties
+key.properties
+local.properties
 *.sqlite
 *.sqlite3
 *.db
@@ -91,30 +113,45 @@ mcp.*.local.json
 .tcode-local/
 /.tcode-local copy/
 /tests/*
+!/tests/conftest.py
 !/tests/p0/
 /tests/p0/*
 !/tests/p0/*.py
+!/tests/acceptance/
+/tests/acceptance/*
+!/tests/acceptance/test_*.py
 !/tests/p1a/
 /tests/p1a/*
 !/tests/p1a/*.py
+!/tests/p1a/fixtures/
+/tests/p1a/fixtures/*
+!/tests/p1a/fixtures/phone-window.cjs
 !/tests/p1b/
 /tests/p1b/*
 !/tests/p1b/*.py
 !/tests/test_plugin_panels.py
+!/tests/test_cli_acp.py
 !/tests/test_temporary_workflow.py
-!/tests/test_scheduled_notifications.py
-!/tests/test_turn_model_calls.py
 !/tests/test_async_resume.py
 !/tests/test_goal_mode.py
 !/tests/test_goal_research.py
+!/tests/test_goal_async_results.py
 !/tests/test_goal_tool_review.py
+# 仅放行公开回归。内部研究专用测试由 /tests/* 默认排除。
+!/tests/test_research_continuation.py
+!/tests/test_research_routes.py
+!/tests/test_research_decision.py
+!/tests/test_research_runtime.py
+!/tests/test_research_method_reviews.py
+!/tests/test_research_discovery.py
+!/tests/test_research_execution.py
 !/tests/test_tool_execution_safety.py
 !/tests/test_runtime_boundaries.py
 !/tests/test_agent_scheduling.py
-!/tests/test_proactive_scheduling.py
 !/tests/test_parallel_browser.py
 !/tests/test_gui_parallel.py
 !/tests/test_gui_dataflow.py
+!/tests/test_gui_perception.py
 # 生产运行配置可能包含密码、Token 和代理凭据，只提交 examples 下的模板。
 config/sandbox_production.env
 
@@ -147,11 +184,13 @@ server.log
 server.pid
 agent_workspace/
 /docs_my/
-# 仅发布安装和首次配置指南，内部材料保存在仓库外。
+# 仅发布指定指南，内部材料保存在仓库外。
 /docs/*
 !/docs/README.md
 !/docs/RUNNING.md
+!/docs/CLI.md
 !/docs/CONFIGURATION.md
+!/docs/SITE-IDENTITY.md
 !/docs/Windows-Web快速启动.md
 !/docs/RESEARCH-SETUP.md
 /desktop/scripts/rsi-live-e2e.cjs
@@ -170,10 +209,18 @@ agent_workspace/
 /plugins/enzyme_reaction_discovery/tests/
 /plugins/enzyme_reaction_discovery/examples/ERD-CARD-001-羧乙基精氨酸合酶.md
 /plugins/protein_research/examples/
+# 与 scripts/public_policy.py 保持一致，只放行经审查的公开研究评测模块。
+/evals/research_*
+!/evals/research_discovery.py
+/evals/run_research_eval.py
+/evals/core/research_*
+/evals/graders/research_*
+!/evals/graders/research_decision.py
 /evals/fixtures/enzyme_retrieval_reliability_v1.json
 /tcode_agent/workflow/templates/private-wfd-*.json
 
 # 本地发布备份不能进入仓库。
+benchthread-services/
 /tcode-pre-public-backup.*/
 /tcode-pre-rewrite-backup.*/
 *.bundle

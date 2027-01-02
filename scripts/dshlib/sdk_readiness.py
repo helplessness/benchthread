@@ -269,7 +269,14 @@ def plugin_sdk_v1_readiness_document(root: Path) -> dict[str, Any]:
 
 def plugin_sdk_public_contract(path: Path, readiness: dict[str, Any]) -> dict[str, Any]:
     """Keep curated contract policy and derive fields already declared in the SDK."""
-    contract = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        contract = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{path.name} 不是有效的 UTF-8 JSON，请核对版本库中的契约源文件") from exc
+    if not isinstance(contract, dict) or not all(
+        isinstance(contract.get(key), dict) for key in ("manifest", "public_context")
+    ):
+        raise ValueError(f"{path.name} 缺少有效的 manifest 或 public_context，请核对版本库中的契约源文件")
     contract.update(
         api_version=plugin_sdk.PLUGIN_API_VERSION,
         sdk_version=plugin_sdk.PLUGIN_SDK_VERSION,

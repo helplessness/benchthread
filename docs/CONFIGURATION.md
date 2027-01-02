@@ -44,6 +44,41 @@
 - 每轮最多四个本机附件。文本为 UTF-8，每份最多 96,000 字节。仅当 `vision` 和模型图片能力均已开启时可附一张 PNG 并指定区域。服务不会自动截图。`tools` 允许提出新建报告的建议，仍需本机另行确认，核对工作区、文件名与待写入的正文后，点「允许写入一次」仅可在工作区根目录新建一个 Markdown、文本、CSV 或 TSV 文件。不会自动覆盖、执行命令或远控电脑。
 - 站点推理不启用辅助建议、压缩或自动提取。需要完整本机工具时主动切回「我的模型」，核对接收方及后续历史范围。遇到中断先查看「上次结果」并检查本机文件。状态待核实期间不要重复发送。切换或撤权不会撤销已执行的本机操作。
 
+### 仅使用 OpenCode Go 订阅
+
+适用于希望沿用本机 OpenCode 登录、让 BenchThread 继续执行工具和管理任务的单用户实例。模型请求发往 OpenCode 云端，仍会消耗套餐额度。发送的内容可能包括工具结果、截图、研究材料和选作向量索引的文本。请先确认工作区及材料允许发往该服务。
+
+1. 在 OpenCode 中登录并选定已订阅的工作区。在 [Go subscription](https://opencode.ai/docs/console/go/#usage-beyond-limits) 关闭 **Use balance**，使用期间保持关闭。此开关由 OpenCode 管理。客户端在发送前无法通过普通用量接口读取它。
+2. 在桌面「设置 → 订阅与模型 → 模型来源」找到 OpenCode Go，点击「查看并授权 → 允许读取账号与额度」。只在这一步后读取本机 OpenCode V2 登录，向官方查询工作区的额度和模型。取消后不会产生推理授权。
+3. 核对工作区、滚动额度、周额度和月额度，选择支持原生工具的模型。电脑操作需要图片能力和单独授权。向量检索与快速判断可另选同一套餐的模型。切换向量模型后需要重建索引。选择超额保护方式，点击「授权并使用」。亲自核对关闭 Use balance 的确认有效 24 小时。零支出预算模式需要服务端预算读取权限，无法核实时暂停。
+4. 新建任务，输入框旁应显示「OpenCode Go · 模型名」。点击或输入 `/model` 即可查看额度、直接更换模型或进入管理页解绑。解绑后暂停新请求。切回「我的模型」需要明确确认，原服务可能按量计费。内建主对话、子任务、研究、摘要、向量和快速判断共用来源限制。已有任务不会把旧授权自动迁移给新账号。插件、MCP 和命令若自行联网，其数据与费用由相应服务控制。
+
+另见[桌面订阅、Codex 和本地模型](../desktop/SUBSCRIPTIONS.md)，以及[Claude Code、Gemini、Cursor 等客户端的接入条件](../desktop/CLIENTS.md)，包含首次授权、开发预览及不同客户端的功能限制。
+
+**主机配置。** 普通桌面使用 `TCODE_CONFIG_ROOT/.subscriptions`，与命令行授权分开。如需让自托管主机始终锁定此模式，启动前把 `TCODE_GO_PROFILE` 设为专用目录的绝对路径，并在同一环境执行以下命令。该目录只存本机选择、授权绑定、确认时刻和请求记录。设置后不允许通过面板恢复其他服务。配置缺失或损坏会阻止推理。Web 设置只展示主机选择，授权由主机管理。
+
+```sh
+export TCODE_GO_PROFILE="$HOME/.local/share/benchthread/go-only"
+python -m tcode_agent.providers.go_profile list
+# 先在 OpenCode 核对当前工作区，下面三个 ID 必须来自上面列出的对应类别。
+python -m tcode_agent.providers.go_profile connect --model "$CHAT" \
+  --embedding "$EMBEDDING" --decision "$DECISION" --confirm-balance-disabled
+python -m tcode_agent.providers.go_profile status
+python -m tcode_agent.providers.go_profile audit
+```
+
+可省略两个辅助模型参数。默认只读本机 OpenCode V2 的当前登录，路径可用 `TCODE_GO_CLI_DB` 指定。没有 CLI 登录的主机可显式指定仅自己可读的 Go 专用凭据文件 `TCODE_GO_KEY_FILE`，它优先于本机登录。不要在工作区、聊天、启动参数或项目配置里存放密钥。锁定模式固定使用官方 Go 端点和当前目录明确包含的模型，不启用兼容协议重试。只有 Chat Completions 且支持工具的模型会出现在主模型列表中。
+
+**如何查费用。** 每次发送前重新检查授权、可用模型和额度。额度用尽、检查失败或工作区变化会停止新推理。收到 429 后所有任务受同一冷却限制。研究任务还需设置请求次数、令牌、轮数等预算，现金上限无法限制套餐内的用量。宿主只在完整响应和有效的订阅回执后放行工具。回执中的 `cost` 是余额扣费，`opencode.allowance` 是套餐消耗，`opencode.list_cost` 是标价。历史用量弹窗按统一单价估算的金额不代表扣费。见 [OpenCode 计费字段](https://opencode.ai/docs/console/api/inference/#cost)。
+
+**桌面中断恢复**
+
+流式回复中断后，打开桌面订阅设置，按时间和模型核对 OpenCode 控制台。点击「刷新额度」更新用量和本机记录。总额度变化不能证明单次请求的扣费结果。确认是无回执的中断后，点击「隔离中断会话」并确认。原会话将永久禁止重发，记录仍为未核实。处理完待核对项后可新建会话。计费来源、金额或模型异常不能通过隔离解除，可用「复制诊断信息」获取本机请求编号。
+
+也可以在请求结束后明确切回原有模型服务。切换会保留用量与隔离记录，切回 Go 后仍需核对未处理的请求。其他服务可能按量计费。
+
+**命令行中断处理。** `audit` 会列出待核对的本地请求。连接中断且结果未知时禁止自动重发。先核对 OpenCode 控制台和本地日志。确认属于无回执的传输中断后，主机操作员可用 `python -m tcode_agent.providers.go_profile retire --request-id "$ID" --reviewed-usage` 永久隔离原会话。仅当聊天流收到 HTTP 200 后确实被截断且完全没有计费字段时，才额外指定 `--interrupted-stream`。记录仍标为未核实。此操作不能解除错误来源、非零扣费或模型不匹配的拦截。已有 MCP 任务应沿原回执恢复，避免重新投递。
+
 ### 在 Web 设置模型
 
 打开 **设置 → 模型与执行 → Web 模型服务**，添加服务，填写协议、接口地址、模型 ID 和 API Key，再保存。可分别点击每个模型的「文本测试」和「图片测试」；只有正确识别内置测试图才算图片测试通过。测试不发送工作区内容，不验证工具调用。网页添加的模型测试结果会保留，修改接口地址或密钥后需要重测。
@@ -84,8 +119,56 @@ export TCODE_DEMO_API_KEY='replace-with-your-key'
 
 - `mcp.json` 是前台服务清单；`mcp_agent_config.json` 控制 Agent 可见范围。后台任务的服务配置与前台分开，见 [MCP 接入](../tcode_agent/MCP_QUICKSTART.md)。
 - `plugins.json` 只登记已审阅的插件；安装包、权限申请和运行授权是不同环节。参照[插件配置模板](../config/templates/plugins.example.json)逐项授权。
-- `human_review.json` 管理工具审核规则；`sandbox_runner_tool_policy.json` 是 Runner 侧工具执行的权限上限。不要为解决连接问题而放宽审核或隔离策略。
+- 新模板在 `human_review.json` 开启 `review_routed_submissions`，普通异步 MCP 每次提交须审核。旧配置仍按既有规则执行。关联实验的轮次固定逐次审核，拒绝、失效或已消费的回执不能复用。`sandbox_runner_tool_policy.json` 继续限制 Runner 侧工具权限。
+- 仅手动合并已审阅的[专业角色、服务和审批规则](../plugins/protein_research/operator/)。安装插件本身不会授予远程工具权限。不要因连接失败而放宽授权。
 - 新版 `local.env` 默认不加载 `symphony_route.env`；高级部署可审查后启用模板中的加载行，已有部署沿用原配置。`desktop.env` 与 `mcp_host.env` 分别用于桌面与独立服务主机；非对应场景无需填写。
+
+### 执行配置与历史会话
+
+通用的 `read-only` 用于只读审阅，`read-only-planning` 还允许计划工具。两者都保留对写入、Shell、外部计算和委派的限制。安装包可在 `extensions.json` 的 `execution_profiles` 中为已有策略声明名称和说明。专业扩展缺席时，历史会话按兼容表使用原有的基础策略。团队、工具和文件仍按各自的授权检查。
+
+### 长对话的上下文压缩
+
+桌面端和 Web 端的原生会话默认自动整理较早的对话。点击输入框旁的用量环可查看估算占用、触发阈值和手动压缩入口。模型改用摘要、用户要求和近期记录，聊天窗口保留原文。自动压缩需要同时开启 `TCODE_CONTEXT_COMPACTION_ENABLED` 和 `TCODE_COMPACTION_AUTO`。窗口大小和预留量见[配置模板](../config/templates/symphony_route.env.example)。
+
+### 项目记忆的容量与保留
+
+这些变量按需加入运行环境，默认值见 [symphony_route.env.example](../config/templates/symphony_route.env.example)。每个项目、团队、Worker 和会话分别计算活跃容量。
+
+| 作用域 | 条数变量与默认值 | 字节变量与默认值 |
+| --- | --- | --- |
+| 项目 | `TCODE_MEMORY_MAX_ENTRIES=1000` | `TCODE_MEMORY_MAX_BYTES=4194304` |
+| 团队 | `TCODE_TEAM_MEMORY_MAX_ENTRIES=500` | `TCODE_TEAM_MEMORY_MAX_BYTES=2097152` |
+| Worker | `TCODE_WORKER_MEMORY_MAX_ENTRIES=1000` | `TCODE_WORKER_MEMORY_MAX_BYTES=4194304` |
+| 会话 | `TCODE_SESSION_MEMORY_MAX_ENTRIES=200` | `TCODE_SESSION_MEMORY_MAX_BYTES=524288` |
+
+条数范围是 2 到 100000，字节预算最低为 4096。常规写入、跨层提升和已有文件的加载都执行容量检查。超过条数上限时，系统保护最后写入的 ID，在较早的最多 64 条候选中选择相似记录合并。依赖其他作用域的记录单独保留或归档。设置 `TCODE_MEMORY_AUTO_COMPACT=0` 关闭项目层条数压缩，其他三层用 `TCODE_SCOPED_MEMORY_AUTO_COMPACT=0`，仍会执行字节预算。文件中无法验证的记录会隔离保留，实际文件可能大于活跃预算。
+
+受管项目在写入后每天最多检查一次 `.tcode/memory.history/` 和各记忆文件旁的 `.archive/`。无引用版本或自动归档满 `TCODE_MEMORY_HISTORY_DAYS=90` 天可回收。总量超过 `TCODE_MEMORY_HISTORY_MAX_BYTES=268435456`（256 MiB）时优先回收较旧的数据。设为 0 可关闭对应条件，两项都为 0 时停止自动回收。仍在使用的来源链、人工归档 `memory_archive.json`、24 小时内新建的文件、操作回执和删除标记受保护，所以该值是回收目标。无法校验的快照会跳过回收。显式清空作用域时会删除该作用域的历史正文和归档。
+
+Agent 写入与自动收集遵守 `TCODE_GLOBAL_MEMORY_WRITE_MODE`。设置 `none` 可关闭 Agent 的项目层写入。插件需要在 Manifest 中声明相应的[记忆权限](../tcode_agent/plugins/permissions.py)，例如 `memory.read` 和 `memory.write`。
+
+### 记忆召回、更正与过期
+
+项目、团队、Worker 和会话使用相同的召回规则。中文按相邻双字匹配，英文标识符按完整词匹配。本地哈希向量只参与有词项交集的排序。已配置的向量模型可以召回同义内容，检索会核对向量版本、记录 ID 和文本摘要。分数反映当前排序，不能当作正确率。空查询按时间列出记录，分数为 `null`，不增加命中次数。
+
+| 配置项 | 默认值 | 行为 |
+| --- | --- | --- |
+| `TCODE_MEMORY_RECALL_MIN_SCORE` | `0.30` | 文本相关性和调整后的分数都需达到此值，范围为 0 到 1 |
+| `TCODE_MEMORY_DETAIL_MIN_SCORE` | `0.78` | 提示词每个作用域最多为前两条高分结果展开 L2，每条最多 300 字符，范围为 0 到 1 |
+| `TCODE_MEMORY_DECAY_DAYS` | `90` | 从最近命中或写入计时，每个周期完成剩余降权的一半。普通结果的时间权重逐渐接近 0.5，完整词项匹配的结果逐渐接近 0.875。范围为 0 到 36500 天，0 关闭时间降权 |
+
+命中和有用、无用反馈分开统计。以项目记忆为例，`.tcode/memory.json.usage.json` 按 ID 和版本记录计数与最近命中时间，不含搜索词和正文。更正时保留原 ID，重新计算检索文本，新版本从零计数。删除、合并或清空作用域时同步清理统计。无有效期的旧记录只因时间降低优先级。需要限时记忆时，写入带时区的 `expires_at`，到期后下次访问会从活跃集合移除。已归档的内容与历史版本仍按各自保留策略处理。
+
+普通本地主 Agent 使用 `memory` 工具。项目层对应当前工作区的 `scope=global`。用 `action=read` 获取完整 ID 和 `revision`，用 `action=write` 新增。更正时传入 `action=update`、`memory_id`、`expected_revision` 和新正文。使用 `action=feedback` 和布尔值 `helpful` 评价该版本。以当前回合实际提供的工具和权限为准，站点只读模式可能只提供 `memory_read`。更正会替换正文和结构化字段，省略标签或有效期时保留原值。受管项目中，仍依赖被更正版本的跨层副本停止召回，独立快照有自己的生命周期。
+
+#### 项目约定如何影响回答
+
+- 单独说“请记住：雪松项目的文档格式为 RST。”时，本地 Build 主 Agent 可以直接从用户原文构造写入请求。工具仍需通过权限、审批和钩子检查。系统回读有效记录，核对 ID、版本和正文后才确认已保存。复杂指令或多个任务混在一起时，仍由模型判断如何处理。
+- 说“请把雪松项目的文档格式从 RST 改为 Markdown。”时，系统会核对原值和版本。若原值不符、目标不唯一或更正会丢失附加条件，会保留原记录并要求确认。“这次临时用 RST”只影响当前任务。
+- 当同一字段有多条互相矛盾的可见记录时，读取结果会标明冲突和来源。直接询问该字段时，系统可列出候选值并请求确认。识别只覆盖能明确解析的字段和值，复杂的语义矛盾仍需人工判断。
+- 对明确要求只输出字段值、拼接编号或标题、按指定表头生成单行 CSV 或 TSV 的请求，系统可以用当轮已召回的有效记录核对最终文本。可通过回复元数据 `memory_check` 查看检查类型、涉及的记录和是否修正了模型原答。自由写作仍由模型生成。
+- 如果用户要求按项目格式生成单行表格，并明确说“格式未知就说未知”，新会话里缺少格式依据时，系统会检查模型是否自行猜了分隔符。用户给出了格式、存在项目规则或模型先调用工具时，会跳过这项缺失检查。
 
 ### 需要哪些服务？
 
@@ -126,3 +209,9 @@ Brave 后端的 `websearch` 仅用于普通网页搜索，每次最多请求一�
 ### 生效与本机数据
 
 源码启动脚本默认使用 `.tcode-local/local.env`，可用 `TCODE_ENV_FILE` 显式指定环境文件；`TCODE_CONFIG_ROOT` 指定核心配置目录。修改环境文件后重启对应进程，桌面需完全退出再打开。运行记录、缓存和用户产物与配置分开。升级前请同时备份私有配置和实际使用的运行目录。
+
+### 模型与短输出
+
+新建流程沿用当前会话或所选运行环境的设置。请在 `tcode.json` 指定 `model` 或配置服务的 `models`。没有可用配置时，客户端提示配置模型。显式选择被拒绝时不会替换计费路径。
+
+对内网 OpenAI 兼容的 Chat 端点，如服务明确支持模板参数，可在具体模型的配置中加上 `"shortOutput": {"maxTokens": 1024, "enableThinking": false}`。只有请求预算在声明范围内的研究短输出才使用此选项。不配置时不会因模型名称启用它。此项不改变模型、预算或审核结论。

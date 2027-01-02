@@ -41,7 +41,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+mobile = [
+  "segno>=1.6.6,<2",
+  "zeroconf>=0.145,<1; sys_platform != 'darwin'",
+  "pywin32>=308; sys_platform == 'win32'",
+]
 desktop = [
+  "zeroconf>=0.145,<1; sys_platform != 'darwin'",
+  "pywin32>=308; sys_platform == 'win32'",
   "Pillow>=10.3",
   "fastmcp==3.2.4",
   # Older SSE transports can leave FastMCP HTTP sessions waiting for initialization.
@@ -56,6 +63,9 @@ full = [
   "redis>=5.0.0",
 ]
 dev = [
+  # Default pytest discovery includes the local MCP client and server integration tests.
+  "fastmcp==3.2.4",
+  "sse-starlette>=3.6.0,<4",
   "Pillow>=10.3",
   "build>=1.2.2",
   "pandas>=2.2.0",
@@ -70,7 +80,9 @@ release = [
 
 [project.scripts]
 tcode = "tcode_agent.cli:main"
+benchthread = "tcode_agent.cli:main"
 tcode-server = "tcode_agent.server.launcher:main"
+tcode-mobile = "tcode_agent.server.mobile.console:main"
 tcode-plugin = "tcode_agent.plugin_sdk.cli:main"
 
 [project.urls]
@@ -94,30 +106,55 @@ include = [
 
 [tool.setuptools]
 include-package-data = true
+py-modules = ["tcode"]
+
+[tool.setuptools.cmdclass]
+bdist_wheel = "scripts.skill_build.Wheel"
+build_py = "scripts.skill_build.BuildPy"
+sdist = "scripts.skill_build.Sdist"
 
 # 系统提示词必须随 wheel 分发，不能依赖源码工作目录。
 [tool.setuptools.package-data]
+"tcode_agent.skill" = ["bundled.json"]
+"tcode_agent.plugins" = ["bundled.json", "host_extensions.json", "host_admission.json"]
+"tcode_agent.ontology_core" = ["profiles.json"]
+"tcode_agent.protocol" = ["desktop_bridges.json", "legacy_jobs.json", "legacy_workflows.json"]
+"tcode_agent.server.mobile" = ["worker/*.mjs", "worker/*.sql"]
 "tcode_agent.prompt" = ["templates/*.md"]
 "plugins.paper_research_workflow" = [
-  "plugin.json", "config.schema.json", "requirements.txt", "agents/*.json",
+  "plugin.json", "extensions.json", "config.schema.json", "requirements.txt", "agents/*.json",
   "mcp/paper_sources.json", "skills/*/SKILL.md",
 ]
 
 [tool.pytest.ini_options]
+markers = [
+  "upgrade_snapshot: rehearse upgrades with archived source trees",
+]
 testpaths = [
   "tests/p0",
-  "tests/p1a",
-  "tests/p1b",
   "tests/test_agent_scheduling.py",
-  "tests/test_proactive_scheduling.py",
   "tests/test_async_resume.py",
   "tests/test_goal_mode.py",
   "tests/test_goal_research.py",
+  "tests/test_goal_async_results.py",
+  "tests/test_research_routes.py",
   "tests/test_goal_tool_review.py",
+  "tests/test_research_continuation.py",
+  "tests/test_research_decision.py",
+  "tests/test_research_runtime.py",
+  "tests/test_research_method_reviews.py",
+  "tests/test_research_discovery.py",
+  "tests/test_research_execution.py",
+  "tests/test_gui_dataflow.py",
+  "tests/test_gui_parallel.py",
+  "tests/test_gui_perception.py",
+  "tests/test_parallel_browser.py",
   "tests/test_plugin_panels.py",
   "tests/test_tool_execution_safety.py",
   "tests/test_runtime_boundaries.py",
   "tests/test_temporary_workflow.py",
-  "tests/test_scheduled_notifications.py",
-  "tests/test_turn_model_calls.py",
 ]
+
+[tool.benchthread.tests]
+# Run in a separate CI step as well as in the full local suite.
+acceptance = ["tests/p1a", "tests/p1b", "tests/acceptance", "tests/test_cli_acp.py"]

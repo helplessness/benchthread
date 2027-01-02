@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# TCode Agent Web Server Launcher
+# BenchThread Agent Web Server Launcher
 
 set -euo pipefail
 
@@ -10,8 +10,21 @@ cd "$PROJECT_DIR"
 
 # Parse and reserve with the same interpreter as the server. An inherited
 # descriptor is checked even on a direct invocation of the inner branch.
-PYTHON_BIN=${PYTHON_BIN:-$PROJECT_DIR/.venv/bin/python}
-if [ ! -x "$PYTHON_BIN" ] && ! command -v "$PYTHON_BIN" >/dev/null; then PYTHON_BIN=python3; fi
+select_web_python() {
+    local candidate
+    for candidate in "${PYTHON_BIN:-}" "$PROJECT_DIR/.venv/bin/python" python3 python python3.12; do
+        [ -n "$candidate" ] || continue
+        command -v "$candidate" >/dev/null 2>&1 || continue
+        if "$candidate" -I -S -B -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; then
+            PYTHON_BIN="$candidate"
+            export PYTHON_BIN
+            return
+        fi
+    done
+    echo "请先安装 Python 3.12+，或用 PYTHON_BIN 指定当前服务器的解释器。" >&2
+    return 1
+}
+select_web_python
 if [ "${1:-}" != "--owned" ]; then
     exec "$PYTHON_BIN" -B -m tcode_agent.server.launcher --deployment "$@"
 fi
@@ -19,7 +32,6 @@ shift
 "$PYTHON_BIN" -B -c 'from tcode_agent.maintenance.runtime import _inherited,require_root,os; _inherited(require_root(os.environ["TCODE_WORKDIR"]))'
 "$PROJECT_DIR/scripts/check_web_sandbox_boundary.sh"
 
-PYTHON_BIN=${PYTHON_BIN:-python3}
 WORKER_LOG_DIR="${TCODE_WORKER_LOG_DIR:-$PROJECT_DIR/runs/worker_logs}"
 SERVER_PORT="8080"
 SERVER_HOST="127.0.0.1"
@@ -186,11 +198,11 @@ cleanup_children() {
 }
 
 frontend_needs_build() {
-    if [ ! -f web/dist/index.html ] || [ ! -f web/dist/desktop.html ] || [ ! -f web/dist/molstar.html ]; then
+    if [ ! -f web/dist/index.html ] || [ ! -f web/dist/desktop.html ] || [ ! -f web/dist/molstar.html ] || [ ! -f web/dist/phone.html ]; then
         return 0
     fi
 
-    if [ -n "$(find packages/tcode-panel-sdk/index.js web/src web/scripts web/public web/index.html web/desktop.html web/molstar.html web/package.json web/package-lock.json web/tsconfig.json web/vite.config.ts -newer web/dist/index.html -print -quit)" ]; then
+    if [ -n "$(find packages/tcode-panel-sdk/index.js web/src web/scripts web/public web/index.html web/desktop.html web/molstar.html web/phone.html web/package.json web/package-lock.json web/tsconfig.json web/vite.config.ts -newer web/dist/index.html -print -quit)" ]; then
         return 0
     fi
 
@@ -268,7 +280,7 @@ WORKDIR_PATH="$(cd "$WORKDIR_PATH" && pwd)"
 # Workspace 数据落到错误位置。显式配置 TCODE_USER_WORKDIRS_ROOT 时不应用此规则。
 PROJECT_WORKDIRS_PATH="$PROJECT_DIR/workdirs"
 if [ -z "${TCODE_USER_WORKDIRS_ROOT:-}" ] && [ "$WORKDIR_PATH" = "$PROJECT_WORKDIRS_PATH" ]; then
-    echo "Error: --workdir must point to the Tcode runtime root, not its workdirs directory." >&2
+    echo "Error: --workdir must point to the BenchThread runtime root, not its workdirs directory." >&2
     echo "Received: $WORKDIR_PATH" >&2
     echo "This would make the Workspace storage root: $WORKDIR_PATH/workdirs" >&2
     echo "Use: ./scripts/start_web.sh --workdir \"$PROJECT_DIR\"" >&2
@@ -318,7 +330,7 @@ export TCODE_TRACKER_API_TOKEN
 echo "Loaded shared tracker API token for external workers."
 
 # Start server
-echo "Starting TCode Agent Web Server..."
+echo "Starting BenchThread Agent Web Server..."
 
 # Build command arguments safely
 CMD_ARGS=()

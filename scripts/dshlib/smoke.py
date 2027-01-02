@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Sequence
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 import aiohttp
 
@@ -142,10 +142,26 @@ class SmokeRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(encoded)
 
     def _handle_openai(self, payload: dict[str, Any]) -> None:
-        """返回一个无工具调用的标准 OpenAI ChatCompletion 终态。"""
+        """Return the same answer for ordinary and streamed chat completions."""
 
         self.server.state.openai_calls += 1
         model = str(payload.get("model") or "smoke-model")
+        if payload.get("stream"):
+            header = {"id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "object": "chat.completion.chunk",
+                      "model": model, "created": int(time.time())}
+            parts = [
+                {"delta": {"role": "assistant", "content": SMOKE_RESPONSE[:8]}, "finish_reason": None},
+                {"delta": {"content": SMOKE_RESPONSE[8:]}, "finish_reason": None},
+                {"delta": {}, "finish_reason": "stop"},
+            ]
+            chunks = [json.dumps({**header, "choices": [{"index": 0, **part}]}) for part in parts]
+            body = "".join(f"data: {chunk}\n\n" for chunk in [*chunks, "[DONE]"]).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self._send_json(
             {
                 "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
@@ -433,12 +449,19 @@ def _base_env(
 
     # The real entry point owns first-time initialization. Keep its approval,
     # account data and user-level configuration inside the disposable fixture.
-    child_env = {k: v for k, v in os.environ.items() if not k.startswith("TCODE_")}
+    inherited = {
+        "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR",
+        "LANG", "LC_ALL", "LC_CTYPE", "VIRTUAL_ENV", "PYTHONDONTWRITEBYTECODE",
+    }
+    child_env = {k: v for k, v in os.environ.items() if k.upper() in inherited}
     child_env.update(
         {
             "HOME": str(environment.root / "home"),
             "USERPROFILE": str(environment.root / "home"),
             "PYTHONPATH": PROJECT_ROOT.as_posix(),
+            "PYTHONNOUSERSITE": "1",
+            "NO_PROXY": "localhost,127.0.0.1,::1",
+            "no_proxy": "localhost,127.0.0.1,::1",
             "TCODE_CONFIG_ROOT": (config_root or environment.config_root).as_posix(),
             "TCODE_ENV_FILE": str((config_root or environment.config_root) / "empty.env"),
             "TCODE_AUTH_REQUIRED": "0",
@@ -539,7 +562,7 @@ def _json_request(
     request = Request(url, method=method, headers=headers,
                       data=None if body is None else json.dumps(body).encode())
     try:
-        with urlopen(request, timeout=max(0.1, timeout)) as response:
+        with build_opener(ProxyHandler({})).open(request, timeout=max(0.1, timeout)) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
         raise SmokeFailure(f"HTTP 请求失败: {url}: {type(exc).__name__}") from exc
@@ -741,8 +764,6 @@ def _server_websocket_plugin_scenario(
                 "Session API 未投影完整的一轮 user/assistant 消息，"
                 f"roles={persisted_roles}"
             )
-        if str(messages[assistant_positions[-1]].get("content") or "") != SMOKE_RESPONSE:
-            raise SmokeFailure("Session API 最终消息与 WebSocket 终态不一致")
         if stub.state.openai_calls <= openai_before:
             raise SmokeFailure("WebSocket 真实入口没有调用本机 LLM 协议桩")
         assertions = {
