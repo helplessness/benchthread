@@ -1,4 +1,4 @@
-"""Device-only inference. A receipt never owns a chat, a tool or a file."""
+"""Device-only HTTP routes. Named Web chats share internal admission and streaming."""
 from __future__ import annotations
 
 import asyncio
@@ -18,7 +18,7 @@ from ..protocol.inference import (Completion, ID, LIMIT, Permit, ROOT, RequestBo
 from ..providers.base import ChatResponse
 from ..providers.openai import OpenAIProvider
 from ..providers.opencode_go import opencode_go_headers
-from . import auth, inference_catalog, site_identity as identity
+from . import auth, inference_catalog, resource_access, site_identity as identity, site_metering
 from .server_discovery import site
 from .site_identity import actor, fingerprint, now, require, transaction
 
@@ -102,13 +102,17 @@ def _receipt(db, p, rid, *, signature=None):
         status = "unknown"
     return dict(inference_id=rid, model=row["model"], version=row["version"], status=status,
                 reason_code="outcome_unknown" if status == "unknown" else row["reason"],
-                usage=json.loads(row["usage"]), retryable=False)
+                usage={} if site_metering.link(db, site_metering.model_execution(_key(p, rid)))
+                else json.loads(row["usage"]), retryable=False)
 
 
 @router.get("/models")
 def models(request: Request):
     p = _device(request)
-    return {"instance_id": site().instance, "models": [t.public for t in inference_catalog.catalog(p).values()]}
+    rows = [t.public for t in inference_catalog.catalog(p).values()]
+    group = {"instance_id": site().instance}
+    group["models"] = resource_access.discover(p, "model", rows, group=group)
+    return group
 
 
 @router.post("/authorize")
@@ -116,18 +120,29 @@ async def authorize(request: Request):
     """Exchange an account credential for a short, single-use, body-bound permit."""
     p = _device(request)
     intent, _ = await _body(request, Permit)
+    decision = None
+    if resource_access.enabled() or intent.catalog_ref is not None:
+        with auth._connect() as db:
+            prior = _receipt(db, p, intent.inference_id, signature=intent.digest)
+            if prior:
+                return {"receipt": prior}
+        target = inference_catalog.resolve(p, intent)
+        decision = await resource_access.review(
+            p, "model", target.public, intent.catalog_ref, intent.inference_id, intent.digest,
+            check=True, window=getattr(request.state, "resource_window", None))
     token = identity.secret()
     with transaction() as db:
         p.check(db)
         prior = _receipt(db, p, intent.inference_id, signature=intent.digest)
         if prior:
             return {"receipt": prior}
-        inference_catalog.resolve(p, intent)
+        target = inference_catalog.resolve(p, intent)
+        resource_access.verify(p, "model", target.public, decision, db)
         identity.cleanup(db)
         require(db.execute("SELECT count(*) FROM site_ephemeral WHERE session=? AND purpose LIKE 'infer:%'",
                            (p.key,)).fetchone()[0] < 12, 429)
         db.execute("INSERT INTO site_ephemeral VALUES (?,?,?,?)",
-                   (fingerprint("inference", token), "infer:" + intent.model_dump_json(), p.key, now() + 45))
+                   (fingerprint("inference", token), "infer:" + intent.model_dump_json(exclude_none=True), p.key, now() + 45))
     return {"permit": token, "expires_in": 45, "inference_id": intent.inference_id}
 
 
@@ -167,11 +182,13 @@ def cancel(request: Request, rid: str):
         if receipt["status"] == "running":
             db.execute("UPDATE site_inference_calls SET status='cancelled' WHERE " + KEY,
                        _key(p, rid))
+            if site_metering.enabled():
+                site_metering.model_finish(db, site_metering.model_execution(_key(p, rid)), "cancelled", {})
         return _receipt(db, p, rid)
 
 
 def _live(p, body, expected):
-    target = inference_catalog.resolve(p, body)
+    target = inference_catalog.resolve(p, body, web=not p.device)
     require(target == expected, 409)
     with auth._connect() as db:
         receipt = _receipt(db, p, body.inference_id)
@@ -180,11 +197,18 @@ def _live(p, body, expected):
 
 def _finish(p, body, status, usage, reason=""):
     with transaction() as db:
-        return db.execute(
+        changed = db.execute(
             "UPDATE site_inference_calls SET status=?,usage=?,reason=? WHERE " + KEY +
             " AND run=? AND status='running'",
             (status, json.dumps(usage), reason, *_key(p, body.inference_id), _run()),
         ).rowcount == 1
+        if changed and site_metering.enabled():
+            site_metering.model_finish(db, site_metering.model_execution(_key(p, body.inference_id)), status, usage)
+        return changed
+
+
+class ProviderDenied(ValueError):
+    """Upstream rejected the station credential, distinct from a user authorization failure."""
 
 
 async def _upstream(target, body, live):
@@ -204,6 +228,8 @@ async def _upstream(target, body, live):
         client.event_hooks["request"].append(ready)
         async with client.stream("POST", target.url + "/chat/completions", headers=headers,
                                  json=payload, timeout=120) as response:
+            if response.status_code in (401, 403):
+                raise ProviderDenied()
             if response.status_code == 429:
                 raise HTTPException(429)
             if response.status_code != 200 or not response.headers.get("content-type", "").startswith("text/event-stream"):
@@ -264,7 +290,7 @@ async def _checked_parts(stream, live):
                         await task
 
 
-async def _generate(p, body, target):
+async def _generate(p, body, target, reservation=None, *, check=None):
     rid = body.inference_id
     seq = 0
 
@@ -274,13 +300,23 @@ async def _generate(p, body, target):
         return canonical(dict(inference_id=rid, seq=seq, type=kind, **fields)) + b"\n"
 
     def live():
+        if check:
+            check()
         _live(p, body, target)
 
-    result = Completion(t.name for t in body.tools)
+    result = Completion((t.name for t in body.tools), metered=bool(reservation))
     done = False
     try:
         live()
+        if reservation:
+            execution = site_metering.model_execution(_key(p, rid))
+            await asyncio.to_thread(site_metering.confirm, site_metering.model_store, execution,
+                                    reservation["reservation_id"])
+            live()
         yield frame("accepted")
+        live()
+        if reservation:
+            site_metering.start_model(execution)
         upstream = _upstream(target, body, live)
         async with aclosing(_checked_parts(upstream, live)) as parts:
             async for part in parts:
@@ -291,9 +327,16 @@ async def _generate(p, body, target):
         suggestions = result.finish()
         require(_finish(p, body, "completed", result.usage), 409)
         done = True
+        if reservation:
+            # Give the next tool step a chance to reuse the execution slot.
+            # The durable outbox owns retries. Never replay a model call or
+            # turn a completed response into a failure if delivery is slow.
+            with suppress(Exception):
+                await asyncio.wait_for(asyncio.to_thread(site_metering.deliver,
+                                       site_metering.model_store, execution=execution), .75)
         if suggestions:
             yield frame("suggestions", calls=suggestions)
-        yield frame("end", finish_reason=result.reason, usage=result.usage)
+        yield frame("end", finish_reason=result.reason, usage={} if reservation else result.usage)
     except (asyncio.CancelledError, GeneratorExit):
         raise
     except Exception as exc:
@@ -313,29 +356,92 @@ async def _generate(p, body, target):
             _finish(p, body, "interrupted", result.usage, "outcome_unknown")
 
 
+def _prepare_call(db, p, headers, body, signature):
+    p.check(db)
+    ticket, permit = _inspect(db, p, headers)
+    require(permit.digest == signature and permit.inference_id == body.inference_id
+            and (permit.model, permit.version) == (body.model, body.version))
+    prior = _receipt(db, p, body.inference_id, signature=signature)
+    if prior:
+        return ticket, permit, prior, None
+    target = inference_catalog.resolve(p, body)
+    _limits(db, p, body, target)
+    return ticket, permit, None, target
+
+
+def _limits(db, p, body, target):
+    require(not body.tools or target.public["tools"], 422)
+    require(not any(m.image for m in body.messages) or "png" in target.public["inputs"], 422)
+    count, recent = db.execute("""SELECT COUNT(*) FILTER (WHERE status='running' AND run=?),
+        COUNT(*) FILTER (WHERE created>?) FROM site_inference_calls WHERE tenant=? AND user=?""",
+                               (_run(), now() - 60, p.user.tenant_id, p.user.user_id)).fetchone()
+    require(count < 2 and recent < 30, 429)
+
+
+def _accept(db, p, body, signature, target, decision):
+    resource_access.verify(p, "model", target.public, decision, db)
+    key = _key(p, body.inference_id)
+    if decision:
+        db.execute(resource_access.REFERENCES)
+        db.execute("INSERT INTO site_inference_catalog VALUES (?,?,?,?)",
+                   (*key, json.dumps(decision.reference)))
+    db.execute("""INSERT INTO site_inference_calls(tenant,user,id,device,model,version,digest,status,run,created)
+        VALUES(?,?,?,?,?,?,?,'running',?,?)""",
+               (*key, p.device, body.model, body.version, signature, _run(), now()))
+    site_metering.bind(db, decision, site_metering.model_execution(key), run=_run())
+    identity.publish(db, "inference", p.user.user_id, body.inference_id)
+
+
+async def web_send(p, body, ref, frame, check):
+    """Run inside an authenticated site turn, never via the device HTTP gate."""
+    signature = digest(body.model_dump(exclude_none=True))
+    check()
+    target = inference_catalog.resolve(p, body, web=True)
+    with auth._connect() as db:
+        if _receipt(db, p, body.inference_id, signature=signature):
+            return {"prior": True}
+        _limits(db, p, body, target)
+    decision = await resource_access.review(p, "model", target.public, ref, body.inference_id, signature)
+    try:
+        check()
+        with transaction() as db:
+            p.check(db)
+            require(decision and inference_catalog.resolve(p, body, web=True) == target, 409)
+            if _receipt(db, p, body.inference_id, signature=signature):
+                return {"prior": True}
+            _limits(db, p, body, target)
+            _accept(db, p, body, signature, target, decision)
+    except BaseException:
+        site_metering.rejected(site_metering.model_store, decision)
+        raise
+    async with aclosing(_generate(p, body, target, decision.reservation, check=check)) as stream:
+        async for raw in stream:
+            await frame(decode(raw))
+    return {"prior": False}
+
+
 @router.post("/requests")
 async def submit(request: Request):
     p = _device(request)
     body, signature = await _body(request, RequestBody)
-    with transaction() as db:
-        p.check(db)
-        ticket, permit = _inspect(db, p, request.headers)
-        require(permit.digest == signature and permit.inference_id == body.inference_id
-                and (permit.model, permit.version) == (body.model, body.version))
-        db.execute("DELETE FROM site_ephemeral WHERE id=?", (ticket,))
-        prior = _receipt(db, p, body.inference_id, signature=signature)
-        if prior:
-            return {"receipt": prior}
-        target = inference_catalog.resolve(p, body)
-        require(not body.tools or target.public["tools"], 422)
-        require(not any(m.image for m in body.messages) or "png" in target.public["inputs"], 422)
-        key = _key(p, body.inference_id)
-        count, recent = db.execute("""SELECT COUNT(*) FILTER (WHERE status='running' AND run=?),
-            COUNT(*) FILTER (WHERE created>?) FROM site_inference_calls WHERE tenant=? AND user=?""",
-                                   (_run(), now() - 60, *key[:2])).fetchone()
-        require(count < 2 and recent < 30, 429)
-        db.execute("""INSERT INTO site_inference_calls(tenant,user,id,device,model,version,digest,status,run,created)
-            VALUES(?,?,?,?,?,?,?,'running',?,?)""",
-                   (*key, p.device, body.model, body.version, signature, _run(), now()))
-        identity.publish(db, "inference", p.user.user_id, body.inference_id)
-    return StreamingResponse(_generate(p, body, target), media_type="application/x-ndjson")
+    decision = None
+    if resource_access.enabled():
+        with auth._connect() as db:
+            _, permit, prior, target = _prepare_call(db, p, request.headers, body, signature)
+        if not prior:
+            decision = await resource_access.review(
+                p, "model", target.public, permit.catalog_ref, body.inference_id, signature,
+                window=getattr(request.state, "resource_window", None))
+    try:
+        with transaction() as db:
+            ticket, permit, prior, target = _prepare_call(db, p, request.headers, body, signature)
+            db.execute("DELETE FROM site_ephemeral WHERE id=?", (ticket,))
+            if prior:
+                return {"receipt": prior}
+            require(bool(permit.catalog_ref) == bool(decision), 409)
+            _accept(db, p, body, signature, target, decision)
+    except HTTPException:
+        site_metering.rejected(site_metering.model_store, decision)
+        raise
+    reservation = decision.reservation if decision else None
+    return StreamingResponse(_generate(p, body, target, reservation), media_type="application/x-ndjson")

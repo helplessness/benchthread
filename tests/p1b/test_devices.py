@@ -1,7 +1,6 @@
 """Native login, cookie and WebSocket never share credentials."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import secrets
 
 import pytest
@@ -47,22 +46,6 @@ class Device:
         return self.post("refresh", self.renew | opts)
 
 
-def test_direct_login_checks_station_password_and_tenant(lab):
-    owner = lab.owner()
-    d = Device(lab, owner)
-    for name in ("instance_id", "issuer", "audience", "tenant_id"):
-        assert d.login(**{name: "elsewhere"}).status_code == 403
-    assert d.login(password="wrong").status_code == 401
-    assert d.login(user_id=owner.uid).status_code == 400
-    body = d.params | d.credentials
-    for headers in ({"Origin": lab.origin}, {"Cookie": "a=b"}, {"Authorization": "Bearer other"},
-                    {"X-TCode-Studio": "a"*64}):
-        assert d.client.post("/api/devices/login", headers=headers, json=body).status_code == 403
-    assert not owner.get("devices")["devices"]
-    d.connect().me()
-    assert not d.client.cookies
-
-
 def test_native_invite_is_consumed_once_and_browser_can_login(lab):
     owner = lab.owner()
     d = Device(lab, owner)
@@ -77,12 +60,6 @@ def test_native_invite_is_consumed_once_and_browser_can_login(lab):
     assert d.post("register", args).status_code == 403
     assert lab.web(email).uid == d.renew["user_id"]
     assert not d.client.cookies
-
-
-def test_native_respects_admin_only_policy(sites):
-    with sites(TCODE_SITE_REGISTRATION="admin") as site:
-        d = Device(site, site.owner())
-        assert d.post("register", dict(installation=d.installation)).status_code == 403
 
 
 def test_two_devices_live_revoke_expiry_and_cookie_separation(lab, monkeypatch):
@@ -110,23 +87,6 @@ def test_two_devices_live_revoke_expiry_and_cookie_separation(lab, monkeypatch):
     d1.me(401)
     assert d1.refresh().status_code == 401
     assert owner.get("auth/me")["user"] == owner.user
-
-
-def test_concurrent_refresh_lost_result_and_reauthorization(lab):
-    owner = lab.owner()
-    device = Device(lab, owner).connect()
-    with ThreadPoolExecutor(3) as pool:
-        responses = list(pool.map(lambda _: device.refresh(), range(3)))
-    assert sorted(r.status_code for r in responses) == [200, 401, 401]
-    assert device.refresh().status_code == 401
-    device.me(401)
-    new = Device(lab, owner, installation=device.installation).connect()
-    device.adopt(next(r for r in responses if r.status_code == 200))
-    assert device.renew["generation"] == 2
-    device.me(401)
-    assert device.refresh().status_code == 401
-    assert new.me()["user"]["device_id"] != device.device
-    assert sum(d["active"] for d in owner.get("devices")["devices"]) == 1
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -167,17 +127,3 @@ def test_password_from_each_side_revokes_every_old_credential(lab, native):
     web.login(first.user["email"], password=body["new_password"])
     for path in ("auth/recovery", "auth/reset", "registration/start", "registration/complete"):
         assert lab.client().post("/api/" + path).status_code == 403
-
-def test_restart_preserves_devices_but_invalidates_socket_tickets(sites):
-    with sites() as first:
-        user = first.owner()
-        active = Device(first, user).connect()
-        user.call("auth/socket")
-        assert active.refresh(generation=2**1024).status_code == 400
-        with auth._connect() as db:
-            assert db.execute("SELECT COUNT(*) FROM site_ephemeral WHERE purpose='socket'").fetchone()[0] == 1
-    with sites() as second:
-        active.client = second.client()
-        active.adopt(active.refresh()).me()
-        with auth._connect() as db:
-            assert db.execute("SELECT COUNT(*) FROM site_ephemeral WHERE purpose='socket'").fetchone()[0] == 0

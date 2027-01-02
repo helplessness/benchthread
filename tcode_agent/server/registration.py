@@ -98,6 +98,9 @@ def context(request: Request, response: Response):
                      "csrf_token": identity.csrf(p.key if p.workspace_device else request.cookies[identity.COOKIE])}
         else:
             extra = identity.pre_session(db, response, request.cookies.get(identity.PRE_COOKIE))
+        if not p or not (p.workspace_device or p.device) or identity.cloud_session(p):
+            from .external_identity import account_context
+            extra.update(account_context(db, p))
     return {"site": True, "instance_id": site().instance, "display_name": site().name,
             "registration": site().registration, **extra}
 

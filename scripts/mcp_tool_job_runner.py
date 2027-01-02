@@ -10,7 +10,6 @@ import json
 import os
 import sys
 import time
-import copy
 from pathlib import Path
 
 PROJECT_ROOT = str(Path(__file__).resolve().parents[1])
@@ -52,63 +51,6 @@ def _normalize_args(payload: dict, tool_name: str) -> dict:
         return {"input_config": normalized}
 
     return normalized
-
-
-def _extract_error_text(result: dict) -> str:
-    content = result.get("content", []) if isinstance(result, dict) else []
-    if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, dict):
-                text = item.get("text")
-                if text:
-                    parts.append(str(text))
-            elif item:
-                parts.append(str(item))
-        return "\n".join(parts).strip()
-    return str(content or "").strip()
-
-
-def _is_gnina_autobox_type_error(server: str, tool: str, error_text: str) -> bool:
-    if str(server).strip().lower() != "gnina-mcp" or str(tool).strip() != "gnina_mcp_server":
-        return False
-    text = str(error_text or "")
-    return (
-        "validation error for Gninaconfig".lower() in text.lower()
-        and "autobox_ligand" in text
-        and "Input should be a valid string" in text
-    )
-
-
-def _try_fix_gnina_autobox(payload: dict) -> tuple[dict, bool, str]:
-    """Attempt to self-heal common gnina schema mismatch for autobox_ligand.
-
-    - autobox_ligand=True  -> use ligand path string
-    - autobox_ligand=False -> remove key
-    """
-    fixed = copy.deepcopy(payload)
-    target = fixed
-    if isinstance(fixed.get("input_config"), dict):
-        target = fixed["input_config"]
-    if not isinstance(target, dict):
-        return payload, False, "payload_not_object"
-
-    if "autobox_ligand" not in target:
-        return payload, False, "autobox_ligand_missing"
-
-    value = target.get("autobox_ligand")
-    ligand = target.get("ligand")
-    if value is True:
-        ligand_text = str(ligand or "").strip()
-        if ligand_text:
-            target["autobox_ligand"] = ligand_text
-            return fixed, True, "autobox_true_to_ligand_path"
-        return payload, False, "autobox_true_but_ligand_missing"
-    if value is False:
-        target.pop("autobox_ligand", None)
-        return fixed, True, "autobox_false_removed"
-
-    return payload, False, "autobox_not_boolean"
 
 
 def _read_result(path: Path) -> dict | None:
@@ -178,26 +120,13 @@ async def _run(server: str, tool: str, args_obj: dict) -> dict:
 
 async def _run_with_retries(server: str, tool: str, payload: dict, max_retries: int) -> dict:
     attempt = 0
-    current_payload = payload
-    fix_applied = False
-    fix_reason = ""
     result = None
     try:
         while True:
             attempt += 1
-            result = await _run(server, tool, current_payload)
+            result = await _run(server, tool, payload)
             if not (isinstance(result, dict) and result.get("isError")):
                 break
-
-            # Self-heal deterministic gnina schema mismatch before consuming retries.
-            error_text = _extract_error_text(result)
-            if not fix_applied and _is_gnina_autobox_type_error(server, tool, error_text):
-                fixed_payload, changed, reason = _try_fix_gnina_autobox(current_payload)
-                if changed:
-                    current_payload = fixed_payload
-                    fix_applied = True
-                    fix_reason = reason
-                    continue
 
             if attempt > max_retries:
                 break
@@ -212,8 +141,6 @@ async def _run_with_retries(server: str, tool: str, payload: dict, max_retries: 
                 {
                     "attempts": attempt,
                     "max_retries": max_retries,
-                    "auto_fix_applied": fix_applied,
-                    "auto_fix_reason": fix_reason,
                     "pid": os.getpid(),
                     "ts": time.time(),
                     "server": server,

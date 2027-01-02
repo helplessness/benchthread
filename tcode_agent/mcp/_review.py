@@ -133,10 +133,11 @@ async def enqueue_human_review_issue(
     }
 
     # Internal submissions use the same ownership checks as the HTTP handler.
-    local_desktop = (os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
-                     and api_base == os.environ.get("TCODE_TRACKER_API_BASE"))
+    # A desktop always owns its queue. Goal approvals can be mandatory even
+    # with no optional review rules or HTTP endpoint configured.
+    local_desktop = os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
     remote_accepted = False
-    local_web = os.environ.get("TCODE_DESKTOP_MANAGED") != "1" and api_base == os.environ.get("TCODE_WEB_SELF_BASE")
+    local_web = not local_desktop and api_base == os.environ.get("TCODE_WEB_SELF_BASE")
     if local_desktop or local_web:
         from ..server.human_review_api import _submit_scoped_review
         from ..server.schemas import HumanReviewSubmitRequest
@@ -147,7 +148,10 @@ async def enqueue_human_review_issue(
             (local_web or extra.get(k)) and extra.get(k) != getattr(owner, k) for k in ("tenant_id", "user_id", "workspace_id")
         ):
             raise RuntimeError("无法确认本机审核的会话归属，未入队")
-        await _submit_scoped_review(HumanReviewSubmitRequest(**payload), owner)
+        goal_request = callable(extra.get("__goal_checkpoint__")) and review_check.get("trigger") in {
+            "goal_tool_execution", "goal_computation_request",
+        }
+        await _submit_scoped_review(HumanReviewSubmitRequest(**payload), owner, internal_goal=goal_request)
         _record_human_review_runtime(issue_id=issue_id, identifier=identifier, status="pending_review",
             server_name=server_name, tool_name=tool_name, args=args, context=context, review_check=review_check, tracker="human_review")
         return {"id": issue_id, "identifier": identifier, "status": "pending_review", "tracker": "human_review",
@@ -196,6 +200,9 @@ async def enqueue_human_review_issue(
     except Exception as exc:
         if not remote_accepted:
             raise RuntimeError("本地审核未能入队，操作未执行") from exc
+    if mirrored and payload["review_data"].get("proxy_source") in ("goal_tool_execution", "job_protocol_submit"):
+        from ..server.goal_decision import sync_review
+        await sync_review({"id": issue_id, "review_data": payload["review_data"]}, str(root))
     _record_human_review_runtime(issue_id=issue_id, identifier=identifier, status="pending_review",
         server_name=server_name, tool_name=tool_name, args=args, context=context, review_check=review_check, tracker=tracker)
     return {"id": issue_id, "identifier": identifier, "status": "pending_review", "tracker": tracker,

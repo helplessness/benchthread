@@ -12,11 +12,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 LOCAL_CONFIG_ROOT = PROJECT_ROOT / ".tcode-local"
 DEFAULT_EXECUTOR_CONFIG = PROJECT_ROOT / "config" / "templates" / "mcp_exec_only.example.json"
 DEFAULT_FULL_CONFIG = PROJECT_ROOT / "config" / "templates" / "mcp.example.json"
-GNINA_SERVER = "gnina-mcp"
-
-
-def desktop_opt_in_async(server_name: str) -> bool:
-    return os.getenv("TCODE_DESKTOP_MANAGED") == "1" and server_name.lower() == GNINA_SERVER
 
 
 def desktop_async_opted_in(server_name: str) -> bool:
@@ -140,6 +135,30 @@ def executor_config_candidates(
     if include_foreground:
         candidates.append(DEFAULT_FULL_CONFIG)
     return _unique_paths(candidates)
+
+
+def bridge_allowed_servers() -> list[str]:
+    """Use enabled execution configs; route/worker lists can only narrow them."""
+    configured: dict[str, dict] = {}
+    for path in executor_config_candidates(workdir=os.environ.get("TCODE_WORKDIR"), include_foreground=False):
+        try:
+            values = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(values, dict):
+            for name, entry in values.items():
+                if isinstance(entry, dict):
+                    configured.setdefault(name, entry)
+    brokers = broker_servers()
+    allowed = {name for name, entry in configured.items()
+               if not name.startswith("$") and name not in brokers
+               and entry.get("enabled", True) is not False
+               and entry.get("invocation_mode") != "direct"}
+    for key in ("SYMPHONY_ROUTED_MCP_SERVERS", "TCODE_BRIDGE_ALLOWED_SERVERS"):
+        restriction = {item.strip() for item in str(os.environ.get(key) or "").split(",") if item.strip()}
+        if restriction:
+            allowed.intersection_update(restriction)
+    return sorted(allowed)
 
 
 def resolve_executor_mcp_config(

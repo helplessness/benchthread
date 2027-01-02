@@ -13,7 +13,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
-from ..mcp.executor_config import GNINA_SERVER, desktop_opt_in_async
+from ..protocol.legacy_jobs import PUBLISHED_INPUT_TARGETS, desktop_queue_only
 from ..mcp.manager_auto import MCPManager
 from ..mcp.personal_binding import allows_owner, is_personal, personal_http_transport_options, personal_transport_allowed
 from ..runtime.workspace_registry import registry_workspace
@@ -155,6 +155,7 @@ def _public(name: str, entry: dict[str, Any]) -> dict[str, Any]:
         "transport": str(entry.get("transport") or "streamable-http"),
         "enabled": entry.get("enabled", True) is not False,
         "invocation_mode": str(entry.get("invocation_mode") or "auto"),
+        "job_protocol_only": desktop_queue_only(name),
         "submit_via": str(entry.get("submit_via") or "job-protocol-mcp"),
         "connect_timeout": int(entry.get("connect_timeout", 10000) or 10000),
         "timeout": int(entry.get("timeout", 30000) or 30000),
@@ -347,31 +348,37 @@ async def test_mcp_service(name: str, request: Request):
             raise HTTPException(403, "文件和 MCP 已连通；当前计算授权未通过，请联系服务提供者核对权限。未提交任务")
         if not info.get("ok") or not info.get("tools"):
             raise HTTPException(409, "文件服务已连通；网关尚未识别后台任务声明。未提交任务")
-        return {"tools":info["tools"], "check":"published_jobs", "compute_authorized":info.get("compute_authorized") is True}
+        return {"tools":info["tools"], "check":"published_jobs",
+                **({"compute_authorized": info["compute_authorized"]} if type(info.get("compute_authorized")) is bool else {})}
     # An address alone on the built-in gateway is not a personal compute binding.
     discovery_only = (entry.get("invocation_mode") == "async"
                       and bool(os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"))
                       and not any(entry.get(k) for k in ("headers", "dynamic_headers", "personal_artifact_id", "file_transfer")))
-    if desktop_opt_in_async(name) and not discovery_only:
+    if desktop_queue_only(name) and not discovery_only:
         if entry.get("invocation_mode") != "async":
-            raise HTTPException(409, "Gnina 必须配置为异步执行（通过 Job Protocol）")
+            raise HTTPException(409, "此服务仅允许通过 Job Protocol 异步执行")
+        from types import SimpleNamespace
         from ..mcp._proxy import _extract_contract_payload
+        from ..workspace.input_resources import pin_input_file_contract
 
         user = require_current_user(request)
-        try:
-            await MCPManager.initialize(ServerState.get_workdir())
-            raw = await MCPManager.call_tool("job-protocol-mcp", "describe_target_tool", {"input": {
-                "target_server": GNINA_SERVER, "target_tool": "gnina_mcp_server", "detail": "compact", "fields": [],
-                "tenant_id": user.tenant_id, "user_id": user.user_id,
-            }})
-            contract = _extract_contract_payload(raw)
-        except Exception:
-            raise HTTPException(502, "无法连接 Job Protocol，请先测试任务网关；未提交计算") from None
-        if not (contract.get("ok") is True and contract.get("target_server") == GNINA_SERVER
-                and contract.get("target_tool") == "gnina_mcp_server"
-                and isinstance(contract.get("files"), list) and contract.get("files_hash")):
-            raise HTTPException(409, "Job Protocol 尚未登记可用的 Gnina 文件与执行契约；未提交计算")
-        return {"tools": 1, "check": "job_protocol_contract"}
+        required = sorted(tool for server, tool in PUBLISHED_INPUT_TARGETS if server == name)
+        if not required:
+            raise HTTPException(409, "服务标识与登记的执行契约不符")
+        for tool in required:
+            try:
+                await MCPManager.initialize(ServerState.get_workdir())
+                raw = await MCPManager.call_tool("job-protocol-mcp", "describe_target_tool", {"input": {
+                    "target_server": name, "target_tool": tool, "detail": "compact", "fields": [],
+                    "tenant_id": user.tenant_id, "user_id": user.user_id,
+                }})
+            except Exception:
+                raise HTTPException(502, "无法连接 Job Protocol，请先测试任务网关，未提交计算") from None
+            try:
+                pin_input_file_contract(SimpleNamespace(), name, tool, _extract_contract_payload(raw))
+            except ValueError:
+                raise HTTPException(409, "Job Protocol 文件与执行契约不可用，未提交计算") from None
+        return {"tools": len(required), "check": "job_protocol_contract"}
     transport = entry.get("transport", "streamable-http")
     if transport not in {"streamable-http", "sse"} or not entry.get("url"):
         raise HTTPException(400, "该服务未配置可测试的 HTTP 或 SSE 地址")
@@ -423,14 +430,10 @@ async def _put_mcp_config(name: str, request: Request):
     submit_via = str(payload.get("submit_via") or "job-protocol-mcp").strip()
     if invocation_mode not in {"auto", "direct", "async"}:
         raise HTTPException(400, "调用方式仅支持 auto、direct 或 async")
-    requested_name = name
-    if (name not in config and desktop_opt_in_async(GNINA_SERVER)
-            and name.lower() in {"gnina", GNINA_SERVER}):
-        name = GNINA_SERVER  # Only for new entries; never rename an existing user's service.
-    if (payload.get("create_only") is True or name != requested_name) and name in config:
+    if payload.get("create_only") is True and name in config:
         raise HTTPException(409, "服务已存在，请在列表中编辑现有配置")
-    if desktop_opt_in_async(name) and (name != GNINA_SERVER or invocation_mode != "async" or transport != "streamable-http"):
-        raise HTTPException(400, "请使用服务名 gnina-mcp、Streamable HTTP 和异步执行（通过 Job Protocol）")
+    if desktop_queue_only(name) and (name != name.lower() or invocation_mode != "async" or transport != "streamable-http"):
+        raise HTTPException(400, "此服务需要小写登记名称、Streamable HTTP 和异步执行（通过 Job Protocol）")
     if invocation_mode == "async" and name.lower() == submit_via.lower():
         raise HTTPException(400, "异步 MCP 不能通过自身提交任务")
     if invocation_mode == "async" and submit_via.lower() != "job-protocol-mcp":
@@ -476,6 +479,12 @@ async def _put_mcp_config(name: str, request: Request):
         **({"headers": headers} if headers else {}),
         **({'dynamic_headers': dynamic_headers} if dynamic_headers else {}),
     }
+    # Keep the operator's bounded source policy only on the unchanged binding.
+    # A catalogue suggestion, tool schema or remote response cannot mint these roles.
+    if inherit:
+        for field in ("research_operations", "research_sources"):
+            if field in old:
+                config[name][field] = old[field]
     # Absence preserves older clients' settings; explicit null disables transport.
     if personal_files:
         if name.lower() == "job-protocol-mcp":
@@ -496,8 +505,8 @@ async def _put_mcp_config(name: str, request: Request):
         except ValueError as exc:
             raise HTTPException(400, "无法读取个人令牌，请检查后端凭据设置") from exc
     settings = payload.get("file_transfer", old.get("file_transfer"))
-    if desktop_opt_in_async(name) and settings is not None:
-        raise HTTPException(400, "Gnina 由 Job Protocol 发布文件契约，无需手工登记输入字段")
+    if desktop_queue_only(name) and settings is not None:
+        raise HTTPException(400, "此服务由 Job Protocol 发布文件契约，无需手工登记输入字段")
     if settings is not None:
         config[name]["file_transfer"] = settings
     transfer_workdir = None

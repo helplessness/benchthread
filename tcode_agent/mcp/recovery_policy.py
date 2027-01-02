@@ -5,7 +5,16 @@ from __future__ import annotations
 from typing import Any
 
 
-_JOB_PROTOCOL_TOOLS = {"submit_job", "get_job_status", "collect_job_result"}
+JOB_PROTOCOL_SERVER = "job-protocol-mcp"
+JOB_QUERY_METHODS = frozenset({"get_job_status", "collect_job_result"})
+JOB_FLOW_METHODS = JOB_QUERY_METHODS | {"submit_job"}
+EXISTING_JOB_METHODS = JOB_QUERY_METHODS | {"terminate_job"}
+_FOLLOWUP_METHODS = EXISTING_JOB_METHODS | {"get_job_result", "cancel_job"}
+
+
+def is_job_followup(server: str, method: str) -> bool:
+    """Historical names may select an already admitted definition, never grant execution."""
+    return server == JOB_PROTOCOL_SERVER and method in _FOLLOWUP_METHODS
 
 
 def job_protocol_recovery_policy_error(
@@ -17,7 +26,7 @@ def job_protocol_recovery_policy_error(
     error_detail = str(error).strip() or "Unknown MCP error"
     message = f"MCP tool execution failed: {error_detail}"
     metadata: dict[str, Any] = {}
-    if server_name.lower() == "job-protocol-mcp" and tool_name in _JOB_PROTOCOL_TOOLS:
+    if server_name.lower() == JOB_PROTOCOL_SERVER and tool_name in JOB_FLOW_METHODS:
         message += (
             "\nRecovery policy: this is a job-protocol task chain. First repair or retry "
             "the same submit/status/result flow, or report the failure with the original "

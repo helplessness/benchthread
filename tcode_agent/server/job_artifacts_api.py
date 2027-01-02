@@ -146,6 +146,11 @@ async def get_job_submission(job_id: str, request: Request):
     if not submit_input:
         raise HTTPException(404, "submit payload is not available for this job")
 
+    from .job_replay import replay_denial
+    denial = await asyncio.to_thread(replay_denial, job, workspace, issue, submit_input)
+    if denial:
+        return {"job_id": job_id, "submit_input": board_data(submit_input), "retry_input": None,
+                "resume_input": None, "resume_supported": False, "retry_reason": denial, "resume_reason": denial}
     retry_input = _build_resubmission_input(
         submit_input=submit_input,
         source_workspace=workspace,

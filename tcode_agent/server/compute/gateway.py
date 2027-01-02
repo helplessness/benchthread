@@ -277,9 +277,20 @@ class Gateway(protocol.JobProtocol):
             asyncio.timeout(budget) as deadline,
             self._connection(target, context, timeout, headers) as client,
         ):
-            if action in ("describe", "submitTool", "cancelTool"):
+            if action in ("describe", "capacity", "submitTool", "cancelTool"):
                 verify_methods(mapping, await client.list_tools())
-            if action in ("describe", "submitTool") and target.discovered:
+            pin = arguments.get("selection") if action == "describe" else None
+            if action == "submitTool" and headers and "X-TCode-Deployment" in headers:
+                pin = dict(deployment=headers["X-TCode-Deployment"], pool=headers["X-TCode-Pool"])
+            if action == "capacity" or pin:
+                from .capacity import snapshot
+                target.verify_declaration(await protocol.read_async_declaration(client), station=True)
+                report = await snapshot(target, client)
+                if action == "capacity":
+                    return report
+                require(report["accepting"] and all(pin[k] == report[k] for k in ("pool", "deployment")),
+                        409, "contract_changed")
+            elif action in ("describe", "submitTool") and target.discovered:
                 # The submit envelope can stay identical while an upstream
                 # changes its actual business schema. Check before send intent.
                 target.verify_declaration(await protocol.read_async_declaration(client))

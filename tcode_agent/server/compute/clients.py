@@ -12,7 +12,7 @@ from pydantic import Field
 
 from ...protocol.compute import Key
 from ...protocol.inference import Strict
-from .. import auth, site_identity as identity
+from .. import auth, resource_access, site_identity as identity
 from ..server_discovery import site
 from ..site_identity import require
 from .catalog import Catalog, Rejected
@@ -120,9 +120,11 @@ def index(request: Request):
         selected = [_expose(row) for row in rows if row["version"] == identity.version(db, row["id"], u)]
     scope = (site().instance, u.tenant_id, u.user_id)
     try:
+        controlled = resource_access.policy().get("targets", ())
         available = [dict(id=t.info["target_id"], label=t.info["label"], files=t.storage_required,
                           cancel="cancel" in t.info["actions"])
-                     for t in Catalog().entries.values() if t.accepting and _eligible(t) and t.permits(scope, False)]
+                     for t in Catalog().entries.values() if t.accepting and _eligible(t) and t.permits(scope, False)
+                     and t.info["target_id"] not in controlled]
     except (Rejected, OSError):
         available = []
     return {"clients": selected, "targets": available, "endpoint": site().origin + MCP}
@@ -131,10 +133,11 @@ def index(request: Request):
 def _targets(u, targets, permissions, *, rotating=False):
     try:
         catalog = Catalog()
+        controlled = resource_access.policy().get("targets", ())
         checked = []
         for name in targets:
             target = catalog.get(name.partition("@")[0], (site().instance, u.tenant_id, u.user_id), False)
-            require(_eligible(target), 403, "该工具未开放第三方访问")
+            require(_eligible(target) and target.info["target_id"] not in controlled, 403, "该工具未开放第三方访问")
             require(not target.storage_required or "files" in permissions, 422, "该工具需要独立文件授权")
             key = _grant_key(target)
             require(not rotating or name == key, 403, "工具授权已变化，请重新创建授权")

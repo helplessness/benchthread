@@ -10,12 +10,12 @@ from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisco
 
 from . import auth, site_identity as identity
 from . import registration
-from .server_discovery import site
+from .server_discovery import cloud_enabled, site
 from .site_identity import (actor, cleanup, fingerprint, membership, now, publish, require,
                             revoke_device, secret, transaction)
 
 router = APIRouter()
-NATIVE = {"/api/devices/" + path for path in ("login", "register", "refresh", "refresh-receipt")}
+NATIVE = {"/api/devices/" + path for path in ("login", "register", "refresh", "refresh-receipt", "external")}
 RECEIPT_TTL = 180
 ACCESS_TTL = 300
 MAX_WORKSPACE_TTL = 7 * 86400
@@ -83,6 +83,100 @@ def _credentials(request, payload, purpose):
     allowed.update({"tenant_id"} if purpose == "login" else {"name", "invitation", "request_id"})
     require(not payload.keys() - allowed and payload.get("workspace_session") in (None, "web"), 400)
     return fingerprint("installation", _token(payload, "installation"))
+
+
+def _association(request, payload):
+    """Explicitly prove an existing membership. Email equality is never a link."""
+    registration._rate(request, "login")
+    require(isinstance(payload.get("email"), str) and isinstance(payload.get("password"), str)
+            and 0 < len(payload["email"]) <= 254 and 0 < len(payload["password"]) <= 1024, 400)
+    with transaction() as db:
+        uid, active = registration.password_spaces(db, payload)
+        spaces = [tid for tid in active if membership(db, uid, tid)]
+        require(spaces)
+        tid = payload.get("tenant_id")
+        if tid is None and len(spaces) > 1:
+            return {"spaces": [dict(id=t, name=db.execute("SELECT name FROM tenants WHERE id=?", (t,)).fetchone()[0])
+                               for t in spaces]}
+        tid = spaces[0] if tid is None else tid
+        require(isinstance(tid, str) and tid in spaces)
+        user = membership(db, uid, tid)
+        return (uid, tid), identity.version(db, "link", user)
+
+
+@router.post("/api/devices/external", include_in_schema=False)
+def external(payload: dict, request: Request):
+    from . import external_identity as linked, resource_access
+    from .external_provider import Grant, provider
+
+    cfg = _native(request, payload)
+    source = provider()
+    require(source and resource_access.enabled(), 404)
+    require(payload.get("identity_issuer") == source.issuer)
+    intent = payload.get("intent")
+    fields = {"code", "code_verifier", "state", "nonce", "installation"}
+    allowed = fields | {"instance_id", "issuer", "audience", "identity_issuer", "intent"}
+    require(intent in ("login", "link"), 400)
+    workspace = payload.get("workspace", False)
+    require(type(workspace) is bool, 400)
+    if workspace:
+        require(intent == "login" and cloud_enabled(), 403)
+        allowed.add("workspace")
+    if intent == "link":
+        allowed.update({"email", "password", "tenant_id"})
+    require(not payload.keys() - allowed, 400)
+    proof = {key: _token(payload, key) for key in fields}
+    verified = None
+    if intent == "link":
+        result = _association(request, payload)
+        if isinstance(result, dict):
+            return result
+        verified, version = result
+        proof.update(user_id=verified[0], tenant_id=verified[1])
+
+    if workspace:
+        proof["workspace"] = True
+    incoming = source.request("desktop", intent=intent, redirect_uri=source.redirect, **proof)
+    require(incoming.get("intent") == intent and incoming.get("nonce") == proof["nonce"])
+    grant = Grant.validate(incoming, source)
+    require(grant.cloud_workspace == workspace)
+    with transaction() as db:
+        require(provider() == source and resource_access.enabled() and site() == cfg, 409)
+        db.execute(linked.LINKS)
+        db.execute(linked.GRANTS)
+        linked.cleanup_grants(db)
+        user = linked.verify_link(db, grant, verified_member=verified)
+        if verified:
+            require(identity.version(db, "link", user) == version, 409)
+            publish(db, "external.link", user.user_id, grant.link_id)
+            return {"linked": True}
+        installation = "resource." + fingerprint("installation", proof["installation"])
+        reply = _session(db, user, installation, False)
+        device = reply["device_id"]
+        # Existing resource-only devices never gain workspace access. A
+        # directory login is bound to the issuer's separate workspace proof.
+        namespace = "cloud." if workspace else "resource."
+        if workspace:
+            require(cloud_enabled(), 409)
+            db.execute("INSERT INTO site_studio_access(device,workspace) VALUES (?,1)", (device,))
+        require(grant.expires_at > now(), 401)
+        db.execute("""UPDATE site_devices SET access=?||access, access_until=?,
+                   refresh=NULL, refresh_until=? WHERE id=?""", (namespace, grant.expires_at, grant.expires_at, device))
+        db.execute("INSERT INTO site_external_grants VALUES (?,?,?,?)",
+                   (namespace + device, grant.link_id, grant.grant_id, grant.expires_at))
+        return dict(instance_id=cfg.instance, issuer=cfg.origin, audience=cfg.origin,
+                    scope="cloud" if workspace else "resources",
+                    access_token=reply["access_token"], expires_at=grant.expires_at, device_id=device,
+                    link=grant.link_id, user_id=user.user_id, tenant_id=user.tenant_id)
+
+
+@router.get("/api/devices/resources", include_in_schema=False)
+def resources(request: Request):
+    from . import resource_access
+    p = actor(request, web=False)
+    require(p.device and p.external and resource_access.enabled())
+    return resource_access.resource_view(p, []) | {"device": p.device, "link": p.external.link_id,
+             **({"cloud_workspace": True} if p.external.cloud_workspace else {})}
 
 
 @router.post("/api/devices/login")

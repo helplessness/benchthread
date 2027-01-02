@@ -22,6 +22,7 @@ from ..config.options import TEMPLATE_MODEL_REFS, resolve_option_value
 from ..protocol.inference import decode, digest
 from ..providers.web_model_transport import guarded_client, validate_base_url
 from ..vision import model_config_supports_images
+from . import resource_access
 from .server_discovery import site
 from .site_identity import require
 
@@ -39,6 +40,8 @@ class Target:
     tunnel: bool = False
 
     def client(self):
+        from ..providers.go_profile import require_normal
+        require_normal()
         if not self.dedicated:
             return guarded_client(allow_loopback=False,
                                   tunnel_endpoint=self.url + "/chat/completions" if self.tunnel else None)
@@ -110,20 +113,23 @@ def _target(ref, rule, config):
         key = resolve_option_value(opts, "apiKey", "api_key")
         if any(opts.get(k) for k in ("apiKeyEnv", "api_key_env", "apiKey", "api_key")) and not key:
             raise ValueError()
+    return target(ref, model, rule, info, url, spec["npm"], revision, key, ca, private, tunnel)
+
+
+def target(ref, model, rule, info, url, protocol, revision, key, ca="", private=False, tunnel=False):
+    """Bind deployment exports and the protected operator catalog identically."""
     vision = rule.get("vision") is True and model_config_supports_images(info) is True
     meta = dict(id=_label(ref, 200), name=_label(info.get("name") or model, 160),
                 recipient=_label(rule["recipient"]), tools=rule.get("tools") is True,
                 inputs=["text", "png"] if vision else ["text"], streaming=True, purpose="chat")
-    binding = [site().instance, meta, url, spec["npm"], revision, ca, rule["members"]]
+    binding = [site().instance, meta, url, protocol, revision, ca, rule["members"]]
     if tunnel:
         binding.append("tunnel_url")
     meta["version"] = digest(binding)
     return Target(model, meta, url, key, ca, private, tunnel)
 
 
-def catalog(principal):
-    principal.check()
-    require(principal.device and principal.user.tenant_id)
+def _local(principal):
     root = Path(os.getenv("TCODE_CONFIG_ROOT", ""))
     if not root.is_absolute():
         return {}
@@ -134,26 +140,81 @@ def catalog(principal):
         if path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1:
             raise ValueError()
         config = decode(path.read_bytes())
+        return exported(principal, config, local=True)
+    except (ValueError, OSError, KeyError, AttributeError, TypeError, RecursionError) as exc:
+        raise HTTPException(503, "本站模型配置暂不可用") from exc
+
+
+def exported(principal, config, *, local=False):
+    """Apply the same member, transport, capability and version rules to both exports."""
+    try:
         rules = config.get("site_inference", {})
         if not rules:
             return {}
         if not isinstance(rules, dict) or len(rules) > 64:
             raise ValueError()
-        web_model_settings.apply_settings(config)
+        if local:
+            web_model_settings.apply_settings(config)
         result = {}
         for ref, rule in rules.items():
             if not isinstance(rule, dict) or not isinstance(rule.get("members"), dict):
                 raise ValueError()
             members = rule["members"].get(principal.user.tenant_id, [])
             if isinstance(members, list) and principal.user.user_id in members:
+                if not local and config["provider"][ref.split("/", 1)[0]]["options"].get("webModelService"):
+                    raise ValueError()
                 result[ref] = _target(ref, rule, config)
         return result
     except (ValueError, OSError, KeyError, AttributeError, TypeError, RecursionError) as exc:
         raise HTTPException(503, "本站模型配置暂不可用") from exc
 
 
-def resolve(principal, intent):
-    target = catalog(principal).get(intent.model)
+def exports(principal, managed):
+    from . import managed_models
+    local = _local(principal)
+    # A collision must never turn a private route into a local model (or vice versa).
+    collisions = local.keys() & managed.get("site_inference", {}).keys()
+    for key in collisions:
+        del local[key]
+    try:
+        controlled = exported(principal, managed)
+    except HTTPException:
+        controlled = {}
+    # A managed key cannot be shadowed by a deployment or member provider.
+    local = {k: v for k, v in local.items() if not managed_models.reserved(k)}
+    controlled = {k: v for k, v in controlled.items() if k not in collisions and not managed_models.reserved(k)}
+    controlled.update(managed_models.exports(principal))
+    return local, controlled
+
+
+def catalog(principal):
+    principal.check()
+    from ..providers.subscriptions import active
+    if active():
+        return {}
+    require(principal.device and principal.user.tenant_id)
+    if not resource_access.enabled():
+        require(not principal.external, 403, "本站未开放账号资源")
+        return _local(principal)
+    local, managed = exports(principal, resource_access.policy().get("inference", {}))
+    return managed if principal.external else local | managed
+
+
+def web_catalog(principal):
+    """No direct device token, local model export or implicit membership."""
+    from .site_identity import cloud_session
+    principal.check()
+    from ..providers.subscriptions import active
+    if active():
+        return {}
+    require(principal.user.tenant_id and principal.external and not principal.device
+            and (not principal.workspace_device or cloud_session(principal)) and resource_access.enabled())
+    _, managed = exports(principal, resource_access.policy().get("inference", {}))
+    return managed
+
+
+def resolve(principal, intent, *, web=False):
+    target = (web_catalog(principal) if web else catalog(principal)).get(intent.model)
     require(target, 403, "本站未授权本机使用此模型")
     require(target.public["version"] == intent.version, 409, "模型或接收方已变化")
     return target

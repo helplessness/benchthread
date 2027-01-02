@@ -7,8 +7,6 @@ import logging
 import re
 from dataclasses import dataclass
 
-from fastapi import HTTPException
-
 from ...maintenance.runtime import current
 from ...protocol.compute import Submission, file_branches, input_fact
 from ...protocol.inference import digest
@@ -294,7 +292,8 @@ class Turn:
                 fingerprint, request_id = await self._submission_id(request, proposal)
                 request = request.model_copy(update={"request_id": request_id})
                 dispatching = True
-                receipt, code = await self.service.submit(self.actor, request, session=context.session_id)
+                route = {"catalog_ref": choice.spec["catalog"]["ref"]} if choice.spec.get("catalog") else {}
+                receipt, code = await self.service.submit(self.actor, request, session=context.session_id, **route)
                 key = receipt["execution_id"]
                 if not self._accepted:
                     self._proposal = proposal

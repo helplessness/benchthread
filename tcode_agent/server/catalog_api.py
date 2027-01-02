@@ -18,11 +18,12 @@ from ..agent.agents import BuiltinAgents
 from ..config.manager import ConfigManager
 from ..config.options import TEMPLATE_MODEL_REFS
 from ..mcp.manager_auto import MCPManager
-from ..mcp.executor_config import resolve_executor_mcp_config, executor_config_candidates, broker_servers, desktop_opt_in_async
+from ..mcp.executor_config import resolve_executor_mcp_config, executor_config_candidates, broker_servers
+from ..protocol.legacy_jobs import desktop_queue_only
 from ..plugins.manager import PluginManager
 from ..plugins.registry import PluginRegistry
 from ..runtime.gateway import agent_backend_registry, runtime_registry
-from ..runtime.model_policy import native_model_ids
+from ..runtime.model_policy import configured_native_model, native_model_ids
 from ..team.catalog import TeamCatalog
 from ..team.routing import TeamRouteRequest, TeamRoutingPolicy
 from ..types import AgentMode
@@ -39,9 +40,6 @@ from .workspace_scope import (
     _resolve_session_workdir,
     _runtime_session_matches_context,
     _workspace_context_from_request,
-)
-from .message_resources import (
-    _inspect_local_paper_inputs,
 )
 from .auth_api import _require_tenant_admin
 from .chat_setup import _persist_model_selection_for_workdir
@@ -73,8 +71,8 @@ async def _async_executor_services() -> list[dict]:
     configs: dict[str, dict] = {}
     services: list[tuple[str, dict]] = []
     for name in sorted(routed):
-        if desktop_opt_in_async(name):
-            continue  # On desktop, Gnina is shown only in the user's configured services.
+        if desktop_queue_only(name):
+            continue  # Managed connections appear in the user's configured services.
         path = resolve_executor_mcp_config(name, workdir=ServerState.get_workdir())
         if path is None:
             continue
@@ -278,14 +276,10 @@ async def get_team_routing_rules():
 @router.post("/api/teams/routing/inspect")
 async def inspect_team_routing(request: TeamRouteInspectRequest):
     message = str(request.message or "").strip()
-    inspection = _inspect_local_paper_inputs(message)
     route_request = TeamRouteRequest(
         message=message,
         requested_agent_name=str(request.requested_agent_name or "").strip(),
         requested_execution_profile=str(request.requested_execution_profile or "").strip(),
-        metadata={
-            "paper_inspection": inspection,
-        },
     )
     decision = TeamRoutingPolicy.route(route_request, available_only=True)
     return {
@@ -303,7 +297,24 @@ async def list_models(request: Request, session_id: str = Query("")):
         if str(session_id or "").strip()
         else ServerState.get_workdir()
     )
-    config = _load_tcode_config(target_workdir)
+    session_model = ""
+    runtime_session = ServerState.sessions.get(str(session_id or "").strip(), {}) if str(session_id or "").strip() else {}
+    if isinstance(runtime_session, dict) and _runtime_session_matches_context(
+        runtime_session,
+        workspace_context,
+        include_workspace=True,
+    ):
+        session_model = str(runtime_session.get("model") or "").strip()
+    return {
+        "config_scope": "session" if str(session_id or "").strip() else "workspace",
+        "config_workdir": target_workdir,
+        **chat_model_catalog(target_workdir, session_model),
+    }
+
+
+def chat_model_catalog(workdir: str, session_model: str = "") -> dict:
+    """Use the same registered choices for the picker and a previously empty desktop goal."""
+    config = _load_tcode_config(workdir)
     providers = config.get("provider", {})
     if not isinstance(providers, dict):
         providers = {}
@@ -312,8 +323,12 @@ async def list_models(request: Request, session_id: str = Query("")):
     if not isinstance(desktop_services, dict):
         desktop_services = {}
 
+    from ..providers import subscriptions
+    source = subscriptions.selected()
     models = []
     for provider_id, provider_cfg in providers.items():
+        if provider_id in subscriptions.PROVIDERS and provider_id != subscriptions.provider_id(source):
+            continue
         if not isinstance(provider_cfg, dict):
             continue
         model_map = provider_cfg.get("models", {})
@@ -344,14 +359,6 @@ async def list_models(request: Request, session_id: str = Query("")):
                 }
             )
 
-    session_model = ""
-    runtime_session = ServerState.sessions.get(str(session_id or "").strip(), {}) if str(session_id or "").strip() else {}
-    if isinstance(runtime_session, dict) and _runtime_session_matches_context(
-        runtime_session,
-        workspace_context,
-        include_workspace=True,
-    ):
-        session_model = str(runtime_session.get("model") or "").strip()
     model_ids = {str(item.get("id") or "").strip() for item in models if isinstance(item, dict)}
     configured_model = ConfigManager.parse_model_ref(config.get("model"))
     # The chat picker can only send registered model IDs. The shared provider
@@ -362,8 +369,6 @@ async def list_models(request: Request, session_id: str = Query("")):
     )
 
     return {
-        "config_scope": "session" if str(session_id or "").strip() else "workspace",
-        "config_workdir": target_workdir,
         "current_model": current_model,
         "models": models,
     }
@@ -438,11 +443,11 @@ async def list_chat_runtimes(request: Request, session_id: str = Query("")):
         )
     return {
         "default_runtime_id": "tcode-native",
-        "preferred_model_id": "deepseek/deepseek-v4-flash" if full else "",
+        "preferred_model_id": configured_native_model(target_workdir) if full else "",
         "runtimes": [
             {
                 "runtime_id": "tcode-native",
-                "display_name": "TCode",
+                "display_name": "BenchThread",
                 "available": True,
                 "enabled": True,
                 "release": "stable",
@@ -579,7 +584,7 @@ async def mcp_status(refresh_failed: bool = Query(False)):
     tools = await MCPManager.get_tools()
     servers = []
     for name, mcp_status in status.items():
-        if desktop_opt_in_async(name):
+        if desktop_queue_only(name):
             continue  # The configured row can test its actual Job Protocol route.
         server_tools = [t for t in tools.values() if t.get("server") == name]
         route_info = MCPManager.get_server_route_info(name)

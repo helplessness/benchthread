@@ -18,6 +18,7 @@ LOCAL_TOKEN = "TCODE_INTERNAL_JOB_PROTOCOL_TOKEN"
 WORKER_TOKEN = "TCODE_INTERNAL_JOB_PROTOCOL_WORKER_TOKEN"
 WORKER_HEADER = "x-tcode-job-worker-token"
 _worker_token = ""
+_web_bridge: subprocess.Popen | None = None
 
 
 def read_config(path):
@@ -105,6 +106,35 @@ def stop_child(child):
             child.wait()
 
 
+def web_bridge_status() -> str | None:
+    """Only report the worker owned by the current single-process Web launcher."""
+    child = _web_bridge
+    if child is None:
+        return None
+    return "running" if child.poll() is None else "unavailable"
+
+
+@contextmanager
+def managed_web_bridge(runtime: Path):
+    from ..maintenance.runtime import child_options
+
+    global _web_bridge
+    child = subprocess.Popen([sys.executable, "-m", "tcode_agent.runtime.bridge_worker"],
+                             stdin=subprocess.PIPE, **child_options(bridge_worker_environment()))
+    try:
+        # The shell checks the owner's PID to avoid spawning a second worker.
+        marker = runtime / ".tcode/job-protocol/web-bridge.pid"
+        marker.write_text(str(os.getpid()))
+        _web_bridge = child
+        try:
+            yield
+        finally:
+            _web_bridge = None
+            marker.unlink(missing_ok=True)
+    finally:
+        stop_child(child)
+
+
 @contextmanager
 def managed_job_protocol(runtime: Path, *, configs=()):
     global _worker_token
@@ -164,10 +194,10 @@ def enabled_flag():
 
 
 def configured_async_targets(config):
-    from ..workspace.async_protein_run import _configured_servers
-    from ..workspace.input_resources import PUBLISHED_INPUT_TARGETS
+    from ..protocol.legacy_jobs import PUBLISHED_INPUT_TARGETS, LEGACY_IDENTITY
+    from ..workspace.async_protein_run import configured_run_servers
     from ..mcp.site_targets import reserved
-    protected = _configured_servers() | {server for server, _ in PUBLISHED_INPUT_TARGETS}
+    protected = LEGACY_IDENTITY | configured_run_servers() | {server for server, _ in PUBLISHED_INPUT_TARGETS}
     return {name: entry for name, entry in config.items()
             if name.lower() not in protected | {NAME} and not name.startswith(("$", "plugin-"))
             and isinstance(entry, dict) and entry.get("enabled", True) is not False

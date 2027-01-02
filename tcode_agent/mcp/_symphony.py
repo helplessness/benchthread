@@ -8,7 +8,7 @@ import os
 import copy
 import uuid
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Optional
@@ -68,11 +68,9 @@ def _record_mcp_job_runtime(
 
         owner = _context_workspace_claims(context)
         supports_resume = True
-        if server_name.startswith('plugin-'):
-            from ..plugins.async_targets import find_target
-            target = find_target(_context_control_workdir(context), server_name,
-                                 owner=f"{owner.get('tenant_id', '')}/{owner.get('user_id', '')}")
-            supports_resume = bool(target and target['execution']['mode'] == 'remote-job')
+        from .custom_targets import registered_target
+        if target := registered_target(context, server_name, tool_name):
+            supports_resume = target['execution']['mode'] == 'remote-job'
         TaskRuntimeStore.record_event(
             runtime_id=task_runtime_id_for_external_job(identifier),
             runtime_kind="mcp_job",
@@ -113,14 +111,13 @@ def validate_routed_request(
 ) -> Optional[str]:
     """The broker validates required arguments. No local paths may remain after transport."""
     from ..workspace.input_resources import (
-        NATIVE_INPUT_FILES, PUBLISHED_INPUT_TARGETS, declared_resource_paths, input_file_contract,
+        PUBLISHED_INPUT_TARGETS, declared_resource_paths, input_file_contract,
     )
 
     pair = (server_name.lower(), tool_name)
     contract = input_file_contract(context, *pair)
-    if (pair in NATIVE_INPUT_FILES and not contract) or pair[0].startswith("plugin-"):
-        return None
-    if pair not in PUBLISHED_INPUT_TARGETS and contract is None:
+    from .custom_targets import registered_target
+    if not registered_target(context, *pair) and pair not in PUBLISHED_INPUT_TARGETS and contract is None:
         return None
     try:
         if declared_resource_paths(*pair, normalized_args, context=context):
@@ -314,15 +311,16 @@ def build_job_protocol_submit_input(
     input_schema: Optional[dict] = None,
     execution_workdir: str = "",
 ) -> dict[str, Any]:
-    from .custom_targets import pinned_target
+    from .custom_targets import registered_target
+    from ..protocol.legacy_jobs import LEGACY_IDENTITY
     from .dynamic_headers import snapshot
     business_args, call_context = snapshot(server_name, tool_args, context)
     local_gateway = (bool(os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"))
                      and _choose_async_execution_channel(server_name, context) == "bridge")
-    normalized_args = (copy.deepcopy(business_args) if pinned_target(context, server_name) or local_gateway
-                       else _normalize_routed_tool_args(business_args, tool_name))
+    registration = registered_target(context, server_name, tool_name)
+    normalized_args = copy.deepcopy(business_args)
     run_id = issue_id or f"local-{uuid.uuid4().hex[:10]}"
-    identifier = issue_identifier or f"LOCAL-{datetime.utcnow().strftime('%Y%m%d%H%M%S%f')}"
+    identifier = issue_identifier or f"LOCAL-{datetime.now(timezone.utc):%Y%m%d%H%M%S%f}"
     context_workdir = str(execution_workdir or _context_workdir(context) or "").strip()
     workdir = (
         Path(context_workdir).expanduser().resolve(strict=False)
@@ -355,32 +353,19 @@ def build_job_protocol_submit_input(
         config_root=os.environ.get("TCODE_CONFIG_ROOT") or PROJECT_ROOT,
     )
 
-    routed_args = _inject_context_workspace_root_hint(
-        server_name,
-        normalized_args,
-        context,
-        tool_name,
-    )
-    # Demo tools have a strict, workspace-independent schema. The broker
-    # envelope still carries the trusted workspace and run identity.
-    if server_name != "simple-demo-mcp":
+    # Only pre-contract jobs use the historical argument-level identity.
+    # New tools receive exactly their business JSON; ownership is on the envelope.
+    legacy = server_name.lower() in LEGACY_IDENTITY and not registration and not local_gateway
+    if legacy:
+        routed_args = _inject_context_workspace_root_hint(
+            server_name, _normalize_routed_tool_args(normalized_args, server_name, tool_name), context, tool_name)
         routed_args = _inject_async_target_identity(
-            routed_args,
-            context,
-            issue_id=run_id,
-            issue_identifier=identifier,
+            routed_args, context, issue_id=run_id, issue_identifier=identifier,
         )
-    input_snapshot = copy.deepcopy(routed_args)
-    input_snapshot = _inject_workspace_root_hint(input_snapshot, execution_root_ref)
-    # TMCP resolves the host path from workspace claims and execution_root.
-    # Do not serialize a macOS/Linux-specific absolute path into the job input.
-    if isinstance(routed_args.get("input_config"), dict):
-        routed_args["input_config"].pop("workspace_root", None)
+        input_snapshot = _inject_workspace_root_hint(copy.deepcopy(routed_args), execution_root_ref)
+        layer = routed_args.get("input_config")
+        (layer if isinstance(layer, dict) else routed_args).pop("workspace_root", None)
     else:
-        routed_args.pop("workspace_root", None)
-
-    if server_name.startswith('plugin-') or local_gateway:
-        # Identity belongs to the broker envelope, not third-party tool args.
         routed_args = copy.deepcopy(business_args)
         input_snapshot = copy.deepcopy(business_args)
 
@@ -399,10 +384,8 @@ def build_job_protocol_submit_input(
         except ValueError:
             return value
 
-    if not server_name.startswith('plugin-') and not local_gateway:
+    if legacy:
         routed_args = _portable_value(routed_args)
-    from .custom_targets import pinned_target
-    if not pinned_target(context, server_name) and not local_gateway:
         input_snapshot = _portable_value(input_snapshot)
     timeout_seconds = _routed_mcp_timeout_seconds(
         server_name=server_name,
@@ -463,6 +446,16 @@ async def _reconcile_queued_plan(task: dict[str, Any], workdir: str) -> None:
         pass
 
 
+def persist_local_acceptance(issue_record, tracker_workdir, receipt, on_acceptance):
+    """The durable task is always the first receipt, including after a lost callback."""
+    tracker_issue = SharedTracker.upsert_issue(
+        issue_record, tracker_workdir, source="agent_integration", append_event=True,
+    )
+    if on_acceptance is not None:
+        on_acceptance(receipt)
+    return tracker_issue
+
+
 async def enqueue_symphony_local_issue(
     *,
     server_name: str,
@@ -478,10 +471,12 @@ async def enqueue_symphony_local_issue(
     assert_submission_allowed(server_name, tool_name)
     execution_channel = _choose_async_execution_channel(server_name, context)
     from ..workspace.input_resources import input_file_contract
+    from .custom_targets import registered_target
+    registration = registered_target(context, server_name, tool_name)
     target_version = ""
     if execution_channel == "bridge" and os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"):
         claims = _context_workspace_claims(context)
-        if server_name.startswith("plugin-"):
+        if registration:
             from ..plugins.async_targets import approved_target_version
             target_version = approved_target_version(
                 _context_control_workdir(context), f"{claims['tenant_id']}/{claims['user_id']}", server_name,
@@ -492,7 +487,12 @@ async def enqueue_symphony_local_issue(
             observed = await MCPManager.call_tool("job-protocol-mcp", "describe_target_tool", {
                 "input": {"target_server": server_name, "target_tool": tool_name, "detail": "compact", "fields": [], **claims},
             })
-            target_version = str(_extract_contract_payload(observed).get("target_version") or "")
+            current = _extract_contract_payload(observed)
+            if binding := getattr(context, "_experiment_run", None):
+                from ..research.experiment_rounds import CHANGED, contract_id
+                if current.get("ok") is not True or contract_id(current) != binding.contract:
+                    raise ValueError(CHANGED)
+            target_version = str(current.get("target_version") or "")
         if not target_version:
             raise ValueError("无法确认异步目标的获批版本，未入队")
         approved = input_file_contract(context, server_name, tool_name) or {}
@@ -503,9 +503,13 @@ async def enqueue_symphony_local_issue(
 
     from .custom_targets import exact_fingerprint_arguments, pinned_target
     literal = (input_file_contract(context, server_name, tool_name) or {}).get("literal_arguments")
-    tool_args = (copy.deepcopy(normalized_args) if pinned_target(context, server_name) or literal
-                 else _normalize_routed_tool_args(normalized_args, tool_name))
+    tool_args = (copy.deepcopy(normalized_args) if registration or literal
+                 else _normalize_routed_tool_args(normalized_args, server_name, tool_name))
     fingerprint_args = exact_fingerprint_arguments(tool_args) if pinned_target(context, server_name) else tool_args
+    if binding := getattr(context, "_experiment_run", None):
+        # The approved preview is stable across uploads. Keep the usual
+        # context and target version components of the queue fingerprint.
+        fingerprint_args = {"experiment_round": binding.revision}
     from .dynamic_headers import fingerprint_arguments, rules_for
     fingerprint_args = fingerprint_arguments(server_name, fingerprint_args, context, values_from=tool_args)
     if target_version:
@@ -533,7 +537,7 @@ async def enqueue_symphony_local_issue(
     )
     if duplicate is not None:
         if admission is not None:
-            async with admission():
+            async with admission(task_id=duplicate.get("id", ""), identifier=duplicate.get("identifier", ""), deduped=True):
                 pass
         duplicate_identifier = str(duplicate.get("identifier", "") or "")
         duplicate_state = str(duplicate.get("state", ""))
@@ -588,8 +592,9 @@ async def enqueue_symphony_local_issue(
         return receipt
 
     issue_id = f"local-{uuid.uuid4().hex[:10]}"
-    identifier = f"LOCAL-{datetime.utcnow().strftime('%Y%m%d%H%M%S%f')}"
-    now = datetime.utcnow().isoformat() + "Z"
+    submitted_at = datetime.now(timezone.utc)
+    identifier = f"LOCAL-{submitted_at:%Y%m%d%H%M%S%f}"
+    now = submitted_at.isoformat().replace("+00:00", "Z")
     from ..workspace.async_protein_run import ensure_for_submission
 
     try:
@@ -675,6 +680,8 @@ async def enqueue_symphony_local_issue(
             'declaration': custom_target,
             'bindings': copy.deepcopy(getattr(context, '_custom_mcp_upload_bindings', {}).get((server_name, tool_name), [])),
         }
+    if getattr(context, "_approved_review", None):
+        submit_workspace["review_lineage"] = dict(context._approved_review)
     if protein_run_link:
         submit_workspace["protein_run"] = protein_run_link
     submit_workspace["action_policy"] = build_action_policy(
@@ -855,20 +862,19 @@ async def enqueue_symphony_local_issue(
         "protein_run": protein_run_link,
     }
     await record_async_job(workdir_text, identifier, session=str(getattr(context, "session_id", "") or ""))
+    write_started = False
     try:
-        async with admission() if admission is not None else nullcontext():
-            tracker_issue = SharedTracker.upsert_issue(
-                issue_record,
-                tracker_workdir,
-                source="agent_integration",
-                append_event=True,
-            )
-            if on_acceptance is not None:
-                on_acceptance(receipt)
+        async with admission(task_id=issue_id, identifier=identifier) if admission is not None else nullcontext():
+            write_started = True
+            tracker_issue = persist_local_acceptance(issue_record, tracker_workdir, receipt, on_acceptance)
     except Exception as exc:
         try:
             tracker_issue = SharedTracker.get_task(task_id=issue_id, workdir=tracker_workdir)
         except Exception as lookup_error:
+            if write_started and admission is not None:
+                # The tracker commits before reading the row back. Keep the
+                # consumed approval's reservation until storage is readable.
+                return {"status": "submission_unknown", "error": "作业记录暂不可读，需核对原提交，不会重复提交"}
             raise exc from lookup_error
         if not tracker_issue or tracker_issue["identifier"] != identifier:
             await record_async_job(workdir_text, identifier, completed=True)

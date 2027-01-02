@@ -2,7 +2,6 @@
 import asyncio
 import json
 import math
-import os
 import re
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -12,7 +11,6 @@ from fastapi import HTTPException
 
 from ..atomic_storage import atomic_write_json, file_transaction
 from ..config.manager import ConfigManager
-from ..config.options import resolve_option_value
 from ..providers.opencode_go import opencode_go_headers
 from ..runtime.fast_decisions import ENDPOINTS, Jev, valid_jev, vjev_base
 from .config_files import _load_tcode_config
@@ -91,6 +89,8 @@ def settings_view(config):
 
 
 async def probe(service, key, model):
+    from ..providers.go_profile import require_normal
+    require_normal()
     if model not in service['models']:
         raise HTTPException(400, '请选择此服务中的模型')
     if service['kind'] == 'decision':
@@ -110,9 +110,9 @@ async def probe(service, key, model):
     headers = {'Authorization': f'Bearer {key}'} if key else {}
     if service['kind'] == 'embedding':
         if service['protocol'] == 'ollama':
-            url, body = base.removesuffix('/v1') + '/api/embed', {'model': model, 'input': ['TCode connection test']}
+            url, body = base.removesuffix('/v1') + '/api/embed', {'model': model, 'input': ['BenchThread connection test']}
         else:
-            url, body = base + '/embeddings', {'model': model, 'input': ['TCode connection test'], 'encoding_format': 'float'}
+            url, body = base + '/embeddings', {'model': model, 'input': ['BenchThread connection test'], 'encoding_format': 'float'}
     elif service['protocol'] == 'anthropic':
         url = base.removesuffix('/v1') + '/v1/messages'
         headers = {'x-api-key': key, 'anthropic-version': '2023-06-01'}
@@ -120,7 +120,10 @@ async def probe(service, key, model):
     else:
         if service['protocol'] == 'ollama' and not base.endswith('/v1'):
             base += '/v1'
-        url, body = base + '/chat/completions', {'model': model, 'max_tokens': 8, 'messages': [{'role': 'user', 'content': 'Reply OK'}]}
+        # Some compatible endpoints count reasoning against the same limit as
+        # the short reply. Keep the probe bounded to a single request.
+        url = base + '/chat/completions'
+        body = {'model': model, 'max_tokens': 128, 'messages': [{'role': 'user', 'content': 'Reply OK'}]}
         headers.update(opencode_go_headers(base))
     def check_status(status):
         if status != 200:
@@ -160,6 +163,7 @@ async def probe(service, key, model):
             data = json.loads(raw)
             if service['protocol'] == 'anthropic':
                 content = data.get('content')
+                truncated = data.get('stop_reason') == 'max_tokens'
                 if not isinstance(content, list) or not all(isinstance(p, dict) and p.get('type') for p in content):
                     raise ValueError()
             else:
@@ -167,12 +171,15 @@ async def probe(service, key, model):
                 if not isinstance(choices, list) or not choices or not isinstance(choices[0].get('message'), dict):
                     raise ValueError()
                 content = choices[0]['message'].get('content')
+                truncated = choices[0].get('finish_reason') == 'length'
                 if content is not None and not isinstance(content, (str, list)):
                     raise ValueError()
             has_text = bool(content.strip()) if isinstance(content, str) else (
                 isinstance(content, list) and any(isinstance(part, dict) and part.get('type') == 'text'
                     and isinstance(part.get('text'), str) and part['text'].strip() for part in content))
             scope = '文本响应正常' if has_text else '已收到接口响应，但未验证到文本回复'
+            if truncated and not has_text:
+                scope = '接口已连接，但测试达到输出上限，未收到文本回复'
             return {'ok': True, 'text_verified': has_text, 'message': scope + '；流式和工具调用未验证'}
 
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20), trust_env=False) as client:
@@ -208,10 +215,16 @@ async def probe(service, key, model):
         raise HTTPException(400, '无法连接模型服务，请检查地址、代理、网络和证书') from None
 
 
-async def model_settings(payload):
+async def model_settings(payload, *, actor=None):
     async with LOCK:
         workdir = ServerState.get_workdir()
         action = payload.get('action')
+        from ..providers import subscriptions
+        if str(action).startswith("subscription_") or (action == "list" and subscriptions.desktop()):
+            from .go_settings import desktop_subscription_settings
+            return await desktop_subscription_settings(payload, actor=actor)
+        if subscriptions.active():
+            raise HTTPException(409, '请先明确切回我的模型，再配置或测试其他服务。')
         if action == 'list':
             return settings_view(_load_tcode_config(workdir))
         service = None if action == 'reset_decision' else validate_service(payload)

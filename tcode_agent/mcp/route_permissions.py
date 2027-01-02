@@ -5,34 +5,47 @@ from __future__ import annotations
 import os
 from typing import Any, Optional
 
+from .recovery_policy import JOB_PROTOCOL_SERVER
 
-def normalize_allowed_routed_servers(allowed_tools: Any) -> Optional[set[str]]:
-    if allowed_tools == "all":
+
+def _entries(value: Any) -> set[str] | None:
+    if value == "all":
         return None
-    if not isinstance(allowed_tools, list):
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         return set()
+    items = {item.strip() for item in value if item.strip()}
+    return None if items == {"all"} else items
 
-    normalized_items = [
-        str(item or "").strip()
-        for item in allowed_tools
-        if str(item or "").strip()
-    ]
-    if len(normalized_items) == 1 and normalized_items[0].lower() == "all":
+
+def allows_mcp_tool(allowed_tools: Any, server: str, method: str) -> bool:
+    """Compare the published pair directly. An unqualified method never grants a tool."""
+    if not server or not method:
+        return False
+    items = _entries(allowed_tools)
+    return items is None or bool(items & {server, f"{server}.{method}", f"mcp_{server}_{method}"})
+
+
+def allows_submission(config: dict) -> bool:
+    return allows_mcp_tool(config.get("allowed_tools"), JOB_PROTOCOL_SERVER, "submit_job")
+
+
+def configured_routed_servers(
+    config: dict, target: tuple[str, str] | None = None,
+) -> set[str] | None:
+    """Explicit route IDs are literal. A legacy method grant applies to this call only."""
+    explicit = config.get("allowed_routed_servers")
+    if explicit is not None:
+        servers = _entries(explicit)
+        return None if servers is None else {name.lower() for name in servers}
+
+    items = _entries(config.get("allowed_tools"))
+    if items is None:
         return None
-
-    servers: set[str] = set()
-    for value in normalized_items:
-        if value.startswith("mcp_"):
-            remainder = value[len("mcp_") :]
-            if "_" in remainder:
-                server_name = remainder.split("_", 1)[0]
-                if server_name:
-                    servers.add(server_name.lower())
-            continue
-        if "." in value:
-            value = value.split(".", 1)[0].strip()
-        if value:
-            servers.add(value.lower())
+    servers = {item.lower() for item in items if "." not in item and not item.startswith("mcp_")}
+    if target:
+        server, method = target
+        if server and method and items.intersection({f"{server}.{method}", f"mcp_{server}_{method}"}):
+            servers.add(server.lower())
     return servers
 
 
@@ -45,22 +58,28 @@ def _approved_in_workspace(context: Any) -> set[str]:
     return approved_servers(_context_control_workdir(context), owner)
 
 
-def _desktop_defaults(context: Any) -> set[str]:
-    """Use the desktop's effective asynchronous entries and this project's approved bindings."""
+def desktop_async_servers() -> set[str]:
+    """Ordinary asynchronous services in the desktop's effective foreground config."""
+    from ..plugins.async_targets import reserved_name
     from ..server.managed_job_protocol import read_config
     from .executor_config import broker_servers
 
     effective = read_config(os.getenv("TCODE_MCP_CONFIG"))
-    brokers = broker_servers()
+    brokers = {name.lower() for name in broker_servers()}
     # Service IDs are literal. An entry named "all" must not become a wildcard.
-    configured = {name.lower() for name, entry in effective.items()
-                  if not name.startswith(("$", "plugin-")) and name.lower() not in brokers
-                  and isinstance(entry, dict) and entry.get("enabled", True) is True
-                  and entry.get("url") and entry.get("invocation_mode") == "async"}
-    return configured | _approved_in_workspace(context)
+    return {name.lower() for name, entry in effective.items()
+            if not name.startswith("$") and not reserved_name(name) and name.lower() not in brokers
+            and isinstance(entry, dict) and entry.get("enabled", True) is True
+            and entry.get("url") and entry.get("invocation_mode") == "async"}
 
 
-def get_agent_allowed_routed_servers(context: Any, *, station: bool = False) -> Optional[set[str]]:
+def _desktop_defaults(context: Any) -> set[str]:
+    return desktop_async_servers() | _approved_in_workspace(context)
+
+
+def get_agent_allowed_routed_servers(
+    context: Any, target: tuple[str, str] | None = None, *, station: bool = False,
+) -> Optional[set[str]]:
     if context is None:
         return None
     agent_name = str(getattr(context, "agent", "") or "").strip()
@@ -86,14 +105,10 @@ def get_agent_allowed_routed_servers(context: Any, *, station: bool = False) -> 
             return _desktop_defaults(context)
         if not isinstance(config, dict):
             return set()
-        routed = config.get("allowed_routed_servers")
-        if routed is None:
-            routed = config.get("allowed_tools")
-        result = normalize_allowed_routed_servers(routed)
+        result = configured_routed_servers(config, target)
         if station:
             return result
-        tool_servers = normalize_allowed_routed_servers(config.get('allowed_tools'))
-        if result is not None and config.get('allow_plugin_async_targets', True) and (tool_servers is None or 'job-protocol-mcp' in tool_servers):
+        if result is not None and config.get("allow_plugin_async_targets", True) and allows_submission(config):
             result |= _approved_in_workspace(context)
         return result
     except Exception:
@@ -103,6 +118,7 @@ def get_agent_allowed_routed_servers(context: Any, *, station: bool = False) -> 
 def agents_allowed_to_route_server(
     server_name: str,
     workdir: Optional[str] = None,
+    *, tool_name: str = "",
 ) -> list[str]:
     target = str(server_name or "").strip().lower()
     if not target:
@@ -118,10 +134,9 @@ def agents_allowed_to_route_server(
             config = BuiltinAgents.get_agent_mcp_config(name, workdir)
             if not isinstance(config, dict):
                 continue
-            routed = config.get("allowed_routed_servers")
-            if routed is None:
-                routed = config.get("allowed_tools")
-            servers = normalize_allowed_routed_servers(routed)
+            if "allowed_tools" in config and not allows_submission(config):
+                continue
+            servers = configured_routed_servers(config, (server_name, tool_name))
             if servers is not None and target not in servers:
                 continue
             try:

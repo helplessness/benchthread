@@ -1,4 +1,4 @@
-"""A deliberately narrow native turn. No background Agent, retry or tool loop."""
+"""Desktop admission for the native Agent and legacy one-shot clients."""
 from __future__ import annotations
 
 import asyncio
@@ -9,16 +9,17 @@ import uuid
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 from fastapi import HTTPException
 
 from ..agent.agent import Agent
 from ..agent.agents import BuiltinAgents
-from ..protocol.inference import decode, digest
+from ..protocol.inference import canonical, decode, digest
 from ..providers import site
 from ..providers.factory import create_site_provider
 from ..session.manager import SessionManager
-from ..types import Message, ToolCall
+from ..types import Message, ToolCall, ToolResult
 from . import desktop_drafts as drafts
 from .desktop_permissions import get_mode, request_user_approval
 from .state import ServerState
@@ -46,10 +47,8 @@ async def append(plan, message, *, initial=False):
             raise site.InferenceError("context_stale")
         session.messages.append(message)
         session.last_active_at = time.time()
-        if session.display_messages:
-            session.display_messages.append(message)
-        if initial and not session.title:
-            session.title = plan.approval.selection.text[:60]
+        if initial and (not session.title or (getattr(plan, "side_parent", "") and session.title == "侧边聊天")):
+            session.title = ("侧边聊天 · " if getattr(plan, "side_parent", "") else "") + plan.approval.selection.text[:60]
         return session
 
     result = await SessionManager.mutate(plan.sid, save, **_session_owner_kwargs(plan.owner, include_workspace=True))
@@ -65,7 +64,7 @@ async def append(plan, message, *, initial=False):
     return result
 
 
-async def _act(plan, session, request, agent, call, send):
+async def _act(plan, session, request, agent, call, send, *, execute=None):
     name, content = call.arguments["filePath"], call.arguments["content"]
     path = Path(session.workdir) / name
     if (request.get("agent_name") not in (None, "", "build") or session.metadata.get("plan_mode")
@@ -102,12 +101,66 @@ async def _act(plan, session, request, agent, call, send):
     if unattended and get_mode(session) != "full":
         await plan.advance("executing", "failed", reason="permission_denied")
         return "本机权限已调整，未写入文件。", "failed"
-    result = await agent._execute_tool(call)
+    result = await (execute or agent._execute_tool)(call)
     if result.error:
         await plan.advance("executing", "failed", reason="write_failed")
         return "本机未能完成写入，请核对权限和目标文件。不会自动重试。", "failed"
     await plan.advance("executing", "executed")
     return f"已在本机工作区新建报告 \u0060{name}\u0060。文件和工具结果留在本机。", "executed"
+
+
+async def agent_response(plan, session, request, user, body, delta, send):
+    from .desktop_inference import current_choice
+    from .remote_agent import RemoteAgent
+
+    async def guard():
+        if ServerState.session_cancelled(plan.sid):
+            raise asyncio.CancelledError
+        if (await current_choice(plan.owner, plan.sid) != (plan.approval.epoch, plan.target)
+                or plan.approval.full_access != (get_mode(session) == "full")):
+            raise site.InferenceError("context_stale")
+
+    async def progress(text):
+        await send({"type": "status", "status": "thinking", "session_id": plan.sid, "content": text})
+
+    async def write(agent, call, execute):
+        checked = report([dict(id=call.call_id, function=dict(name=call.tool_name,
+                         arguments=canonical(call.arguments).decode()))])
+        _, state = await _act(plan, session, request, agent, checked, send, execute=execute)
+        if state != "executed":
+            raise site.InferenceError("permission_denied" if state == "refused" else "write_failed")
+        await plan.advance("executed", "dispatch")
+        return ToolResult("生成报告", "已在本机新建报告。")
+
+    agent = RemoteAgent(session, user, plan.target, body, guard=guard, delta=delta, progress=progress,
+                        write=write, on_step=plan.record_step)
+    return await agent.respond(), agent.used_sources
+
+
+async def run_side(plan, message_id, snapshot):
+    """Reuse admission, receipts, streaming and cancellation. Only translate events for the side tab."""
+    sid = plan.sid
+    outcome = {"status": "failed", "session_id": sid}
+
+    async def emit(event):
+        if event["type"] == "session":
+            session = await SessionManager.get(sid, **_session_owner_kwargs(plan.owner, include_workspace=True))
+            if session:
+                await ServerState.send_session_event(sid, snapshot(session))
+        elif event["type"] == "message":
+            field = "content" if event["done"] else "delta"
+            await ServerState.send_session_event(sid, {
+                "kind": "model_output", "message_id": event["message_id"], field: event[field],
+            })
+            if event["done"]:
+                outcome["status"] = "completed"
+        elif event["type"] == "error":
+            outcome["error"] = event["error"]
+            if event.get("code") == "cancelled":
+                outcome["status"] = "cancelled"
+
+    await run(plan, message_id, {}, SimpleNamespace(send_json=emit), SimpleNamespace(adapter=None))
+    return outcome
 
 
 async def run(plan, message_id, request, websocket, transport):
@@ -131,36 +184,42 @@ async def run(plan, message_id, request, websocket, transport):
                     "agent_name": "build", "workdir": session.workdir, "workdir_name": plan.owner.workspace_id,
                     **_session_owner_kwargs(plan.owner, include_workspace=True)})
         await send({"type": "status", "status": "thinking", "session_id": sid, "content": "正在请求所选站点"})
-        grant = await site.call("authorize", rid=p.rid, target=plan.target, signature=signature)
-        if grant.get("prior"):
-            raise site.InferenceError("duplicate")
+        if not p.selection.agent:
+            grant = await site.call("authorize", rid=p.rid, target=plan.target, signature=signature)
+            if grant.get("prior"):
+                raise site.InferenceError("duplicate")
         if ServerState.session_cancelled(plan.sid):
             raise asyncio.CancelledError
-        provider = create_site_provider(plan.target, body, signature)
-        info = BuiltinAgents.get("build")
-        agent = Agent(replace(info, tool_scopes=(*info.tool_scopes, ("write",))), provider,
-                      sid, session.workdir, existing_session=session)
-        agent._active_client_request_id = p.request_id
-        agent._engine._active_guidance_turn_id = f"turn-{message_id}"
         body = await plan.rebuild()
         await plan.advance("accepted", "dispatch")
         dispatched = True
-        # Use the existing native call trace, with only the confirmed wire
-        # input. Never let the normal Agent prompt assembler add context.
-        result = await agent._prompt_builder._provider_chat(
-            messages=[m.chat_message() for m in body.messages],
-            tools=[t.definition() for t in body.tools], on_delta=delta)
-        await site.call("check", target=plan.target)
-        text = result.content
-        state = "completed"
-        if result.tool_calls:
-            text, state = await _act(plan, session, request, agent, report(result.tool_calls), send)
+        from .remote_agent import assistant_context
+        state, usage = "completed", {}
+        used_sources = False
+        if p.selection.agent:
+            text, used_sources = await agent_response(plan, session, request, user, body, delta, send)
+        else:
+            provider = create_site_provider(plan.target, body, signature)
+            info = BuiltinAgents.get("build")
+            agent = Agent(replace(info, tool_scopes=(*info.tool_scopes, ("write",))), provider,
+                          sid, session.workdir, existing_session=session)
+            agent._active_client_request_id = p.request_id
+            agent._engine._active_guidance_turn_id = f"turn-{message_id}"
+            result = await agent._prompt_builder._provider_chat(
+                messages=[m.chat_message() for m in body.messages],
+                tools=[t.definition() for t in body.tools], on_delta=delta)
+            if not plan.target.get("catalog"):
+                await site.call("check", target=plan.target)
+            text, usage = result.content, result.usage
+            if result.tool_calls:
+                text, state = await _act(plan, session, request, agent, report(result.tool_calls), send)
         assistant = Message("assistant", text, id=aid, parent_id=message_id, finish="stop",
-                            metadata={"inference_id": p.rid, "native_chat_request_id": p.request_id})
+                            metadata={"inference_id": p.rid, "native_chat_request_id": p.request_id,
+                                      **assistant_context(plan.target, body, p.selection, used_sources=used_sources)})
         await append(plan, assistant)
         if state == "completed":
             await plan.advance("dispatch", state)
-        final = {**common, "content": text, "done": True, "usage": result.usage}
+        final = {**common, "content": text, "done": True, "usage": usage}
         await send(final)
         if transport.adapter:
             await transport.adapter.finish_run(final)
@@ -173,7 +232,7 @@ async def run(plan, message_id, request, websocket, transport):
             # The trigger, not transport progress, decides whether the draft
             # can actually be released if the disk outcome is ambiguous.
             with suppress(Exception):
-                await asyncio.to_thread(drafts.refuse_before_run, plan.owner, sid, p.request_id, message_id)
+                await asyncio.to_thread(drafts.refuse_before_run, plan.owner, plan.side_parent or sid, p.request_id, message_id)
         else:
             for before in ("accepted", "dispatch", "confirming"):
                 try:

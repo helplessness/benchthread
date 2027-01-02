@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import os
 import copy
+import hashlib
+import os
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 
@@ -11,27 +13,9 @@ import httpx
 
 from ..artifact_sdk import sdk
 from ..tools.base import ToolContext
-from ..workspace.async_protein_run import (
-    _argument_value_may_be_path,
-    resolve_context_input_path,
-)
+from ..protocol.legacy_jobs import PORTABLE
+from ..workspace.async_protein_run import resolve_context_input_path
 from ..workspace.input_resources import declared_resource_paths
-
-
-_DEFAULT_PORTABLE_ARTIFACT_SERVERS = {
-    "boltz-mcp",
-    "evolvepro-mcp",
-    "gnina-mcp",
-    "ligandmpnn-mcp",
-    "mutation-scoring-mcp",
-    "placer-mcp",
-    "plip-mcp",
-    "rfdiffusion-mcp",
-    "simulation-mcp",
-    "pythia-mcp",
-    "foldx-mcp",
-    "homology-mcp",
-}
 
 
 class ArtifactBoundaryError(RuntimeError):
@@ -99,7 +83,7 @@ async def _upload_directory(path, workspace_id, *, _open_file=None, _check_direc
 def _portable_artifact_servers() -> set[str]:
     configured = str(os.environ.get("TCODE_LAZY_ARTIFACT_MCP_SERVERS") or "").strip()
     if not configured:
-        return set(_DEFAULT_PORTABLE_ARTIFACT_SERVERS)
+        return set(PORTABLE)
     return {
         item.strip().lower()
         for item in configured.split(",")
@@ -203,6 +187,18 @@ def _reference_services(value, *, personal=False):
                 yield from _reference_services(item, personal=personal)
 
 
+@contextmanager
+def _open_approved(grant, path, versions):
+    from .custom_targets import open_authorized_input
+    with open_authorized_input(grant, path) as stream:
+        if versions is not None:
+            expected = versions.get(Path(path))
+            if not expected or hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                raise ValueError("文件内容与实验审批不一致，未上传")
+            stream.seek(0)
+        yield stream
+
+
 async def prepare_mcp_artifact_arguments(
     server_name: str,
     tool_name: str,
@@ -226,7 +222,7 @@ async def prepare_mcp_artifact_arguments(
 
     target_server = _nested_target_server(arguments) if server_name == 'job-protocol-mcp' else server_name
     from ..artifact_transport import _artifact_endpoint
-    from .custom_targets import configured_alias, pinned_target, validate_read_bindings, open_authorized_input, verify_authorized_directory
+    from .custom_targets import configured_alias, pinned_target, validate_read_bindings, verify_authorized_directory
     artifact_target = target_server
     from .personal_binding import async_entry, async_file_endpoint
     from ._utils import _context_workspace_claims
@@ -253,7 +249,9 @@ async def prepare_mcp_artifact_arguments(
     personal_endpoint = async_file_endpoint(target_server, '', _context_workspace_claims(context))
     if pinned.get("binding_fingerprint") and not personal_endpoint:
         raise ArtifactBoundaryError("原个人文件绑定不可用，不改用共享服务")
-    if target_server.startswith('plugin-'):
+    from .custom_targets import registered_target
+    registration = registered_target(context, claimed_server, claimed_tool)
+    if registration:
         from ..artifact_services import _mapping
         if target_server not in _mapping('TMCP_ARTIFACT_TARGET_SERVICES'):
             artifact_target = configured_alias(target_server, context)
@@ -267,15 +265,16 @@ async def prepare_mcp_artifact_arguments(
     from ..workspace.input_resources import PUBLISHED_INPUT_TARGETS, NATIVE_INPUT_FILES
     contract_only = ((claimed_server, claimed_tool) not in NATIVE_INPUT_FILES
                      and (bool(pinned) or (claimed_server, claimed_tool) in PUBLISHED_INPUT_TARGETS))
-    if (not contract_only and not personal_endpoint and not target_server.startswith('plugin-')
+    if (not contract_only and not personal_endpoint and not registration
             and not requires_lazy_artifact_transport(server_name, tool_name, arguments)):
         return arguments, []
 
     workspace_id = _context_workspace_id(context)
     custom = pinned_target(context, target_server)
     read_bindings = {}
+    granted = getattr(context, "_read_target", None) == (server_name, tool_name)
     try:
-        if custom:
+        if custom or granted:
             used = validate_read_bindings(context, server_name, tool_name, arguments)
             read_bindings = {tuple(b['argument_path']): b for b in copy.deepcopy(used)}
             declared = {path: grant['kind'] for path, grant in read_bindings.items()}
@@ -301,7 +300,7 @@ async def prepare_mcp_artifact_arguments(
             if not legacy_declarations:
                 await prepare_input_file_contract(server_name, tool_name, arguments, context)
             declared = declared_resource_paths(server_name, tool_name, arguments, context=context, legacy=legacy_declarations)
-        if declared is None and target_server not in _DEFAULT_PORTABLE_ARTIFACT_SERVERS:
+        if declared is None:
             raise ValueError("未取得工具文件声明，不能按参数名称猜测本机文件")
     except ValueError as exc:
         raise ArtifactBoundaryError(str(exc)) from exc
@@ -317,8 +316,8 @@ async def prepare_mcp_artifact_arguments(
         if current != pinned.get('binding_fingerprint'):
             raise ArtifactBoundaryError("任务原文件绑定不可用或已变化；未上传")
     resolved_inputs: dict[tuple, Path] = {}
-    for path, kind in (declared or {}).items():
-        if custom:
+    for path, kind in declared.items():
+        if custom or granted:
             # Use the approved canonical path, not a second resolution of the user's alias.
             grant = read_bindings[path]
             if kind == 'directory':
@@ -339,45 +338,25 @@ async def prepare_mcp_artifact_arguments(
     # Validate every directory before uploading even the first file/bundle.
     # Keep upload-time validation too: the filesystem may change afterwards.
     for directory in {resolved for path, resolved in resolved_inputs.items()
-                      if (declared[path] == 'directory' if custom else resolved.is_dir())}:
+                      if (declared[path] == 'directory' if custom or granted else resolved.is_dir())}:
         _directory_files(directory)
     uploaded_by_path: dict[str | tuple, dict[str, str]] = {}
     records: list[dict[str, Any]] = []
 
-    async def _walk(value: Any, key: str = "", path: tuple = ()) -> Any:
-        if declared is not None and not any(item[:len(path)] == path for item in declared):
+    async def _walk(value: Any, path: tuple = ()) -> Any:
+        if not any(item[:len(path)] == path for item in declared):
             return copy.deepcopy(value)
         if isinstance(value, dict):
-            if (
-                str(value.get("kind") or "").strip().lower() == "artifact"
-                and str(value.get("artifact_id") or "").strip()
-            ):
-                return dict(value)
-            if str(value.get("kind") or "").strip().lower() == "artifact":
-                ref_path = value.get("path")
-                if not isinstance(ref_path, str) or not ref_path.strip():
-                    raise ArtifactBoundaryError("文件引用缺少 artifact_id 或有效的工作区 path")
-                if declared is None:
-                    resolved = resolve_context_input_path(context, ref_path)
-                    if resolved is None or not resolved.is_file():
-                        raise ArtifactBoundaryError("文件引用指向的工作区文件不存在或不可访问")
-                return await _walk(ref_path, "file", (*path, "path"))
-            return {
-                nested_key: await _walk(nested_value, str(nested_key), (*path, nested_key))
-                for nested_key, nested_value in value.items()
-            }
+            # Flatten only the declared input wrapper, never an arbitrary
+            # business object which happens to have kind/path fields.
+            if value.get("kind") == "artifact" and (*path, "path") in declared:
+                return await _walk(value["path"], (*path, "path"))
+            return {key: await _walk(item, (*path, key)) for key, item in value.items()}
         if isinstance(value, list):
-            return [await _walk(item, key, (*path, index)) for index, item in enumerate(value)]
-        if not isinstance(value, str):
+            return [await _walk(item, (*path, index)) for index, item in enumerate(value)]
+        if path not in declared:
             return value
-        if declared is not None:
-            if path not in declared:
-                return value
-        elif not _argument_value_may_be_path(value, key):
-            return value
-        resolved = resolved_inputs[path] if declared is not None else resolve_context_input_path(context, value)
-        if resolved is None or (declared is None and not resolved.is_file()):
-            return value
+        resolved = resolved_inputs[path]
         grant = read_bindings.get(path)
         if grant:
             cache_key = (grant['path'], grant['kind'], tuple(grant['identity']))
@@ -399,7 +378,8 @@ async def prepare_mcp_artifact_arguments(
             if personal_endpoint:
                 options['_endpoint'] = personal_endpoint
             if grant:
-                options['_open_file'] = lambda item: open_authorized_input(grant, item)
+                versions = getattr(context, "_approved_file_hashes", None)
+                options['_open_file'] = lambda item: _open_approved(grant, item, versions)
                 if directory:
                     options['_check_directory'] = lambda: verify_authorized_directory(grant)
             if service_id:

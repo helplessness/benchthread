@@ -58,7 +58,10 @@ def validate_base_url(value: str, *, allow_loopback: bool) -> str:
 _TUNNEL_NET = ipaddress.ip_network("198.18.0.0/15")
 
 
-class _PinnedTransport(httpx.AsyncHTTPTransport):
+class _Pinning:
+    # Keep transport and request objects in the HTTP library used by the SDK.
+    _http = httpx
+
     def __init__(self, *, allow_loopback: bool, probe: bool, trusted_config: bool,
                  tunnel_endpoint: str | None = None):
         super().__init__(trust_env=False)
@@ -66,7 +69,7 @@ class _PinnedTransport(httpx.AsyncHTTPTransport):
         self.allow_loopback = allow_loopback
         self.probe = probe
         self.trusted_config = trusted_config
-        self.tunnel_endpoint = httpx.URL(tunnel_endpoint) if tunnel_endpoint else None
+        self.tunnel_endpoint = self._http.URL(tunnel_endpoint) if tunnel_endpoint else None
 
     async def aclose(self):
         if self._private is not None:
@@ -87,12 +90,12 @@ class _PinnedTransport(httpx.AsyncHTTPTransport):
             try:
                 async for chunk in response.aiter_bytes():
                     if len(body) + len(chunk) > 512 * 1024:
-                        raise httpx.ReadError("测试响应超过大小限制", request=request)
+                        raise self._http.ReadError("测试响应超过大小限制", request=request)
                     body.extend(chunk)
             finally:
                 await response.aclose()
             headers = {k: v for k, v in response.headers.items() if k not in {"content-encoding", "content-length"}}
-            return httpx.Response(response.status_code, headers=headers, content=bytes(body), request=request)
+            return self._http.Response(response.status_code, headers=headers, content=bytes(body), request=request)
         return response
 
     async def _pin(self, request: httpx.Request) -> httpx.Request:
@@ -117,18 +120,53 @@ class _PinnedTransport(httpx.AsyncHTTPTransport):
             if not addresses or not all(map(allowed, addresses)):
                 raise ValueError()
         except (OSError, ValueError, TimeoutError):
-            raise httpx.ConnectError("模型地址解析失败或指向未允许的网络", request=request) from None
+            raise self._http.ConnectError("模型地址解析失败或指向未允许的网络", request=request) from None
         # Connect to the vetted address, without a second DNS lookup, but keep
         # the configured HTTP Host and TLS certificate/SNI name. Use a separate
         # pool per origin so different hostnames on one CDN IP cannot share TLS.
-        headers = httpx.Headers(request.headers)
+        headers = self._http.Headers(request.headers)
         headers["host"] = request.url.netloc.decode("ascii")
         address = next((ip for ip in addresses if ip.version == 4), addresses[0])
-        return httpx.Request(
+        return self._http.Request(
             request.method, request.url.copy_with(host=str(address)),
             headers=headers,
             stream=request.stream, extensions={**request.extensions, "sni_hostname": host},
         )
+
+
+class _PinnedTransport(_Pinning, httpx.AsyncHTTPTransport):
+    pass
+
+
+def anthropic_client(*, guard=False, metered=False):
+    """Use installed SDK transport types without bypassing managed endpoint checks."""
+    import anthropic
+    client = getattr(anthropic, "DefaultAsyncHttpxClient", httpx.AsyncClient)
+    options = dict(trust_env=False, follow_redirects=False)
+    if guard:
+        transport = _PinnedTransport
+        if not issubclass(client, httpx.AsyncClient):
+            import httpx2
+            if not issubclass(client, httpx2.AsyncClient):
+                raise TypeError("不支持的模型传输组件")
+
+            class _AnthropicTransport(_Pinning, httpx2.AsyncHTTPTransport):
+                _http = httpx2
+            transport = _AnthropicTransport
+        options["transport"] = transport(allow_loopback=allow_local_models(), probe=False, trusted_config=False)
+    if metered:
+        options["event_hooks"] = {"request": [_only_model_headers]}
+    return client(**options)
+
+
+async def _only_model_headers(request):
+    # Some SDK versions merge process-wide custom headers into request
+    # defaults even with explicit credentials. Never forward them to a
+    # background research endpoint.
+    for key in list(request.headers):
+        if key.lower() not in {"host", "content-type", "content-length", "accept", "accept-encoding",
+                              "x-api-key", "anthropic-version", "user-agent", "connection"}:
+            del request.headers[key]
 
 
 def guarded_client(*, allow_loopback: bool, probe: bool = False, trusted_config: bool = False,

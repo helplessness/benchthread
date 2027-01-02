@@ -12,7 +12,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from ...protocol.compute import Action, Submission
-from .. import job_protocol, site_files
+from .. import job_protocol, site_files, site_metering
 from .catalog import Catalog, Rejected, require
 from .gateway import FINAL, outcome, payload
 from .station import (
@@ -397,6 +397,8 @@ class Dispatcher(Station):
                 )
             elif output is not None:
                 db.execute("UPDATE station_usage SET output_bytes=? WHERE execution_id=?", (output, key))
+            if site_metering.enabled():
+                site_metering.compute_finish(db, final, job, pending=pending, output=output)
             if state != "succeeded" or not publishes:
                 self.unpin(db, final)
 
@@ -471,6 +473,16 @@ class Dispatcher(Station):
         spec = json.loads(row["approved_spec_ref"])
         ref = self.gateway.reference(row, spec)
         if row["downstream_ref"] is None:
+            reservation = spec.get("catalog", {}).get("reservation_id")
+            if reservation:
+                try:
+                    if site_metering.confirm(self.store.open, key, reservation, compute=True) is False:
+                        self.terminal(lease, "failed", "authorization_changed")
+                        return None
+                except HTTPException as error:
+                    if error.status_code != 503:
+                        raise
+                    raise Rejected(503, "outcome_unknown") from None
             self.check(row, spec, before_send=True)
             now = self.clock()
             if self.expired(spec, now):
@@ -552,6 +564,9 @@ class Dispatcher(Station):
         headers = {}
         if grant:
             headers = {"X-TCode-Output": row["execution_id"]}
+        selection = spec.get("catalog", {}).get("selection")
+        if selection:
+            headers.update({"X-TCode-Deployment": selection["deployment"], "X-TCode-Pool": selection["pool"]})
         schema = target.mapping["tool"]["inputSchema"]
         if schema.get("x-tcode-dispatch") == "revision-v1":
             headers["X-TCode-Execution-Revision"] = schema["x-execution-revision"]
@@ -653,6 +668,10 @@ class Dispatcher(Station):
                 target, context, network["query"], "lookupTool", {"request_id": job["job_id"]}
             )
             self.current(lease)
+            # A restart can race the original submit reaching the worker.
+            # Absence is ambiguous. Retry lookup only, never submit again.
+            if not fact:
+                return await station_io(self.defer, lease, "outcome_unknown")
             require(fact.get("request_id") == job["job_id"], 409, "receipt_mismatch")
             job = await station_io(self.ack, job, fact, spec)
         require(job["send_phase"] == "ack" and job["remote_id"], 409, "outcome_unknown")
@@ -734,6 +753,8 @@ class Dispatcher(Station):
             observed=state,
             execution_count=fact.get("executions") if type(fact.get("executions")) is int else None,
         )
+        if spec.get("catalog", {}).get("reservation_id"):
+            confirmation["meter"] = site_metering.meter(fact, job, key)
         # Allow only this typed rejection before the provider invokes the
         # method. Never relay an arbitrary provider error or infer zero usage.
         if (state == "failed" and confirmation["execution_count"] == 0

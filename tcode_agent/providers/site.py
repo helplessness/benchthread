@@ -127,13 +127,14 @@ class SiteProvider(LLMProvider):
     """Verify approved bytes again at the provider boundary. Tools commit only
     after the end frame AND the clean end of the transport have both arrived.
     """
-    def __init__(self, target, approved: RequestBody, signature):
+    def __init__(self, target, approved: RequestBody, signature, *, transport=None):
         super().__init__("")
         self.target = target
         self.model_ref = target["ref"]
         self.model_name = approved.model
         self.request = approved
         self.signature = signature
+        self.transport = transport or call
         self.used = False
 
     @property
@@ -145,6 +146,8 @@ class SiteProvider(LLMProvider):
 
     async def chat_stream(self, messages, tools=None, model=None, temperature=None, max_tokens=None,
                           *, on_delta=None, **kwargs):
+        from .go_profile import require_normal
+        require_normal()
         body, target = self.request, self.target
         wire = body.model_dump(exclude_none=True)
         if (self.used or kwargs or digest(wire) != self.signature or temperature is not None
@@ -190,14 +193,14 @@ class SiteProvider(LLMProvider):
                 raise InferenceError()
 
         try:
-            response = await call("send", rid=body.inference_id, target=target, body=raw.decode(), frame=frame)
+            response = await self.transport("send", rid=body.inference_id, target=target, body=raw.decode(), frame=frame)
             if response.get("prior"):
                 raise InferenceError("duplicate")
             suggestions = result.finish()
         except asyncio.CancelledError:
             with suppress(InferenceError, TimeoutError):
                 async with asyncio.timeout(3):
-                    await call("cancel", target=target, rid=body.inference_id)
+                    await self.transport("cancel", target=target, rid=body.inference_id)
             raise
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             raise InferenceError() from None

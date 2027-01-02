@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 import sqlite3
 from importlib.util import find_spec
 from uuid import uuid4
@@ -13,7 +14,7 @@ from fastapi.responses import JSONResponse
 from ...maintenance.paths import Blocked
 from ...maintenance.runtime import current
 from ...protocol.compute import ROOT, Action, Submission, accepts
-from ...protocol.inference import decode
+from ...protocol.inference import SHA, decode
 from .. import site_identity
 from .catalog import CONFIG, Catalog, FieldError, Rejected, require
 from .dispatch import Dispatcher
@@ -50,12 +51,17 @@ def start(stack):
         log.error("Site compute disabled: %s", type(err).__name__)
         return
     control.compute = dispatcher
-    task = asyncio.create_task(dispatcher.run(), name="site-compute")
+    tasks = [asyncio.create_task(dispatcher.run(), name="site-compute")]
+    from .. import resource_access, site_metering
+    if available and resource_access.managed_compute() and site_metering.enabled():
+        from .capacity import publish
+        tasks.append(asyncio.create_task(publish(dispatcher), name="site-capacity"))
 
     async def stop():
         dispatcher.enabled = False
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         control.compute = None
 
     stack.push_async_callback(stop)
@@ -73,10 +79,15 @@ async def perform(service, actor, request, route):
         require(len(raw) <= 256 * 1024, 413, "too_large")
         data = decode(raw)
         if route == "jobs":
+            # The station checks the reference separately. Preserve the strict Job Protocol
+            # submission and its canonical checksum for existing clients and receipts.
+            refs = request.headers.getlist("x-tcode-catalog-ref")
+            require(not refs or (len(refs) == 1 and re.fullmatch(SHA, refs[0])))
             links = request.headers.getlist("x-tcode-session")
             require(len(links) <= 1 and not (links and actor.device))
             return await service.submit(
-                actor, Submission.model_validate(data), session=links[0] if links else None
+                actor, Submission.model_validate(data), session=links[0] if links else None,
+                catalog_ref=refs[0] if refs else None, window=getattr(request.state, "resource_window", None)
             )
         action = Action.model_validate(data)
         return await service.request_action(actor, parts[1], action), 200

@@ -116,10 +116,15 @@ def _check_receipt(job, receipt, field, expected):
 def _published_arguments(target, tool, arguments):
     if _literal(tool):
         return arguments
-    if (target.get("credential_binding") == target["server"] and tool["name"].endswith("_mcp_server")
+    schema = tool["inputSchema"]
+    if (target.get("credential_binding") == target["server"]
             and isinstance(arguments, dict) and set(arguments) == {"input_config"}
-            and "input_config" not in tool["inputSchema"].get("properties", {})):
-        return _wire(arguments["input_config"])
+            and "input_config" not in schema.get("properties", {})
+            and isinstance(arguments["input_config"], dict)
+            and _errors(schema, arguments) and not _errors(schema, arguments["input_config"])):
+        # Read an old personal queue envelope only if the schema unambiguously
+        # requires its contents. Never reinterpret a valid business object.
+        return arguments["input_config"]
     return arguments
 
 
@@ -358,11 +363,13 @@ class JobProtocol:
         return _client(self.personal_target(target), context, timeout)
 
     def published_entries(self, entries=None):
+        from ..plugins.async_targets import reserved_name
+
         if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
             return {}
         entries = self.configured_entries() if entries is None else entries
         return {name: entry for name, entry in entries.items()
-                if IDENTIFIER.fullmatch(name) and name != "job-protocol-mcp" and not name.startswith("plugin-")
+                if IDENTIFIER.fullmatch(name) and name != "job-protocol-mcp" and not reserved_name(name)
                 and isinstance(entry, dict) and entry.get("enabled", True) and entry.get("personal_artifact_id")
                 and entry.get("invocation_mode") == "async" and not entry.get("file_transfer")}
 
@@ -501,13 +508,16 @@ class JobProtocol:
             raise ValueError("缺少计算目标或工具")
         from ..mcp.site_targets import standalone
         standalone(server)
-        if server.startswith("plugin-"):
+        from ..plugins.async_targets import reserved_name
+        active = self.registration(server) if reserved_name(server) else None
+        if active:
             scope = self.scope(data)
-            active = self.registration(server)
-            if not active or active["owner"] != "/".join(scope[:2]):
+            if not all(scope[:2]) or active["owner"] != "/".join(scope[:2]) or active["server"] != server:
                 raise ValueError("目标未启用或不属于当前用户")
             target = active
             tool = next((item for item in target["tools"] if item["name"] == name), None)
+        elif reserved_name(server):
+            raise ValueError("目标未启用或不属于当前用户")
         else:
             entries = self.configured_entries() if entries is None else entries
             published = self.published_entries(entries).get(server)
@@ -558,15 +568,17 @@ class JobProtocol:
                     "configured_servers": sorted(name for name, entry in entries.items() if allows_owner(entry, *principal))}
         try:
             entries = None
-            if data.get("detail") == "connection" and not data.get("target_tool"):
+            if not (data.get("target_tool") or data.get("tool")) and data.get("detail") != "connection":
+                return {"ok": False, "message": "缺少 target_tool。先用 target_server 和 detail=connection 查询 tool_names，再指定工具查看契约。"}
+            if data.get("detail") == "connection" and not (data.get("target_tool") or data.get("tool")):
                 entries = self.configured_entries()
-                server = data.get("target_server")
+                server = data.get("target_server") or data.get("server")
                 entry = self.published_entries(entries).get(server)
                 if entry:
                     target = await self.published_target(server, entry, self.scope(data))
                     result = {"ok": True, "tools": len(target["tools"]), "target_version": target["version"],
                               "tool_names": [tool["name"] for tool in target["tools"]],
-                              "compute_authorized": bool(target.get("account_compute"))}
+                              **({"compute_authorized": True} if target.get("account_compute") else {})}
                     if "tool_descriptions" in target:
                         result["tool_descriptions"] = target["tool_descriptions"]
                     return result
@@ -581,7 +593,8 @@ class JobProtocol:
             schema = tool["inputSchema"]
             arguments = data.get("arguments")
             errors = _errors(schema, _published_arguments(target, tool, arguments)) if arguments is not None else []
-            result = {"ok": True, "schema_hash": _digest(schema), "call_context_supported": True,
+            result = {"ok": True, "target_server": target["server"], "target_tool": tool["name"],
+                      "schema_hash": _digest(schema), "call_context_supported": True,
                       "target_version": target["version"],
                       "required": schema.get("required", []), "validation": {"valid": not errors, "errors": errors}}
             if data.get("detail") == "full":
@@ -937,7 +950,7 @@ def create_app(protocol, token, registry_token, host, worker_token):
     from starlette.middleware import Middleware
     from starlette.middleware.base import BaseHTTPMiddleware
 
-    server = FastMCP("TCode Job Protocol")
+    server = FastMCP("BenchThread Job Protocol")
     from .job_skill_resources import JobSkillResources
     server.add_provider(JobSkillResources(protocol, host, _client))
 
@@ -1001,15 +1014,21 @@ def create_app(protocol, token, registry_token, host, worker_token):
         except Exception:
             return JSONResponse({"detail": "无法验证远端 MCP 连接"}, status_code=502)
 
-    @server.tool
-    async def describe_target_tool(input: dict | None = None, input_config: dict | None = None, payload: dict | None = None) -> dict:
-        """Read or validate the contract of an enabled asynchronous target."""
-        return await protocol.describe(_input(input, input_config, payload))
-
     def require_worker():
         supplied = get_http_headers().get(WORKER_HEADER, "")
         if not worker_token or not hmac.compare_digest(supplied.encode(), worker_token.encode()):
             raise PermissionError("此操作只允许内置 Job Protocol 的后台队列")
+
+    register_job_tools(server, protocol, require_worker)
+    return server.http_app(path="/mcp", middleware=[Middleware(Gate)])
+
+
+def register_job_tools(server, protocol, require_worker):
+    """The same broker surface for HTTP workers and a private in-process worker."""
+    @server.tool
+    async def describe_target_tool(input: dict | None = None, input_config: dict | None = None, payload: dict | None = None) -> dict:
+        """Read or validate the contract of an enabled asynchronous target."""
+        return await protocol.describe(_input(input, input_config, payload))
 
     @server.tool
     async def submit_job(input: dict) -> dict:
@@ -1037,9 +1056,6 @@ def create_app(protocol, token, registry_token, host, worker_token):
     async def terminate_job(input: dict) -> dict:
         """Request cancellation of the original job and verify the outcome."""
         return await protocol.query(input, "cancel")
-
-    return server.http_app(path="/mcp", middleware=[Middleware(Gate)])
-
 
 async def serve():
     from ..maintenance.runtime import running

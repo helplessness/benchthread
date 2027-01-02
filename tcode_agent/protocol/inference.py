@@ -61,6 +61,7 @@ class Intent(Strict):
 
 class Permit(Intent):
     digest: str = Field(pattern=SHA)
+    catalog_ref: str | None = Field(default=None, pattern=SHA)
 
 
 class Function(Strict):
@@ -146,8 +147,11 @@ class RequestBody(Intent):
 
 class Completion:
     """Assemble a single choice. A partial or repeated terminal never yields a tool."""
-    def __init__(self, names):
+    def __init__(self, names, *, metered=False):
         self.names = set(names)
+        self.metered = metered
+        self.usage_seen = False
+        self.ambiguous = False
         self.calls = {}
         self.size = 0
         self.visible = False
@@ -177,7 +181,15 @@ class Completion:
                     raise ValueError("oversize call")
         if part.finish_reason:
             self.reason = part.finish_reason
-        if part.usage:
+        if self.metered and part.usage is not None:
+            # A single authoritative final usage block is required. Never
+            # silently replace an earlier count or merge partial estimates.
+            if self.usage_seen or not self.reason or not isinstance(part.usage, dict):
+                self.ambiguous = True
+            self.usage_seen = True
+        if self.ambiguous:
+            self.usage = {}
+        elif part.usage:
             self.usage = {k: v for k, v in part.usage.items() if k in {
                 "prompt_tokens", "completion_tokens", "total_tokens"
             } and type(v) is int and 0 <= v < 2**53}

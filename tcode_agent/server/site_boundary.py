@@ -17,7 +17,7 @@ from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 
 from ..maintenance.paths import Blocked
-from . import auth, site_files, site_identity as identity
+from . import managed_models, site_files, site_identity as identity
 from .desktop_authorization import NATIVE
 from .compute import clients
 from .workbench import ROOT as WORKBENCH
@@ -27,7 +27,11 @@ from .server_discovery import DISCOVERY, configured, site
 from .site_identity import require
 
 PUBLIC = {"/", "/favicon.ico", "/molstar.html", "/api/health", DISCOVERY}
-PREAUTH = {"/api/auth/login", "/api/invitations/accept"}
+EXTERNAL = "/api/auth/external/"
+WEB_MODELS = {EXTERNAL + "resources/inference/" + name for name in ("choices", "select", "preview", "status")}
+CALLBACK = EXTERNAL + "callback"
+PUBLIC.add(CALLBACK)
+PREAUTH = {"/api/auth/login", "/api/invitations/accept", EXTERNAL + "start", EXTERNAL + "complete"}
 CLOSED = {"/api/registration/start", "/api/registration/complete", "/api/auth/recovery", "/api/auth/reset"}
 IDENTITY = ("/api/auth/", "/api/tenants/", "/api/invitations/", "/api/devices/")
 RESTRICTED = re.compile(r"/api/(?:auth/(?:context|me|logout)|tenants(?:/[^/]+/(?:switch|restore))?|invitations/accept)")
@@ -35,7 +39,7 @@ SENSITIVE = ("/api/admin/", "/api/config/web-models", "/api/config/internet-cont
              "/api/config/reload", "/api/mcp/config", "/api/artifact-services/config", "/api/artifact-services/test")
 UNIQUE = ("host", "origin", "cookie", "authorization", "x-forwarded-proto", "x-forwarded-for",
           "content-length", "x-tcode-studio", "x-artifact-token", "x-artifact-part", identity.CONTEXT, identity.CSRF)
-DEVICE_READS = {"/api/auth/me", "/api/devices", "/api/tenants", "/ws/device"}
+DEVICE_READS = {"/api/auth/me", "/api/devices", "/api/tenants", "/ws/device", "/api/devices/resources"}
 MAX_JSON = 4 * 1024 * 1024
 
 
@@ -58,7 +62,7 @@ def _source(scope, headers):
     if "origin" in headers:
         require(headers["origin"] == cfg.origin)
     require(headers.get("sec-fetch-site") not in {"cross-site", "same-site"}
-            or (scope["path"] == "/" and scope.get("method") == "GET"))
+            or (scope["path"] in ("/", CALLBACK) and scope.get("method") == "GET"))
 
 
 def _socket(scope, p):
@@ -81,7 +85,7 @@ def _studio(headers, method, path, bearer):
     if path.startswith(("/api/auth/", "/api/admin/", "/api/devices", "/api/tenants",
                         "/api/invitations", "/api/registration", "/api/desktop", clients.ROOT,
                         clients.MCP, INFERENCE, *SENSITIVE)):
-        require((method == "GET" and path in reads) or (method == "POST" and path == "/api/auth/socket"))
+        require((method == "GET" and path in reads) or (method == "POST" and (path == "/api/auth/socket" or path in WEB_MODELS)))
     require(path.startswith("/api/") or (method == "WS" and path == "/ws/chat"))
     return identity.identify_workspace(bearer[7:], page)
 
@@ -95,6 +99,10 @@ def _admit(scope):
     require("//" not in path and "\\" not in path and not (path != "/" and path.endswith("/")))
     require(method in {"GET", "HEAD", "WS", "POST", "PUT", "PATCH", "DELETE"})
     write = method not in {"GET", "HEAD"}
+    if path == managed_models.PATH:
+        require(method == "POST" and not scope.get("query_string"))
+        managed_models.admit(headers)
+        return None
     if path in CLOSED:
         raise HTTPException(403, "本站未开放此操作")
     if not write and (path in PUBLIC or path.startswith(("/assets/", "/vendor/"))):
@@ -145,6 +153,10 @@ def _admit(scope):
                 or (method == "DELETE" and re.fullmatch(r"/api/devices/[a-f0-9]{32}", path)))
         p = identity.identify(bearer[7:], device=True)
         require(p, 401, "设备登录已失效")
+        if p.external:
+            require(inference or (path == WORKBENCH and p.external.cloud_workspace)
+                    or (method == "GET" and path == "/api/devices/resources")
+                    or (method == "DELETE" and path == "/api/devices/" + p.device))
         if path == INFERENCE + "/requests":
             from .inference_api import verify_permit
             verify_permit(p, headers)
@@ -169,6 +181,14 @@ def _admit(scope):
         return p
     if path == "/api/auth/login":
         raise HTTPException(409, "请先退出当前账号")
+    # A linked session is local to exactly one verified membership. Do not
+    # rotate it into an independent password session through another endpoint.
+    if p.external:
+        require(not path.startswith(SENSITIVE) and (not write or path == EXTERNAL + "resources/device"
+                or (path in WEB_MODELS and method == "POST") or (
+                path not in {"/api/invitations/accept", "/api/auth/password", "/api/tenants", clients.ROOT}
+                and not path.startswith(("/api/tenants/", "/api/devices/", clients.ROOT + "/", EXTERNAL)))), 403,
+                "请先用本站密码登录，再管理本站身份")
     if write or identity.CONTEXT in headers:
         require(headers.get(identity.CONTEXT) == p.context, 409, "页面身份已变化，请重新核对")
     if write:
@@ -184,7 +204,7 @@ def _admit(scope):
 async def _body(receive, scope, stream):
     # Recheck after a slow body without locking out revocation. Spill larger
     # requests to an anonymous temporary file, never to the workspace.
-    limit = MAX_JSON
+    limit = managed_models.MAX_BYTES if scope["path"] == managed_models.PATH else MAX_JSON
     if scope["path"] == "/api/files/upload":
         from .files_api import _MULTIPART_OVERHEAD_BYTES, _upload_limit
         limit = _upload_limit() + _MULTIPART_OVERHEAD_BYTES
@@ -223,6 +243,12 @@ async def _body(receive, scope, stream):
 async def _live_socket(app, scope, receive, send, value):
     last, frames, closed = time.monotonic(), 0, False
 
+    async def still_active():
+        if not value.valid():
+            return False
+        grant = getattr(value, "external", None)
+        return not grant or await asyncio.to_thread(grant.active)
+
     async def close(code=4401):
         nonlocal closed
         if not closed:
@@ -239,7 +265,7 @@ async def _live_socket(app, scope, receive, send, value):
             frames += 1
             if (frames > 64 or len(msg.get("text") or msg.get("bytes") or b"") > MAX_JSON):
                 await close(1009)
-            elif not value.valid():
+            elif not await still_active():
                 await close()
             if closed:
                 return {"type": "websocket.disconnect", "code": 4401}
@@ -259,7 +285,7 @@ async def _live_socket(app, scope, receive, send, value):
     try:
         while not child.done():
             await asyncio.wait([child], timeout=0.5)
-            if not child.done() and (closed or not value.valid()):
+            if not child.done() and (closed or not await still_active()):
                 await close()
                 child.cancel()
         if not child.cancelled():
@@ -295,6 +321,10 @@ class SiteGate:
             return await self.app(scope, receive, send)
         path = scope["path"]
         socket = scope["type"] == "websocket"
+        if path.startswith(EXTERNAL):
+            from .external_provider import provider
+            if not provider():
+                return await self.reject(scope, receive, send, 404, "未启用外部账号")
         if not configured():
             if path in (DISCOVERY, clients.MCP, clients.ROOT, WORKBENCH) or path.startswith(clients.ROOT + "/") or path.startswith((INFERENCE + "/", site_files.ROOT, compute.ROOT + "/")) or path.startswith(
                     ("/api/devices", "/ws/device", "/api/invitations", "/api/registration",
@@ -309,7 +339,9 @@ class SiteGate:
             # Do not let a blocked SQLite open/close stall the HTTP loop.
             # Static reads need no DB. Keep single-use socket admission local.
             public = not write and (path in PUBLIC or path.startswith(("/assets/", "/vendor/")))
-            value = _admit(scope) if public or socket else await asyncio.to_thread(_admit, scope)
+            local_socket = (socket and "x-tcode-studio" not in Headers(scope=scope)
+                            and not HTTPConnection(scope).cookies.get(identity.COOKIE, "").startswith("external."))
+            value = _admit(scope) if public or local_socket else await asyncio.to_thread(_admit, scope)
             if write:
                 if path == site_files.ROOT + "part":
                     await asyncio.to_thread(site_files.preflight, scope, value)
@@ -323,22 +355,41 @@ class SiteGate:
                 if not hasattr(owner, "site_mutations"):
                     owner.site_mutations = asyncio.Lock()
                 mutations = owner.site_mutations
+                # A slow external issuer must not hold the site's write lock.
+                # Recheck the grant after reading the body, then check the local
+                # membership and session again once the write lock is ours.
+                linked = getattr(value, "external", None)
+                if linked:
+                    require(value == await asyncio.to_thread(_admit, scope), 409, "页面身份已变化")
                 await mutations.acquire()
                 acquired = True
                 # The browser may have switched while the body was in flight.
-                latest = await asyncio.to_thread(_admit, scope)
-                require(value == latest, 409, "页面身份已变化")
+                if linked:
+                    await asyncio.to_thread(value.check)
+                else:
+                    latest = await asyncio.to_thread(_admit, scope)
+                    require(value == latest, 409, "页面身份已变化")
                 from .site_policy import JOB_RESULT
-                if path == JOB_RESULT:
+                if path in WEB_MODELS or path in {managed_models.PATH, EXTERNAL + "complete", EXTERNAL + "unlink", "/api/devices/external"}:
+                    # Both endpoints commit their single-use proof or member
+                    # check before I/O and recheck the actor in a new transaction.
+                    mutations.release()
+                    acquired = False
+                elif path == JOB_RESULT:
                     # Read-only callback. Its MCP checks the published receipt via
                     # /space/renew (lookup in the POST body). Holding this lock would deadlock.
                     mutations.release()
                     acquired = False
-                elif value and (path == "/api/config/web-models/test" or path.startswith("/api/mcp/config/")):
-                    # The handler opts in only around read-only network I/O.
-                    # Admission and the version-checked write stay serialized.
+                elif value and (
+                    path in {compute.ROOT + "/jobs", INFERENCE + "/authorize", INFERENCE + "/requests",
+                             "/api/config/web-models/test"} or path.startswith("/api/mcp/config/")
+                ):
+                    # Only release around remote I/O. Recheck the same principal before any
+                    # local write. Config probes also need an administrator after the wait.
+                    probe = path == "/api/config/web-models/test" or path.startswith("/api/mcp/config/")
+
                     @contextlib.asynccontextmanager
-                    async def probe_window():
+                    async def network_window():
                         nonlocal acquired
                         require(acquired, 409, "重复的服务检查")
                         mutations.release()
@@ -347,9 +398,10 @@ class SiteGate:
                         await mutations.acquire()
                         acquired = True
                         await asyncio.to_thread(value.check)
-                        require(await asyncio.to_thread(identity.is_admin, value.user))
+                        if probe:
+                            require(await asyncio.to_thread(identity.is_admin, value.user))
 
-                    scope["state"]["site_probe_window"] = probe_window
+                    scope["state"]["site_probe_window" if probe else "resource_window"] = network_window
             # The second admission must inspect the actual transport too. Only
             # normalize the scheme once the peer and both admissions passed.
             scope["scheme"] = "wss" if socket else "https"
@@ -412,6 +464,7 @@ class SiteGate:
             await self.reject(scope, receive, send, status, detail)
         finally:
             scope.get("state", {}).pop("site_probe_window", None)
+            scope.get("state", {}).pop("resource_window", None)
             if stream is not None:
                 stream.close()
             if marker is not None:

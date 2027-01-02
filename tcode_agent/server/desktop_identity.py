@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ..maintenance.guard import Control
 from ..maintenance.paths import Blocked, sync_dir, uid
+from ..sqlite_runtime import connect as sqlite_connect
 
 FORMAT = 1
 _DATABASES = ('auth.sqlite', 'workspaces.sqlite3')
@@ -46,7 +47,9 @@ def _verify(path: Path, expected: tuple, *, live=False) -> None:
         # Active writers can have committed tenant status in WAL. Immutable
         # reads are reserved for the sealed pre-start / offline checks.
         query = "?mode=ro" if live else "?mode=ro&immutable=1"
-        with closing(sqlite3.connect(path.as_uri() + query, uri=True)) as db:
+        # Account checks race WAL teardown in the research scheduler and other
+        # workspace requests. Share the application-wide SQLite lifecycle lock.
+        with closing(sqlite_connect(path.as_uri() + query, uri=True)) as db:
             if db.execute("SELECT * FROM desktop_identity").fetchmany(2) != [expected]:
                 raise Blocked("desktop_identity_mismatch")
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='users'").fetchone():
@@ -91,7 +94,7 @@ def prepare(owner: Control) -> None:
             for name in _DATABASES:
                 path = stage / name
                 if not path.exists():
-                    with closing(sqlite3.connect(path)) as db, db:
+                    with closing(sqlite_connect(path)) as db, db:
                         path.chmod(0o600)
                         db.execute("PRAGMA synchronous=FULL")
                         db.execute("BEGIN IMMEDIATE")

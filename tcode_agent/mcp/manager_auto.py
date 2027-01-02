@@ -66,7 +66,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
     _server_sources: Dict[str, str] = {}
     _server_configs: Dict[str, Dict[str, Any]] = {}
     _initialized: bool = False
-    _connection_locks: Dict[str, asyncio.Lock] = {}
+    _connection_locks: Dict[Optional[str], asyncio.Lock] = {}
 
     @staticmethod
     def _console_log(message: str) -> None:
@@ -330,8 +330,8 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             return True
 
         server = (server_name or "").strip().lower()
-        from .executor_config import desktop_opt_in_async
-        if desktop_opt_in_async(server):
+        from ..protocol.legacy_jobs import desktop_queue_only
+        if desktop_queue_only(server):
             return False
         config = next(
             (value for name, value in cls._server_configs.items() if name.lower() == server),
@@ -390,7 +390,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         )
         invocation_mode = str(config.get("invocation_mode") or "auto").strip().lower()
         configured_submit_via = str(config.get("submit_via") or "job-protocol-mcp").strip()
-        from .executor_config import desktop_opt_in_async
+        from ..protocol.legacy_jobs import desktop_queue_only
 
         in_direct = server in direct
         in_routed = server in routed
@@ -403,10 +403,10 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                 "当前进程启用了 SYMPHONY_ALLOW_NON_DIRECT_MCP=1，"
                 "已临时放开非直连 MCP 的直接调用限制。"
             )
-        elif desktop_opt_in_async(server):
+        elif desktop_queue_only(server):
             route_mode = "job_protocol"
             route_label = "异步任务"
-            route_reason = "Gnina 只通过 Job Protocol 提交；请在 MCP 设置中配置并测试异步接入。"
+            route_reason = "此连接仅允许通过 Job Protocol 提交，请在 MCP 设置中测试异步接入。"
         elif invocation_mode == "direct":
             route_mode = "direct"
             route_label = "配置为直连"
@@ -511,6 +511,15 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
 
     @classmethod
     async def initialize(cls, workdir: str = None):
+        if cls._initialized:
+            return
+        # Per workspace. Concurrent discovery must not replace another caller's
+        # already connected clients while a slower peer is still handshaking.
+        async with cls._connection_locks.setdefault(None, asyncio.Lock()):
+            await cls._initialize_once(workdir)
+
+    @classmethod
+    async def _initialize_once(cls, workdir):
         from ..maintenance.runtime import background_allowed
         if not background_allowed():
             return
@@ -583,9 +592,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             if cls._server_sources[name] != source or name in servers:
                 continue
             async with cls._connection_locks.setdefault(name, asyncio.Lock()):
-                client = cls._clients.pop(name, None)
-                if client:
-                    await client.session.close()
+                await cls._retire_client(name)
                 cls._status.pop(name, None)
                 cls._server_sources.pop(name, None)
                 cls._server_configs.pop(name, None)
@@ -596,8 +603,6 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             if cls._server_configs.get(name) == entry and cls._status.get(name, MCPStatus("unknown")).status == "connected":
                 continue
             await cls._connect_server(name, entry, source=source)
-            if entry.get("enabled") is False:
-                cls._clients.pop(name, None)
 
     @classmethod
     async def _connect_server(cls, name: str, config: dict, source: str = "", *, only_if_missing=False):
@@ -606,15 +611,24 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             await cls._connect_server_locked(name, config, source, only_if_missing=only_if_missing)
 
     @classmethod
+    async def _retire_client(cls, name):
+        client = cls._clients.pop(name, None)
+        if client:
+            cls._dispose_client_skills(client)
+            await client.session.close()
+
+    @classmethod
     async def _connect_server_locked(cls, name: str, config: dict, source: str = "", *, only_if_missing=False):
         from ..server.desktop_config import desktop_remote_personal_http, remote_services_paused
         if not allows_workspace(config):
             raise PermissionError("当前账号或租户不能使用该个人 MCP 绑定")
         if remote_services_paused():
+            await cls._retire_client(name)
             cls._status[name] = MCPStatus(status='disabled', error='桌面远端服务已暂停')
             return
         from .site_targets import reserved
         if reserved(name, config.get("url")):
+            await cls._retire_client(name)
             cls._status[name] = MCPStatus(status="disabled", error="本站受管服务仅通过远程计算入口访问")
             return
         current = cls._clients.get(name)
@@ -624,9 +638,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
             return
         session: Optional[aiohttp.ClientSession] = None
         try:
-            existing_client = cls._clients.get(name)
-            if existing_client:
-                await existing_client.session.close()
+            await cls._retire_client(name)
 
             cls._server_sources[name] = source
             cls._server_configs[name] = dict(config)
@@ -635,11 +647,11 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                 cls._status[name] = MCPStatus(status="disabled")
                 return
 
-            from .executor_config import desktop_opt_in_async
-            if ((desktop_opt_in_async(name) or (is_personal(config) and config.get("invocation_mode") == "async"))
+            from ..protocol.legacy_jobs import desktop_queue_only
+            if ((desktop_queue_only(name) or (is_personal(config) and config.get("invocation_mode") == "async"))
                     and os.getenv("SYMPHONY_ALLOW_NON_DIRECT_MCP", "").strip() != "1"):
                 cls._status[name] = MCPStatus(status="configured")
-                return  # Never open a foreground connection for a desktop Gnina target.
+                return  # A queue-only target never opens a foreground session.
 
             url = config.get("url")
             try:
@@ -830,9 +842,13 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                 status=MCPStatus(status="connected"),
             )
 
+            try:
+                cls._register_mcp_skills(name, client)
+            except BaseException:
+                cls._dispose_client_skills(client)
+                raise
             cls._clients[name] = client
             cls._status[name] = MCPStatus(status="connected")
-            cls._register_mcp_skills(name, client)
 
             cls._console_log(f"  Available tools: {len(tools)}")
             if skills:
@@ -843,8 +859,6 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         except asyncio.CancelledError:
             if session is not None and not session.closed:
                 await session.close()
-            if cls._clients.get(name) is existing_client:
-                cls._clients.pop(name, None)
             cls._status[name] = MCPStatus(status="failed", error="MCP handshake cancelled")
             raise
         except asyncio.TimeoutError:
@@ -901,6 +915,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         if cls._clients.get(server_name) is not client:
             return True
         cls._clients.pop(server_name)
+        cls._dispose_client_skills(client)
         client.status = MCPStatus(status="failed", error="MCP会话已失效；本次工具调用不会自动重试。")
         cls._status[server_name] = client.status
         await client.session.close()
@@ -1283,19 +1298,19 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
 
     @staticmethod
     def _dispose_client_skills(client: MCPClient) -> None:
-        for disposer in list(client.skill_disposers):
+        disposers = getattr(client, "skill_disposers", [])
+        for disposer in list(disposers):
             try:
                 disposer()
             except Exception:
                 pass
-        client.skill_disposers.clear()
+        disposers.clear()
 
     @classmethod
     def _compute_requires_job_protocol(cls, server_name: str, tool_name: str) -> bool:
-        from .executor_config import GNINA_SERVER, desktop_opt_in_async
+        from ..protocol.legacy_jobs import desktop_protected_method
 
-        if (desktop_opt_in_async(GNINA_SERVER) and tool_name in {"gnina_mcp_server", "submit_gnina"}
-                and os.getenv("SYMPHONY_ALLOW_NON_DIRECT_MCP", "").strip() != "1"):
+        if desktop_protected_method(tool_name) and os.getenv("SYMPHONY_ALLOW_NON_DIRECT_MCP", "").strip() != "1":
             return True
         if not is_personal(cls._server_configs.get(server_name, {})):
             return False
@@ -1305,15 +1320,40 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         return any(tool_name == protected for _, protected in PUBLISHED_INPUT_TARGETS)
 
     @classmethod
+    def published_async_servers(cls) -> set[str]:
+        """Only effective, published worker registrations can influence delegation."""
+        from .executor_config import broker_servers
+        from .site_targets import current_catalog
+
+        if current_catalog() is not None:
+            return set()  # A station's per-turn choices are not desktop delegations.
+        brokers = {name.lower() for name in broker_servers()}
+        return {
+            name.lower() for name, config in cls._server_configs.items()
+            if name.lower() not in brokers and config.get("enabled", True) is True
+            and cls._is_server_published(name)
+            and cls.get_server_route_info(name)["route_mode"] == "job_protocol"
+        }
+
+    @classmethod
     async def get_tools(cls) -> Dict[str, Any]:
         if not cls._initialized:
             await cls.initialize()
 
-        tools = {}
+        from .site_targets import current_catalog
+
+        catalog = current_catalog()
+        tools = dict(catalog.definitions()) if catalog is not None else {}
+        ambiguous = set()
         for client_name, client in cls._clients.items():
+            if catalog is not None and client_name.lower() == "job-protocol-mcp":
+                continue  # The authenticated turn owns the queue endpoints.
             if not cls._is_server_published(client_name):
                 continue
             for tool in client.tools:
+                if (not isinstance(tool, dict) or not isinstance(tool.get("name"), str)
+                        or not tool["name"] or not isinstance(tool.get("_meta") or {}, dict)):
+                    continue
                 if (client_name, tool["name"]) == ("job-protocol-mcp", "lookup_job_submission"):
                     continue  # Worker-only receipt lookup; never advertise it to models.
                 if cls._compute_requires_job_protocol(client_name, tool["name"]):
@@ -1321,6 +1361,13 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                 if not tool_is_visible_to_model(tool.get("_meta")):
                     continue
                 tool_name = f"mcp_{client_name}_{tool['name']}"
+                if tool_name in tools:
+                    # Underscores in either component make the rendered ID
+                    # non-injective. Never pick the last registered server.
+                    previous = tools[tool_name]
+                    if (previous["server"], previous["tool"]) != (client_name, tool["name"]):
+                        ambiguous.add(tool_name)
+                    continue
                 tools[tool_name] = {
                     "server": client_name,
                     "tool": tool["name"],
@@ -1328,13 +1375,8 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                     "inputSchema": tool.get("inputSchema", {}),
                     "_meta": dict(tool.get("_meta") or {}),
                 }
-        from .site_targets import current_catalog
-        catalog = current_catalog()
-        if catalog is not None:
-            # A site turn supplies the owner-scoped implementation of the
-            # ordinary Job Protocol names. Never expose raw worker methods.
-            tools = {key: tool for key, tool in tools.items() if tool["server"].lower() != "job-protocol-mcp"}
-            tools.update(catalog.definitions())
+        for name in ambiguous:
+            tools.pop(name, None)
         return tools
 
     @classmethod
@@ -1567,7 +1609,8 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
                 json=request,
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=timeout_ms / 1000),
-                **({"allow_redirects": False} if _job_worker_token is not None else {}),
+                **({"allow_redirects": False} if _job_worker_token is not None
+                   or arguments.get("research_limit") is not None else {}),
             )
             if resp.status != 200:
                 error_text = await resp.text()
@@ -1767,9 +1810,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         names = [name for name, server_source in cls._server_sources.items() if server_source == source]
         removed: List[str] = []
         for name in names:
-            client = cls._clients.pop(name, None)
-            if client:
-                await client.session.close()
+            await cls._retire_client(name)
             cls._status.pop(name, None)
             cls._server_sources.pop(name, None)
             cls._server_configs.pop(name, None)
@@ -1795,6 +1836,7 @@ class MCPManager(metaclass=WorkspaceRegistryMeta):
         cls._status.clear()
         cls._server_sources.clear()
         cls._server_configs.clear()
+        cls._connection_locks.clear()
         cls._initialized = False
 
     @classmethod

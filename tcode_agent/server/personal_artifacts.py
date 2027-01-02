@@ -1,16 +1,13 @@
 """Login-scoped Web Artifact credentials. Background jobs never call this resolver."""
-import base64
 import json
 import os
 import sqlite3
-import stat
-from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..artifact_services import _mapping
 from . import auth
+from .site_secrets import cipher
 from .desktop_config import personal_url
 
 
@@ -31,17 +28,7 @@ def address(key):
 
 
 def _cipher():
-    try:
-        path = Path(os.environ['TCODE_ARTIFACT_BINDING_KEY_FILE'])
-        if (not path.is_absolute() or path.is_symlink() or not path.is_file()
-                or (os.name == 'posix' and stat.S_IMODE(path.stat().st_mode) & 0o077)):
-            raise ValueError
-        key = base64.b64decode(path.read_bytes().strip(), validate=True)
-        if len(key) != 32:
-            raise ValueError
-        return AESGCM(key)
-    except (KeyError, ValueError, OSError):
-        raise ValueError('请管理员配置可读取的私有绑定加密密钥文件') from None
+    return cipher("TCODE_ARTIFACT_BINDING_KEY_FILE")
 
 
 def saved_addresses(tenant, user):

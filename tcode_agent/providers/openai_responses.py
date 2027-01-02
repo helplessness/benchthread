@@ -25,7 +25,7 @@ from typing import Any, Optional
 
 import openai
 
-from .base import ChatMessage, ChatResponse, ToolDefinition
+from .base import ChatMessage, ChatResponse, ContextLimitError, ToolDefinition, context_limit_rejection
 
 
 API_MODE_CHAT = "chat_completions"
@@ -374,19 +374,24 @@ def _output_items(response: Any) -> list[Any]:
     return list(output) if isinstance(output, (list, tuple)) else []
 
 
-def _collect_output_text(response: Any) -> str:
-    convenience = getattr(response, "output_text", None)
-    if isinstance(convenience, str) and convenience:
-        return convenience
-    parts: list[str] = []
+def _message_text(item: Any) -> str:
+    return "".join(str(getattr(part, "text", "") or "") for part in getattr(item, "content", None) or []
+                   if getattr(part, "type", "") in {"output_text", "text"})
+
+
+def _public_output(response: Any) -> tuple[str, str]:
+    # The SDK's output_text joins all message phases. Prefer explicit items
+    # when a public progress item and the final answer share one response.
+    parts, notes = [], []
     for item in _output_items(response):
         if str(getattr(item, "type", "") or "") != "message":
             continue
-        for part in getattr(item, "content", None) or []:
-            part_type = str(getattr(part, "type", "") or "")
-            if part_type in {"output_text", "text"}:
-                parts.append(str(getattr(part, "text", "") or ""))
-    return "".join(parts)
+        target = notes if getattr(item, "phase", None) == "commentary" else parts
+        target.append(_message_text(item))
+    convenience = getattr(response, "output_text", None)
+    if not notes and isinstance(convenience, str) and convenience:
+        return convenience, ""
+    return "".join(parts), "\n\n".join(notes)
 
 
 def _collect_reasoning_text(response: Any) -> str:
@@ -466,6 +471,8 @@ def usage_dict_for(response: Any) -> Optional[dict[str, int]]:
 
 def response_error_text(response: Any) -> str:
     error = getattr(response, "error", None)
+    if context_limit_rejection(error):
+        raise ContextLimitError()
     if error is None:
         return "Responses API returned a failed response"
     if isinstance(error, dict):
@@ -479,8 +486,9 @@ def response_to_chat_response(response: Any) -> ChatResponse:
 
     if str(getattr(response, "status", "") or "").strip().lower() == "failed":
         raise ResponsesApiError(response_error_text(response))
+    answer, notes = _public_output(response)
     return ChatResponse(
-        content=_collect_output_text(response),
+        content=answer, native_commentary=notes,
         reported_model=getattr(response, "model", None),
         reasoning_content=_collect_reasoning_text(response) or None,
         tool_calls=_collect_tool_calls(response) or None,
@@ -496,6 +504,7 @@ class ResponsesStreamState:
         self._tool_ids: dict[int, str] = {}
         self._tool_names: dict[int, str] = {}
         self._arguments_seen: dict[int, bool] = {}
+        self._notes: dict[int, str] = {}
         self.finish_reason: Optional[str] = None
         self.usage: Optional[dict[str, int]] = None
         self.failed_error: str = ""
@@ -504,6 +513,10 @@ class ResponsesStreamState:
         event_type = str(getattr(event, "type", "") or "")
         if event_type == "response.output_text.delta":
             delta = str(getattr(event, "delta", "") or "")
+            index = int(getattr(event, "output_index", 0) or 0)
+            if index in self._notes:
+                self._notes[index] += delta
+                return []
             return [ChatResponse(content=delta)] if delta else []
         if event_type in {
             "response.reasoning_text.delta",
@@ -527,6 +540,8 @@ class ResponsesStreamState:
 
     def _on_output_item_added(self, event: Any) -> list[ChatResponse]:
         item = getattr(event, "item", None)
+        if getattr(item, "type", "") == "message" and getattr(item, "phase", None) == "commentary":
+            self._notes[int(getattr(event, "output_index", 0) or 0)] = ""
         if str(getattr(item, "type", "") or "") != "function_call":
             return []
         index = int(getattr(event, "output_index", 0) or 0)
@@ -573,9 +588,12 @@ class ResponsesStreamState:
         """Backfill id/name if a gateway skipped the ``output_item.added`` step."""
 
         item = getattr(event, "item", None)
+        index = int(getattr(event, "output_index", 0) or 0)
+        if getattr(item, "type", "") == "message" and getattr(item, "phase", None) == "commentary":
+            self._notes[index] = _message_text(item) or self._notes.get(index, "")
+            return [ChatResponse(content="", native_commentary="\n\n".join(self._notes.values()))]
         if str(getattr(item, "type", "") or "") != "function_call":
             return []
-        index = int(getattr(event, "output_index", 0) or 0)
         call_id = str(getattr(item, "call_id", "") or "")
         name = str(getattr(item, "name", "") or "")
         missing_id = call_id and not self._tool_ids.get(index)
@@ -609,9 +627,12 @@ class ResponsesStreamState:
             self.failed_error = response_error_text(response)
         self.finish_reason = finish_reason_for(response) if response is not None else "stop"
         self.usage = usage_dict_for(response)
+        answer, notes = _public_output(response)
         return [
             ChatResponse(
                 content="",
+                native_commentary=notes or "\n\n".join(self._notes.values()),
+                content_override=answer if notes else None,
                 finish_reason=self.finish_reason,
                 reported_model=getattr(response, "model", None),
                 usage=self.usage,

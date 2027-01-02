@@ -1,7 +1,6 @@
 """Ollama provider for local LLM"""
 
 import asyncio
-import os
 import json
 from typing import Any, AsyncIterator, Optional
 
@@ -9,11 +8,13 @@ import aiohttp
 
 from ..runtime.model_calls import observe_http_attempt, observe_model_response
 
-from .base import LLMProvider, ChatMessage, ChatResponse, ToolDefinition
+from .base import ChatMessage, ChatResponse, ContextLimitError, LLMProvider, ToolDefinition, context_limit_rejection
 
 
 class OllamaProvider(LLMProvider):
     """Ollama local LLM provider"""
+
+    supports_topic_tool = True
 
     def __init__(
         self,
@@ -21,11 +22,15 @@ class OllamaProvider(LLMProvider):
         model: str = "qwen3-coder-next:latest",
         *,
         max_attempts: int = 3,
+        follow_redirects: bool = True,
     ):
+        from .go_profile import require_normal
+        require_normal()
         super().__init__("")
         self._base_url = base_url
         self._model = model
         self._max_attempts = max(1, max_attempts)
+        self._follow_redirects = follow_redirects
         self._session: Optional[aiohttp.ClientSession] = None
 
     @property
@@ -71,6 +76,8 @@ class OllamaProvider(LLMProvider):
         max_tokens: Optional[int] = None,
         **kwargs,
     ) -> ChatResponse:
+        from .go_profile import require_normal
+        require_normal()
         # Convert messages to Ollama format (handle both ChatMessage and dict)
         ollama_messages = []
         for msg in messages:
@@ -128,10 +135,13 @@ class OllamaProvider(LLMProvider):
                 async with session.post(
                     f"{self._base_url}/api/chat",
                     json=payload,
+                    allow_redirects=self._follow_redirects,
                     timeout=aiohttp.ClientTimeout(total=180),
                 ) as resp:
                     if resp.status != 200:
                         error_text = await resp.text()
+                        if resp.status in (400, 413, 422) and context_limit_rejection(error_text):
+                            raise ContextLimitError()
                         raise Exception(f"Ollama error {resp.status}: {error_text}")
 
                     data = await resp.json()
@@ -194,6 +204,8 @@ class OllamaProvider(LLMProvider):
         max_tokens: Optional[int] = None,
         **kwargs,
     ) -> AsyncIterator[ChatResponse]:
+        from .go_profile import require_normal
+        require_normal()
         # Convert messages to Ollama format
         ollama_messages = []
         for msg in messages:
@@ -224,10 +236,13 @@ class OllamaProvider(LLMProvider):
             async with session.post(
                 f"{self._base_url}/api/chat",
                 json=payload,
+                allow_redirects=self._follow_redirects,
                 timeout=aiohttp.ClientTimeout(total=120),
             ) as resp:
                 if resp.status != 200:
                     error_text = await resp.text()
+                    if resp.status in (400, 413, 422) and context_limit_rejection(error_text):
+                        raise ContextLimitError()
                     raise Exception(f"Ollama error {resp.status}: {error_text}")
 
                 async for line in resp.content:

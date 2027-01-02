@@ -77,8 +77,8 @@ class ReadResourceBody(BaseModel):
         return validate_resource_uri(value)
 
 
-def _enabled(*, site_result=False) -> None:
-    if str(os.environ.get("TCODE_MCP_APPS_ENABLED", "1" if site_result else "0")).lower() not in {
+def _enabled(*, job_result=False) -> None:
+    if str(os.environ.get("TCODE_MCP_APPS_ENABLED", "1" if job_result else "0")).lower() not in {
         "1",
         "true",
         "yes",
@@ -186,12 +186,15 @@ def _station_viewer(request: Request):
 @router.post("/job-result")
 async def access_job_app(payload: JobAppBody, request: Request):
     import httpx
-    from ..runtime.shared_tracker import SharedTracker
-    from .managed_job_protocol import LOCAL_TOKEN, LOCAL_URL, WORKER_HEADER, WORKER_TOKEN, bridge_worker_environment
+    from .managed_job_protocol import LOCAL_URL
 
     from .server_discovery import configured
     station = configured()
-    _enabled(site_result=station)
+    # This route is confined to an owned, completed job. Direct App resolution
+    # and generic resource/tool routes keep their existing opt-in requirement.
+    desktop = (os.environ.get("TCODE_DESKTOP_MANAGED") == "1"
+               and os.environ.get("TCODE_DESKTOP_SINGLE_USER") == "1" and bool(os.environ.get(LOCAL_URL)))
+    _enabled(job_result=station or desktop)
     session = await _owned_session(request, payload.session_id)
     if station:
         from .compute.completions import view_result
@@ -216,11 +219,24 @@ async def access_job_app(payload: JobAppBody, request: Request):
             raise HTTPException(409, "无法打开此任务的交互结果，请核对原服务和文件是否仍可用。") from None
     if payload.probe:
         return {"block": None}
-    task = SharedTracker.get_task(identifier=payload.identifier, workdir=str(session.workdir))
+    return await owned_job_result(session, payload, desktop=desktop)
+
+
+async def owned_job_result(session, payload: JobAppBody, *, desktop: bool, mobile: bool = False):
+    """Call the original, authenticated job broker only for the already authorized session."""
+    import httpx
+    from ..runtime.shared_tracker import SharedTracker
+    from .managed_job_protocol import LOCAL_TOKEN, LOCAL_URL, WORKER_HEADER, WORKER_TOKEN, bridge_worker_environment
+
+    task = await asyncio.to_thread(SharedTracker.get_task, identifier=payload.identifier, workdir=str(session.workdir))
     ref = (task or {}).get("job_ref") or {}
+    workspace = (task or {}).get("workspace") or {}
+    generation = (session.metadata or {}).get("workspace_generation") if desktop else None
     owner = {k: getattr(session, k) for k in ("tenant_id", "user_id", "workspace_id")}
     if (not task or task["session_id"] != session.id or task.get("execution_channel") != "bridge"
-            or not all(owner.values()) or any(task["workspace"].get(k) != v for k, v in owner.items())
+            or task.get("status") != "completed"
+            or (desktop and (generation is None or workspace.get("workspace_generation") != generation))
+            or not all(owner.values()) or any(workspace.get(k) != v for k, v in owner.items())
             or ref.get("broker") != "tcode-local" or not ref.get("job_token")):
         raise HTTPException(404, "当前会话中没有这项结果")
     _consume(f"{session.id}:{payload.identifier}", "job-app", 60)
@@ -229,6 +245,10 @@ async def access_job_app(payload: JobAppBody, request: Request):
         url = env[LOCAL_URL].removesuffix("/mcp") + "/api/v1/job-app"
         data = {k: ref.get(k) for k in ("job_id", "job_token", "process_id")}
         data.update(owner)
+        if mobile:
+            data["mobile_view"] = True
+        if payload.resource_uri:
+            data["resource_uri"] = payload.resource_uri
         if payload.call:
             data["call"] = payload.call.model_dump()
         async with httpx.AsyncClient(timeout=25, trust_env=False, follow_redirects=False) as client:

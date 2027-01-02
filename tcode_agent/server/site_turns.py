@@ -216,8 +216,6 @@ class Send:
             self.reserve(current, message_id, attachments=attachments)
             item = Message("user", text, id=message_id, metadata={"source_runtime_id": "tcode-native"})
             current.messages.append(item)
-            if current.display_messages:
-                current.display_messages.append(item)
             return True
 
         if not await SessionManager.mutate(session.id, save, **owner):

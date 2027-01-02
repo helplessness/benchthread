@@ -3,10 +3,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from copy import deepcopy
-from typing import Any, Literal, Optional, TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from ..types import Usage
+from typing import Any, Literal, Optional
 
 
 def is_deepseek_v4(model: str) -> bool:
@@ -16,6 +13,34 @@ def is_deepseek_v4(model: str) -> bool:
 
 class ProviderRequestError(Exception):
     """A model provider rejected or failed to complete a request."""
+
+
+class ContextLimitError(ProviderRequestError):
+    """A rejected input may be retried once, before executing any new tools."""
+
+    def __init__(self):
+        super().__init__("输入超过模型上下文上限，聊天记录已保留。请精简本次输入后重试。")
+
+
+def context_limit_rejection(error: Any) -> bool:
+    """Classify a provider rejection without forwarding its potentially private body."""
+    if isinstance(error, dict):
+        error = error.get("error", error)
+    if isinstance(error, dict):
+        code = error.get("code") or error.get("type")
+        message = error.get("message", "")
+    else:
+        code = getattr(error, "code", "")
+        message = getattr(error, "message", error if isinstance(error, str) else "")
+    if str(code).lower() in {"context_length_exceeded", "context_window_exceeded", "prompt_too_long"}:
+        return True
+    text = str(message).lower()
+    return any(term in text for term in (
+        "maximum context length", "context length exceeded", "context_length_exceeded",
+        "context window exceeded", "exceeds the context", "exceeds context",
+        "prompt is too long", "prompt too long", "input exceeds the available context",
+        "超过模型上下文限制", "超出模型上下文上限",
+    ))
 
 
 class ProviderConnectionError(ConnectionError):
@@ -46,6 +71,8 @@ class ChatMessage:
     # Internal prompt-assembly flag; providers only receive assembled images.
     requires_computer_image: bool = False
     skipped_computer_step: bool = False
+    # Host background sent over a provider's user channel, never a human turn.
+    internal_handoff: bool = False
 
 
 @dataclass
@@ -59,6 +86,13 @@ class ChatResponse:
     reasoning_content: Optional[str] = None
     reasoning_blocks: Optional[list[dict[str, Any]]] = None
     reported_model: Optional[str] = None  # 服务端回包中的模型身份；缺失不使用配置值冒充。
+    # Display-only, never an executable argument or the final answer.
+    action_commentary: str = ""
+    commentary_only: bool = False
+    # Explicit provider phase, distinct from both an optional tool caption and reasoning.
+    native_commentary: str = ""
+    # Last stream item only: authoritative text if a late phase split changed earlier deltas.
+    content_override: Optional[str] = None
 
 
 @dataclass

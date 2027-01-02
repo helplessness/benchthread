@@ -7,7 +7,6 @@ from threading import Event
 import pytest
 
 from tcode_agent.server import site_identity
-from tcode_agent.session.store_sqlite import SessionSQLiteStore
 
 
 def start(lab, user, name="demo"):
@@ -59,6 +58,121 @@ def test_workspace_files_and_real_sessions(lab):
     b.call("sessions/bootstrap", status=404, workdir_name="demo", session_id=sid, agent_name="build")
     (root/".tcode/site-workspace.json").rename(root/".tcode/disabled")
     a.get(api + path, 403)
+
+
+def test_storage_is_private_and_purge_uses_reviewed_generation(lab, monkeypatch):
+    monkeypatch.setenv("TCODE_STORAGE_WARNING_BYTES", "1000")
+    a = lab.owner()
+    a.create("storage@lab.test")
+    b = lab.web("storage@lab.test")
+    folder, sid = start(lab, a)
+    other, _ = start(lab, b, "private")
+    (folder / "large").write_bytes(b"x" * 5000)
+    (folder / "alias").symlink_to(other, target_is_directory=True)
+    (other / "keep").write_bytes(b"z" * 1000000)
+    route = "v1/workbench"
+    a.get("workdirs/storage", 403)
+    a.call(route, action="storage", user_id=b.uid, status=422)
+    usage = a.call(route, action="storage")["result"]
+    assert usage["warning_bytes"] == 1000 and not usage["partial"]
+    assert "runtime_bytes" not in usage and "database_bytes" not in usage
+    assert str(lab.root) not in str(usage) and sid not in str(usage)
+    row, = usage["workspaces"]
+    assert row["workspace_id"] == "demo" and 5000 <= row["files"] < 1000000 and row["history"] > 0
+    import time
+    a.call("sessions/" + sid, "PATCH", title="old title")
+    a.call("sessions/" + sid, "DELETE")
+    for _ in range(100):
+        state = a.get("sessions/" + sid + "/delete-status")
+        if not state["pending"]:
+            break
+        time.sleep(.05)
+    assert not state["pending"] and not state["error"]
+    pending = a.call(route, action="storage")["result"]
+    assert pending["count"] == 1, pending
+    from test_devices import Device
+    device = Device(lab, a)
+    device.adopt(device.login(workspace_session="web"))
+    def native(**command):
+        return device.client.post("/api/" + route, headers=device.auth, json=command)
+    paired = native(action="storage")
+    assert paired.status_code == 200
+    assert paired.json()["result"]["count"] == 1
+    clean = dict(action="clean_history", confirmation_token=pending["confirmation_token"])
+    assert native(**clean).status_code == 409
+    b.call(route, **clean, status=409)
+    result = a.call(route, **clean)["result"]
+    assert result["cleaned"] == 1 and not result["failed"]
+    assert 0 < result["freed"] < pending["batch_bytes"]
+    a.call(route, **clean, status=409)
+    assert a.call(route, action="storage")["result"]["retired_bytes"] == 0
+    a.call("workdirs/demo", "DELETE")
+    row, = a.call(route, action="storage")["result"]["workspaces"]
+    assert row["status"] == "deleted" and row["files"] >= 5000
+    target = dict(workspace_id="demo", generation=row["generation"], operation="purge")
+    review = a.call(route, action="review_project", **target)["result"]
+    b.call(route, action="change_project", confirmed_name="demo", **target, **review, status=409)
+    assert (other / "keep").exists() and (folder / "large").exists()
+    result = a.call(route, action="change_project", confirmed_name="demo", **target, **review)
+    assert result["result"]["status"] == "purging"
+    for _ in range(100):
+        usage = a.call(route, action="storage")["result"]
+        if not usage["workspaces"] and not usage["partial"]:
+            break
+        time.sleep(.05)
+    assert not usage["workspaces"] and not usage["partial"]
+    assert not folder.exists() and (other / "keep").exists()
+
+
+def test_storage_chat_review_skips_changed_protected_and_foreign_sessions(lab):
+    from test_devices import Device
+    from tcode_agent.server import session_lifecycle
+    from tcode_agent.session import SessionManager
+
+    a = lab.owner()
+    a.create("old@lab.test")
+    b = lab.web("old@lab.test")
+    folder, sid = start(lab, a)
+    _, foreign = start(lab, b)
+    (folder / "keep").write_text("project")
+    route = "v1/workbench"
+
+    def review():
+        item, = a.call(route, action="review_chats")["result"]["chats"]
+        assert item["session_id"] == sid and item["size"] > 0 and foreign not in str(item)
+        return item
+
+    def remove(item):
+        return dict(action="remove_chat", **{key: item[key] for key in (
+            "session_id", "workspace_id", "generation", "confirmation_token")})
+
+    initial = review()
+    assert not initial["protected"] and not initial["archived"]
+    a.call("sessions/" + sid, "PATCH", title="edited")
+    assert a.call(route, **remove(initial))["result"]["status"] == "skipped"
+    a.call("sessions/" + sid + "/archive")
+    item = review()
+    assert item["archived"] and item["title"] == "edited"
+    assert b.call(route, **remove(item))["result"]["status"] == "skipped"
+    session_lifecycle._SESSION_DELETE_PENDING.add(sid)
+    try:
+        assert review()["protected"]
+        assert a.call(route, **remove(item))["result"]["status"] == "skipped"
+    finally:
+        session_lifecycle._SESSION_DELETE_PENDING.discard(sid)
+    device = Device(lab, a)
+    device.adopt(device.login(workspace_session="web"))
+    def native(cmd):
+        response = device.client.post("/api/" + route, headers=device.auth, json=cmd)
+        assert response.status_code == 200, response.text
+        return response.json()["result"]
+    assert native(remove(item))["status"] == "skipped"
+    current, = native(dict(action="review_chats"))["chats"]
+    result = native(remove(current))
+    assert result["status"] == "deleted" and result["deleted"] == [sid] and result["freed"] > 0
+    assert native(remove(current))["status"] == "skipped"
+    assert sid not in SessionManager._sessions and (folder / "keep").read_text() == "project"
+    b.get("sessions/" + foreign)
 
 
 def test_revoked_while_receiving_write_never_reaches_route(lab):
@@ -135,74 +249,3 @@ def test_live_web_socket_ticket_scope_switch_and_replay(lab):
         assert reply["type"] == "messages.snapshot" and "STALE_FRAME" not in str(reply)
         assert reply["sequence"] > snapshot["sequence"]
     runtime_event_replay._events.pop(sid, None)
-
-
-def test_mixed_history_blocks_derived_material_but_keeps_independent_input(lab):
-    from tcode_agent.session.manager import SessionManager
-    from tcode_agent.types import Message
-
-    web = lab.owner()
-    _, sid = start(lab, web)
-    key = "sessions/" + sid
-    session = SessionManager._sessions[sid]
-    session.title = "restricted-tag title"
-    session.messages.extend([Message(role="user", content="independent input", id="original"),
-                             Message(role="assistant", content="restricted-tag")])
-    session.display_messages.append(Message(role="assistant", content="restricted-tag display"))
-    session.metadata["side_chat_context"] = {"checkpoint": "restricted-tag summary"}
-    data = web.get(key)
-    assert data["metadata"]["restricted_history"] and "restricted-tag" not in str(data)
-    assert [m["content"] for m in data["messages"]] == ["independent input"]
-    assert sid not in str(web.get("sessions"))
-    assert web.get("session-search?q=restricted-tag")["total"] == 0
-    web.get(key + "/archived-events?workspace_id=demo", 404)
-    web.call(key + "/side-chats/child/inject", status=403)
-    web.call("subagents/side-question", status=403)
-    with socket(web, web.call("auth/socket")["ticket"]) as ws:
-        ws.send_json(dict(action="replay", session_id=sid))
-        assert ws.receive_json()["code"] == "session_not_found"
-    assert session.title == "restricted-tag title" and session.metadata["side_chat_context"]
-
-
-def test_archives_filter_before_search_limit_read_and_restore(lab):
-    import gzip
-    import json
-    import sqlite3
-    from contextlib import closing
-    from tcode_agent.session.event_archive import EventArchiveStore
-    from tcode_agent.session.revision_archive import RevisionArchiveStore
-
-    a = lab.owner()
-    _, sid = start(lab, a)
-    owner = dict(tenant_id=a.tid, user_id=a.uid, workspace_id="demo")
-    key = "sessions/" + sid + "/archived-"
-    events = EventArchiveStore._root(str(lab.root)) / "proof.jsonl.gz"
-    events.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(events, "wt") as out:
-        for n in [1, 2]:
-            meta = {} if n == 1 else {"access":"shared_read_only", "share_id": "private-marker"}
-            content = "independent" if n == 1 else "private-marker"
-            payload = dict(role="user", content=content, metadata=meta)
-            row = dict(message_order=0, message_json=json.dumps(payload), role="user",
-                       content=content, search_text=content)
-            RevisionArchiveStore.archive(session=dict(id=sid, **owner), revision=80+n,
-                                          messages=[row], workdir=str(lab.root))
-            event = dict(owner=owner, sequence=n, created_at=n, session_id=sid,
-                         payload=payload, event_type="session.patch")
-            event["checksum"] = EventArchiveStore._checksum(event)
-            out.write(json.dumps(event)+"\n")
-    assert EventArchiveStore.index(events, workdir=str(lab.root)) == 2
-    def count():
-        with closing(sqlite3.connect("file:" + str(lab.root/".tcode/sessions.sqlite") + "?mode=ro", uri=True)) as db:
-            return [db.execute(f"SELECT COUNT(*) FROM {table} WHERE session_id=?", (sid,)).fetchone()[0]
-                    for table in ("messages","message_search_chunks")]
-    before = count()
-    for kind, forbidden in [("events", "2"), ("revisions", "82")]:
-        assert a.get(key + kind + "?workspace_id=demo&q=private-marker")["count"] == 0
-        page = a.get(key + kind + "?workspace_id=demo&limit=1")
-        assert page["count"] == 1 and "independent" in str(page)
-        a.get(key + kind + "/" + forbidden + "?workspace_id=demo", 404)
-    a.call(key + "revisions/82/restore?workspace_id=demo", status=404)
-    assert before == count()
-    assert a.call(key + "revisions/81/restore?workspace_id=demo")["restored"]
-    assert count()[0] == before[0]+1

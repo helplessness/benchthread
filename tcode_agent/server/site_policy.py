@@ -145,7 +145,8 @@ def permit(path, method, user):
     if path.startswith(("/api/files", "/api/media/")):
         _require_capability(not path.endswith("html-preview"))
         return
-    if path.startswith("/api/chat/guidance/") or path == "/api/chat/guide":
+    if (path.startswith("/api/chat/guidance/") or path == "/api/chat/guide"
+            or (method == "POST" and path == "/api/chat/stop-reply")):
         from .site_history import basic_project_reads
         _require_capability((isolated() or basic_project_reads()) and (read or method in {"POST", "DELETE"}))
         return

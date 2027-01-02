@@ -10,7 +10,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
-import hmac
 import os
 import secrets
 import sqlite3
@@ -21,7 +20,7 @@ from fastapi import HTTPException
 from ..maintenance.paths import Blocked, digest
 from ..maintenance.runtime import current
 from . import auth
-from .server_discovery import configured, site
+from .server_discovery import cloud_enabled, configured, site
 
 COOKIE = "__Host-tcode_session"
 PRE_COOKIE = "__Host-tcode_pre"
@@ -224,15 +223,29 @@ def csrf(value):
     return fingerprint("csrf", value)
 
 
-def issue_web(db, user):
-    raw = secret()
+def web_key(raw):
+    # Separate namespace prevents older runtimes from treating a linked grant
+    # as a password session after the optional provider has been disabled.
+    prefix = "external." if raw.startswith("external.") else ""
+    return prefix + fingerprint("web", raw)
+
+
+def issue_web(db, user, *, grant=None):
+    raw = ("external." if grant else "") + secret()
     at = now()
+    until = at + (auth._SESSION_TTL_SECONDS if user.tenant_id else 600)
+    if grant:
+        until = min(until, grant.expires_at)
+        db.execute("INSERT INTO site_external_grants VALUES (?,?,?,?)",
+                   (web_key(raw), grant.link_id, grant.grant_id, grant.expires_at))
     db.execute("INSERT INTO auth_sessions VALUES (?,?,?,?,?,?)",
-               (fingerprint("web", raw), user.user_id, user.tenant_id, at + (auth._SESSION_TTL_SECONDS if user.tenant_id else 600), at, at))
+               (web_key(raw), user.user_id, user.tenant_id, until, at, at))
     return raw
 
 
 def clear_web(db, sid):
+    if sid.startswith("external."):
+        db.execute("DELETE FROM site_external_grants WHERE session_key=?", (sid,))
     db.execute("DELETE FROM auth_sessions WHERE id=?", (sid,))
     db.execute("DELETE FROM site_ephemeral WHERE session=?", (sid,))
 
@@ -266,6 +279,7 @@ class Principal:
     context: str
     device: str = ""
     workspace_device: str = field(default="", kw_only=True)
+    external: object | None = field(default=None, kw_only=True, repr=False)
 
     def valid(self, db=None):
         if db is None:
@@ -285,13 +299,20 @@ job_owner: ContextVar[tuple[str, str, str] | None] = ContextVar("site_job_owner"
 principal: ContextVar[Principal | None] = ContextVar("site_principal", default=None)
 
 
+def cloud_session(actor):
+    # Linked Web sessions already hold workspace rights. A native workspace
+    # must also prove its explicit, audience-bound desktop grant on every read.
+    return bool(cloud_enabled() and actor.external and not actor.device
+                and (not actor.workspace_device or actor.external.cloud_workspace))
+
+
 def resolve(db, key, *, device=False):
     if not key:
         return None
     if device:
-        row = db.execute("""SELECT user,tenant,id FROM site_devices
-             WHERE access=? AND access_until>? AND refresh_until>? AND revoked IS NULL""",
-                         (key, now(), now())).fetchone()
+        row = db.execute("""SELECT user,tenant,id,access FROM site_devices
+             WHERE access IN (?,?,?) AND access_until>? AND refresh_until>? AND revoked IS NULL""",
+                         (key, "resource." + key, "cloud." + key, now(), now())).fetchone()
     else:
         row = db.execute("SELECT user_id,tenant_id FROM auth_sessions WHERE id=? AND expires_at>?",
                          (key, now())).fetchone()
@@ -299,7 +320,17 @@ def resolve(db, key, *, device=False):
         return None
     user = membership(db, row[0], row[1], restricted=not device)
     if user:
-        return Principal(user, key, version(db, key, user), row[2] if device else "")
+        grant = None
+        resource = device and row[3].startswith(("resource.", "cloud."))
+        if resource and row[3].startswith("cloud.") and not cloud_enabled():
+            return None
+        if resource or (not device and key.startswith("external.")):
+            from .external_provider import resolve_grant
+            grant = resolve_grant(db, row[3].partition(".")[0] + "." + row[2] if resource else key,
+                                  row[1], row[0])
+            if not grant:
+                return None
+        return Principal(user, key, version(db, key, user), row[2] if device else "", external=grant)
 
 
 def workspace_granted(db, device):
@@ -320,11 +351,19 @@ def workspace_principal(db, device, key):
     """A page lives across token rotation, never across revocation or re-pairing."""
     if not workspace_granted(db, device):
         return None
-    row = db.execute("""SELECT user,tenant FROM site_devices WHERE id=? AND revoked IS NULL
+    row = db.execute("""SELECT user,tenant,access FROM site_devices WHERE id=? AND revoked IS NULL
         AND access IS NOT NULL AND access_until>? AND refresh_until>?""", (device, now(), now())).fetchone()
     user = membership(db, row[0], row[1]) if row else None
     if user:
-        return Principal(user, key, version(db, key, user), workspace_device=device)
+        grant = None
+        if row[2].startswith("resource."):
+            return None
+        if row[2].startswith("cloud."):
+            from .external_provider import resolve_grant
+            grant = resolve_grant(db, "cloud." + device, row[1], row[0])
+            if not grant or not cloud_enabled():
+                return None
+        return Principal(user, key, version(db, key, user), workspace_device=device, external=grant)
 
 
 def identify_workspace(raw, page):
@@ -335,14 +374,20 @@ def identify_workspace(raw, page):
         key = fingerprint("workspace-page", device.device + ":" + page)
         participant = workspace_principal(db, device.device, key)
         require(participant and participant.user == device.user, 403, "请重新授权桌面工作区")
-        return participant
+    if participant.external:
+        require(participant.external.active(report_outage=True), 401, "设备授权已失效")
+    return participant
 
 
 def identify(raw, *, device=False):
     if not raw:
         return None
     with auth._connect() as db:
-        return resolve(db, fingerprint("access" if device else "web", raw), device=device)
+        result = resolve(db, fingerprint("access", raw) if device else web_key(raw), device=device)
+    # Only explicit issuer grants make a network check, outside the database lock.
+    if result and result.external and not result.external.active(report_outage=bool(result.device)):
+        return None
+    return result
 
 
 def actor(request, db=None, *, web=True):
@@ -358,13 +403,14 @@ def viewer(db, value):
     tenant = db.execute("SELECT name FROM tenants WHERE id=?", (user.tenant_id,)).fetchone()
     return {**auth.serialize_user(user), "context_version": value.context,
             "tenant_name": tenant[0] if tenant else "",
-            "instance_id": site().instance, "site_admin": not value.workspace_device and privileged(db, user),
+            "instance_id": site().instance,
+            "site_admin": not value.external and not value.workspace_device and privileged(db, user),
             "registration": site().registration, "device_id": value.device,
-            "password_mode": "change" if user.tenant_id and not value.workspace_device else None}
+            "password_mode": "change" if user.tenant_id and not value.workspace_device and not value.external else None}
 
 
 def authenticated(db, response, raw):
-    value = resolve(db, fingerprint("web", raw))
+    value = resolve(db, web_key(raw))
     require(value, 401)
     response.set_cookie(COOKIE, raw, secure=True, httponly=True, samesite="lax", path="/",
                         max_age=auth._SESSION_TTL_SECONDS if value.user.tenant_id else 600)

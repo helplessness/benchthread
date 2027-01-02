@@ -40,7 +40,7 @@ def _authorize(request: Request) -> None:
     if request.headers.get("sec-fetch-site") in {"cross-site", "same-site"} or (
         origin and origin != f"{request.url.scheme}://{request.url.netloc}"
     ):
-        raise HTTPException(403, "请从 TCode 设置页面发起请求")
+        raise HTTPException(403, "请从 BenchThread 设置页面发起请求")
     direct_local = (
         local_web_binding() and loopback_host(host) and request.client
         and request.client.host in {"127.0.0.1", "::1"}
@@ -59,6 +59,9 @@ def _authorize(request: Request) -> None:
 
 async def _payload(request: Request) -> dict:
     _authorize(request)
+    from ..providers.subscriptions import active
+    if active():
+        raise HTTPException(409, "当前模型来源由本机订阅设置管理，不能添加、测试或切换其他模型服务。")
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         raise HTTPException(415, "需要 JSON 请求")
     try:
@@ -151,6 +154,13 @@ def _string(value, label: str, limit: int) -> str:
 @router.get("")
 def list_settings(request: Request):
     _authorize(request)
+    from ..providers.subscriptions import active, SubscriptionBlocked
+    if active():
+        try:
+            from .go_settings import _selection
+            return JSONResponse({**_view({}), "go": _selection()}, headers={"Cache-Control": "no-store"})
+        except SubscriptionBlocked as exc:
+            raise HTTPException(409, str(exc)) from None
     return JSONResponse(_view(_read()), headers={"Cache-Control": "no-store"})
 
 
@@ -253,6 +263,8 @@ def _image_challenge() -> tuple[str, str]:
 async def probe_model(*, base: str, key: str, protocol: str, model: str, purpose: str,
                       api_mode: str = "", trusted_config: bool = False) -> dict:
     """Exercise the real provider adapter, with no tools, history, or image fallback."""
+    from ..providers.go_profile import require_normal
+    require_normal()
     from ..providers.anthropic import AnthropicProvider
     from ..providers.openai import OpenAIProvider
     if trusted_config:

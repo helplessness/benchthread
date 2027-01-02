@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import aiohttp
 
+from ..protocol.legacy_jobs import CLAIMS, ROOT_ONLY
 from ..runtime.job_input import decode_json_object
 from ..runtime.shared_tracker import SharedTracker
 if TYPE_CHECKING:
@@ -34,18 +35,6 @@ from .sandbox_boundary import (
 _TURN_SUBMIT_GUARD: dict[str, dict[str, Any]] = {}
 _TURN_SUBMIT_GUARD_LOCK = threading.RLock()
 _TURN_SUBMIT_LOCKS: dict[str, dict[str, Any]] = {}
-_PAPER_WORKSPACE_SERVERS = {
-    "paper-download-mcp",
-}
-_TMCP_WORKSPACE_SERVERS = _PAPER_WORKSPACE_SERVERS | {
-    "boltz-mcp",
-    "gnina-mcp",
-    "ligandmpnn-mcp",
-    "simulation-mcp",
-    "placer-mcp",
-    "plip-mcp",
-    "rfdiffusion-mcp",
-}
 
 
 def _tracker_db_path_text(workdir: Optional[str]) -> str:
@@ -259,16 +248,16 @@ def _inject_context_workspace_root_hint(
     server = str(server_name or "").strip().lower()
     if not _workspace_managed_server(server, tool_name):
         return dict(payload or {})
-    if server in _PAPER_WORKSPACE_SERVERS:
+    if server in ROOT_ONLY:
         hinted = dict(payload or {})
-        if str(tool_name or "").strip() not in {"download_paper", "batch_download_papers"}:
+        if str(tool_name or "").strip() not in ROOT_ONLY[server]:
             return hinted
         from .manager_auto import MCPManager
         if MCPManager._server_configs.get(server_name, {}).get("personal_artifact_id"):
             # File-bound downloads publish remote references; never send a local root.
             hinted.pop("workspace_root", None)
             if hinted.get("output_dir"):
-                raise ValueError("文献下载由远端文件服务返回文件，请通过工作区导入设置本地保存位置。")
+                raise ValueError("请通过工作区导入设置本地保存位置，远端连接只返回文件引用。")
             return hinted
         workdir = _context_workdir(context)
         if workdir:
@@ -278,7 +267,7 @@ def _inject_context_workspace_root_hint(
 
 
 def _workspace_managed_server(server: str, tool_name: str = '', schema=None) -> bool:
-    if server in _TMCP_WORKSPACE_SERVERS:
+    if server in CLAIMS:
         return True
     from .parameter_contract import workspace_aware
     if schema is None:
@@ -380,180 +369,6 @@ def _extract_preview_ports(tool_args: Any) -> list[int]:
         ports.append(port)
         seen.add(port)
     return ports
-
-
-def _review_canonicalize(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {str(k): _review_canonicalize(v) for k, v in sorted(value.items())}
-    if isinstance(value, list):
-        return [_review_canonicalize(v) for v in value]
-    if isinstance(value, str):
-        return _canonicalize_path_like_value(value)
-    return value
-
-
-def _review_args_equal(left: Any, right: Any) -> bool:
-    return _review_canonicalize(left) == _review_canonicalize(right)
-
-
-def _review_arg_match_candidates(args: Any, tool_name: str) -> list[Any]:
-    if not isinstance(args, dict):
-        return [args]
-
-    candidates: list[Any] = []
-
-    def _add(value: Any) -> None:
-        marker = _review_canonicalize(value)
-        if any(_review_canonicalize(existing) == marker for existing in candidates):
-            return
-        candidates.append(value)
-
-    raw = dict(args)
-    _add(raw)
-    try:
-        _add(_normalize_routed_tool_args(raw, tool_name))
-    except Exception:
-        pass
-
-    if isinstance(raw.get("input_config"), dict):
-        _add(dict(raw["input_config"]))
-
-    return candidates
-
-
-def _review_tool_args_match(left: Any, right: Any, tool_name: str) -> bool:
-    left_candidates = _review_arg_match_candidates(left, tool_name)
-    right_candidates = _review_arg_match_candidates(right, tool_name)
-    return any(
-        _review_args_equal(left_candidate, right_candidate)
-        for left_candidate in left_candidates
-        for right_candidate in right_candidates
-    )
-
-
-def _extract_review_workdir_hints(
-    tool_args: Any,
-    context: Optional[ToolContext],
-) -> list[str]:
-    hints: list[str] = []
-    seen: set[str] = set()
-
-    def _add(value: Any) -> None:
-        text = str(value or "").strip()
-        if not text:
-            return
-        try:
-            resolved = Path(text).expanduser().resolve(strict=False).as_posix()
-        except Exception:
-            resolved = text
-        if resolved in seen:
-            return
-        seen.add(resolved)
-        hints.append(text)
-
-    _add(_context_control_workdir(context))
-    _add(_context_workdir(context))
-    _add(os.environ.get("TCODE_WORKDIR") or os.getcwd())
-    configured_workspace_root = str(
-        os.environ.get("TCODE_USER_WORKDIRS_ROOT", "") or ""
-    ).strip()
-    if configured_workspace_root:
-        configured_path = Path(configured_workspace_root).expanduser()
-        if not configured_path.is_absolute():
-            configured_path = (
-                Path(os.environ.get("TCODE_WORKDIR") or os.getcwd())
-                / configured_path
-            )
-        _add(configured_path)
-
-    def _walk(value: Any) -> None:
-        if isinstance(value, dict):
-            for key, nested in value.items():
-                if str(key) in {
-                    "workdir",
-                    "workspace_root",
-                    "output_root",
-                    "root",
-                }:
-                    _add(nested)
-                else:
-                    _walk(nested)
-        elif isinstance(value, list):
-            for item in value:
-                _walk(item)
-
-    _walk(tool_args)
-
-    roots = list(hints)
-    try:
-        configured_resolved = (
-            configured_path.resolve(strict=False)
-            if configured_workspace_root
-            else None
-        )
-    except Exception:
-        configured_resolved = None
-    for root_text in roots:
-        root = Path(root_text).expanduser().resolve(strict=False)
-        patterns = (
-            ("*/*/*",)
-            if configured_resolved is not None and root == configured_resolved
-            else ("workdirs/*/*/*",)
-        )
-        for pattern in patterns:
-            try:
-                for path in root.glob(pattern):
-                    if path.is_dir():
-                        _add(path)
-            except Exception:
-                continue
-
-    return hints
-
-
-def _find_approved_review_for_call_local(
-    *,
-    tool_server: str,
-    tool_name: str,
-    tool_args: dict,
-    context: Optional[ToolContext],
-) -> Optional[dict[str, Any]]:
-    server = str(tool_server or "").strip().lower()
-    name = str(tool_name or "").strip()
-    if not server or not name:
-        return None
-
-    for workdir in _extract_review_workdir_hints(tool_args, context):
-        tracker_path = SharedTracker.db_path(workdir)
-        legacy_path = Path(workdir) / "tmp" / "human_review_queue.json"
-        if not tracker_path.is_file() and not legacy_path.is_file():
-            continue
-        try:
-            store = SharedTracker.load_review_store(workdir)
-        except Exception:
-            continue
-        reviews = store.get("reviews", []) if isinstance(store, dict) else []
-        if not isinstance(reviews, list):
-            continue
-        for review in reversed(reviews):
-            if not isinstance(review, dict):
-                continue
-            if str(review.get("status", "")).strip().lower() != "approved":
-                continue
-            if (
-                str(review.get("execution_disposition", "")).strip().lower()
-                == "revise_before_execute"
-            ):
-                continue
-            if str(review.get("tool_server", "")).strip().lower() != server:
-                continue
-            if str(review.get("tool_name", "")).strip() != name:
-                continue
-            approved_args = review.get("tool_args", {})
-            if _review_tool_args_match(approved_args, tool_args, name):
-                return review
-
-    return None
 
 
 def _build_submit_workspace_hint(
@@ -774,6 +589,7 @@ async def _check_human_review_required(
     context: Optional[ToolContext] = None,
     *,
     async_admission: bool = False,
+    routed_submission: bool = False,
 ) -> dict:
     """Check if a tool call requires human review via API"""
     if callable((getattr(context, 'extra', None) or {}).get('__goal_checkpoint__')):
@@ -801,6 +617,8 @@ async def _check_human_review_required(
     unavailable = {"requires_review": False, "reason": "check_unavailable"}
     if async_admission:
         payload["async_admission"] = True
+        if routed_submission:
+            payload["routed_submission"] = True
     enabled = os.environ.get("HUMAN_REVIEW_ENABLED", "").strip().lower()
     if enabled in {"0", "false", "no", "off"}:
         return {"requires_review": False, "reason": "human_review_disabled"}
@@ -905,58 +723,26 @@ def _enforce_direct_whitelist() -> bool:
     return _env_truthy("SYMPHONY_ENFORCE_DIRECT_WHITELIST", default=False)
 
 
-def _normalize_routed_tool_args(args: dict, tool_name: str) -> dict:
-    normalized = dict(args or {})
-    call_values = normalized.pop('_tcode_context', None)
-    keep_input_config_wrapper = str(tool_name or "").endswith("_mcp_server")
+def _normalize_routed_tool_args(args: dict, server: str, tool: str) -> dict:
+    """Keep business JSON intact except for the frozen v1 submission format."""
+    from ..protocol.legacy_jobs import uses_legacy_input_config
 
+    normalized = dict(args or {})
+    if not uses_legacy_input_config(server, tool):
+        return normalized
+    call_values = normalized.pop("_tcode_context", None)
     for key in ("input", "input_config", "payload"):
         if key in normalized:
             normalized[key] = decode_json_object(normalized[key])
-
-    # For non-job-protocol tools, a single input_config wrapper usually means
-    # the target tool expects direct named arguments.
-    if (
-        tool_name not in {"submit_job", "get_job_status", "collect_job_result", "describe_target_tool"}
-        and set(normalized.keys()) == {"input_config"}
-        and isinstance(normalized.get("input_config"), dict)
-    ):
-        if keep_input_config_wrapper:
-            normalized = {"input_config": dict(normalized["input_config"])}
-        else:
-            normalized = dict(normalized["input_config"])
-
-    # For *_mcp_server tools, enforce a stable input shape:
-    # even if caller provides flat args, wrap them into input_config.
-    if keep_input_config_wrapper and "input_config" not in normalized:
-        normalized = {"input_config": dict(normalized)}
-
-    # Remove submit-job routing metadata when invoking non-job-protocol target tools.
-    # These keys are control-plane fields and should never be forwarded to the target MCP tool.
-    # describe_target_tool also consumes routing fields; they are query arguments,
-    # not submit metadata to strip from a domain tool's payload.
-    if tool_name not in {"submit_job", "get_job_status", "collect_job_result", "describe_target_tool"}:
-        control_keys = {
-            "target_server",
-            "target_tool",
-            "server_name",
-            "tool_name",
-            "server",
-            "tool",
-        }
-        if keep_input_config_wrapper and isinstance(
-            normalized.get("input_config"), dict
-        ):
-            inner = dict(normalized["input_config"])
-            for key in control_keys:
-                inner.pop(key, None)
-            normalized["input_config"] = inner
-        else:
-            for key in control_keys:
-                normalized.pop(key, None)
-
+    if "input_config" not in normalized:
+        normalized = {"input_config": normalized}
+    if isinstance(normalized["input_config"], dict):
+        inner = dict(normalized["input_config"])
+        for key in ("target_server", "target_tool", "server_name", "tool_name", "server", "tool"):
+            inner.pop(key, None)
+        normalized["input_config"] = inner
     if call_values is not None:
-        normalized['_tcode_context'] = call_values
+        normalized["_tcode_context"] = call_values
     return normalized
 
 
@@ -1096,29 +882,6 @@ def _canonicalize_fingerprint_args(data: Any) -> Any:
     return data
 
 
-def _compact_fingerprint_args(server: str, tool: str, tool_args: dict) -> dict:
-    compact = _canonicalize_fingerprint_args(tool_args or {})
-    server_l = str(server or "").strip().lower()
-    tool_s = str(tool or "").strip()
-
-    # gnina often receives semantically identical requests with only path style
-    # differences or redundant autobox_ligand. Collapse those to one fingerprint.
-    if server_l == "gnina-mcp" and tool_s == "gnina_mcp_server":
-        payload = compact
-        if isinstance(payload, dict) and isinstance(payload.get("input_config"), dict):
-            payload = dict(payload["input_config"])
-        if isinstance(payload, dict):
-            ligand = str(payload.get("ligand") or "").strip()
-            autobox = str(payload.get("autobox_ligand") or "").strip()
-            if ligand and autobox and ligand == autobox:
-                payload.pop("autobox_ligand", None)
-            if isinstance(compact, dict) and "input_config" in compact:
-                return {"input_config": payload}
-            return payload
-
-    return compact
-
-
 def _issue_state_normalized(issue: dict[str, Any]) -> str:
     return str(issue.get("state", "")).strip().lower()
 
@@ -1153,7 +916,7 @@ def _is_recent_issue(issue: dict[str, Any], seconds: int) -> bool:
 def _build_issue_fingerprint(
     server: str, tool: str, session_id: str, tool_args: dict
 ) -> str:
-    compact_args = _compact_fingerprint_args(server, tool, tool_args)
+    compact_args = _canonicalize_fingerprint_args(tool_args or {})
     raw = "|".join(
         [
             str(server or "").strip().lower(),
@@ -1176,11 +939,7 @@ def _turn_guard_key(
     if not session_id or not message_id:
         return ""
     owner_claims = _context_workspace_claims(context)
-    normalized_args = _compact_fingerprint_args(
-        str(server or ""),
-        str(tool or ""),
-        dict(tool_args or {}),
-    )
+    normalized_args = _canonicalize_fingerprint_args(dict(tool_args or {}))
     encoded_args = json.dumps(
         normalized_args,
         ensure_ascii=False,

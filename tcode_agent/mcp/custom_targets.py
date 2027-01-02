@@ -180,13 +180,14 @@ async def configure(workdir, owner, name, entry, old):
 def configured_alias(name, context):
     """Owner-scoped name mapping only; this never grants route permission."""
     from ._utils import _context_control_workdir, _context_workspace_claims
-    if not name.startswith('plugin-'):
+    if not targets.reserved_name(name):
         return name
     return owner_alias(name, _context_control_workdir(context), _context_workspace_claims(context))
 
 
 def owner_alias(name, workdir, claims):
-    if name.startswith('plugin-') and claims.get('tenant_id') and claims.get('user_id'):
+    if targets.reserved_name(name) and claims.get('tenant_id') and claims.get('user_id'):
+        targets.registration_key(name)
         owner = f"{claims['tenant_id']}/{claims['user_id']}"
         with targets.store(workdir) as db:
             rows = db.execute('SELECT target,data FROM bindings WHERE owner=? AND plugin=?', (owner, ORIGIN)).fetchall()
@@ -229,6 +230,25 @@ def pinned_target(context, server):
     return deepcopy(getattr(context, "_custom_mcp_targets", {}).get(server))
 
 
+def registered_target(context, server, tool=None):
+    """Only an active owner-scoped declaration determines the invocation contract."""
+    if not targets.reserved_name(server):
+        return None
+    from ._utils import _context_control_workdir, _context_workspace_claims
+
+    targets.registration_key(server)
+    claims = _context_workspace_claims(context)
+    if context is None or not claims.get("tenant_id") or not claims.get("user_id"):
+        raise ValueError("注册目标缺少所有者")
+    owner = f"{claims['tenant_id']}/{claims['user_id']}"
+    target = targets.find_target(_context_control_workdir(context), server, owner)
+    if not target or (tool is not None and not any(t.get("name") == tool for t in target["tools"])):
+        raise ValueError("目标未启用、未声明工具或不属于当前用户")
+    if target.get("origin") == ORIGIN and target != pinned_target(context, server):
+        raise ValueError("自定义服务未获当前调用授权或已变化")
+    return target
+
+
 def placeholder_ref(kind):
     return ({'kind': 'artifact', 'artifact_id': 'art_' + '0' * 32} if kind == 'file'
             else {'kind': 'artifact_bundle', 'bundle_id': 'bundle_' + '0' * 32})
@@ -248,14 +268,21 @@ def validation_arguments(context, server, tool, arguments):
     from ..workspace.input_resources import declared_resource_paths
     from ..workspace.async_protein_run import resolve_context_input_path
     result = deepcopy(arguments)
-    for parts, kind in declared_resource_paths(server, tool, arguments, context=context).items():
+    for parts, kind in (declared_resource_paths(server, tool, arguments, context=context) or {}).items():
         parent = result
         for part in parts[:-1]:
             parent = parent[part]
         path = resolve_context_input_path(context, parent[parts[-1]])
-        if path is None or not (path.is_file() if kind == 'file' else path.is_dir()):
-            raise ValueError('声明的输入文件或目录不存在，未上传或提交')
-        parent[parts[-1]] = placeholder_ref(kind)
+        if kind == "file_or_directory" and path:
+            kind = "directory" if path.is_dir() else "file"
+        if path is None or not (path.is_file() if kind == "file" else path.is_dir()):
+            raise ValueError("声明的输入文件或目录不存在，未上传或提交")
+        ref = placeholder_ref(kind)
+        if isinstance(parent, dict) and parent.get("kind") == "artifact" and parts[-1] == "path":
+            parent.clear()
+            parent.update(ref)
+        else:
+            parent[parts[-1]] = ref
     return result
 
 
@@ -302,14 +329,16 @@ def host_input_schema(server, tool, schema):
 
 async def authorize_inputs(context, server, tool, arguments):
     """Declarations are not read grants. Request permission before opening inputs."""
-    target = pinned_target(context, server)
-    if not target:
-        return True
+    from ..workspace.input_resources import prepare_input_file_contract
+    await prepare_input_file_contract(server, tool, arguments, context)
+    context._read_target = None
     context._custom_mcp_read_bindings = []
     context._custom_mcp_read_grants = []
     from ..workspace.input_resources import declared_resource_paths
     from ..workspace.async_protein_run import resolve_context_input_path
     paths = declared_resource_paths(server, tool, arguments, context=context)
+    if paths is None:
+        return True
     patterns = []
     bindings = []
     for parts, kind in paths.items():
@@ -319,6 +348,10 @@ async def authorize_inputs(context, server, tool, arguments):
         path = resolve_context_input_path(context, value)
         if path is None:
             raise ValueError("声明的输入不存在或不可访问，未读取或上传")
+        if kind == "file_or_directory":
+            kind = "directory" if path.is_dir() else "file"
+        if (kind == "directory" and not path.is_dir()) or (kind == "file" and not path.is_file()):
+            raise ValueError("输入类型与声明不一致")
         patterns.append(str(path / "**") if kind == "directory" else str(path))
         bindings.append({'argument_path': list(parts), 'path': str(path), 'kind': kind,
                          'identity': _read_input_identity(path, kind)})
@@ -326,6 +359,7 @@ async def authorize_inputs(context, server, tool, arguments):
     allowed = not patterns or await context.ask("read", patterns)
     if allowed:
         validate_read_bindings(context, server, tool, arguments, bindings=bindings)
+        context._read_target = (server, tool)
         context._custom_mcp_read_grants = patterns
         context._custom_mcp_read_bindings = bindings
     return allowed
@@ -340,6 +374,12 @@ async def restore_review_inputs(context, server, tool, arguments, grants, bindin
     if not target or target.get('origin') != ORIGIN or not isinstance(grants, list) or not all(isinstance(v, str) for v in grants):
         raise ValueError("原文件读取授权或自定义工具配置不可用，请重新申请；未读取或上传")
     context._custom_mcp_targets = {server: target}
+    restore_read_bindings(context, server, tool, arguments, grants, bindings)
+
+
+def restore_read_bindings(context, server, tool, arguments, grants, bindings):
+    if not isinstance(grants, list) or not all(isinstance(v, str) for v in grants):
+        raise ValueError("原读取授权无效")
     # Do not manufacture a new identity for a file authorized before restart.
     # Already queued ArtifactRefs require no local binding and remain unchanged.
     context._custom_mcp_read_bindings = []
@@ -352,6 +392,7 @@ async def restore_review_inputs(context, server, tool, arguments, grants, bindin
     context.extra['__permission_ask__'] = lambda permission, patterns: permission == 'read' and set(patterns) <= set(grants)
     context._custom_mcp_read_bindings = bindings
     context._custom_mcp_read_grants = sorted(required)
+    context._read_target = (server, tool)
 
 
 def file_identity(info):
@@ -411,11 +452,13 @@ def validate_read_bindings(context, server, tool, arguments, *, bindings=None):
     if bindings is None:
         bindings = getattr(context, '_custom_mcp_read_bindings', [])
     used = []
-    for parts, kind in declared_resource_paths(server, tool, arguments, context=context).items():
+    for parts, kind in (declared_resource_paths(server, tool, arguments, context=context) or {}).items():
         value = arguments
         for part in parts:
             value = value[part]
         path = resolve_context_input_path(context, value)
+        if kind == "file_or_directory" and path:
+            kind = "directory" if path.is_dir() else "file"
         saved = next((b for b in bindings if b['argument_path'] == list(parts)), None)
         if (not saved or path is None or str(path) != saved['path'] or kind != saved['kind']
                 or _read_input_identity(path, kind) != saved['identity']):

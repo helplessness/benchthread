@@ -15,6 +15,7 @@ from ..maintenance.runtime import current
 from ..protocol.compute import Key
 from ..protocol.inference import Strict, digest
 from ..providers import site
+from ..sqlite_runtime import connect as sqlite_connect
 from . import desktop_drafts, desktop_links, workdirs
 from .auth import require_current_user
 from .desktop_files import Source, _assert
@@ -46,7 +47,7 @@ def _reconcile(station, row):
     """Only the explicit desktop recovery action may finish a missing local link."""
     path = workdirs.workspace_state_db_path(str(current().root))
     _assert(path.is_file() and path.resolve() == path and path.stat().st_nlink == 1)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
+    with closing(sqlite_connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         _assert(db.execute("SELECT 1 FROM sqlite_schema WHERE name='desktop_compute_refs'").fetchone())
         result = db.execute(

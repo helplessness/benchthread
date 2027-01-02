@@ -15,18 +15,17 @@ from ._utils import (
     _check_human_review_required,
     _context_control_workdir,
     _enforce_direct_whitelist,
-    _get_turn_guard,
     _inject_context_workspace_root_hint,
     _mcp_sandbox_boundary_error,
     _mcp_sandbox_boundary_metadata,
-    _normalize_routed_tool_args,
     _rewrite_mcp_result_paths,
-    _set_turn_guard,
-    _turn_guard_submission_lock,
 )
-from .recovery_policy import job_protocol_recovery_policy_error
+from .recovery_policy import (
+    EXISTING_JOB_METHODS, JOB_FLOW_METHODS, JOB_PROTOCOL_SERVER, JOB_QUERY_METHODS,
+    job_protocol_recovery_policy_error,
+)
 from .apps import tool_is_visible_to_model
-from .route_permissions import agents_allowed_to_route_server, get_agent_allowed_routed_servers
+from .route_permissions import agents_allowed_to_route_server
 
 
 def _schema_python_type(schema: Any) -> Any:
@@ -115,7 +114,7 @@ class MCPTool(Tool):
         from .parameter_contract import agent_schema, contract_summary
         self._wire_input_schema = input_schema
         self._description = self._simplify_description(contract_summary(input_schema) or description)
-        if server_name.lower() == 'job-protocol-mcp' and tool_name == 'submit_job':
+        if server_name.lower() == JOB_PROTOCOL_SERVER and tool_name == 'submit_job':
             # The local proxy accepts the target's literal fields. Its worker
             # transport only advertises an open object, not that calling convention.
             props = input_schema.get('properties') or {}
@@ -164,6 +163,23 @@ class MCPTool(Tool):
         """Keep complete instructions; structured TMCP contracts supply a short summary."""
         return str(desc or '').strip()
 
+    @classmethod
+    def from_definition(cls, published_id: str, info: dict) -> MCPTool | None:
+        """Use the published pair, never infer a server by splitting the identifier."""
+        if not isinstance(info, dict):
+            return None
+        server, method = info.get("server"), info.get("tool")
+        schema, metadata = info.get("inputSchema", {}), info.get("_meta") or {}
+        if (not isinstance(server, str) or not server or not isinstance(method, str) or not method
+                or published_id != f"mcp_{server}_{method}" or not isinstance(schema, dict)
+                or not isinstance(metadata, dict) or not tool_is_visible_to_model(metadata)):
+            return None
+        try:
+            return cls(server, method, info.get("description") or "", schema, metadata)
+        except (TypeError, ValueError, AttributeError, KeyError):
+            # A malformed remote schema must not discard unrelated local definitions.
+            return None
+
     @property
     def id(self) -> str:
         return f"mcp_{self.server_name}_{self._tool_name}"
@@ -183,7 +199,7 @@ class MCPTool(Tool):
     def arguments_for_validation(self, args: dict) -> dict:
         """Keep the station's documented envelope and validate its exact contents."""
         properties = self._input_schema.get("properties") or {}
-        if (self.server_name == "job-protocol-mcp" and self._metadata.get("siteTurn")
+        if (self.server_name == JOB_PROTOCOL_SERVER and self._metadata.get("siteTurn")
                 and self._tool_name in {"describe_target_tool", "get_job_status", "collect_job_result"}
                 and set(properties) == {"input"}):
             # Some providers flatten read-only calls. Re-wrap before validating,
@@ -191,8 +207,8 @@ class MCPTool(Tool):
             if set(args) == {"input_config"}:
                 return {"input": args["input_config"]}
             return args if "input" in args else {"input": args}
-        if (self.server_name.lower() == "job-protocol-mcp"
-                and self._tool_name in {"submit_job", "get_job_status", "collect_job_result"}
+        if (self.server_name.lower() == JOB_PROTOCOL_SERVER
+                and self._tool_name in JOB_FLOW_METHODS
                 and "input" in properties and "input_config" not in properties
                 and "input" not in args and "input_config" in args):
             normalized = dict(args)
@@ -208,10 +224,10 @@ class MCPTool(Tool):
         Reuse its existing parser; target schemas, permissions and biosafety
         remain enforced by _proxy_submit_job before any enqueue operation.
         """
-        if self.server_name.lower() != "job-protocol-mcp":
+        if self.server_name.lower() != JOB_PROTOCOL_SERVER:
             return None
         from ..runtime.tool_arguments import ToolArgumentValidation
-        if self._tool_name in {"get_job_status", "collect_job_result"}:
+        if self._tool_name in JOB_QUERY_METHODS:
             from ._utils import _extract_local_identifier_from_job_protocol_args
             if _extract_local_identifier_from_job_protocol_args(args):
                 # LOCAL identifiers belong to the owner-scoped local tracker,
@@ -239,7 +255,7 @@ class MCPTool(Tool):
                                              tool_name=self._tool_name, schema=self._wire_input_schema)
             from ..runtime.async_resume import assert_submission_allowed
             # The proxy below handles target-specific admission for submit_job.
-            if not (self.server_name == "job-protocol-mcp" and self._tool_name == "submit_job"):
+            if not (self.server_name == JOB_PROTOCOL_SERVER and self._tool_name == "submit_job"):
                 assert_submission_allowed(self.server_name, self._tool_name)
             from .manager_auto import MCPManager
             from .artifact_boundary import prepare_mcp_artifact_arguments
@@ -247,51 +263,42 @@ class MCPTool(Tool):
             lazy_artifact_uploads: list[dict[str, Any]] = []
 
             site_call = bool(self._metadata.get("siteTurn"))
+            broker = self.server_name.lower() == JOB_PROTOCOL_SERVER
             if site_call and self._tool_name != "submit_job":
                 args = self.arguments_for_validation(args)
-            if self.server_name == "job-protocol-mcp" and not site_call:
+            if self.server_name == JOB_PROTOCOL_SERVER and not site_call:
                 from .site_targets import current_catalog
                 station = current_catalog()
                 if station is not None:
                     # A cached adapter must not fall through to a different owner.
                     return ToolResult(title="异步任务", output="", error="当前会话的工具已更新，请重新选择。")
 
-            if not site_call and MCPManager._server_configs.get(self.server_name, {}).get("file_transfer"):
-                # Both a discovered tool call and submit_job use the same review,
-                # authorization, upload, dedupe and durable queue path.
-                result = await self._proxy_submit_job({"target_server": self.server_name,
-                                                      "target_tool": self._tool_name,
-                                                      "arguments": args}, context)
-                if result is not None:
-                    return result
+            if (not site_call and not broker and (
+                    MCPManager._server_configs.get(self.server_name, {}).get("file_transfer")
+                    or self._should_route_to_symphony(context))):
+                # A discovered tool already owns its target. Business fields
+                # must not select another route or bypass submission checks.
+                from ._proxy import proxy_submit_job
+                return await proxy_submit_job(
+                    server_name=self.server_name, tool_name=self._tool_name, description=self.description,
+                    input_schema=self._input_schema, args=args, context=context, bound=True,
+                )
 
-            if (
-                not site_call and self._tool_name == "submit_job"
-                and self.server_name.lower() == "job-protocol-mcp"
-            ):
+            if not site_call and broker and self._tool_name == "submit_job":
                 proxy_result = await self._proxy_submit_job(args, context)
                 if proxy_result is not None:
                     return proxy_result
 
-            if not site_call and self.server_name.lower() == "job-protocol-mcp" and self._tool_name in {
-                "get_job_status",
-                "collect_job_result",
-            }:
+            if not site_call and broker and self._tool_name in JOB_QUERY_METHODS:
                 local_proxy_result = self._proxy_local_issue_job_query(args, context)
                 if local_proxy_result is not None:
                     return local_proxy_result
 
             # Existing-job operations still go through the normal MCP and
             # broker authorization checks; they never create a new submission.
-            existing_job_operation = self.server_name.lower() == "job-protocol-mcp" and self._tool_name in {
-                "get_job_status", "collect_job_result", "terminate_job",
-            }
+            existing_job_operation = broker and self._tool_name in EXISTING_JOB_METHODS
 
-            if not site_call and self._tool_name in {
-                "submit_job",
-                "get_job_status",
-                "collect_job_result",
-            }:
+            if not site_call and broker and self._tool_name in JOB_FLOW_METHODS:
                 if "input" in args:
                     args = {"input": args["input"]}
                 elif "input_config" in args:
@@ -313,36 +320,6 @@ class MCPTool(Tool):
                     self._tool_name,
                 )
 
-            should_route = not site_call and self._should_route_to_symphony(context)
-            if should_route:
-                allowed_servers = get_agent_allowed_routed_servers(context)
-                server_key = self.server_name.strip().lower()
-                if allowed_servers is not None and server_key not in allowed_servers:
-                    route_agents = agents_allowed_to_route_server(
-                        self.server_name,
-                        _context_control_workdir(context),
-                    )
-                    return ToolResult(
-                        title=f"MCP {self.server_name}.{self._tool_name}",
-                        output="",
-                        error=(
-                            f"Agent '{getattr(context, 'agent', '')}' is not allowed "
-                            f"to route MCP server '{self.server_name}'."
-                        ),
-                        metadata={
-                            "validation": "target_server_not_allowed",
-                            "agent": getattr(context, "agent", ""),
-                            "target_server": self.server_name,
-                            "allowed_servers": sorted(allowed_servers),
-                            **build_permission_delegation_metadata(
-                                allowed_agents=route_agents,
-                                preferred_agent=(route_agents[0] if route_agents else ""),
-                            ),
-                            "retryable": False,
-                            "should_end_turn": False,
-                        },
-                    )
-
             user_message = ""
             if context and hasattr(context, "extra"):
                 user_message = str((context.extra or {}).get("user_message", "") or "")
@@ -353,10 +330,9 @@ class MCPTool(Tool):
                 args,
                 user_message,
                 context=context,
-                **({"async_admission": True} if should_route else {}),
             )
             if review_check.get("reason") == "check_unavailable":
-                if not existing_job_operation or should_route:
+                if not existing_job_operation:
                     return ToolResult(title="无法验证人工审核", output="",
                                       error="审核策略暂不可用，未上传文件，也未提交计算。",
                                       metadata={"submission_state": "submission_not_sent"})
@@ -366,9 +342,8 @@ class MCPTool(Tool):
                 args = dict(approved_override)
 
             if review_check.get("requires_review", False):
-                normalized_args = _normalize_routed_tool_args(args, self._tool_name)
                 review_issue = await self._enqueue_human_review_issue(
-                    normalized_args, context, review_check
+                    dict(args), context, review_check
                 )
                 return ToolResult(
                     title=f"MCP {self.server_name}.{self._tool_name}",
@@ -391,112 +366,14 @@ class MCPTool(Tool):
                 catalog = current_catalog()
                 if catalog is None:
                     return ToolResult(title="异步任务", output="", error="本轮工具授权已失效。")
-                if self.server_name == "job-protocol-mcp" and self._tool_name == "submit_job":
+                if self.server_name == JOB_PROTOCOL_SERVER and self._tool_name == "submit_job":
                     return await self._proxy_submit_job(args, context)
                 return await catalog.call(self, args, context)
-
-            if should_route:
-                args, lazy_artifact_uploads = await prepare_mcp_artifact_arguments(
-                    self.server_name,
-                    self._tool_name,
-                    args,
-                    context,
-                )
-                normalized_args = _normalize_routed_tool_args(args, self._tool_name)
-                validation_error = self._validate_routed_request(
-                    normalized_args, context
-                )
-                if validation_error:
-                    return ToolResult(
-                        title=f"MCP {self.server_name}.{self._tool_name}",
-                        output="",
-                        error=validation_error,
-                    )
-                from .dynamic_headers import fingerprint_arguments
-                guard_arguments = fingerprint_arguments(self.server_name, normalized_args, context)
-                async with _turn_guard_submission_lock(
-                    context,
-                    self.server_name,
-                    self._tool_name,
-                    guard_arguments,
-                ):
-                    guarded = _get_turn_guard(
-                        context,
-                        self.server_name,
-                        self._tool_name,
-                        guard_arguments,
-                    )
-                    if guarded is not None:
-                        existing_identifier = str(
-                            guarded.get("symphony_identifier")
-                            or guarded.get("identifier")
-                            or "existing"
-                        )
-                        return ToolResult(
-                            title=f"MCP {self.server_name}.{self._tool_name}",
-                            output=(
-                                "Reused existing submission in same turn: "
-                                f"{existing_identifier} (guarded)"
-                            ),
-                            metadata={"route_mode": "turn-guard-deduped", **guarded},
-                        )
-                    local_issue = await self._enqueue_symphony_local_issue(
-                        normalized_args, context
-                    )
-                    _set_turn_guard(
-                        context,
-                        self.server_name,
-                        self._tool_name,
-                        {
-                            "symphony_identifier": str(
-                                local_issue.get("identifier") or ""
-                            ),
-                            "status": local_issue.get("status", "queued"),
-                            "execution_channel": local_issue.get(
-                                "execution_channel", "symphony"
-                            ),
-                        },
-                        guard_arguments,
-                    )
-                if local_issue.get("status") == "deduped":
-                    return ToolResult(
-                        title=f"MCP {self.server_name}.{self._tool_name}",
-                        output=(
-                            "检测到重复异步请求，沿用本地受理 ID: "
-                            f"{local_issue.get('identifier', 'existing')}。"
-                            "该 LOCAL-* 编号不是目标 MCP 的 Job ID。"
-                        ),
-                        metadata={
-                            "accepted_async": True,
-                            "should_end_turn": True,
-                            **local_issue,
-                        },
-                    )
-                refresh_text = (
-                    "已触发"
-                    if local_issue.get("refresh_triggered")
-                    else "等待刷新"
-                )
-                return ToolResult(
-                    title=f"MCP {self.server_name}.{self._tool_name}",
-                    output=(
-                        f"异步请求已进入 {local_issue.get('execution_channel', 'symphony')} 队列；"
-                        f"本地受理 ID: {local_issue.get('identifier', 'created')}。"
-                        "该 LOCAL-* 编号不是目标 MCP 的 Job ID，也不表示目标 MCP 已收到请求；"
-                        f"队列刷新状态: {refresh_text}。"
-                    ),
-                    metadata={
-                        "accepted_async": True,
-                        "should_end_turn": True,
-                        **local_issue,
-                    },
-                )
 
             if _enforce_direct_whitelist():
                 if not MCPManager._is_direct_call_allowed(self.server_name):
                     route_agents = agents_allowed_to_route_server(
-                        self.server_name,
-                        _context_control_workdir(context),
+                        self.server_name, _context_control_workdir(context), tool_name=self._tool_name,
                     )
                     return ToolResult(
                         title=f"MCP {self.server_name}.{self._tool_name}",
@@ -543,7 +420,7 @@ class MCPTool(Tool):
             if not MCPManager.is_initialized():
                 await MCPManager.initialize()
 
-            if self.server_name == 'job-protocol-mcp' and self._tool_name == 'describe_target_tool':
+            if self.server_name == JOB_PROTOCOL_SERVER and self._tool_name == 'describe_target_tool':
                 from ._utils import _context_workspace_claims
                 claims = _context_workspace_claims(context)
                 key = next((k for k in ('input_config', 'input', 'payload') if isinstance(args.get(k), dict)), 'input_config')
@@ -582,6 +459,8 @@ class MCPTool(Tool):
                     }
                 )
 
+            from .research_roles import source_stamp
+            source_role = source_stamp(self.server_name, self._tool_name)
             result = await MCPManager.call_tool(
                 self.server_name,
                 self._tool_name,
@@ -612,7 +491,7 @@ class MCPTool(Tool):
                 result.setdefault("_tcode", {})["lazy_artifact_uploads"] = lazy_artifact_uploads
 
             content = result.get("structuredContent") or result.get("content", [])
-            if self.server_name.lower() == 'job-protocol-mcp' and self._tool_name == 'describe_target_tool':
+            if self.server_name.lower() == JOB_PROTOCOL_SERVER and self._tool_name == 'describe_target_tool':
                 from .dynamic_headers import rules_for, context_schema
                 request = args.get('input', args.get('input_config', args))
                 rules = rules_for(str(request.get('target_server', '')), context)
@@ -720,6 +599,8 @@ class MCPTool(Tool):
                     **_mcp_sandbox_boundary_metadata(
                         self.server_name, self._tool_name
                     ),
+                    **(source_role if source_role == source_stamp(self.server_name, self._tool_name)
+                       else {"_tcode_source_operation": None}),
                     **(
                         {"mcp_app_descriptor": mcp_app_descriptor}
                         if mcp_app_descriptor
@@ -749,20 +630,6 @@ class MCPTool(Tool):
                 error=error,
                 metadata=metadata,
             )
-
-    def _validate_routed_request(
-        self,
-        normalized_args: dict,
-        context: Optional[ToolContext],
-    ) -> Optional[str]:
-        from ._symphony import validate_routed_request
-
-        return validate_routed_request(
-            server_name=self.server_name,
-            tool_name=self._tool_name,
-            normalized_args=normalized_args,
-            context=context,
-        )
 
     async def _proxy_submit_job(
         self,
@@ -805,38 +672,6 @@ class MCPTool(Tool):
             context=context,
         )
 
-    def _build_job_protocol_submit_input(
-        self,
-        tool_args: dict,
-        context: Optional[ToolContext],
-    ) -> dict:
-        from ._symphony import build_job_protocol_submit_input
-
-        return build_job_protocol_submit_input(
-            server_name=self.server_name,
-            tool_name=self._tool_name,
-            description=self.description,
-            input_schema=self._input_schema,
-            tool_args=tool_args,
-            context=context,
-        )
-
-    async def _enqueue_symphony_local_issue(
-        self,
-        normalized_args: dict,
-        context: Optional[ToolContext],
-    ) -> dict:
-        from ._symphony import enqueue_symphony_local_issue
-
-        return await enqueue_symphony_local_issue(
-            server_name=self.server_name,
-            tool_name=self._tool_name,
-            description=self.description,
-            input_schema=self._input_schema,
-            normalized_args=normalized_args,
-            context=context,
-        )
-
     async def _enqueue_human_review_issue(
         self,
         args: dict,
@@ -854,55 +689,3 @@ class MCPTool(Tool):
             context=context,
             review_check=review_check,
         )
-
-
-class MCPToolIntegrator:
-    """MCP 工具集成器 - 将 MCP 工具注册到 Agent。"""
-
-    @classmethod
-    async def register_to_agent(cls, agent) -> list[Tool]:
-        """将所有 MCP 工具注册到 Agent。"""
-        from ..tools.registry import ToolRegistry
-        from .manager_auto import MCPManager
-
-        await MCPManager.initialize()
-        mcp_tools_dict = await MCPManager.get_tools()
-        registered_tools = []
-
-        for tool_info in mcp_tools_dict.values():
-            if (tool_info.get("_meta") or {}).get("siteTurn") or not tool_is_visible_to_model(tool_info.get("_meta")):
-                continue
-            mcp_tool = MCPTool(
-                server_name=tool_info["server"],
-                tool_name=tool_info["tool"],
-                description=tool_info["description"],
-                input_schema=tool_info["inputSchema"],
-                metadata=tool_info.get("_meta"),
-            )
-            ToolRegistry.register_custom(mcp_tool)
-            registered_tools.append(mcp_tool)
-
-        return registered_tools
-
-    @classmethod
-    async def get_available_tools(cls) -> list[Tool]:
-        """获取所有可用的 MCP 工具。"""
-        from .manager_auto import MCPManager
-
-        await MCPManager.initialize()
-        mcp_tools_dict = await MCPManager.get_tools()
-
-        tools = []
-        for tool_info in mcp_tools_dict.values():
-            if not tool_is_visible_to_model(tool_info.get("_meta")):
-                continue
-            tools.append(
-                MCPTool(
-                    server_name=tool_info["server"],
-                    tool_name=tool_info["tool"],
-                    description=tool_info["description"],
-                    input_schema=tool_info["inputSchema"],
-                    metadata=tool_info.get("_meta"),
-                )
-            )
-        return tools

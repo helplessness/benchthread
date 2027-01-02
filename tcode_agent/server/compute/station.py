@@ -18,7 +18,7 @@ from ...file_lock import StateLockBusy
 from ...maintenance.paths import Blocked
 from ...protocol.compute import Action, Submission, input_fact
 from ...protocol.inference import digest
-from .. import auth, site_files, site_identity
+from .. import auth, resource_access, site_files, site_identity, site_metering
 from ..server_discovery import site
 from .attachments import file_slots
 from .catalog import Catalog, FieldError, Rejected, require
@@ -422,12 +422,17 @@ class Station:
         if tid:
             selected = catalog.get(tid, scope, device, existing=existing)
             require(not isinstance(actor, Client) or actor.allows(selected), 403, "forbidden")
-            return selected.info
+            if existing:
+                return selected.info
+            matches = resource_access.discover(actor, "compute", [selected.info])
+            require(matches, 403, "forbidden")
+            return matches[0]
         if self.paused:
             return {"targets": []}
-        return {"targets": [t.info for t in catalog.entries.values()
-                            if (existing or t.accepting) and t.permits(scope, device)
-                            and (not isinstance(actor, Client) or actor.allows(t))]}
+        rows = [t.info for t in catalog.entries.values()
+                if (existing or t.accepting) and t.permits(scope, device)
+                and (not isinstance(actor, Client) or actor.allows(t))]
+        return {"targets": rows if existing else resource_access.discover(actor, "compute", rows)}
 
     def _lookup(self, db, scope, value, catalog, actor, *, request=False):
         key = "request_id" if request else "execution_id"
@@ -443,12 +448,15 @@ class Station:
         self.store.verify(db, row["execution_id"], observing=True)
         return row
 
-    def admitted(self, actor, req, catalog):
+    def admitted(self, actor, req, catalog, catalog_ref=None):
         scope = subject(actor)
         with self.store.board_snapshot(actor, req.request_id, request=True) as db:
             previous = self._lookup(db, scope, req.request_id, catalog, actor, request=True)
         if previous:
             require(previous["request_digest"] == req.checksum(scope), 409, "idempotency_conflict")
+            if catalog_ref is not None:
+                recorded = json.loads(previous["approved_spec_ref"]).get("catalog") or {}
+                require(recorded.get("ref") == catalog_ref, 409, "idempotency_conflict")
             return previous, None
         self.writable()
         require(
@@ -464,8 +472,8 @@ class Station:
             verify_inputs(file_access(scope, actor=actor), req, target)
         return None, target
 
-    async def submit(self, actor, req: Submission, *, session=None):
-        result, status, link = await self._admit(actor, req, session)
+    async def submit(self, actor, req: Submission, *, session=None, catalog_ref=None, window=None):
+        result, status, link = await self._admit(actor, req, session, catalog_ref, window)
         if link is not None:
             # The durable decision is committed. Wait for short journal locks off
             # the event loop and never repeat admission or dispatch for an index.
@@ -478,9 +486,9 @@ class Station:
                 result["link_pending"] = True
         return result, status
 
-    async def _admit(self, actor, req, session):
+    async def _admit(self, actor, req, session, catalog_ref=None, window=None):
         catalog = await asyncio.to_thread(Catalog)
-        previous, target = await asyncio.to_thread(self.admitted, actor, req, catalog)
+        previous, target = await asyncio.to_thread(self.admitted, actor, req, catalog, catalog_ref)
         if previous:
             return await asyncio.to_thread(self.replay, actor, previous, session)
         if session is not None:
@@ -497,9 +505,17 @@ class Station:
             if req.call_context
             else {}
         )
+        review = None
+        selection = None
+        if resource_access.enabled() or catalog_ref is not None:
+            signature = req.checksum(await asyncio.to_thread(subject, actor))
+            review = (actor, "compute", target.info, catalog_ref, req.request_id, signature)
+            checked = await resource_access.review(*review, check=True, window=window)
+            selection = checked and checked.reference.get("selection")
         # Capability discovery must not enqueue anything. Recheck all mutable state afterwards.
         try:
-            await self.gateway.invoke(target, context, catalog.network_for(target)["query"], "describe", {})
+            await self.gateway.invoke(target, context, catalog.network_for(target)["query"], "describe",
+                                      {"selection": selection} if selection else {})
         except Exception as exc:
             if isinstance(exc, Rejected) and exc.code != "target_unavailable":
                 exc.request_id = req.request_id
@@ -511,6 +527,17 @@ class Station:
             error.request_id = req.request_id
             raise error from None
 
+        # No issuer traffic inside SQLite or the station admission lock.
+        decision = await resource_access.review(*review, window=window) if review else None
+        try:
+            require((decision and decision.reference.get("selection")) == selection, 409, "contract_changed")
+            return await self._commit_admission(actor, req, session, decision)
+        except (Rejected, HTTPException):
+            if decision and decision.reservation:
+                await station_io(site_metering.rejected, self.store.open, decision)
+            raise
+
+    async def _commit_admission(self, actor, req, session, decision):
         # The final session check must be inside admission. If its journal
         # is briefly locked, release SQLite first and retry only that local
         # transaction with the same request ID and all guards re-evaluated.
@@ -524,7 +551,7 @@ class Station:
                 async with self._admission_lock:
                     self.admitting_session = session
                     try:
-                        return await station_io(self._accept, actor, req, session)
+                        return await station_io(self._accept, actor, req, session, decision)
                     finally:
                         self.admitting_session = None
             except _BusyAtAdmission:
@@ -537,9 +564,10 @@ class Station:
         error.request_id = req.request_id
         return error
 
-    def _accept(self, actor, req, session):
+    def _accept(self, actor, req, session, decision=None):
         catalog = Catalog()
-        previous, target = self.admitted(actor, req, catalog)
+        ref = decision.reference["ref"] if decision else None
+        previous, target = self.admitted(actor, req, catalog, ref)
         if previous:
             return self.replay(actor, previous, session)
         scope = subject(actor)
@@ -591,6 +619,7 @@ class Station:
                 self.before("reserved", key)
             actor.check()
             require(authority(scope) == granted, 403, "forbidden")
+            resource_access.verify(actor, "compute", target.info, decision)
             now = self.clock()
             limits.update(
                 queue_deadline_ms=now + limits["queue_ms"],
@@ -607,6 +636,9 @@ class Station:
                 limits=limits,
                 grant=worker,
             )
+            if decision:
+                spec["catalog"] = decision.reference
+                site_metering.bind(db, decision, key)
             if getattr(actor, "workspace_device", ""):
                 # A Web workspace always uses the server catalog, even inside
                 # the app. Record the submission channel independently.
@@ -967,6 +999,8 @@ class Station:
                 )
                 self.unpin(db, updated)
                 release(db, updated, now)
+                if site_metering.enabled():
+                    site_metering.compute_finish(db, updated, None, pending=False, output=None)
             else:
                 change_state(
                     db,

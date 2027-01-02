@@ -11,11 +11,14 @@ import httpx
 
 from ..runtime.model_calls import observe_model_response, observe_sdk_retries
 
-from .base import LLMProvider, ChatMessage, ChatResponse, ProviderConnectionError, ToolDefinition
+from .base import (ChatMessage, ChatResponse, ContextLimitError, LLMProvider, ProviderConnectionError,
+                   ToolDefinition, context_limit_rejection)
 
 
 class AnthropicProvider(LLMProvider):
     """Anthropic Claude provider"""
+
+    supports_topic_tool = True
 
     def __init__(
         self,
@@ -27,6 +30,8 @@ class AnthropicProvider(LLMProvider):
         max_retries: Optional[int] = None,
         use_env_key: bool = True,
     ):
+        from .go_profile import require_normal
+        require_normal()
         super().__init__(api_key or (os.environ.get("ANTHROPIC_API_KEY", "") if use_env_key else ""))
         # Allow pointing the SDK at a custom Anthropic-compatible gateway
         # (local proxies, self-hosted relays). Without this the client always
@@ -231,6 +236,8 @@ class AnthropicProvider(LLMProvider):
         max_tokens: Optional[int] = None,
         **kwargs,
     ) -> ChatResponse:
+        from .go_profile import require_normal
+        require_normal()
         # Convert messages to Anthropic format
         anthropic_messages = []
         system_prompt = ""
@@ -407,6 +414,8 @@ class AnthropicProvider(LLMProvider):
         except (anthropic.APIConnectionError, httpx.TransportError) as e:
             raise ProviderConnectionError("Anthropic model connection failed") from e
         except anthropic.APIError as e:
+            if getattr(e, "status_code", None) in (400, 413, 422) and context_limit_rejection(getattr(e, "body", None)):
+                raise ContextLimitError() from e
             raise Exception(f"Anthropic API error: {e}")
 
     async def chat_stream(

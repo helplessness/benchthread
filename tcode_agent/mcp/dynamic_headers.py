@@ -104,32 +104,29 @@ def split(arguments):
 
 
 def rules_for(server, context=None):
+    from .custom_targets import registered_target
+    if target := registered_target(context, server):
+        return validate_rules(target.get('dynamic_headers', {}))
     from .manager_auto import MCPManager
     entry = next((entry for name, entry in MCPManager._server_configs.items() if name.lower() == server.lower()), {})
     if entry:
         return validate_rules(entry.get('dynamic_headers', {}), entry.get('headers'))
-    if server.startswith('plugin-') and context is not None:
-        from .custom_targets import pinned_target
-        target = pinned_target(context, server)
-        if not target:
-            from ..plugins.async_targets import find_target
-            from ._utils import _context_control_workdir, _context_workspace_claims
-            claims = _context_workspace_claims(context)
-            target = find_target(_context_control_workdir(context), server, f"{claims.get('tenant_id', '')}/{claims.get('user_id', '')}")
-        return validate_rules((target or {}).get('dynamic_headers', {}))
     return {}
 
 
 def _freeze_context(server, rules, values, context):
     render(rules, values)
     call_context = {'rules': rules, 'values': values}
-    if server.startswith('plugin-') and context is not None:
-        from ..plugins.async_targets import registered_target_version
+    from .custom_targets import registered_target
+    if registered_target(context, server):
+        from ..plugins.async_targets import approved_target_version
         from ._utils import _context_control_workdir, _context_workspace_claims
         claims = _context_workspace_claims(context)
         owner = f"{claims.get('tenant_id', '')}/{claims.get('user_id', '')}"
-        if version := registered_target_version(_context_control_workdir(context), owner, server):
-            call_context['target_version'] = version
+        version = approved_target_version(_context_control_workdir(context), owner, server)
+        if not version:
+            raise ValueError("注册版本已停用，请重新确认")
+        call_context['target_version'] = version
     return call_context
 
 

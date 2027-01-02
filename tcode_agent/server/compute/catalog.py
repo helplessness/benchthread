@@ -89,14 +89,18 @@ _HOST_FIELDS = {
 }
 
 
+def is_business_field(key, value):
+    """Shared host boundary for declared tool parameters."""
+    return (isinstance(key, str) and not key.casefold().startswith("_tcode_")
+            and key.removeprefix("__").casefold() not in _HOST_FIELDS
+            and (not isinstance(value, dict) or value.get("x-tmcp-source", "agent") == "agent"))
+
+
 def business_fields(schema):
     """Station capabilities are explicit, including for schemas that permit extra keys."""
     props = schema.get("properties", {})
-    require(isinstance(props, dict) and all(
-        not key.casefold().startswith("_tcode_") and key.removeprefix("__").casefold() not in _HOST_FIELDS
-        and (not isinstance(value, dict) or value.get("x-tmcp-source", "agent") == "agent")
-        for key, value in props.items()
-    ), 422, "reserved_parameter")
+    require(isinstance(props, dict) and all(is_business_field(k, v) for k, v in props.items()),
+            422, "reserved_parameter")
     return props
 
 
@@ -269,11 +273,12 @@ class Target:
         # intentionally support peers without a discovery resource.
         return bool(self._bearer)
 
-    def verify_declaration(self, live):
+    def verify_declaration(self, live, *, station=False):
         """Recheck only this method. Siblings can be added or reordered."""
+        server = self.info["target_id"] if station and not self.discovered else self.mapping["instance"]
         tools = live.get("tools")
         require(type(live.get("version")) is int and live["version"] == 1
-                and live.get("server") == self.mapping["instance"]
+                and live.get("server") == server
                 and live.get("execution") == self.mapping["execution"]
                 and isinstance(tools, list) and 0 < len(tools) <= 100
                 and all(isinstance(t, dict) and isinstance(t.get("name"), str) for t in tools)

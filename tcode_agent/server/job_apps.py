@@ -20,12 +20,16 @@ async def discover(client, name):
 async def access(protocol, data):
     job = protocol.authorized_job(data)
     app = job.get("result_app")
-    if not app or job["status"] != "completed" or not all(job["scope"]) or protocol.scope(data) != job["scope"]:
+    if (not app or job["status"] != "completed" or not all(job["scope"]) or protocol.scope(data) != job["scope"]
+            or data.get("resource_uri", app["uri"]) != app["uri"]):
         raise ValueError("结果界面不可用")
     target = job["target"]
     name = target["server"]
-    if name.startswith("plugin-"):
+    from ..plugins.async_targets import reserved_name
+    if reserved_name(name):
         active = protocol.registration(name)
+        if not active or active.get("owner") != "/".join(job["scope"][:2]):
+            raise ValueError("原注册已停用或不属于当前用户")
     elif "credential_binding" in target:
         active = protocol.personal_target(target)
     else:
@@ -35,7 +39,8 @@ async def access(protocol, data):
     async with protocol.target_client(target, job["context"]) as client:
         tools = {t.name: t for t in await client.list_tools()}
         reserved = {t["name"] for t in target.get("tools", [])} | {job["tool"]["name"], *target["execution"].values()}
-        return await read(client, tools, app, job.get("remote_id"), reserved, job["app_payload"], data.get("call"))
+        return await read(client, tools, app, job.get("remote_id"), reserved, job["app_payload"], data.get("call"),
+                          station=data.get("mobile_view") is True)
 
 
 def check_view_arguments(tool, arguments):

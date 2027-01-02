@@ -8,15 +8,41 @@ from typing import Any, AsyncIterator, Optional
 import openai
 import httpx
 
-from ..runtime.model_calls import observe_model_response, observe_sdk_retries
+from ..runtime.model_calls import observe_model_response, observe_model_text, observe_sdk_retries
 
 from . import openai_responses as responses_wire
-from .base import LLMProvider, ChatMessage, ChatResponse, ProviderConnectionError, ProviderRequestError, ToolDefinition, is_deepseek_v4
-from .opencode_go import accepts_tool_history_without_reasoning, opencode_go_headers
+from .base import (ChatMessage, ChatResponse, ContextLimitError, LLMProvider, ProviderConnectionError,
+                   ProviderRequestError, ToolDefinition, context_limit_rejection, is_deepseek_v4)
+from .opencode_go import accepts_history_without_reasoning, opencode_go_headers
+
+_GUI_DIRECT_ENDPOINTS = frozenset({
+    "https://api.deepseek.com", "https://api.deepseek.com/",
+    "https://api.deepseek.com/v1", "https://api.deepseek.com/v1/",
+})
+
+
+def _chat_usage(raw):
+    """Cache hits are a subset of prompt tokens, not additional usage."""
+    def get(obj, key):
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+    counters = {key: int(get(raw, key) or 0) for key in ("prompt_tokens", "completion_tokens", "total_tokens")}
+    for hits in (get(raw, "prompt_cache_hit_tokens"), get(get(raw, "prompt_tokens_details"), "cached_tokens")):
+        if type(hits) is int and 0 <= hits <= counters["prompt_tokens"]:
+            counters["cached_prompt_tokens"] = hits
+            break
+    return counters
 
 
 class OpenAIProvider(LLMProvider):
     """OpenAI-compatible provider supporting Chat Completions and Responses."""
+
+    supports_topic_tool = True
+    supports_commentary_events = True
+
+    def _require_access(self):
+        from .go_profile import require_normal
+        require_normal()
 
     def __init__(
         self,
@@ -30,6 +56,7 @@ class OpenAIProvider(LLMProvider):
         max_retries: int = 1,
         use_env_key: bool = True,
     ):
+        self._require_access()
         super().__init__(api_key or (os.environ.get("OPENAI_API_KEY", "") if use_env_key else ""))
         self._base_url = base_url or os.environ.get("OPENAI_BASE_URL")
         if http_client is None and base_url:
@@ -50,6 +77,19 @@ class OpenAIProvider(LLMProvider):
         # so use a non-secret transport placeholder only when a custom base URL
         # is explicitly configured. Official OpenAI still requires real auth.
         client_api_key = self._api_key or ("not-required" if self._base_url else None)
+        # Keep one private, provider-owned pool across the pauses between GUI
+        # decisions. Never share a client across accounts or replace a managed
+        # network transport. The normal non-desktop defaults are unchanged.
+        self._gui_http = None
+        self._gui_cold = True
+        if (http_client is None and self._api_key and is_deepseek_v4(model)
+                and os.getenv("TCODE_DESKTOP_MANAGED") == "1" and self._base_url in _GUI_DIRECT_ENDPOINTS
+                and hasattr(openai, "DEFAULT_CONNECTION_LIMITS") and hasattr(openai, "DefaultAsyncHttpxClient")):
+            limits = openai.DEFAULT_CONNECTION_LIMITS
+            self._gui_http = http_client = openai.DefaultAsyncHttpxClient(
+                timeout=self._timeout_seconds,
+                limits=httpx.Limits(max_connections=limits.max_connections,
+                                    max_keepalive_connections=limits.max_keepalive_connections, keepalive_expiry=35.0))
         self._client = openai.AsyncOpenAI(
             api_key=client_api_key,
             base_url=self._base_url,
@@ -109,8 +149,8 @@ class OpenAIProvider(LLMProvider):
             hint = '模型拒绝 temperature 参数，请更新模型兼容配置后重试'
         elif 'reasoning_content' in message:
             hint = '模型拒绝了历史消息的 reasoning_content 格式，请核对推理模式与历史消息兼容性'
-        elif 'context' in message and any(word in message for word in ('length', 'limit', 'exceed')):
-            hint = '请求超过模型上下文限制，请压缩上下文后重试'
+        elif status in (None, 400, 413, 422) and context_limit_rejection(body):
+            return ContextLimitError()
         elif 'tool' in message and any(word in message for word in ('schema', 'parameter')):
             hint = '模型拒绝了工具参数定义，请检查工具 Schema 兼容性'
         return ProviderRequestError(f"Model provider request failed ({detail})" + (f"：{hint}" if hint else ''))
@@ -282,7 +322,7 @@ class OpenAIProvider(LLMProvider):
     def _has_required_image_inputs(messages: list[ChatMessage]) -> bool:
         return any(
             str(image.get("source") or "") in {
-                "user_upload", "paper_visual", "computer_observation"
+                "user_upload", "paper_visual", "computer_observation", "agent_vision_tool"
             }
             for message in messages
             for image in list(message.images or [])
@@ -339,12 +379,42 @@ class OpenAIProvider(LLMProvider):
 
     @staticmethod
     def _max_input_chars() -> int:
-        raw = str(os.environ.get("TCODE_OPENAI_MAX_INPUT_CHARS", "250000") or "250000").strip()
+        raw = str(os.environ.get("TCODE_OPENAI_MAX_INPUT_CHARS", "500000") or "500000").strip()
         try:
             value = int(raw)
         except (TypeError, ValueError):
-            value = 250000
+            value = 500000
         return max(10000, value)
+
+    def prepare_gui_connection(self, stats):
+        """Optional cold probe. No model, authorization, cookies, redirect or retry."""
+        if self._gui_http:
+            from .go_profile import require_normal
+            require_normal()
+        client = self._gui_http
+        if (not self._gui_cold or not client or client.is_closed or getattr(self, "_web_managed", False)
+                or self._base_url not in _GUI_DIRECT_ENDPOINTS
+                or getattr(self, "provider_id", None) != "deepseek" or os.getenv("TCODE_GUI_MODEL_PREWARM") != "1"):
+            return None
+        endpoint = self._base_url.rstrip("/") + "/chat/completions"
+        self._gui_cold = False
+
+        async def probe():
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            try:
+                # A raw Request avoids merging SDK headers and the client's
+                # cookie jar. Use the configured origin and this exact pool.
+                request = httpx.Request("HEAD", endpoint, extensions={"gui_preconnect": True})
+                stats["preconnect_requests"] = 1
+                async with asyncio.timeout(0.4):
+                    await client.send(request, auth=None, follow_redirects=False)
+                stats["preconnect_complete"] = True
+            except (httpx.HTTPError, TimeoutError, RuntimeError):
+                stats["preconnect_complete"] = False
+            finally:
+                stats["preconnect_ms"] = round((loop.time()-start)*1000)
+        return asyncio.create_task(probe())
 
     async def close(self):
         close_fn = getattr(self._client, "close", None)
@@ -460,12 +530,7 @@ class OpenAIProvider(LLMProvider):
         ) + self._estimate_tool_chars(openai_tools)
         max_input_chars = self._max_input_chars()
         if input_chars > max_input_chars:
-            raise Exception(
-                "LLM input too large before request: "
-                f"{input_chars} chars exceeds configured limit {max_input_chars} chars "
-                f"(base_url={self._base_url}, model={target_model}). "
-                "Reduce context or enable stronger compaction."
-            )
+            raise ContextLimitError()
 
         request_kwargs: dict[str, Any] = {
             "model": target_model,
@@ -484,13 +549,12 @@ class OpenAIProvider(LLMProvider):
             {key: value for key, value in extra.items() if value is not None}
         )
         self._normalize_sampling(request_kwargs, target_model)
-        if is_deepseek_v4(target_model) and openai_tools:
-            # Protect legacy replies. Some hosted models legitimately return
-            # tool calls without a reasoning field, even in a fresh session.
-            optional_for_calls = accepts_tool_history_without_reasoning(self._base_url, target_model)
+        if (is_deepseek_v4(target_model) and openai_tools
+                and not accepts_history_without_reasoning(self._base_url, target_model)):
+            # Keep the legacy guard for strict endpoints. A short answer with
+            # no private reasoning must not disable every subsequent Go turn.
             missing_reasoning = any(
                 message.get("role") == "assistant" and "reasoning_content" not in message
-                and not (optional_for_calls and message.get("tool_calls"))
                 for message in openai_messages
             )
             if missing_reasoning:
@@ -513,7 +577,10 @@ class OpenAIProvider(LLMProvider):
         max_tokens: Optional[int] = None,
         **kwargs,
     ) -> ChatResponse:
+        self._require_access()
+        self._gui_cold = False
         call_mode = responses_wire.normalize_api_mode(kwargs.pop('api_mode', None))
+        on_note = kwargs.pop("on_public_commentary", None)
         allow_protocol_fallback = kwargs.pop("allow_protocol_fallback", True)
         if call_mode == responses_wire.API_MODE_CHAT or not self._use_responses_api():
             return await self._chat_completions_chat(
@@ -526,6 +593,7 @@ class OpenAIProvider(LLMProvider):
             )
         try:
             response = await self._responses_chat(
+                on_public_commentary=on_note,
                 messages=messages,
                 tools=tools,
                 model=model,
@@ -563,6 +631,8 @@ class OpenAIProvider(LLMProvider):
         max_tokens: Optional[int] = None,
         **kwargs,
     ) -> AsyncIterator[ChatResponse]:
+        self._require_access()
+        self._gui_cold = False
         if not self._use_responses_api():
             async for part in self._chat_completions_chat_stream(
                 messages=messages,
@@ -616,10 +686,12 @@ class OpenAIProvider(LLMProvider):
         self,
         stream: AsyncIterator[ChatResponse],
         on_text_delta: Any,
+        on_public_commentary: Any = None,
     ) -> ChatResponse:
         """Fold streamed parts into one response while projecting text deltas."""
 
         content_parts: list[str] = []
+        commentary = ""
         reasoning_parts: list[str] = []
         tool_call_parts: dict[int, dict[str, Any]] = {}
         finish_reason = None
@@ -627,6 +699,11 @@ class OpenAIProvider(LLMProvider):
         reported_model = None
         async for part in stream:
             reported_model = part.reported_model or reported_model
+            commentary = part.native_commentary or commentary
+            if part.native_commentary and not part.finish_reason and callable(on_public_commentary):
+                await on_public_commentary(part.native_commentary)
+            if part.content_override is not None:
+                content_parts = [part.content_override]
             if part.content:
                 content_parts.append(part.content)
                 try:
@@ -660,6 +737,7 @@ class OpenAIProvider(LLMProvider):
 
         return ChatResponse(
             content="".join(content_parts),
+            native_commentary=commentary,
             reported_model=reported_model,
             reasoning_content="".join(reasoning_parts) or None,
             tool_calls=[tool_call_parts[index] for index in sorted(tool_call_parts)]
@@ -698,12 +776,7 @@ class OpenAIProvider(LLMProvider):
         input_chars = responses_wire.estimate_payload_chars(payload)
         max_input_chars = self._max_input_chars()
         if input_chars > max_input_chars:
-            raise Exception(
-                "LLM input too large before request: "
-                f"{input_chars} chars exceeds configured limit {max_input_chars} chars "
-                f"(base_url={self._base_url}, model={target_model}). "
-                "Reduce context or enable stronger compaction."
-            )
+            raise ContextLimitError()
         return payload
 
     async def _responses_create_with_image_fallback(
@@ -757,6 +830,7 @@ class OpenAIProvider(LLMProvider):
     ) -> ChatResponse:
         try:
             on_text_delta = kwargs.pop("on_text_delta", None)
+            on_note = kwargs.pop("on_public_commentary", None)
             if callable(on_text_delta):
                 return await self._accumulate_stream(
                     self._responses_chat_stream(
@@ -767,7 +841,7 @@ class OpenAIProvider(LLMProvider):
                         max_tokens=max_tokens,
                         **kwargs,
                     ),
-                    on_text_delta,
+                    on_text_delta, on_note,
                 )
 
             payload = self._responses_request_payload(
@@ -926,15 +1000,7 @@ class OpenAIProvider(LLMProvider):
                 if message.tool_calls
                 else None,
                 finish_reason=choice.finish_reason,
-                usage=(
-                    {
-                        "prompt_tokens": response.usage.prompt_tokens,
-                        "completion_tokens": response.usage.completion_tokens,
-                        "total_tokens": response.usage.total_tokens,
-                    }
-                    if response.usage
-                    else None
-                ),
+                usage=_chat_usage(response.usage) if response.usage else None,
             )
         except asyncio.CancelledError:
             raise
@@ -993,17 +1059,7 @@ class OpenAIProvider(LLMProvider):
                 observe_model_response()
                 usage = None
                 if getattr(chunk, "usage", None) is not None:
-                    usage = {
-                        "prompt_tokens": int(
-                            getattr(chunk.usage, "prompt_tokens", 0) or 0
-                        ),
-                        "completion_tokens": int(
-                            getattr(chunk.usage, "completion_tokens", 0) or 0
-                        ),
-                        "total_tokens": int(
-                            getattr(chunk.usage, "total_tokens", 0) or 0
-                        ),
-                    }
+                    usage = _chat_usage(chunk.usage)
 
                 choices = list(getattr(chunk, "choices", None) or [])
                 if not choices:
@@ -1014,6 +1070,8 @@ class OpenAIProvider(LLMProvider):
                 choice = choices[0]
                 delta = getattr(choice, "delta", None)
                 content = str(getattr(delta, "content", "") or "")
+                if content:
+                    observe_model_text()
                 tool_call_deltas = []
                 for tc in list(getattr(delta, "tool_calls", None) or []):
                     function = getattr(tc, "function", None)

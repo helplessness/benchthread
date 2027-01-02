@@ -16,6 +16,35 @@ def remote_services_paused() -> bool:
     return os.environ.get('TCODE_DESKTOP_MANAGED') == '1' and os.environ.get('TCODE_DESKTOP_PAUSE_REMOTE_SERVICES') == '1'
 
 
+def external_bridge_servers() -> set[str] | None:
+    """None means the desktop is not using the external gateway's static target list."""
+    if (os.environ.get("TCODE_DESKTOP_MANAGED") != "1" or remote_services_paused()
+            or os.environ.get("TCODE_DESKTOP_REMOTE_STATE") != "configured"
+            or os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL")):
+        return None
+    from ..mcp.executor_config import bridge_allowed_servers
+
+    # Match the tracker's case-insensitive claim filter. Never promote a
+    # foreground service into the worker's execution permissions.
+    try:
+        return {name.lower() for name in bridge_allowed_servers()}
+    except (OSError, RuntimeError, ValueError):
+        # A broken path must not take down the service and task status views.
+        return set()
+
+
+def missing_local_targets() -> int:
+    from ..mcp.route_permissions import desktop_async_servers
+
+    allowed = external_bridge_servers()
+    if allowed is None:
+        return 0
+    try:
+        return len(desktop_async_servers() - allowed)
+    except (OSError, ValueError):
+        return 0  # No readable foreground manifest to compare.
+
+
 def remote_url(value: str, *, allow_loopback: bool = False) -> bool:
     if not isinstance(value, str):
         return False
@@ -138,7 +167,7 @@ def desktop_mcp_config_path(project: Path) -> Path:
     return source if source.is_absolute() else project / source
 
 
-def prepare_services(project: Path, runtime: Path, *, managed_job_url: str = "") -> None:
+def prepare_services(project: Path, runtime: Path, *, managed_job_url: str = "", bridges=None) -> None:
     from .managed_job_protocol import LOCAL_URL, effective_config, external_entry
     source = desktop_mcp_config_path(project)
     source.parent.mkdir(parents=True, exist_ok=True)
@@ -154,7 +183,8 @@ def prepare_services(project: Path, runtime: Path, *, managed_job_url: str = "")
     state = "unconfigured"
     config = {}
     candidate = {}
-    managed_blender_url = os.environ.get("TCODE_DESKTOP_BLENDER_MCP_URL", "")
+    from .desktop_bridges import BRIDGES, LocalBridge
+    owned = {}
     try:
         candidate = json.loads(source.read_text())
         if not isinstance(candidate, dict):
@@ -173,18 +203,24 @@ def prepare_services(project: Path, runtime: Path, *, managed_job_url: str = "")
             candidate = effective_config(candidate)
         elif (external := external_entry(candidate)):
             candidate["job-protocol-mcp"] = external
-        blender_entry = candidate.get("blender-mcp")
-        if isinstance(blender_entry, dict):
-            blender_url = blender_entry.get("url", "")
-            if remote_url(blender_url, allow_loopback=True) and not remote_url(blender_url):
-                # Older desktops persisted their owned loopback bridge here.
-                candidate.pop("blender-mcp")
-        if managed_blender_url:
-            candidate["blender-mcp"] = {
-                "url": managed_blender_url, "transport": "streamable-http",
-                "invocation_mode": "direct", "enabled": True,
-                "connect_timeout": 3000, "timeout": 180000,
-            }
+        for name, definition in BRIDGES.items():
+            entry = candidate.get(name)
+            if isinstance(entry, dict) and definition.get("legacy_loopback"):
+                url = entry.get("url", "")
+                if remote_url(url, allow_loopback=True) and not remote_url(url):
+                    # Old desktops persisted owned loopback entries. Never trust
+                    # an old port, or overwrite a user's configured remote service.
+                    candidate.pop(name)
+            bridge = (bridges or {}).get(name)
+            if (name not in candidate and isinstance(bridge, LocalBridge)
+                    and type(bridge.port) is int and 1024 <= bridge.port <= 65535
+                    and bridge.worker.poll() is None):
+                owned[name] = bridge.url
+                candidate[name] = {
+                    "url": bridge.url, "transport": "streamable-http",
+                    "invocation_mode": "direct", "enabled": True,
+                    "connect_timeout": 3000, "timeout": 180000,
+                }
         for name, entry in candidate.items():
             if remote_services_paused():
                 continue
@@ -197,10 +233,7 @@ def prepare_services(project: Path, runtime: Path, *, managed_job_url: str = "")
             allow_managed = name == "job-protocol-mcp" or (
                 bool(os.environ.get(LOCAL_URL)) and entry.get("invocation_mode") == "async"
             )
-            allow_managed = allow_managed or (
-                name == "blender-mcp" and bool(managed_blender_url)
-                and entry.get("url") == managed_blender_url
-            )
+            allow_managed = allow_managed or (name in owned and entry.get("url") == owned[name])
             if not remote_url(entry.get("url", ""), allow_loopback=local_development_services() or allow_managed) or entry.get("transport", "streamable-http") not in {"streamable-http", "sse"}:
                 raise ValueError("desktop MCP requires remote HTTP endpoint")
             config[name] = entry

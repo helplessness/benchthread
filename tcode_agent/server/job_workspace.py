@@ -26,6 +26,7 @@ from urllib.parse import urlencode
 from fastapi import HTTPException
 
 from ..runtime.job_input import (
+    same_arguments,
     submit_input_from_description as _extract_submit_job_input_from_description,
     tagged_json_object,
 )
@@ -89,7 +90,7 @@ def _read_json_file(path: Path) -> dict[str, Any]:
 
 
 def _utc_now_iso() -> str:
-    return datetime.utcnow().isoformat() + "Z"
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _file_mtime_iso(path_like: Any) -> str:
@@ -97,7 +98,8 @@ def _file_mtime_iso(path_like: Any) -> str:
     if not path.is_file():
         return ""
     try:
-        return datetime.utcfromtimestamp(path.stat().st_mtime).isoformat() + "Z"
+        modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+        return modified.isoformat().replace("+00:00", "Z")
     except Exception:
         return ""
 
@@ -654,6 +656,18 @@ def _build_issue_workspace_summary(
 ) -> dict[str, Any]:
     existing = issue.get("workspace")
     workspace = dict(existing) if isinstance(existing, dict) else {}
+    if issue.get("execution_channel") == "research" or workspace.get("execution_channel") == "research":
+        # Scope is already checked by the tracker. Do not hydrate a private
+        # question receipt via a generic job-id lookup or local file scan.
+        return {
+            **{k:workspace[k] for k in ("tenant_id","user_id","workspace_id","workspace_generation") if k in workspace},
+            "execution_channel":"research", "execution_location":"local",
+            "issue_identifier":issue.get("identifier",""), "status":issue.get("tracker_status",""),
+            "job_id":(workspace.get("job_ref") or {}).get("job_id",""),
+            "result_summary":issue.get("result_summary",""),
+            "action_policy":{k:{"available":False,"reason":"请在原问题核对本次计算。"}
+                             for k in ("cancel","resume","retry","resubmit")},
+        }
     submit_input = _extract_submit_job_input_from_description(
         str(issue.get("description", "") or "")
     )
@@ -943,65 +957,22 @@ def _find_human_review_store_for_update(
     return None
 
 
-def _canonicalize_json(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {str(k): _canonicalize_json(v) for k, v in sorted(value.items())}
-    if isinstance(value, list):
-        return [_canonicalize_json(v) for v in value]
-    return value
+def _review_tool_args_match(left: Any, right: Any, server: str, method: str) -> bool:
+    from ..protocol.legacy_jobs import uses_legacy_input_config
 
+    if same_arguments(left, right):
+        return True
+    if not uses_legacy_input_config(server, method):
+        return False
 
-def _tool_args_match(left: Any, right: Any) -> bool:
-    return _canonicalize_json(left) == _canonicalize_json(right)
+    # An old pure envelope and its contents are equivalent. Never discard
+    # sibling fields or remove caller-supplied data to make a grant match.
+    def legacy_fields(value):
+        if isinstance(value, dict) and set(value) == {"input_config"}:
+            return value["input_config"]
+        return value
 
-
-def _review_arg_match_candidates(args: Any, tool_name: str) -> list[Any]:
-    if not isinstance(args, dict):
-        return [args]
-
-    candidates: list[Any] = []
-
-    def _add(value: Any) -> None:
-        marker = _canonicalize_json(value)
-        if any(_canonicalize_json(existing) == marker for existing in candidates):
-            return
-        candidates.append(value)
-
-    raw = dict(args)
-    _add(raw)
-
-    if str(tool_name or "").endswith("_mcp_server"):
-        control_keys = {
-            "target_server",
-            "target_tool",
-            "server_name",
-            "tool_name",
-            "server",
-            "tool",
-        }
-        if isinstance(raw.get("input_config"), dict):
-            inner = dict(raw["input_config"])
-            for key in control_keys:
-                inner.pop(key, None)
-            _add({"input_config": inner})
-            _add(inner)
-        else:
-            inner = dict(raw)
-            for key in control_keys:
-                inner.pop(key, None)
-            _add({"input_config": inner})
-
-    return candidates
-
-
-def _review_tool_args_match(left: Any, right: Any, tool_name: str) -> bool:
-    left_candidates = _review_arg_match_candidates(left, tool_name)
-    right_candidates = _review_arg_match_candidates(right, tool_name)
-    return any(
-        _tool_args_match(left_candidate, right_candidate)
-        for left_candidate in left_candidates
-        for right_candidate in right_candidates
-    )
+    return same_arguments(legacy_fields(left), legacy_fields(right))
 
 
 def _has_approved_review_for_call(
@@ -1055,7 +1026,7 @@ def _has_approved_review_for_call(
         if server != tool_server or name != tool_name:
             continue
         approved_args = review.get("tool_args", {})
-        if _review_tool_args_match(approved_args, tool_args, tool_name):
+        if _review_tool_args_match(approved_args, tool_args, server, name):
             return review
 
     return None
@@ -1134,7 +1105,7 @@ def _find_matching_reviews_for_workspace(
         if match_args and not fallback:
             fallback = [
                 review for review in owned
-                if not (task_id and review["task_id"]) and _tool_args_match(review["tool_args"], input_snapshot)
+                if not (task_id and review["task_id"]) and same_arguments(review["tool_args"], input_snapshot)
             ]
             if fallback and not task_id:
                 break
@@ -1203,7 +1174,7 @@ def _snapshot_job_state(
     snapshot_dir = (
         workdir
         / ".job_snapshots"
-        / f"{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{reason}_{job_id}"
+        / f"{datetime.now(timezone.utc):%Y%m%d%H%M%S}_{reason}_{job_id}"
     )
     snapshot_dir.mkdir(parents=True, exist_ok=True)
 

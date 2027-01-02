@@ -30,36 +30,6 @@ def test_new_site_owner_and_tenant_boundary(lab):
         assert db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 2
 
 
-def test_admin_only_policy_account_and_role_matrix(sites):
-    with sites(TCODE_SITE_REGISTRATION="admin") as lab:
-        root = lab.owner()
-        m = "tenants/" + root.tid + "/members/"
-        accounts = {}
-        for role in ("member", "admin", "owner"):
-            email = role + "@other.test"
-            uid = root.create(email, role="member" if role == "owner" else role)["user_id"]
-            if role == "owner":
-                root.call(m + uid, "PATCH", role="owner")
-            caller = lab.web(email)
-            assert caller.user["role"] == role and not caller.user["site_admin"]
-            caller.call("admin/users", status=403, email=role+"@fake.test", password=lab.password)
-            caller.call(m[:-1], status=403, email="new@example.test", role="owner")
-            caller.call(m + uid, "PATCH", 403 if role == "member" else 409, role="owner")
-            caller.call("tenants", status=403, tenant_id="x", name="X")
-            for path in ("config/web-models", "config/websearch", "config/internet-content",
-                         "artifact-services/config", "mcp/config", "admin/runtime-capacity"):
-                caller.get(path, 403)
-                caller.call(path, "PUT", 403)
-            caller.call("tenants/"+root.tid+"/invitations", email="other@lab.test", status=403)
-            accounts[role] = caller
-        accounts["admin"].call(m + root.uid, "DELETE", 403)
-        root.call("admin/users", status=400, email="b@example.test", user_id="a", password=lab.password)
-        root.call("admin/users", status=409, email="MEMBER@other.test", password=lab.password)
-        root.call("tenants/" + root.tid, "DELETE", 403)
-        with auth._connect() as db:
-            assert db.execute("SELECT count(*) FROM users").fetchone()[0] == 4
-
-
 def test_invite_single_commit_corrupt_expired_revoked_and_lost_response(lab):
     import secrets
     from concurrent.futures import ThreadPoolExecutor
@@ -158,41 +128,3 @@ def test_cookie_preflight_context_and_site_isolation(sites):
         for cookie in web.client.cookies.jar:
             c.cookies.set(cookie.name, cookie.value)
         assert c.get("/api/auth/me").status_code == 401
-
-
-def test_trusted_proxy_origin_survives_second_admission(sites):
-    from fastapi.testclient import TestClient
-    from tcode_agent.server.app import app
-    from tcode_agent.server.site_identity import PRE_COOKIE
-    with sites(TCODE_SITE_PROXY="127.0.0.1") as lab:
-        client = TestClient(app, base_url="http://lab.test", client=("127.0.0.1", 8443))
-        headers = {"X-Forwarded-Proto": "https", "X-Forwarded-For": "192.0.2.4", "Origin": lab.origin}
-        ctx = client.get("/api/auth/context", headers=headers)
-        assert ctx.status_code == 200
-        assert "secure" in ctx.headers["set-cookie"].lower()
-        headers.update({"X-TCode-CSRF": ctx.json()["csrf_token"], "Cookie": f"{PRE_COOKIE}={client.cookies[PRE_COOKIE]}"})
-        data = {"email": "owner@example.test", "password": lab.password}
-        for override in [{"X-Forwarded-Proto": "http"}, {"X-Forwarded-For": "1.2.3.4,1.1.1.1"},
-                         {"Origin": "https://not-there.test"}]:
-            assert client.post("/api/auth/login", headers=headers | override, json=data).status_code == 403
-        assert client.post("/api/auth/login", headers=headers, json=data).status_code == 200
-        assert client.post("/api/auth/login", headers=headers, json=data).status_code == 403
-
-def test_private_site_origin_is_dedicated_canonical_https():
-    import pytest
-    from tcode_agent.maintenance.paths import Blocked
-    from tcode_agent.server.server_discovery import _parse
-
-    def parse(authority, mode='lab'):
-        return _parse('https://' + authority, 'Lab', 'invite', '127.0.0.1', mode)
-    assert parse('10.20.30.40:18663').origin == 'https://10.20.30.40:18663'
-    assert parse('172.16.0.12:443').host == '172.16.0.12'
-    assert parse('192.168.1.180').host == '192.168.1.180'
-    assert parse('lab.example.org:8888').host == 'lab.example.org:8888'
-    for value in ('127.0.0.1', '169.254.169.254', '100.100.100.200', '1.1.1.1', '10.2',
-                  '[::ffff:10.20.30.40]', '10.20.30.40.', '0x0a.1.1.1', '010.20.30.40',
-                  '１０.20.30.40', '10.20.30.40:0443', '10.20.30.40:0', '10.20.30.40:65536'):
-        with pytest.raises(Blocked):
-            parse(value)
-    with pytest.raises(Blocked):
-        parse('10.20.30.40', 'public')

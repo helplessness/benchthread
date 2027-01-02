@@ -35,6 +35,13 @@ class Site:
         return owner.state["instance_id"]
 
 
+def cloud_enabled() -> bool:
+    """Official cloud execution is opt-in on O, independent of compute targets."""
+    return (os.getenv("TCODE_SITE_CLOUD_SESSIONS") == "1"
+            and os.getenv("TCODE_SITE_TEST_CREDITS") == "1"
+            and bool(os.getenv("TCODE_SITE_RESOURCE_POLICY")))
+
+
 def configured() -> bool:
     return bool(os.environ.get("TCODE_SITE_ORIGIN")) and os.getenv("TCODE_DESKTOP_MANAGED") != "1"
 
@@ -112,4 +119,5 @@ def discovery():
     return {"instance_id": cfg.instance, "origin": cfg.origin, "issuer": cfg.origin,
             "display_name": cfg.name, "protocol_min": PROTOCOL, "protocol_max": PROTOCOL,
             "registration": cfg.registration, "desktop_login": 1,
-            "workspace_protocol": 1, "refresh_receipt": 1}
+            "workspace_protocol": 1, "refresh_receipt": 1,
+            **({"cloud_workspace": 1} if cloud_enabled() else {})}

@@ -122,7 +122,9 @@ def foreground_readers(builtins):
     from ..tools.builtin.knowledge_search import KnowledgeSearchTool
     from ..tools.builtin.memory_read import MemoryReadTool
     from ..tools.builtin.ontology_query import OntologyQueryTool
-    readers = (SkillTool, EvidenceSearchTool, KnowledgeSearchTool, MemoryReadTool, OntologyQueryTool)
+    from ..tools.builtin.session_activity import SessionListTool, SessionStatusTool
+    readers = (SkillTool, EvidenceSearchTool, KnowledgeSearchTool, MemoryReadTool, OntologyQueryTool,
+               SessionListTool, SessionStatusTool)
     return {name: tool for name, tool in builtins.items() if type(tool) in readers and name == tool.id}
 
 

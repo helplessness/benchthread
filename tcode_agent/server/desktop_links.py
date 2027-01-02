@@ -16,11 +16,16 @@ from ..protocol.inference import digest
 from ..providers import site
 from ..runtime import async_resume
 from ..session.manager import SessionManager
+from ..sqlite_runtime import connect as sqlite_connect
 from . import desktop_drafts, desktop_files, project_roots, workdirs
 from .desktop_files import Project, Source, _assert
 from .workspace_scope import _session_owner_kwargs
 
 ACTIVE = "state IN ('pending','accepted') AND local_task_ref IS NOT NULL"
+
+
+def session_stamp(owner, generation, sid, created_at):
+    return digest([owner.tenant_id, owner.user_id, owner.workspace_id, generation, sid, str(created_at)])
 
 
 def stamp(project, sid):
@@ -29,13 +34,10 @@ def stamp(project, sid):
             sid, directory=str(project.directory), workspace_id=project.owner.workspace_id
         )
         path = desktop_scope.checked(current().root / ".tcode/sessions.sqlite")
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(sqlite_connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             row = db.execute("SELECT created_at FROM sessions WHERE id=?", (sid,)).fetchone()
         _assert(row)
-        owner = project.owner
-        return digest(
-            [owner.tenant_id, owner.user_id, owner.workspace_id, project.generation, sid, str(row[0])]
-        )
+        return session_stamp(project.owner, project.generation, sid, row[0])
     except desktop_scope.Unavailable:
         raise HTTPException(409, "原会话已更改，请重新选择") from None
 
@@ -44,7 +46,7 @@ def _links(where, *params):
     path = desktop_scope.checked(workdirs.workspace_state_db_path(str(current().root)))
     if not path.is_file():
         return []
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+    with closing(sqlite_connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         if "local_task_ref" not in {r[1] for r in db.execute("PRAGMA table_info(desktop_compute_refs)")}:
             return []
