@@ -1,4 +1,6 @@
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
+import DiffViewer from './changes/DiffViewer';
+import { FileIcon } from './changes/ReviewIcons';
 
 type Entry = { size: number; hash?: string };
 type Change = { path: string; status: string; before?: Entry; after?: Entry };
@@ -178,7 +180,7 @@ export default function AssetHistory(props: { workspaceId: string; onPreview?: (
       </form>
     </Show>
     <For each={data()?.changes}>{item => <button class="asset-change-row flex w-full gap-3 border-b p-2 text-left" data-status={item.status} aria-pressed={path() === item.path} onClick={event => { opener=event.currentTarget; void loadDiff(item); }}>
-      <span class="asset-change-status">{statusName[item.status]}</span><span class="asset-change-path break-all flex-1">{item.path}</span><span class="asset-change-size text-xs">{item.before?.size ?? '—'} → {item.after?.size ?? '—'} B</span>
+      <FileIcon path={item.path}/><span class="asset-change-status">{statusName[item.status]}</span><span class="asset-change-path break-all flex-1">{item.path}</span><span class="asset-change-size text-xs">{item.before?.size ?? '—'} → {item.after?.size ?? '—'} B</span>
     </button>}</For>
     <Show when={data() && !data()!.changes.length && !loading()}><p class="py-3">没有匹配的文件变化。</p></Show>
     <Show when={changeTotal() > CHANGE_PAGE}>
@@ -197,7 +199,9 @@ export default function AssetHistory(props: { workspaceId: string; onPreview?: (
     </div>
     <Show when={selectedChange()}>{item => <details class="asset-change-hashes text-xs opacity-70"><summary>文件版本校验 · SHA-256</summary><p class="break-all">修改前：{item().before?.hash || '未记录 / 不存在'}<br/>修改后：{item().after?.hash || '未记录 / 不存在'}</p></details>}</Show>
     <Show when={data()?.unavailable}><p>{data()?.unavailable}</p></Show>
-    <Show when={data()?.diff !== undefined}><pre tabIndex={0} aria-label="历史文件差异" class="asset-change-diff overflow-auto text-xs p-3 border rounded" style={{ 'max-height': '55vh' }}><For each={data()?.diff?.split('\n')}>{line => <div data-prefix={line[0]} data-header={line.startsWith('+++ ') || line.startsWith('--- ')} style={{ color: line.startsWith('+') ? '#356341' : line.startsWith('-') ? '#993f36' : 'inherit', 'min-height': '1.4em' }}>{line}</div>}</For></pre></Show>
+    <Show when={data()?.diff !== undefined}>
+      <div class="cr-asset-diff"><DiffViewer path={path()} label="修改前 → 修改后" diff={data()?.diff || ''}/></div>
+    </Show>
     </Show>
   </section>;
 }

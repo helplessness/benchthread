@@ -1,4 +1,5 @@
 import SiteFiles from './SiteFiles';
+import FilePageBar, { directoryParams, filePage } from './FilePageBar';
 import { isStructurePath, readStructure } from '../structure/files';
 import StructurePreview from './StructurePreview';
 import { stations, type Station } from '../api/space';
@@ -6,8 +7,6 @@ import { StudioGlyph } from './StudioGlyph';
 import { dismissDetailsOnOutsideClick } from '../utils/dismissDetails';
 import { For, Show, createSignal, createEffect, createMemo, on, onCleanup, onMount } from 'solid-js';
 import type { FilePreviewRequest } from '../stores/session';
-import { sessionStore } from '../stores/session';
-import ForkChanges from './ForkChanges';
 import { composerIdentity } from '../stores/composer';
 import { ZoomableImage } from './ImageLightbox';
 import AssetHistory from './AssetHistory';
@@ -35,7 +34,7 @@ interface FileItem {
 
 interface FileBrowserProps {
   identityScope?: string;
-  mode?: 'files' | 'changes';
+  mode?: 'files';
   initialHistory?: boolean;
   workdir?: string;
   workspaceId?: string;
@@ -57,9 +56,11 @@ export default function FileBrowser(props: FileBrowserProps) {
   const { WorkspaceFileActions, FileLocationActions, ProjectFolders } = platform;
   const [fileSites, setFileSites] = createSignal<Station[]>([]);
   const [inSpace, setInSpace] = createSignal(false);
-  const [showHistory, setShowHistory] = createSignal(props.mode === 'changes' || Boolean(props.initialHistory));
+  const [showHistory, setShowHistory] = createSignal(Boolean(props.initialHistory));
   const [currentPath, setCurrentPath] = createSignal('');
-  const [files, setFiles] = createSignal<FileItem[]>([]);
+  const [page, setPage] = createSignal(filePage<FileItem>([]));
+  const files = () => page().items;
+  let filePane: HTMLDivElement | undefined;
   const [rootLabels, setRootLabels] = createSignal<Record<string,string>>({});
   const [loading, setLoading] = createSignal(false);
   const [listError, setListError] = createSignal('');
@@ -146,7 +147,7 @@ export default function FileBrowser(props: FileBrowserProps) {
     return getInlineFileUrl(path, props.workdir, props.workspaceId);
   };
 
-  const loadFiles = async (path: string = '') => {
+  const loadFiles = async (path: string = '', start = 0, prefix = '') => {
     const requestId = ++latestFileRequest;
     if (!hasFileScope()) return;
     setLoading(true);
@@ -158,9 +159,9 @@ export default function FileBrowser(props: FileBrowserProps) {
           root: props.artifactRoot,
         });
         if (requestId !== latestFileRequest) return;
-        setFiles(data.items || []);
+        setPage(filePage<FileItem>(data.items || [], start, prefix));
       } else {
-        const params = new URLSearchParams({ path });
+        const params = directoryParams(path, start, prefix);
         appendWorkspaceParams(params);
         const resp = await fetch(`/api/files?${params}`);
         const data = await resp.json();
@@ -168,8 +169,9 @@ export default function FileBrowser(props: FileBrowserProps) {
         if (requestId !== latestFileRequest) return;
         setBoundWorkspace(data.project_bound ? props.workspaceId || '' : '');
         setRootLabels(data.root_labels || {});
-        setFiles(data.items || []);
+        setPage(filePage<FileItem>(data.items || [], start, prefix, data.next_offset));
       }
+      if (filePane) filePane.scrollTop = 0;
       setCurrentPath(path);
     } catch (e) {
       if (requestId !== latestFileRequest) return;
@@ -200,7 +202,7 @@ export default function FileBrowser(props: FileBrowserProps) {
   };
 
   const handleRefresh = () => {
-    loadFiles(currentPath());
+    loadFiles(currentPath(), page().offset, page().prefix);
   };
 
   const loadFileContent = async (path: string) => {
@@ -409,7 +411,7 @@ export default function FileBrowser(props: FileBrowserProps) {
     stopPreview();
     setLoading(false);
     setListError('');
-    setFiles([]);
+    setPage(filePage<FileItem>([]));
     setCurrentPath('');
     setBoundWorkspace('');
     setEditingWorkspace('');
@@ -424,7 +426,7 @@ export default function FileBrowser(props: FileBrowserProps) {
 
   createEffect(on(browserScopeKey, () => {
     const workspace = props.workspaceId;
-    if (props.mode === 'changes' || props.jobId || !workspace) return;
+    if (props.jobId || !workspace) return;
     let revision = 0;
     const reload = async () => {
       const attempt = ++revision;
@@ -484,12 +486,9 @@ export default function FileBrowser(props: FileBrowserProps) {
   });
 
   // 父组件触发刷新时只更新当前目录，不改变已经选中的文件。
-  createEffect(() => {
-    const trigger = props.refreshTrigger;
-    if (trigger) {
-      loadFiles(currentPath());
-    }
-  });
+  createEffect(on(() => props.refreshTrigger, trigger => {
+    if (trigger) handleRefresh();
+  }));
 
   // 其他界面请求预览文件时，先切换目录再加载目标文件。
   createEffect(() => {
@@ -544,7 +543,7 @@ export default function FileBrowser(props: FileBrowserProps) {
             </button>
           </Show>
           <span class="file-browser-location text-sm font-medium text-[#e6edf3] truncate max-w-[200px]" title={displayPath(currentPath()) || '/'}>
-            {props.mode === 'changes' ? '任务改动' : desktop && currentPath().startsWith('@roots/') ? displayPath(currentPath()) : currentPath() || (props.jobId ? '任务产物' : '工作区文件')}
+            {desktop && currentPath().startsWith('@roots/') ? displayPath(currentPath()) : currentPath() || (props.jobId ? '任务产物' : '工作区文件')}
           </span>
         </div>
         <div class="file-browser-actions flex flex-wrap items-center gap-2">
@@ -642,19 +641,13 @@ export default function FileBrowser(props: FileBrowserProps) {
       {/* 文件树与预览区域 */}
       <Show when={hasFileScope()} fallback={<p role="status" class="p-4 text-center text-sm text-[var(--tcode-text-muted)]">请先选择工作区</p>}>
       <Show keyed when={showHistory() && !props.jobId && props.workspaceId && browserScopeKey()}>{_scope =>
-        <>
-          <Show when={props.mode === 'changes' && sessionStore.currentSessionId()}>
-            <Show keyed when={sessionStore.currentSession()?.metadata?.agent_workspace?.isolated && sessionStore.currentSessionId()}
-              fallback={<Show keyed when={sessionStore.currentSessionId()}>{id=><ForkChanges direct sessionId={id} workspaceId={props.workspaceId!}/>}</Show>}>
-              {id => <ForkChanges sessionId={id} workspaceId={props.workspaceId!} />}
-            </Show>
-          </Show>
-          <AssetHistory workspaceId={props.workspaceId!} onPreview={props.onPreview} onQuote={props.onQuote} />
-        </>
+        <AssetHistory workspaceId={props.workspaceId!} onPreview={props.onPreview} onQuote={props.onQuote} />
       }</Show>
       <Show when={!showHistory() || props.jobId || !props.workspaceId}>
       <div ref={browserContentRef} class="file-browser-body flex min-h-0 flex-1" data-preview={!!selectedFile() && !props.onPreview}>
-        <div class="tcode-scrollbar min-w-[180px] overflow-y-auto border-r border-[#2a3136] bg-[#13191d]" style={{ width: `${leftPaneWidth()}%` }}>
+        <div ref={filePane} class="tcode-scrollbar min-w-[180px] overflow-y-auto border-r border-[#2a3136] bg-[#13191d]" style={{ width: `${leftPaneWidth()}%` }}>
+          <FilePageBar label="文件夹分页" offset={page().offset} next={page().next} prefix={page().prefix}
+            count={files().length} busy={loading()} change={(offset, prefix) => void loadFiles(currentPath(), offset, prefix)} />
           <Show when={loading()}>
             <div class="tcode-loading-state" role="status" aria-live="polite">正在读取文件…</div>
           </Show>
@@ -664,7 +657,7 @@ export default function FileBrowser(props: FileBrowserProps) {
             fallback={
               <Show when={!loading()}>
                 <div class="text-center text-[#8b949e] py-4 text-sm">
-                  当前目录暂无文件
+                  {page().offset ? '本页没有更多条目' : page().prefix ? '没有匹配的文件或目录' : '当前目录暂无文件'}
                 </div>
               </Show>
             }
@@ -781,7 +774,7 @@ export default function FileBrowser(props: FileBrowserProps) {
                         class="h-[72vh] min-h-[520px] w-full border-0 bg-white"
                       />
                       <div class="border-t border-[#2a3136] px-4 py-2 text-xs text-[#8b949e]">
-                        {isHtmlFile(selectedFile()) ? 'HTML 在隔离预览中运行；脚本无法访问 TCode 登录态。' : desktop ? '若 PDF 未显示，可在本地工作区中打开原文件。' : '如果浏览器未显示 PDF，请使用上方下载按钮打开原文件。'}
+                        {isHtmlFile(selectedFile()) ? 'HTML 在隔离预览中运行；脚本无法访问 BenchThread 登录态。' : desktop ? '若 PDF 未显示，可在本地工作区中打开原文件。' : '如果浏览器未显示 PDF，请使用上方下载按钮打开原文件。'}
                       </div>
                     </div>
                   </Show>

@@ -688,7 +688,7 @@ html.studio-theme .studio-shell .side-chat-empty p { font-size: 13px; margin: 4p
 html.studio-theme .studio-shell .side-chat-messages { min-height: 64px }
 @media(max-height:520px) {
   html.studio-theme .studio-shell .side-chat-header { padding: 4px 10px; gap: 2px }
-  html.studio-theme .studio-shell .side-chat-composer { padding: 5px 10px; max-height: 50dvh; overflow-y: auto }
+  html.studio-theme .studio-shell [data-side-composer] { padding-inline: 10px }
   html.studio-theme .studio-shell .side-chat-messages { padding: 5px 10px }
   html.studio-theme .studio-shell .side-chat-empty { margin: 0 }
   html.studio-theme .studio-shell .side-chat-empty b { font-size: 13px }
@@ -936,16 +936,6 @@ html.studio-theme .studio-shell .side-chat-messages { min-height: 64px }
 .studio-shell .resource-library-file-grid b {
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
 }
-.file-change-review { max-height: min(46%, 340px); overscroll-behavior: contain }
-.file-change-review:has(.file-change-diff) { max-height: 62% }
-.file-change-review [hidden] { display: none }
-.file-change-diff { display: grid; justify-items: start; grid-template-columns: minmax(0,1fr); gap: 9px }
-.file-change-diff pre {
-  width: 100%; max-height: min(30dvh, 280px); overflow:auto; white-space: pre-wrap;
-  overflow-wrap: anywhere; padding: 10px; margin: 0; border-radius: 8px;
-  background: var(--tcode-surface-soft); color: var(--tcode-text);
-}
-.file-change-diff pre:focus-visible { outline: 2px solid var(--tcode-primary-strong); outline-offset: 1px }
 
 /* A bounded inbox. Never grow the toolbar or stack every receipt's actions. */
 .studio-shell .studio-notices[hidden] { display:none }
@@ -1072,9 +1062,6 @@ html.studio-theme .studio-shell .studio-notices-menu .notice-primary { backgroun
 
 .asset-history-panel { container: history / inline-size; overscroll-behavior: contain }
 .asset-history-panel [hidden] { display: none }
-.studio-shell .asset-history-panel .asset-change-diff>div {
-  min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere;
-}
 .studio-shell .asset-history-panel .asset-change-size { color: var(--bench-muted) }
 .studio-shell .asset-history-panel .asset-change-row:is(:hover,:focus-visible) { background:var(--bench-hover) }
 @container history (max-width: 380px) {
@@ -1084,16 +1071,10 @@ html.studio-theme .studio-shell .studio-notices-menu .notice-primary { backgroun
   .asset-history-picker-menu form>div:first-child>span { display: none }
   .asset-history-picker-option .truncate { white-space: normal; overflow-wrap: anywhere }
   .asset-history-panel .asset-change-row {
-    display:grid; grid-template-columns: auto minmax(0,1fr); gap: 2px 8px;
+    display:grid; grid-template-columns: auto auto minmax(0,1fr); gap: 2px 8px;
   }
-  .asset-change-row .asset-change-size { grid-column:2; text-align: start }
+  .asset-change-row .asset-change-size { grid-column:3; text-align: start }
 }
-.studio-shell[data-tone=dark] .asset-change-diff>div[data-prefix="+"] { color: #a5dbb9!important; background: #24392d }
-.studio-shell[data-tone=dark] .asset-change-diff>div[data-prefix="-"] { color: #ffbdb6!important; background: #442e2d }
-html.studio-theme .studio-shell[data-tone=dark] .asset-change-diff>div:is([data-prefix="@"],[data-header=true]) {
-  color: var(--bench-muted)!important; background: var(--bench-hover);
-}
-
 .workflow-run-detail { scroll-margin-top: 8px; overflow-wrap: anywhere }
 .workflow-run-heading,.workflow-validation-kind { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px }
 .workflow-run-detail .workflow-run-title { font-weight: 650; font-size: 16px; margin: 10px 0 4px; line-height:1.45 }
@@ -1125,3 +1106,4 @@ html.studio-theme .studio-shell .workflow-validation code { background: var(--be
   .bench-workflow .workflow-run-list button>div { align-items: flex-start; flex-direction: column; gap: 4px }
   .bench-workflow .workflow-run-detail { padding: 10px }
 }
+.studio-notices-menu .notice-title small {display:block; max-width:100%; overflow:hidden; text-overflow:ellipsis; margin-top:2px}

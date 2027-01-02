@@ -1,5 +1,6 @@
 """Private, bounded preimages for successful, attributable local text writes."""
 from contextlib import closing, contextmanager, nullcontext
+import difflib
 import hashlib
 import logging
 import os
@@ -34,7 +35,7 @@ def database():
         row = db.execute("SELECT sql FROM sqlite_master WHERE name='writes'").fetchone()
         return row[0].upper() if row else ""
     current = existing_schema()
-    if "TARGET_KEY" in current and "AUTOINCREMENT" in current:
+    if "TARGET_KEY" in current and "AUTOINCREMENT" in current and "TURN_USER" in current:
         return db
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -48,6 +49,8 @@ def database():
             db.execute(schema)
         if "TARGET_KEY" not in existing_schema():
             db.execute("ALTER TABLE writes ADD COLUMN target_key TEXT")
+        if "TURN_USER" not in existing_schema():
+            db.execute("ALTER TABLE writes ADD COLUMN turn_user TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS writes_target ON writes(target_key,id)")
         db.execute("CREATE INDEX IF NOT EXISTS writes_owner ON writes(tenant,user,id)")
     return db
@@ -123,7 +126,7 @@ def _capture(context, decision, content):
     try:
         if before == expected or version(path) != expected:
             return
-        _save(owner, root, rel.as_posix(), before, expected, "")
+        _save(owner, root, rel.as_posix(), before, expected, "", turn_user=_turn_user(context))
     except (ValueError, OSError, sqlite3.Error):
         logging.getLogger(__name__).warning("File undo receipt unavailable")
 
@@ -205,11 +208,22 @@ def _forget(db, where, params):
         ])
 
 
-def _save(owner, root, relative, before, data, grant, physical_root=None):
+def _turn_user(context):
+    # A provider call ID can repeat across turns. Anchor to the persisted question.
+    for message in reversed(getattr(context, "messages", None) or ()):
+        if getattr(message, "role", "") == "user":
+            metadata = getattr(message, "metadata", None) or {}
+            if isinstance(metadata.get("guidance"), dict) and metadata["guidance"].get("mode") == "steer":
+                continue
+            return str(metadata.get("model_call_user_id") or getattr(message, "id", "") or "") or None
+    return None
+
+
+def _save(owner, root, relative, before, data, grant, physical_root=None, turn_user=None):
     with closing(database()) as db, db:
-        db.execute("INSERT INTO writes VALUES(NULL,?,?,?,?,?,?,?,?,?,?)",
+        db.execute("INSERT INTO writes VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?)",
                    (*owner, str(root), relative, before, hashlib.sha256(data).hexdigest(), grant,
-                    _target_key(physical_root or root, relative)))
+                    _target_key(physical_root or root, relative), turn_user))
         _forget(db, """tenant=? AND user=? AND id NOT IN (
             SELECT id FROM writes WHERE tenant=? AND user=? ORDER BY id DESC LIMIT 256)""", owner[:2] * 2)
 
@@ -254,12 +268,25 @@ def _native_capture(context, state, relative, data, previous):
     if before != data:
         try:
             _save(owner, state["workspace"], relative, before, data, grant["grant_id"] if grant else "",
-                  grant["path"] if grant else None)
+                  grant["path"] if grant else None, _turn_user(context))
         except (ValueError, OSError, sqlite3.Error):
             logging.getLogger(__name__).warning("Native file undo receipt unavailable")
 
 
-def direct_changes(owner, root, *, receipt=None, confirmation=None, desktop_scope=None):
+def _review_stats(before, current, recorded):
+    # A later manual edit is not part of this task. Do not attribute it to the Agent.
+    if current is None or hashlib.sha256(current).hexdigest() != recorded:
+        return {}
+    if b"\0" in current or (before and b"\0" in before):
+        return {"binary": True}
+    old, new = (before or b"").splitlines(keepends=True), current.splitlines(keepends=True)
+    if len(old) + len(new) > 5000:
+        return {}
+    same = sum(block.size for block in difflib.SequenceMatcher(None, old, new).get_matching_blocks())
+    return {"added": len(new) - same, "removed": len(old) - same}
+
+
+def direct_changes(owner, root, *, receipt=None, confirmation=None, desktop_scope=None, turn_user=None, review=False):
     """Only the latest recorded edit for a given path may be undone."""
     root = Path(root).resolve(strict=True)
     keys = (*owner, str(root))
@@ -275,10 +302,46 @@ def direct_changes(owner, root, *, receipt=None, confirmation=None, desktop_scop
             def writable_grants():
                 return {g["grant_id"]:g for g in project_roots.list_roots(runtime, desktop_scope) if g["access"] == "rw"}
             grants = writable_grants()
-        if receipt is None:
-            return [{"receipt": n, "path": p, "folder": Path(grants[g]["path"]).name if g else ""} for n, p, g in db.execute(
-                f"SELECT max(id),path,grant_id FROM writes WHERE {where} GROUP BY grant_id,path ORDER BY max(id) DESC", keys)
+        if turn_user:
+            where += " AND turn_user=?"
+            keys = (*keys, turn_user)
+        if receipt is None and turn_user:
+            return [{"receipt": n, "path": p, "folder": Path(grants[g]["path"]).name if g else "",
+                     "status": "A" if added else "M"} for n, p, g, added in db.execute(
+                f"SELECT id,path,grant_id,before IS NULL FROM writes WHERE {where} ORDER BY id DESC", keys)
                     if not g or g in grants]
+        def read_current(name, grant_id):
+            path = root / name
+            if not path.is_relative_to(root) or any(p.startswith(".") for p in Path(name).parts):
+                raise ValueError("路径不在允许的范围内")
+            if not grant_id:
+                return version(path)
+            with project_files.opened(grants[grant_id], name) as fd, os.fdopen(os.dup(fd), "rb") as stream:
+                return stream.read(LIMIT + 1)
+
+        if receipt is None:
+            from fastapi import HTTPException
+            items = []
+            budget = 2 * LIMIT
+            for n, p, g, size in db.execute(
+                f"SELECT max(id),path,grant_id,length(before) FROM writes WHERE {where} "
+                "GROUP BY grant_id,path ORDER BY max(id) DESC", keys
+            ):
+                if g and g not in grants:
+                    continue
+                item = {"receipt": n, "path": p, "folder": Path(grants[g]["path"]).name if g else ""}
+                if review:
+                    item["status"] = "A" if size is None else "M"
+                    if len(items) < 64 and budget > 0 and (size or 0) <= budget:
+                        try:
+                            current = read_current(p, g)
+                            budget -= (size or 0) + len(current or b"")
+                            before, recorded = db.execute("SELECT before,after FROM writes WHERE id=?", (n,)).fetchone()
+                            item.update(_review_stats(before, current, recorded))
+                        except (OSError, ValueError, HTTPException):
+                            pass  # The user can still open the individual entry to see the error.
+                items.append(item)
+            return items
         if applying:
             db.execute("BEGIN IMMEDIATE")
         row = db.execute(f"SELECT path,before,after,grant_id,target_key FROM writes WHERE {where} AND id=?",
@@ -289,14 +352,7 @@ def direct_changes(owner, root, *, receipt=None, confirmation=None, desktop_scop
         if grant_id and grant_id not in grants:
             raise ValueError("原目录授权已变化，未执行撤销")
         path = root / name
-        if not path.is_relative_to(root) or any(p.startswith(".") for p in Path(name).parts):
-            raise ValueError("路径不在允许的范围内")
-        def read_current():
-            if not grant_id:
-                return version(path)
-            with project_files.opened(grants[grant_id], name) as fd, os.fdopen(os.dup(fd), "rb") as stream:
-                return stream.read(LIMIT + 1)
-        data = read_current()
+        data = read_current(name, grant_id)
         physical_root = grants[grant_id]["path"] if grant_id else root
         physical_key = _target_key(physical_root, name)
         latest = db.execute("""SELECT max(id) FROM writes WHERE target_key=? OR
@@ -310,7 +366,19 @@ def direct_changes(owner, root, *, receipt=None, confirmation=None, desktop_scop
         token = hashlib.sha256("\0".join((*keys, grant_id, name, str(receipt), after_hash)).encode()).hexdigest()
         if confirmation is None:
             decode = lambda b: (b or b"").decode("utf-8", errors="replace")
-            diff = preview_diff(decode(data), decode(before), "当前版本", "撤销后")
+            if turn_user or review:
+                # A later write may have replaced this version. Reuse its preimage only
+                # if it belongs to this session and matches the recorded postimage.
+                matching = data is not None and hashlib.sha256(data).hexdigest() == after_hash
+                if not matching:
+                    following = db.execute("""SELECT before FROM writes WHERE tenant=? AND user=?
+                        AND workspace=? AND session=? AND root=? AND path=? AND grant_id=? AND id>?
+                        ORDER BY id LIMIT 1""", (*keys[:5], name, grant_id, receipt)).fetchone()
+                    data = following[0] if following else None
+                    matching = data is not None and hashlib.sha256(data).hexdigest() == after_hash
+                diff = preview_diff(decode(before), decode(data), "写入前", "写入后") if matching else ""
+            else:
+                diff = preview_diff(decode(data), decode(before), "当前版本", "撤销后")
             if grant_id and grant_id not in writable_grants():
                 raise ValueError("原目录授权已变化，不能预览")
             return {"action": "删除" if before is None else "恢复", "diff":diff, "conflict": conflict,
