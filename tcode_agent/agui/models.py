@@ -51,6 +51,8 @@ class RunAgentInput(BaseModel):
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     thread_id: str = Field(alias="threadId", min_length=1, max_length=200)
+    native_thread_only: bool = Field(default=False, alias="nativeThreadOnly")
+    require_existing_thread: bool = Field(default=False, alias="requireExistingThread")
     run_id: str = Field(alias="runId", min_length=1, max_length=200)
     parent_run_id: str = Field(default="", alias="parentRunId", max_length=200)
     state: Any = None

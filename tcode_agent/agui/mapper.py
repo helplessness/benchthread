@@ -84,6 +84,7 @@ def runtime_event_to_agui(event: RuntimeEventValue) -> dict[str, Any] | None:
         return value
     if event_type == "run.finished":
         value = _base(event, "RUN_FINISHED")
+        value["metadata"]["tcode"]["outcome"] = event.outcome
         value.update(
             {
                 "threadId": event.session_id,
@@ -167,6 +168,8 @@ def runtime_event_to_agui(event: RuntimeEventValue) -> dict[str, Any] | None:
         return value
     if event_type == "tool.result":
         value = _base(event, "TOOL_CALL_RESULT")
+        value["metadata"]["tcode"]["toolState"] = event.state
+        value["metadata"]["tcode"]["toolName"] = event.tool_name
         value.update(
             {
                 "messageId": event.message_id or f"tool_result_{event.tool_call_id}",

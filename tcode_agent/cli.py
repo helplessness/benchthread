@@ -6,24 +6,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import json
+import math
 import os
 import shlex
+import signal
 import sys
 import time
-import uuid
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Optional, TextIO
 
-from .cli_question import TerminalQuestionHandler, terminal_question_handler
+from . import __version__
+from .cli_turn import CLIError, Turn, find_session, new_id, owner, session_info, sessions, validate_id
+from .cli_question import terminal_question_handler
 from .runtime.question_policy import normalize_question_policy
-from .runtime.env_file import load_process_env_file
-
-
-@dataclass
-class _FinalReply:
-    content: str = ""
-    error: str = ""
+from .runtime.env_file import load_env_file
 
 
 @contextlib.contextmanager
@@ -51,17 +48,15 @@ def _suppress_console_output() -> Iterator[None]:
                     os.close(saved_fd)
 
 
-def _bootstrap_path() -> None:
-    """保留源码脚本调用接口；安装后的入口不修改 Python 搜索路径。"""
-
-
 def _load_env_file(env_file: str) -> None:
     if not env_file:
         return
     try:
-        load_process_env_file(env_file)
-    except Exception:
-        return
+        load_env_file(os.environ, env_file, protected_keys=set(os.environ) | {
+            "TCODE_OWNER_FD", "TCODE_HOST_REGISTRY", "TCODE_AGUI_API_KEY",
+        })
+    except (OSError, UnicodeError) as exc:
+        raise CLIError("invalid_env", f"无法加载配置文件 ({type(exc).__name__})。") from None
 
 
 def _default_env_file(workdir: str) -> str:
@@ -91,11 +86,17 @@ def _default_config_root(workdir: str) -> str:
 
 
 def _configure_environment(workdir: str) -> str:
-    cwd = os.path.abspath(workdir or os.getcwd())
+    cwd = str(Path(workdir or os.getcwd()).resolve())
     if not os.path.isdir(cwd):
-        raise FileNotFoundError(f"工作目录不存在: {cwd}")
+        raise CLIError("invalid_workdir", f"工作目录不存在: {cwd}")
+    # A copied local.env may contain another machine's Python. Keep child
+    # processes on the interpreter the caller has explicitly launched.
+    os.environ["PYTHON_BIN"] = sys.executable
     os.environ["TCODE_WORKDIR"] = cwd
-    os.environ.setdefault("TCODE_CONFIG_ROOT", _default_config_root(cwd))
+    if not os.environ.get("TCODE_CONFIG_ROOT"):
+        os.environ["TCODE_CONFIG_ROOT"] = _default_config_root(cwd)
+    else:
+        os.environ["TCODE_CONFIG_ROOT"] = str(Path(os.environ["TCODE_CONFIG_ROOT"]).expanduser().resolve())
     env_file = os.environ.get("TCODE_ENV_FILE") or _default_env_file(cwd)
     _load_env_file(env_file)
     return cwd
@@ -125,15 +126,25 @@ def _print_agent_reply(agent_name: str, content: Any) -> None:
     print(f"╰{border}\n")
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise CLIError("invalid_arguments", message)
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Interactive multi-turn CLI for TCode agents.",
+    parser = _Parser(
+        prog="benchthread", allow_abbrev=False,
+        description="BenchThread / TCode agent. Commands: exec, acp, runtimes. Default: interactive chat.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
+  %(prog)s exec --json --prompt "总结项目"
+  %(prog)s exec --output-format stream-json "总结项目"
+  %(prog)s acp --workdir /path/to/project
+  %(prog)s runtimes list --json
   %(prog)s --workdir /path/to/project
-  %(prog)s --workdir /path/to/project --agent paper_generalist
-  %(prog)s --workdir /path/to/project --agent paper_auto_coordinator --model alibaba-cn/kimi-k2.5
+  %(prog)s --workdir /path/to/project --agent build
+  %(prog)s --workdir /path/to/project --agent build --model provider/model
   %(prog)s --workdir /path/to/project --session-id abc123
   %(prog)s --workdir /path/to/project --prompt "总结当前项目" --once
   %(prog)s --workdir /path/to/project --prompt "总结当前项目" --result-only
@@ -154,7 +165,7 @@ Examples:
     parser.add_argument(
         "--model",
         default="",
-        help="Optional model override in provider/model format, e.g. alibaba-cn/kimi-k2.5.",
+        help="Optional model override in provider/model format.",
     )
     parser.add_argument(
         "--session-id",
@@ -174,20 +185,20 @@ Examples:
     parser.add_argument(
         "--execution-profile",
         default=None,
-        help="Optional execution profile, e.g. paper-review / research-web / bio-safe.",
+        help="Optional execution profile, e.g. standard, read-only or orchestrated.",
     )
     parser.add_argument(
-        "--reasoning-effort",
+        "--reasoning-effort", choices=("minimal", "low", "medium", "high"),
         default=None,
         help="Optional reasoning effort, e.g. minimal / low / medium / high.",
     )
     parser.add_argument(
-        "--scheduler-mode",
+        "--scheduler-mode", choices=("supervisor", "chain", "swarm", "auto_swarm_builder"),
         default=None,
         help="Optional scheduler mode, e.g. supervisor / chain / swarm / auto_swarm_builder.",
     )
     parser.add_argument(
-        "--prompt",
+        "-p", "--prompt",
         default="",
         help="Optional first prompt. If stdin is piped, stdin is used when this is empty.",
     )
@@ -224,6 +235,18 @@ Examples:
         action="store_true",
         help="List available agents for the current workdir and exit.",
     )
+    parser.add_argument("--version", action="version", version=f"BenchThread {__version__}")
+    parser.add_argument("--acp", action="store_true", help="Serve ACP over stdio (alias for acp).")
+    parser.add_argument("--run-id", default="", help="Idempotent run key. Requires --session-id.")
+    parser.add_argument("--lock-timeout", type=float, default=None, metavar="SECONDS",
+                        help="Wait for an active local owner (default: 10s for exec/ACP, 0s for chat).")
+    parser.add_argument("--gateway", default="", metavar="URL",
+                        help="Explicit AG-UI server base URL. Requires TCODE_AGUI_API_KEY.")
+    parser.add_argument("--workspace-id", default="", help="Authorized gateway workspace ID.")
+    formats = parser.add_mutually_exclusive_group()
+    formats.add_argument("--json", dest="output_format", action="store_const", const="json")
+    formats.add_argument("--output-format", choices=("text", "json", "jsonl", "stream-json"),
+                         help="Return one result or a JSON Lines event stream. JSON implies --once.")
     parser.add_argument("--maintenance-read-only", action="store_true")
     parser.add_argument("--snapshot")
     return parser
@@ -327,8 +350,10 @@ async def _persist_session(
     if not title and last_user_message.strip():
         title = _shorten(last_user_message, 60)
 
-    await SessionManager.update(
-        session.id,
+    updated = await SessionManager.update(
+        session.id, **owner(), isolate=True,
+        metadata_keys={"cli_chat", "cli_requested_agent", "execution_profile",
+                       "reasoning_effort", "scheduler_mode"},
         title=title,
         agent_name=agent.agent_info.name,
         workdir=agent.workdir,
@@ -337,8 +362,9 @@ async def _persist_session(
         status=mark_status or "active",
         last_active_at=time.time(),
     )
-    refreshed = await SessionManager.get(session.id)
-    return refreshed or session
+    if not updated:
+        raise RuntimeError("会话保存失败。")
+    return await find_session(agent.workdir, session.id, required=True)
 
 
 async def _open_agent_session(
@@ -352,7 +378,6 @@ async def _open_agent_session(
     reasoning_effort: Optional[str],
     scheduler_mode: Optional[str],
     resume_required: bool,
-    question_handler: Optional[TerminalQuestionHandler] = None,
     question_policy: str = "ask",
 ) -> tuple[Any, Any, str, Any]:
     from tcode_agent.agent.agent import Agent
@@ -360,19 +385,8 @@ async def _open_agent_session(
     from tcode_agent.session.manager import SessionManager
 
     question_policy = normalize_question_policy(question_policy)
-    existing_session = None
-    normalized_session_id = str(session_id or "").strip()
-    if normalized_session_id:
-        existing_session = await SessionManager.get(normalized_session_id)
-        if resume_required and existing_session is None:
-            raise ValueError(f"会话不存在: {normalized_session_id}")
-
-    if existing_session and existing_session.workdir:
-        existing_workdir = os.path.abspath(str(existing_session.workdir))
-        if existing_workdir != os.path.abspath(workdir):
-            raise ValueError(
-                f"会话 {existing_session.id} 属于另一个 workdir: {existing_workdir}"
-            )
+    normalized_session_id = session_id.strip() or new_id()
+    existing_session = await find_session(workdir, normalized_session_id, required=resume_required)
 
     preferred_agent_name = str(requested_agent_name or "").strip()
     if not preferred_agent_name and existing_session is not None:
@@ -381,17 +395,14 @@ async def _open_agent_session(
             metadata.get("cli_requested_agent") or existing_session.agent_name or ""
         ).strip()
 
+    from .runtime.execution_profile import is_known_execution_profile
+
     try:
-        agent_info, selector, initial_plan_mode = _resolve_agent_info(
-            preferred_agent_name,
-            workdir,
-        )
-    except ValueError:
-        await _ensure_plugins_loaded(workdir)
-        agent_info, selector, initial_plan_mode = _resolve_agent_info(
-            preferred_agent_name,
-            workdir,
-        )
+        agent_info, selector, initial_plan_mode = _resolve_agent_info(preferred_agent_name, workdir)
+        if execution_profile is not None and not is_known_execution_profile(execution_profile):
+            raise ValueError(f"未知 execution profile: {execution_profile}")
+    except ValueError as exc:
+        raise CLIError("invalid_agent_config", str(exc)) from None
 
     metadata = dict(existing_session.metadata or {}) if existing_session else {}
     effective_model_ref = str(model_ref or "").strip()
@@ -411,76 +422,59 @@ async def _open_agent_session(
         metadata["plan_mode"] = True
         metadata["plan_mode_source"] = agent_info.name or "build"
 
-    title_text = str(title or "").strip()
-    if existing_session is None:
-        target_session_id = normalized_session_id or str(uuid.uuid4())
-        existing_session = await SessionManager.create(
-            session_id=target_session_id,
-            title=title_text,
-            agent_name=agent_info.name,
-            workdir=workdir,
-            metadata=metadata,
+    # Validate the provider before creating a session or changing a resumed one.
+    from .providers.base import ProviderRequestError
+
+    try:
+        provider = create_provider(workdir=workdir, model_ref=effective_model_ref or None,
+                                   session_id=normalized_session_id)
+    except (ValueError, ProviderRequestError) as exc:
+        from .runtime.telemetry import redact_telemetry_text
+
+        raise CLIError("model_configuration", redact_telemetry_text(str(exc), limit=500), "failed") from None
+    except Exception as exc:
+        # SDK constructors can reject missing credentials before a session exists.
+        if type(exc).__module__.split(".")[0] not in {"openai", "anthropic", "httpx"}:
+            raise
+        raise CLIError("model_configuration", "无法初始化模型客户端，请核对服务地址和凭据。", "failed") from None
+    try:
+        if existing_session is None:
+            existing_session = await SessionManager.create(
+                session_id=normalized_session_id, title=title.strip(), agent_name=agent_info.name,
+                workdir=workdir, metadata=metadata, **owner(),
+            )
+        else:
+            updated = await SessionManager.update(
+                existing_session.id, **owner(), isolate=True,
+                title=title.strip() or existing_session.title, agent_name=agent_info.name,
+                metadata=metadata, metadata_keys={"cli_chat", "cli_requested_agent", "cli_model_ref",
+                    "execution_profile", "reasoning_effort", "scheduler_mode", "plan_mode", "plan_mode_source"},
+                status="active", last_active_at=time.time(),
+            )
+            if not updated:
+                raise RuntimeError("无法打开会话。")
+            existing_session = await find_session(workdir, normalized_session_id, required=True)
+        agent = Agent(
+            agent_info=agent_info, provider=provider, session_id=existing_session.id, workdir=workdir,
+            existing_session=existing_session, question_policy=question_policy,
         )
-    else:
-        await SessionManager.update(
-            existing_session.id,
-            title=title_text or existing_session.title,
-            agent_name=agent_info.name,
-            workdir=workdir,
-            metadata=metadata,
-            status="active",
-            last_active_at=time.time(),
-        )
-        existing_session = await SessionManager.get(existing_session.id)
-
-    provider = create_provider(
-        workdir=workdir,
-        model_ref=effective_model_ref or None,
-    )
-    agent = Agent(
-        agent_info=agent_info,
-        provider=provider,
-        session_id=existing_session.id,
-        workdir=workdir,
-        existing_session=existing_session,
-        question_policy=question_policy,
-    )
-    agent.set_question_handler(question_handler or TerminalQuestionHandler(sys.stdin, sys.stderr))
-
-    effective_profile = str(metadata.get("execution_profile") or "").strip() or None
-    effective_reasoning = str(metadata.get("reasoning_effort") or "").strip() or None
-    effective_scheduler = str(metadata.get("scheduler_mode") or "").strip() or None
-
-    if effective_profile:
-        agent.set_execution_profile(effective_profile)
-    if effective_reasoning:
-        agent.set_reasoning_effort(effective_reasoning)
-    if effective_scheduler:
-        agent.set_scheduler_mode(effective_scheduler)
-
-    if initial_plan_mode and not bool((existing_session.metadata or {}).get("plan_mode")):
-        agent._plan_mode = True
-        agent._plan_mode_source = agent.agent_info.name or "build"
-
-    return agent, existing_session, selector, provider
-
-
-async def _list_sessions(workdir: str) -> None:
-    from tcode_agent.session.manager import SessionManager
-
-    sessions = await SessionManager.list()
-    if not sessions:
-        print("当前 workdir 下还没有会话。")
-        return
-
-    print(f"工作目录: {workdir}")
-    print("最近会话:")
-    for session in sorted(sessions, key=lambda item: item.last_active_at, reverse=True)[:20]:
-        title = _shorten(session.title or "(无标题)", 36)
-        print(
-            f"- {session.id} | agent={session.agent_name} | status={session.status} | "
-            f"updated={_format_ts(session.last_active_at)} | title={title}"
-        )
+        if metadata.get("execution_profile"):
+            agent.set_execution_profile(metadata["execution_profile"])
+        if metadata.get("reasoning_effort"):
+            agent.set_reasoning_effort(metadata["reasoning_effort"])
+        if metadata.get("scheduler_mode"):
+            agent.set_scheduler_mode(metadata["scheduler_mode"])
+        if initial_plan_mode:
+            agent._plan_mode = True
+            agent._plan_mode_source = agent_info.name or "build"
+        return agent, existing_session, selector, provider
+    except BaseException as exc:
+        await _complete(_close_provider(provider))
+        if isinstance(exc, asyncio.CancelledError):
+            # create/update may already have committed before cancellation
+            # reached the caller, but there's no opened agent to close yet.
+            await _complete(_end_active_session(normalized_session_id, "cancelled"))
+        raise
 
 
 async def _list_agents(workdir: str) -> None:
@@ -595,11 +589,11 @@ async def _handle_command(
             except ValueError:
                 print("用法: /sessions [limit]")
                 return True
-        sessions = await SessionManager.list()
-        if not sessions:
+        rows = await sessions(workdir)
+        if not rows:
             print("当前没有会话。")
             return True
-        for session in sorted(sessions, key=lambda item: item.last_active_at, reverse=True)[:limit]:
+        for session in rows[:limit]:
             print(
                 f"- {session.id} | agent={session.agent_name} | "
                 f"updated={_format_ts(session.last_active_at)} | "
@@ -617,95 +611,40 @@ async def _handle_command(
             return True
         session = state["session"]
         await SessionManager.update(
-            session.id,
+            session.id, **owner(), isolate=True, mark_user_title=True,
             title=" ".join(parts[1:]).strip(),
             last_active_at=time.time(),
         )
-        refreshed = await SessionManager.get(session.id)
+        refreshed = await SessionManager.get(session.id, **owner())
         state["session"] = refreshed or session
         print(f"已更新标题: {state['session'].title}")
         return True
 
-    if command == "/new":
-        requested_agent = parts[1].strip() if len(parts) > 1 else state["selector"]
-        old_provider = state["provider"]
-        old_session = state["session"]
-        await SessionManager.update(
-            old_session.id,
-            status="idle",
-            last_active_at=time.time(),
-        )
-        agent, session, selector, provider = await _open_agent_session(
-            workdir=workdir,
-            session_id="",
-            requested_agent_name=requested_agent,
-            model_ref=state["model_ref"],
-            title="",
-            execution_profile=state["execution_profile"],
-            reasoning_effort=state["reasoning_effort"],
-            scheduler_mode=state["scheduler_mode"],
-            resume_required=False,
-            question_handler=state.get("question_handler"),
-            question_policy=state.get("question_policy", "ask"),
-        )
-        await _close_provider(old_provider)
-        state.update(
-            {
-                "agent": agent,
-                "session": session,
-                "selector": selector,
-                "provider": provider,
-                "model_ref": str(session.metadata.get("cli_model_ref") or "").strip(),
-                "execution_profile": getattr(agent, "_execution_profile", None),
-                "reasoning_effort": getattr(agent, "_reasoning_effort", None),
-                "scheduler_mode": getattr(agent, "_scheduler_mode", None),
-            }
-        )
-        print(f"已创建新会话: {session.id} (agent={agent.agent_info.name})")
-        return True
-
-    if command == "/resume":
-        if len(parts) < 2:
-            print("用法: /resume <session_id>")
+    if command in {"/new", "/resume"}:
+        resume = command == "/resume"
+        if (resume and len(parts) != 2) or len(parts) > 2:
+            print("用法: /resume <session_id>" if resume else "用法: /new [agent]")
             return True
-        resume_session_id = parts[1].strip()
-        old_provider = state["provider"]
-        old_session = state["session"]
-        await SessionManager.update(
-            old_session.id,
-            status="idle",
-            last_active_at=time.time(),
-        )
-        agent, session, selector, provider = await _open_agent_session(
-            workdir=workdir,
-            session_id=resume_session_id,
-            requested_agent_name="",
-            model_ref="",
-            title="",
-            execution_profile=None,
-            reasoning_effort=None,
-            scheduler_mode=None,
-            resume_required=True,
-            question_handler=state.get("question_handler"),
-            question_policy=state.get("question_policy", "ask"),
-        )
-        await _close_provider(old_provider)
-        state.update(
-            {
-                "agent": agent,
-                "session": session,
-                "selector": selector,
-                "provider": provider,
-                "model_ref": str(session.metadata.get("cli_model_ref") or "").strip(),
-                "execution_profile": getattr(agent, "_execution_profile", None),
-                "reasoning_effort": getattr(agent, "_reasoning_effort", None),
-                "scheduler_mode": getattr(agent, "_scheduler_mode", None),
-            }
-        )
-        print(
-            f"已恢复会话: {session.id} (agent={agent.agent_info.name}, "
-            f"messages={len(agent.messages)})"
-        )
+        if resume and parts[1] == state["session"].id:
+            print("已经在该会话中。")
+            return True
+        try:
+            opened = await _open_agent_session(
+                workdir=workdir, session_id=parts[1] if resume else "",
+                requested_agent_name="" if resume else (parts[1] if len(parts) == 2 else state["selector"]),
+                model_ref="" if resume else state["model_ref"], title="",
+                execution_profile=None if resume else state["execution_profile"],
+                reasoning_effort=None if resume else state["reasoning_effort"],
+                scheduler_mode=None if resume else state["scheduler_mode"],
+                resume_required=resume, question_policy=state["question_policy"],
+            )
+        except CLIError as exc:
+            print(str(exc))
+            return True
+        old = dict(state)
+        state.update(_session_state(opened))
+        await _complete(_close_session(old))
+        print(f"已{'恢复' if resume else '创建'}会话: {state['session'].id}")
         return True
 
     print(f"未知命令: {raw}")
@@ -713,223 +652,468 @@ async def _handle_command(
     return True
 
 
-async def _interactive_loop(
-    *,
-    workdir: str,
-    state: dict[str, Any],
-    initial_prompt: str,
-    once: bool,
-    final_reply: Optional[_FinalReply] = None,
-) -> int:
-    if initial_prompt.strip():
-        print(f"\n你> {initial_prompt.strip()}\n")
-        try:
-            result = await state["agent"].run(initial_prompt)
-            _print_agent_reply(state["agent"].agent_info.name, result.content)
-            state["session"] = await _persist_session(
-                state["session"],
-                state["agent"],
-                last_user_message=initial_prompt,
-            )
-            if final_reply is not None:
-                final_reply.content = str(result.content or "")
-        except Exception as exc:
-            state["session"] = await _persist_session(
-                state["session"],
-                state["agent"],
-                last_user_message=initial_prompt,
-            )
-            print(f"\n运行失败: {exc}\n")
-            if final_reply is not None:
-                final_reply.error = f"运行失败: {exc}"
-            return 1
-        if once:
-            state["session"] = await _persist_session(
-                state["session"],
-                state["agent"],
-                mark_status="idle",
-            )
-            return 0
-
-    if once:
-        error = "`--once` / `--result-only` 需要配合 `--prompt` 或管道输入一起使用。"
-        print(error)
-        if final_reply is not None:
-            final_reply.error = error
-        return 2
-
-    save_history = _enable_readline_history(workdir)
-    _print_welcome(
-        workdir=workdir,
-        agent=state["agent"],
-        session=state["session"],
-        selector=state["selector"],
-        model_ref=str(state.get("model_ref") or "").strip(),
-    )
-
-    while True:
-        try:
-            raw = input("\n你> ").strip()
-            if save_history:
-                save_history()
-        except KeyboardInterrupt:
-            print("\n输入 /exit 退出，或继续输入下一条消息。")
-            continue
-        except EOFError:
-            print("\n收到 EOF，正在退出。")
-            break
-
-        if not raw:
-            continue
-
-        if raw.startswith("/"):
-            keep_running = await _handle_command(raw, workdir=workdir, state=state)
-            if not keep_running or state.get("should_exit"):
-                break
-            continue
-
-        try:
-            result = await state["agent"].run(raw)
-            _print_agent_reply(state["agent"].agent_info.name, result.content)
-            state["session"] = await _persist_session(
-                state["session"],
-                state["agent"],
-                last_user_message=raw,
-            )
-        except Exception as exc:
-            state["session"] = await _persist_session(
-                state["session"],
-                state["agent"],
-                last_user_message=raw,
-            )
-            print(f"\n运行失败: {exc}\n")
-
-    state["session"] = await _persist_session(
-        state["session"],
-        state["agent"],
-        mark_status="idle",
-    )
-    return 0
-
-
-async def _main_async(
-    args: argparse.Namespace, *, final_reply: Optional[_FinalReply] = None,
-    question_handler: Optional[TerminalQuestionHandler] = None,
-) -> int:
-    """加载配置与插件后执行一次性或交互式 CLI 会话。"""
-
-    from tcode_agent.mcp.manager_auto import MCPManager
-
-    workdir = args.workdir
-    # Keep normal CLI output focused on the model call and its reply. The
-    # manager remains verbose for non-CLI callers unless they opt out too.
-    os.environ["TCODE_CLI_SHOW_TOOL_INIT_LOGS"] = (
-        "1" if bool(getattr(args, "show_mcp_logs", False)) else "0"
-    )
-
-    if args.list_sessions:
-        await _list_sessions(workdir)
-        return 0
-
-    await _ensure_config_loaded(workdir)
-    await _ensure_plugins_loaded(workdir)
-
-    if args.list_agents:
-        try:
-            await _list_agents(workdir)
-        finally:
-            await MCPManager.close()
-        return 0
-
-    initial_prompt = str(args.prompt or "").strip()
-    if not initial_prompt and not sys.stdin.isatty():
-        initial_prompt = sys.stdin.read().strip()
-
-    question_handler = question_handler or TerminalQuestionHandler(sys.stdin, sys.stderr)
-    question_policy = normalize_question_policy(getattr(args, "question_policy", "ask"))
-    agent, session, selector, provider = await _open_agent_session(
-        workdir=workdir,
-        session_id=str(args.session_id or "").strip(),
-        requested_agent_name=str(args.agent or "").strip(),
-        model_ref=str(args.model or "").strip(),
-        title=str(args.title or "").strip(),
-        execution_profile=args.execution_profile,
-        reasoning_effort=args.reasoning_effort,
-        scheduler_mode=args.scheduler_mode,
-        resume_required=bool(args.resume),
-        question_handler=question_handler,
-        question_policy=question_policy,
-    )
-
-    state = {
-        "agent": agent,
-        "session": session,
-        "selector": selector,
-        "provider": provider,
-        "model_ref": str(session.metadata.get("cli_model_ref") or "").strip(),
+def _session_state(opened: tuple[Any, Any, str, Any]) -> dict[str, Any]:
+    agent, session, selector, _ = opened
+    return {
+        "agent": agent, "session": session, "selector": selector,
+        "model_ref": (session.metadata or {}).get("cli_model_ref", ""),
         "execution_profile": getattr(agent, "_execution_profile", None),
         "reasoning_effort": getattr(agent, "_reasoning_effort", None),
         "scheduler_mode": getattr(agent, "_scheduler_mode", None),
-        "should_exit": False,
-        "question_handler": question_handler,
-        "question_policy": question_policy,
     }
+
+
+async def _end_active_session(sid: str, status: str) -> None:
+    from .session.manager import SessionManager
+
+    current = await SessionManager.get(sid, **owner())
+    if current and current.status == "active":
+        await SessionManager.update(sid, **owner(), status=status, isolate=True)
+
+
+async def _close_session(state: dict[str, Any]) -> None:
     try:
-        return await _interactive_loop(
-            workdir=workdir,
-            state=state,
-            initial_prompt=initial_prompt,
-            once=bool(args.once or getattr(args, "result_only", False)),
-            final_reply=final_reply,
-        )
+        await state["agent"].close(close_shared_mcp=False)
     finally:
-        # Also close resources on a failed turn, before emitting a clean result.
-        await _close_provider(state["provider"])
-        await MCPManager.close()
+        await _end_active_session(state["session"].id, "idle")
 
 
-def main() -> int:
-    if len(sys.argv) > 1 and sys.argv[1] == "runtimes":
+async def _complete(action):
+    """Let an in-flight write or cleanup finish before releasing the workspace."""
+    task = asyncio.create_task(action)
+    interrupted = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+    result = task.result()
+    if interrupted is not None:
+        raise interrupted
+    return result
+
+
+async def _turn(state: dict[str, Any], turn: Turn, prompt: str, handler: Any,
+                receipt: Any = None) -> dict[str, Any]:
+    if receipt:
+        receipt.begin()
+    result = await turn.run(state["agent"], prompt, handler)
+    result["agent"] = state["agent"].agent_info.name
+
+    async def commit():
+        status = result["status"]
+        state["session"] = await _persist_session(
+            state["session"], state["agent"], last_user_message=prompt,
+            mark_status={"completed": "idle", "permission_denied": "blocked"}.get(status, status),
+        )
+        if receipt:
+            receipt.commit(result)
+
+    await _complete(commit())
+    return result
+
+
+async def _interactive_loop(args: argparse.Namespace, state: dict[str, Any], handler: Any) -> int:
+    if args.prompt:
+        print(f"\n你> {args.prompt}\n")
+        result = await _turn(state, Turn(state["session"].id, new_id()), args.prompt, handler)
+        _render_text(result, state["agent"].agent_info.name)
+        if result["status"] == "cancelled":
+            return 130
+    save_history = _enable_readline_history(args.workdir)
+    _print_welcome(workdir=args.workdir, agent=state["agent"], session=state["session"],
+                   selector=state["selector"], model_ref=state["model_ref"])
+    while True:
+        try:
+            args.reading_terminal = True
+            raw = input("\n你> ").strip()
+            if save_history:
+                save_history()
+        except EOFError:
+            break
+        finally:
+            args.reading_terminal = False
+        if not raw:
+            continue
+        if raw.startswith("/"):
+            if not await _handle_command(raw, workdir=args.workdir, state=state):
+                break
+            continue
+        result = await _turn(state, Turn(state["session"].id, new_id()), raw, handler)
+        _render_text(result, state["agent"].agent_info.name)
+        if result["status"] == "cancelled":
+            return 130
+    return 0
+
+
+def _admission_error(reason: str) -> CLIError:
+    hints = {
+        "owner_busy": "工作目录正被占用。可使用 --lock-timeout 等待，或通过 --gateway 连接已有服务。",
+        "reservation_conflict": "运行目录或配置与另一个实例重叠。请为各工作树使用独立的配置、环境文件和 MCP 路径。",
+        "configuration_changed": "已登记的配置路径发生变化。请使用原配置启动或按维护流程迁移。",
+        "unclean_shutdown": "上次运行未正常收尾。请按维护流程检查和恢复，不要删除登记或锁。",
+        "approval_missing": "已有运行数据缺少本机登记。请按维护流程核实来源后恢复。",
+    }
+    return CLIError(reason, f"{reason} · {hints.get(reason, '当前运行目录未获准启动。')}", "conflict")
+
+
+async def _close_local_services(previous: set) -> None:
+    from .mcp.manager_auto import MCPManager
+    from .plugins.manager import PluginManager
+    from .session.manager import SessionManager
+    from .skill.manager import SkillManager
+
+    # PluginManager shields its own loading task. Join it even if the client
+    # cancelled during startup, before surrendering the workspace lease.
+    async with contextlib.AsyncExitStack() as closing:
+        closing.callback(SessionManager.clear_projection_cache)
+        closing.callback(SkillManager.clear)
+        managers = {key: manager for key, manager in PluginManager._instances.items() if key not in previous}
+        for key, manager in managers.items():
+            closing.callback(PluginManager._instances.pop, key, None)
+            closing.push_async_callback(manager.unload_all, shutdown=True)
+        # Dispatch mcp.disconnect before unloading its listeners.
+        closing.push_async_callback(MCPManager.close)
+        for manager in managers.values():
+            for task in (manager._load_task, manager._ensure_task):
+                if task is not None:
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+
+@contextlib.asynccontextmanager
+async def local_runtime(args: argparse.Namespace):
+    """One lifespan at a time. Retry admission only, never retry the operation."""
+    from .maintenance import runtime
+    from .maintenance.paths import Blocked
+
+    deadline = time.monotonic() + args.lock_timeout
+    with contextlib.ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(runtime.running(args.workdir))
+                break
+            except Blocked as exc:
+                remaining = deadline - time.monotonic()
+                if str(exc) != "owner_busy" or remaining <= 0:
+                    raise _admission_error(str(exc)) from None
+                await asyncio.sleep(min(0.2, remaining))
+        # A controlled failure exits runtime.running normally. Storage errors,
+        # failed cleanup and unexpected exceptions keep the recovery guard.
+        error = None
+        try:
+            if not runtime.foreground_allowed() or not runtime.background_allowed():
+                raise CLIError("admission_closed", "当前实例未开放本地 Agent 调用。", "conflict")
+            from .session.manager import SessionManager
+            from .runtime.workspace_registry import registry_workspace
+            from .plugins.manager import PluginManager
+
+            with registry_workspace(args.workdir):
+                previous = set(PluginManager._instances)
+                SessionManager.clear_projection_cache()
+                try:
+                    yield
+                finally:
+                    await _complete(_close_local_services(previous))
+        except (CLIError, asyncio.CancelledError, KeyboardInterrupt) as exc:
+            if isinstance(exc, asyncio.CancelledError) and isinstance(exc.__cause__, Exception):
+                # A cancelled storage transaction can carry its failed write as cause.
+                raise exc.__cause__
+            error = exc
+    if error is not None:
+        raise error
+
+
+async def _setup(workdir: str) -> None:
+    from .providers.base import ProviderRequestError
+
+    try:
+        await _ensure_config_loaded(workdir)
+        await _ensure_plugins_loaded(workdir)
+    except (ValueError, ProviderRequestError) as exc:
+        raise CLIError("configuration_error", f"配置加载失败 ({type(exc).__name__})。", "failed") from None
+
+
+async def local_chat(args: argparse.Namespace, turn: Turn, handler: Any, *,
+                     create_only: bool = False) -> dict[str, Any]:
+    """Caller owns local_runtime. ACP also opens a real, persisted empty session."""
+    from .cli_turn import RunReceipt
+
+    existing = await find_session(args.workdir, turn.session_id,
+                                  required=args.resume, cli_only=args.acp)
+    if create_only and existing:
+        raise CLIError("session_conflict", "会话已存在。", "conflict")
+    receipt = RunReceipt(args, turn) if args.run_id else None
+    if receipt:
+        saved = receipt.lookup()
+        if saved is not None:
+            if existing is None:
+                raise CLIError("session_not_found", "原会话不存在，无法回放。")
+            return saved
+    await _setup(args.workdir)
+    opened = await _open_agent_session(
+        workdir=args.workdir, session_id=turn.session_id, requested_agent_name=args.agent,
+        model_ref=args.model, title=args.title, execution_profile=args.execution_profile,
+        reasoning_effort=args.reasoning_effort, scheduler_mode=args.scheduler_mode,
+        resume_required=args.resume, question_policy=args.question_policy,
+    )
+    state = _session_state(opened)
+    state["question_policy"] = args.question_policy
+    try:
+        if create_only:
+            return session_info(state["session"])
+        if not args.once:
+            code = await _interactive_loop(args, state, handler)
+            return turn.finish("cancelled" if code else "completed")
+        result = await _turn(state, turn, args.prompt, handler, receipt)
+        return result
+    finally:
+        await _complete(_close_session(state))
+
+
+async def _main_async(args: argparse.Namespace, turn: Turn, handler: Any) -> dict[str, Any]:
+    if args.gateway:
+        from .cli_gateway import Gateway
+
+        async with Gateway(args) as gateway:
+            if args.list_sessions:
+                return {"type": "sessions", "sessions": await gateway.list_sessions(), "exit_code": 0}
+            await gateway.check()
+            if args.resume:
+                await gateway.get_session(turn.session_id)
+            return await gateway.run(turn, args.prompt, handler)
+
+    args.workdir = _configure_environment(args.workdir)
+    os.environ["TCODE_CLI_SHOW_TOOL_INIT_LOGS"] = "1" if args.show_mcp_logs else "0"
+    async with local_runtime(args):
+        if args.list_sessions:
+            return {"type": "sessions", "sessions": [
+                session_info(row) for row in await sessions(args.workdir)
+            ], "exit_code": 0}
+        if args.list_agents:
+            await _setup(args.workdir)
+            from .agent.agents import BuiltinAgents
+
+            return {"type": "agents", "agents": [
+                {"name": item.name, "mode": item.mode.value, "description": item.description}
+                for item in BuiltinAgents.list() if not item.hidden
+            ], "exit_code": 0}
+        return await local_chat(args, turn, handler)
+
+
+def _render_text(result: dict[str, Any], agent: str = "agent", *, plain: bool = False) -> None:
+    if result["type"] == "sessions":
+        if not result["sessions"]:
+            print("当前 workdir 下还没有会话。")
+        for row in result["sessions"][:20]:
+            print(f"- {row['session_id']} | agent={row['agent']} | status={row['status']} | "
+                  f"updated={_format_ts(row['updated_at'])} | title={_shorten(row['title'], 36)}")
+        return
+    if result["type"] == "agents":
+        for row in sorted(result["agents"], key=lambda row: row["name"]):
+            print(f"- {row['name']} ({row['mode']}) {_shorten(row['description'], 70)}")
+        return
+    content = result.get("content", "")
+    if content and not (plain and result.get("error")):
+        if plain:
+            print(content, end="" if content.endswith("\n") else "\n")
+        else:
+            _print_agent_reply(result.get("agent", agent), content)
+    if result.get("error"):
+        print(result["error"], file=sys.stderr)
+    elif result["exit_code"]:
+        print(f"{result['status']} · session={result['session_id']}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def _protocol_output() -> Iterator[TextIO]:
+    """Only our writer inherits the original stdout, including across native calls."""
+    with contextlib.ExitStack() as stack:
+        try:
+            fd = os.dup(sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            output = sys.stdout
+        else:
+            output = stack.enter_context(os.fdopen(fd, "w", encoding="utf-8", newline="\n"))
+        with _suppress_console_output():
+            yield output
+
+
+def write_json(output: TextIO, value: dict[str, Any]) -> None:
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    try:
+        text.encode(getattr(output, "encoding", None) or "utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    print(text, file=output, flush=True)
+
+
+def _read_prompt() -> str:
+    # A host accidentally launching the default entry must not send the
+    # initialization frame to a model, even when it keeps stdin open.
+    first = sys.stdin.readline()
+    while first and not first.strip():
+        first = sys.stdin.readline()
+    if first.lstrip().startswith("{"):
+        try:
+            obj = json.loads(first)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            if isinstance(obj, dict) and obj.get("jsonrpc") == "2.0" and "method" in obj:
+                raise CLIError("acp_required", "收到 JSON-RPC 请求，请使用 benchthread acp。")
+    return (first + sys.stdin.read()).strip()
+
+
+def _parse(argv: list[str]) -> argparse.Namespace:
+    parser = _build_parser()
+    cmd = argv[0] if argv and argv[0] in {"exec", "acp"} else ""
+    if cmd == "exec":
+        parser.add_argument("text", nargs="?", help="Prompt text. Omit to read from stdin.")
+    args = parser.parse_args(argv[1:] if cmd else argv)
+    args.acp = args.acp or cmd == "acp"
+    args.machine = args.output_format in {"json", "stream-json", "jsonl"}
+    args.once = bool(cmd == "exec" or args.once or args.result_only or args.machine)
+    if not args.acp and not args.prompt and not sys.stdin.isatty() and not (
+        args.list_sessions or args.list_agents or args.maintenance_read_only
+    ):
+        args.once = True
+    args.reading_terminal = False
+    args.interrupted = 0
+    args.workdir = os.path.abspath(os.path.expanduser(args.workdir))
+    listed = args.list_sessions or args.list_agents
+    if args.lock_timeout is None:
+        args.lock_timeout = 10.0 if args.once or args.acp else 0.0
+    if not math.isfinite(args.lock_timeout) or args.lock_timeout < 0:
+        parser.error("--lock-timeout 需要非负秒数。")
+    if len(args.agent) > 200 or len(args.model) > 300:
+        parser.error("--agent 最长 200 字符，--model 最长 300 字符。")
+    if args.snapshot and not args.maintenance_read_only:
+        parser.error("--snapshot 仅用于 --maintenance-read-only。")
+    if args.maintenance_read_only and (args.acp or args.once or args.gateway or listed or args.prompt):
+        parser.error("维护检查不能与聊天、网关或列表命令一起使用。")
+    if args.acp and (args.once or args.prompt or args.session_id or args.run_id or args.resume
+                     or args.title or listed or args.output_format or args.question_policy != "ask"):
+        parser.error("acp 通过标准输入输出管理会话和交互，不接受单轮、自动确认或列表选项。")
+    if args.result_only and (args.machine or listed):
+        parser.error("--result-only 不能与 JSON 或列表一起使用。")
+    if listed and (cmd == "exec" or args.prompt or args.run_id or args.resume
+                   or (args.list_sessions and args.list_agents)):
+        parser.error("列表不能与执行请求一起使用。")
+    if (args.resume or args.run_id) and not args.session_id:
+        parser.error("--resume 和 --run-id 需要 --session-id。")
+    if args.run_id and not args.once:
+        parser.error("--run-id 仅适用于单轮命令。")
+    if args.session_id:
+        validate_id(args.session_id)
+    if args.run_id:
+        validate_id(args.run_id, "runId")
+    if bool(args.gateway) != bool(args.workspace_id):
+        parser.error("--gateway 和 --workspace-id 必须同时指定。")
+    if args.gateway:
+        if not (args.acp or args.once or args.list_sessions) or args.list_agents:
+            parser.error("网关支持 acp、单轮命令和 --list-sessions。")
+        if (args.agent not in {"", "build"} or args.title or args.question_policy != "ask"
+                or args.execution_profile not in {None, "fast", "standard", "deep", "orchestrated"}):
+            parser.error("网关仅支持默认 build、交互式问题策略和网关声明的执行配置。")
+    if args.maintenance_read_only or args.acp or listed:
+        return args
+    if getattr(args, "text", None) is not None:
+        if args.prompt:
+            parser.error("请只提供一个提示词。")
+        args.prompt = args.text
+    args.prompt = args.prompt.strip()
+    if not args.prompt and not sys.stdin.isatty():
+        args.prompt = _read_prompt()
+    if args.once and not args.prompt:
+        parser.error("单轮命令需要 --prompt、exec 提示词或非空管道输入。")
+    return args
+
+
+async def _dispatch(args: argparse.Namespace, turn: Turn, handler: Any, output: TextIO) -> dict[str, Any]:
+    task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+    previous = {}
+
+    def interrupt(number, _frame):
+        if args.interrupted:
+            return
+        args.interrupted = 128 + number
+        if args.reading_terminal:
+            raise KeyboardInterrupt
+        loop.call_soon_threadsafe(task.cancel)
+
+    try:
+        for number in (signal.SIGINT, signal.SIGTERM):
+            with contextlib.suppress(ValueError):
+                previous[number] = signal.signal(number, interrupt)
+        if args.acp:
+            from .acp.server import serve
+
+            await serve(args, output)
+            return turn.finish()
+        return await _main_async(args, turn, handler)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        return turn.finish("cancelled")
+    finally:
+        for number, old in previous.items():
+            signal.signal(number, old)
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "runtimes":
         from .external_harness.cli import main as runtimes_main
 
-        return runtimes_main(sys.argv[2:])
-    parser = _build_parser()
-    args = parser.parse_args()
-    if args.result_only and (args.list_agents or args.list_sessions):
-        parser.error("--result-only 不能与 --list-agents / --list-sessions 一起使用。")
-    _bootstrap_path()
-
+        return runtimes_main(argv[1:])
+    args = None
+    turn = Turn("", "")
     try:
-        from .maintenance import runtime
+        args = _parse(argv)
         if args.maintenance_read_only:
+            from .maintenance import runtime
             runtime.inspection(args.workdir, args.snapshot)
             return 0
-        if args.snapshot:
-            parser.error("--snapshot requires --maintenance-read-only")
-        args.workdir = _configure_environment(args.workdir)
-        with runtime.running(args.workdir), terminal_question_handler() as question_handler:
-            if args.result_only:
-                final_reply = _FinalReply()
-                with _suppress_console_output():
-                    exit_code = asyncio.run(_main_async(
-                        args, final_reply=final_reply, question_handler=question_handler,
-                    ))
-                if final_reply.error:
-                    print(final_reply.error, file=sys.stderr)
-                elif exit_code == 0:
-                    # Preserve the final Markdown text, without agent/log prefixes.
-                    print(final_reply.content, end="" if final_reply.content.endswith("\n") else "\n")
-                return exit_code
-            return asyncio.run(_main_async(args, question_handler=question_handler))
-    except KeyboardInterrupt:
-        print("\n已中断运行。", file=sys.stderr)
-        return 130
-    except FileNotFoundError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
+        turn = Turn(args.session_id or new_id(), args.run_id or new_id())
+        quiet = args.result_only or args.machine or args.acp
+        interactive = not (args.machine or args.acp or args.list_agents or args.list_sessions)
+        with (terminal_question_handler() if interactive else contextlib.nullcontext()) as handler, (
+            _protocol_output() if quiet else contextlib.nullcontext(sys.stdout)
+        ) as output:
+            if args.output_format in {"stream-json", "jsonl"}:
+                turn.emit = lambda event: write_json(output, event)
+            result = asyncio.run(_dispatch(args, turn, handler, output))
+    except CLIError as exc:
+        result = turn.fail(exc)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        result = turn.finish("cancelled")
+    except FileNotFoundError:
+        result = turn.finish("invalid_request", code="not_found", error="工作目录或所需文件不存在。")
     except Exception as exc:
-        print(f"tcode 启动失败: {exc}", file=sys.stderr)
-        return 1
+        from .maintenance.paths import Blocked
+        if isinstance(exc, Blocked):
+            result = turn.fail(_admission_error(str(exc)))
+        else:
+            result = turn.finish("failed", code="startup_error",
+                                 error=f"BenchThread 启动或收尾失败 ({type(exc).__name__})。")
+    if args and args.interrupted and result.get("status") not in {"failed", "conflict", "invalid_request"}:
+        result = turn.finish("cancelled", exit_code=args.interrupted)
+    acp = args.acp if args else (argv[:1] == ["acp"] or "--acp" in argv)
+    machine = args.machine if args else (
+        "--json" in argv or any(v in {"json", "stream-json", "jsonl"}
+            for i, v in enumerate(argv) if i > 0 and argv[i-1] == "--output-format")
+        or any(v in {"--output-format=json", "--output-format=jsonl", "--output-format=stream-json"}
+               for v in argv)
+    )
+    if acp:
+        if result.get("error"):
+            print(result["error"], file=sys.stderr)
+    elif machine:
+        write_json(sys.stdout, result)
+    elif not args or args.once or args.list_agents or args.list_sessions or result["exit_code"]:
+        _render_text(result, plain=bool(args and args.result_only))
+    return result["exit_code"]
 
 
 if __name__ == "__main__":

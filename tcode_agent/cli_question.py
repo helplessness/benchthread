@@ -22,6 +22,22 @@ class TerminalQuestionHandler:
     def _print(self, text: str = "", *, end: str = "\n") -> None:
         print(text, file=self.output, end=end, flush=True)
 
+    async def permission(self, tool_name: str, arguments: dict[str, Any]) -> bool:
+        """Permissions never inherit the question auto-confirm policy."""
+        async with self._lock:
+            self._print(f"\n工具请求授权 · {json.dumps(tool_name, ensure_ascii=False)}")
+            self._print(json.dumps(arguments, ensure_ascii=False, default=str))
+            if not self.interactive:
+                self._print("当前终端无法交互，已拒绝。")
+                return False
+            self._print("允许本次调用？[y/N] ", end="")
+            try:
+                answer = await asyncio.wait_for(self._readline(), timeout=300)
+            except (EOFError, OSError, TimeoutError, ValueError):
+                self._print("未收到明确授权，已拒绝。")
+                return False
+            return answer.strip().casefold() in {"y", "yes"}
+
     async def __call__(self, payload: dict[str, Any]) -> str:
         # Serialize concurrent question requests; only one question owns stdin.
         async with self._lock:

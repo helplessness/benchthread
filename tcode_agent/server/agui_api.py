@@ -38,7 +38,7 @@ from ..runtime.model_policy import (
     native_model_ids,
     resolve_runtime_model,
 )
-from ..session.manager import SessionManager
+from ..session.manager import SessionManager, SessionOwnerConflict
 from .agent_selection import normalize_primary_agent_name
 from .auth import CurrentUserContext, auth_required, require_current_user
 from .state import ServerState
@@ -81,9 +81,10 @@ def _enabled() -> None:
 
 
 def _identity(request: Request) -> tuple[CurrentUserContext, APIKeyPrincipal | None]:
-    user = require_current_user(request)
     principal = getattr(request.state, "agui_api_key", None)
-    return user, principal if isinstance(principal, APIKeyPrincipal) else None
+    if isinstance(principal, APIKeyPrincipal):
+        return principal.user, principal
+    return require_current_user(request), None
 
 
 def _authorize(
@@ -158,12 +159,19 @@ async def _ensure_session(
     workdir: Path,
 ) -> None:
     tcode = run_input.forwarded_props.tcode
-    session = await SessionManager.get(
-        run_input.thread_id,
-        tenant_id=user.tenant_id,
-        user_id=user.user_id,
-        workspace_id=tcode.workspace_id,
-    )
+    try:
+        session = await SessionManager.get(
+            run_input.thread_id, tenant_id=user.tenant_id, user_id=user.user_id,
+            workspace_id=tcode.workspace_id, reject_foreign=True,
+        )
+    except SessionOwnerConflict:
+        raise HTTPException(404, "Thread not found") from None
+    if run_input.require_existing_thread and session is None:
+        raise HTTPException(404, "Thread not found")
+    if (run_input.native_thread_only or run_input.require_existing_thread) and (
+        tcode.runtime_id != "tcode-native" or session is not None and not _native_thread(session, workdir)
+    ):
+        raise HTTPException(404, "Thread not found")
     if session is None:
         models = {tcode.runtime_id: tcode.model_id} if tcode.model_id else {}
         await SessionManager.create(
@@ -206,6 +214,78 @@ async def _ensure_session(
         )
 
 
+def _native_thread(session, directory: Path) -> bool:
+    metadata = session.metadata or {}
+    harness = metadata.get("harness")
+    return bool(
+        not session.parent_id and not SessionManager.is_archived_session(session)
+        and metadata.get("transport") == "ag-ui" and isinstance(harness, dict)
+        and harness.get("runtime_id") == "tcode-native" and session.workdir
+        and Path(session.workdir).resolve() == directory.resolve()
+    )
+
+
+def _thread_access(request: Request, workspace_id: str, *, write: bool = False):
+    _enabled()
+    user, principal = _identity(request)
+    if (not workspace_id or workspace_id in {".", ".."} or len(workspace_id) > 128
+            or any(c in workspace_id for c in ("/", "\\", "\0"))):
+        raise HTTPException(422, "Invalid workspaceId")
+    scopes = ("runs:create", "runtimes:execute") if write else ("threads:read",)
+    for scope in scopes:
+        _authorize(principal, scope=scope, workspace_id=workspace_id, runtime_id="tcode-native")
+    if write:
+        _rate_limit(user, principal, action="write", env_name="TCODE_AGUI_WRITES_PER_MINUTE", default=120)
+    else:
+        _rate_limit(user, principal, action="read", env_name="TCODE_AGUI_READS_PER_MINUTE", default=300)
+    return user, _workspace_path(user, workspace_id)
+
+
+@router.get("/threads")
+async def list_threads(request: Request, workspaceId: str, check: bool = False):
+    """Expose only top-level native AG-UI threads, never arbitrary web sessions."""
+    from ..cli_turn import session_info
+
+    user, directory = _thread_access(request, workspaceId)
+    if check:
+        _, principal = _identity(request)
+        for scope in ("runs:create", "runs:cancel", "runtimes:execute"):
+            _authorize(principal, scope=scope, workspace_id=workspaceId, runtime_id="tcode-native")
+        return {"workspaceId": workspaceId, "runtimeId": "tcode-native"}
+    rows = await SessionManager.list(
+        include_archived=False, tenant_id=user.tenant_id, user_id=user.user_id, workspace_id=workspaceId,
+    )
+    return {"threads": [session_info(s) for s in sorted(rows, key=lambda s: s.last_active_at, reverse=True)
+                        if _native_thread(s, directory)]}
+
+
+@router.get("/threads/{thread_id}")
+async def get_thread(thread_id: str, request: Request, workspaceId: str):
+    from ..cli_turn import session_info, transcript
+
+    user, directory = _thread_access(request, workspaceId)
+    row = await SessionManager.get(
+        thread_id, tenant_id=user.tenant_id, user_id=user.user_id, workspace_id=workspaceId,
+    )
+    if not row or not _native_thread(row, directory):
+        raise HTTPException(404, "Thread not found")
+    return {**session_info(row), "messages": transcript(row)}
+
+
+@router.post("/threads", status_code=201)
+async def create_thread(request: Request, workspaceId: str):
+    user, directory = _thread_access(request, workspaceId, write=True)
+    sid = str(uuid.uuid4())
+    await _ensure_session(
+        RunAgentInput(threadId=sid, runId=str(uuid.uuid4()),
+                      forwardedProps={"tcode": {"workspaceId": workspaceId}}),
+        user=user, workdir=directory,
+    )
+    await SessionManager.update(sid, tenant_id=user.tenant_id, user_id=user.user_id,
+                                workspace_id=workspaceId, status="idle", isolate=True)
+    return {"sessionId": sid}
+
+
 @router.get("/agents")
 async def list_agents(request: Request):
     _enabled()
@@ -216,7 +296,7 @@ async def list_agents(request: Request):
         "agents": [
             {
                 "id": "default",
-                "name": "TCode",
+                "name": "BenchThread",
                 "defaultRuntimeId": "tcode-native",
                 "protocol": "AG-UI",
                 "protocolVersion": "0.0.59",
@@ -236,7 +316,7 @@ async def get_agent(agent_id: str, request: Request):
     backend = agent_backend_registry.get("tcode-native")
     return {
         "id": "default",
-        "name": "TCode",
+        "name": "BenchThread",
         "defaultRuntimeId": "tcode-native",
         "protocol": "AG-UI",
         "protocolVersion": "0.0.59",
@@ -308,7 +388,7 @@ async def list_runtimes(request: Request, includeModels: bool = False, workspace
         "runtimes": [
             {
                 "runtimeId": "tcode-native",
-                "displayName": "TCode Native",
+                "displayName": "BenchThread Native",
                 "available": True,
                 "enabled": True,
                 "release": "stable",
@@ -535,12 +615,27 @@ async def run_agent(agent_id: str, payload: RunAgentInput, request: Request):
     )
 
 
+def _can_access_run(principal: APIKeyPrincipal | None, owner_key: str, sid: str, rid: str,
+                    workspace_id: str = "") -> bool:
+    """For scoped keys only, derive authority from the stored run, never the request body."""
+    if not principal or not (principal.workspace_ids or principal.allowed_runtime_ids):
+        return True
+    if principal.workspace_ids and workspace_id and workspace_id not in principal.workspace_ids:
+        return False
+    row = run_coordinator.store.get(owner_key, sid, rid)
+    return bool(row and (not workspace_id or row["workspace_id"] == workspace_id)
+                and (not principal.workspace_ids or row["workspace_id"] in principal.workspace_ids)
+                and (not principal.allowed_runtime_ids or row["runtime_id"] in principal.allowed_runtime_ids))
+
+
 @router.post("/runs/{run_id}/cancel")
 async def cancel_run(run_id: str, payload: CancelRunBody, request: Request):
     _enabled()
     user, principal = _identity(request)
     _authorize(principal, scope="runs:cancel")
     _rate_limit(user, principal, action="write", env_name="TCODE_AGUI_WRITES_PER_MINUTE", default=120)
+    if not _can_access_run(principal, f"{user.tenant_id}:{user.user_id}", payload.thread_id, run_id):
+        raise HTTPException(404, "Active run not found")
     cancelled = await run_coordinator.cancel(
         owner_key=f"{user.tenant_id}:{user.user_id}",
         session_id=payload.thread_id,
@@ -557,11 +652,13 @@ async def list_interactions(request: Request, threadId: str = ""):
     user, principal = _identity(request)
     _authorize(principal, scope="threads:read")
     _rate_limit(user, principal, action="read", env_name="TCODE_AGUI_READS_PER_MINUTE", default=300)
-    return {
-        "interactions": interaction_store.list_pending(
-            owner_key=f"{user.tenant_id}:{user.user_id}", session_id=threadId
+    owner_key = f"{user.tenant_id}:{user.user_id}"
+    pending = interaction_store.list_pending(owner_key=owner_key, session_id=threadId)
+    return {"interactions": [
+        item for item in pending if _can_access_run(
+            principal, owner_key, item["session_id"], item["origin_run_id"], item["workspace_id"],
         )
-    }
+    ]}
 
 
 @router.post("/interactions/{interaction_id}/resolve")
@@ -574,6 +671,13 @@ async def resolve_interaction(
     user, principal = _identity(request)
     _authorize(principal, scope="runs:create")
     _rate_limit(user, principal, action="write", env_name="TCODE_AGUI_WRITES_PER_MINUTE", default=120)
+    if principal and (principal.workspace_ids or principal.allowed_runtime_ids):
+        owner_key = f"{user.tenant_id}:{user.user_id}"
+        item = interaction_store.get(interaction_id, owner_key=owner_key)
+        if not item or not _can_access_run(
+            principal, owner_key, item["session_id"], item["origin_run_id"], item["workspace_id"],
+        ):
+            raise HTTPException(404, "Interaction not found")
     try:
         status, interaction = interaction_store.resolve(
             interaction_id,

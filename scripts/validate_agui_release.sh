@@ -5,15 +5,23 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_DIR"
 PYTHON_BIN="${PYTHON_BIN:-python}"
 
+"$PYTHON_BIN" -B scripts/public_release.py --tree HEAD
 "$PYTHON_BIN" scripts/generate_web_protocol.py --check
-if [[ -f tests/test_protocol_v2.py ]]; then
-  "$PYTHON_BIN" -m pytest -q \
-    tests/test_protocol_v2.py \
-    tests/test_agui_gateway.py \
-    tests/test_external_harness.py \
-    tests/test_harness_sdk.py
-else
-  echo "未安装本机 Python 回归套件；继续执行公开构建与发布校验。"
+"$PYTHON_BIN" scripts/dsh.py contracts --check
+PYTHONPATH="$PROJECT_DIR:$PROJECT_DIR/examples/harness-adapter${PYTHONPATH:+:$PYTHONPATH}" \
+  "$PYTHON_BIN" -m pytest -q tests/p0/test_dsh.py examples/harness-adapter/tests/test_adapter.py
+
+# The additional local suite is not distributed. Do not silently skip a partial installation.
+local_tests=(tests/test_protocol_v2.py tests/test_agui_gateway.py tests/test_external_harness.py tests/test_harness_sdk.py)
+missing=()
+for file in "${local_tests[@]}"; do
+  [[ -f "$file" ]] || missing+=("$file")
+done
+if (( ${#missing[@]} == 0 )); then
+  "$PYTHON_BIN" -m pytest -q "${local_tests[@]}"
+elif (( ${#missing[@]} < ${#local_tests[@]} )); then
+  printf '本地回归套件不完整，缺少 %s\n' "${missing[@]}" >&2
+  exit 1
 fi
 
 npm --prefix packages/tcode-agui-client ci
@@ -31,6 +39,7 @@ npm --prefix web run check:protocol-types
 npm --prefix web test
 npm --prefix web run build
 diff -qr -x .DS_Store web/dist tcode_agent/server/static
+"$PYTHON_BIN" -B scripts/public_release.py --directory web/dist
 
 release_dir="$(mktemp -d)"
 trap 'rm -rf "$release_dir"' EXIT
