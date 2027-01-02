@@ -5,17 +5,24 @@ const os = require('node:os');
 const path = require('node:path');
 const { desktopAssets, backendEnvironment, startBackend, validateReady, isLocalNavigation, isExternalLink } = require('../backend.cjs');
 
+test('job viewer opt-out reaches the desktop without enabling general MCP Apps', () => {
+  assert.equal(backendEnvironment({TCODE_MCP_APPS_ENABLED: '0'}).TCODE_MCP_APPS_ENABLED, '0');
+  assert.equal(backendEnvironment({TCODE_MCP_APPS_ENABLED: '1'}).TCODE_MCP_APPS_ENABLED, undefined);
+});
+
 test('one desktop build survives replacing local lazy imports and only owns its temporary copy', t => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'bt-web-test-'));
   t.after(() => fs.rmSync(project, { recursive: true, force: true }));
   const web = path.join(project, 'web', 'dist');
   for (const folder of ['assets', 'vendor']) fs.mkdirSync(path.join(web, folder), {recursive:true});
-  for (const file of ['desktop.html', 'index.html', 'molstar.html', 'assets/old.js', 'vendor/lib.js'])
+  for (const file of ['desktop.html', 'index.html', 'molstar.html', 'phone.html', 'assets/old.js', 'vendor/lib.js'])
     fs.writeFileSync(path.join(web, file), 'old');
   const build = desktopAssets(project, project, false);
   assert.notEqual(build.directory, web);
   fs.unlinkSync(path.join(web, 'assets/old.js'));
   fs.writeFileSync(path.join(web, 'index.html'), 'next');
+  fs.writeFileSync(path.join(web, 'phone.html'), 'next');
+  assert.equal(fs.readFileSync(path.join(build.directory, 'phone.html'), 'utf8'), 'old');
   assert.equal(fs.readFileSync(path.join(build.directory, 'assets/old.js'), 'utf8'), 'old');
   assert.equal(fs.readFileSync(path.join(build.directory, 'index.html'), 'utf8'), 'old');
   build.clean();
@@ -28,6 +35,27 @@ test('one desktop build survives replacing local lazy imports and only owns its 
     assert.throws(() => desktopAssets(project, project, false), /异常文件/);
     assert.deepEqual(fs.readdirSync(project), ['web']);
   }
+});
+
+test('desktop forwards explicit research pack switches without opting in or passing secrets', () => {
+  const flags = {TCODE_RESEARCH_PACK_ENABLED: '1', TCODE_RESEARCH_PACK_IMPORT_ENABLED: '0'};
+  assert.deepEqual(backendEnvironment({...flags, TCODE_RESEARCH_PACK_SECRET: 'private'}), flags);
+  assert.deepEqual(backendEnvironment({}), {});
+});
+
+test('desktop passes the same compaction switches and limits without forwarding arbitrary variables', () => {
+  const vars = {
+    TCODE_CONTEXT_COMPACTION_ENABLED: 'false', TCODE_COMPACTION_AUTO: 'false',
+    TCODE_COMPACTION_MODEL_CONTEXT_LIMIT: '24000', TCODE_COMPACTION_BUFFER_TOKENS: '1200',
+    TCODE_COMPACTION_RECENT_KEEP_MESSAGES: '4', TCODE_OPENAI_MAX_INPUT_CHARS: '140000',
+    TCODE_OUTCOME_GUARD: '1', TCODE_OUTCOME_INTENT_PLANNER_ENABLED: '1',
+    TCODE_OUTCOME_PLANNER_TIMEOUT_SECONDS: '20', TCODE_OUTCOME_VALIDATOR_TIMEOUT_SECONDS: '180',
+    TCODE_DETERMINISTIC_VERIFIER_ENABLED: '1', TCODE_EXPOSE_OUTCOME_VALIDATION: '1',
+  };
+  const env = backendEnvironment({...vars, TCODE_COMPACTION_UNRECOGNIZED: 'private', TCODE_OUTCOME_PRIVATE: 'private'});
+  for (const [key, value] of Object.entries(vars)) assert.equal(env[key], value);
+  assert.equal(env.TCODE_COMPACTION_UNRECOGNIZED, undefined);
+  assert.equal(env.TCODE_OUTCOME_PRIVATE, undefined);
 });
 
 test('readiness only accepts a valid loopback port and current protocol', () => {

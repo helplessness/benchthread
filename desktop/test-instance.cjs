@@ -36,9 +36,34 @@ function createTestRun(temp, inherited) {
   };
 }
 
+// Keep a preview across restarts only when its launcher opts in. Never adopt an existing
+// desktop, repository, or user directory as a new preview.
+function subscriptionPreview(folder) {
+  if (!path.isAbsolute(folder)) throw Error('订阅体验目录须为绝对路径');
+  const root = path.resolve(folder);
+  const marker = path.join(root, 'test-instance.json');
+  const existing = fs.lstatSync(root, {throwIfNoEntry: false});
+  if (!existing) {
+    fs.mkdirSync(root, {mode: 0o700});
+    fs.writeFileSync(marker, JSON.stringify({isolated:true, subscriptionPreview:true, createdAt:new Date().toISOString()}),
+      {mode:0o600, flag:'wx'});
+  } else {
+    const info = fs.lstatSync(marker, {throwIfNoEntry:false});
+    if (!existing.isDirectory() || !info?.isFile() || info.size > 2000 ||
+        (process.getuid && (existing.uid !== process.getuid() || existing.mode & 0o077))) {
+      throw Error('仅允许使用独立的订阅体验目录');
+    }
+    const data = JSON.parse(fs.readFileSync(marker, 'utf8'));
+    if (data.isolated !== true || data.subscriptionPreview !== true) throw Error('订阅体验目录标记不符');
+  }
+  return fs.realpathSync(root);
+}
+
 // A fresh profile, not a copy of the normal account or developer configuration.
-function createTestInstance(temp, inherited) {
-  const root = fs.mkdtempSync(path.join(inherited.TCODE_DESKTOP_TEST_RUN_DIR || temp, 'tcode-isolated-'));
+function createTestInstance(temp, inherited, {previewClients = false} = {}) {
+  const preview = previewClients && inherited.TCODE_SUBSCRIPTION_PREVIEW_DIR;
+  const root = preview ? subscriptionPreview(preview)
+    : fs.mkdtempSync(path.join(inherited.TCODE_DESKTOP_TEST_RUN_DIR || temp, 'tcode-isolated-'));
   fs.chmodSync(root, 0o700);
   const environment = {};
   for (const key of ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'USER', 'LOGNAME', 'SystemRoot', 'WINDIR']) {
@@ -46,12 +71,40 @@ function createTestInstance(temp, inherited) {
   }
   // Libraries using home/XDG defaults must not read or write the real profile.
   const home = path.join(root, 'home');
-  fs.mkdirSync(home, { mode: 0o700 });
-  fs.writeFileSync(path.join(root, 'test-instance.json'), JSON.stringify({ isolated: true, createdAt: new Date().toISOString() }), { mode: 0o600 });
+  fs.mkdirSync(home, { mode: 0o700, recursive: true });
+  if (!fs.lstatSync(home).isDirectory()) throw Error('独立主目录不能为符号链接');
+  if (!preview) fs.writeFileSync(path.join(root, 'test-instance.json'), JSON.stringify({ isolated: true, createdAt: new Date().toISOString() }), { mode: 0o600 });
   Object.assign(environment, {
     HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), XDG_CACHE_HOME: path.join(home, '.cache'),
     TCODE_DESKTOP_TEST_INSTANCE: '1', TCODE_DESKTOP_FIXTURE_DIR: path.join(root, 'fixture-config'),
   });
+  if (process.platform === 'win32') {
+    Object.assign(environment, { USERPROFILE: home, APPDATA: path.join(home, 'AppData/Roaming'),
+      LOCALAPPDATA: path.join(home, 'AppData/Local'), TEMP: path.join(home, 'Temp'), TMP: path.join(home, 'Temp') });
+    for (const key of ['APPDATA', 'LOCALAPPDATA', 'TEMP']) fs.mkdirSync(environment[key], {recursive: true});
+  }
+  if (previewClients) {
+    // Deliberate preview only. Forward locations, never provider keys, configs or a previous grant.
+    const userHome = inherited.USERPROFILE || inherited.HOME;
+    const data = inherited.XDG_DATA_HOME || (userHome && path.join(userHome, '.local/share'));
+    const paths = {
+      TCODE_GO_CLI_DB: inherited.TCODE_GO_CLI_DB || (data && path.join(data, 'opencode/opencode.db')),
+      TCODE_CLIENT_LOGIN_HOME: inherited.TCODE_CLIENT_LOGIN_HOME || userHome,
+      CODEX_HOME: inherited.CODEX_HOME || (userHome && path.join(userHome, '.codex')),
+      TCODE_CLIENT_BIN_DIR: inherited.TCODE_CLIENT_BIN_DIR,
+      TCODE_CODEX_BIN: inherited.TCODE_CODEX_BIN,
+      TCODE_OPENCODE_BIN: inherited.TCODE_OPENCODE_BIN,
+    };
+    for (const [name, location] of Object.entries(paths)) {
+      if (location && path.isAbsolute(location)) environment[name] = location;
+    }
+    if (userHome && path.isAbsolute(userHome)) {
+      const bins = ['.local/bin', '.opencode/bin', '.lmstudio/bin', '.bun/bin', '.npm-global/bin'];
+      if (process.platform === 'win32') bins.push('scoop/shims', 'AppData/Roaming/npm');
+      environment.PATH = [environment.PATH, ...bins.map(dir => path.join(userHome, dir))].filter(Boolean).join(path.delimiter);
+    }
+    environment.TCODE_EXTERNAL_HARNESSES_ENABLED = '0';
+  }
   return { root, environment };
 }
 

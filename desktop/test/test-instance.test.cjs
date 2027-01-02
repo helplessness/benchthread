@@ -74,3 +74,39 @@ test('isolated desktops never import the login profile or bootstrap settings', t
   assert.equal(Object.keys(fixture.environment).filter(k => /LOGIN|BOOTSTRAP|AUTH/.test(k)).length, 0);
   assert.equal(fs.existsSync(path.join(fixture.root, 'runtime')), false);
 });
+
+test('subscription preview only keeps client locations and its own grants across restarts', t => {
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tc-sub-preview-')));
+  t.after(() => fs.rmSync(temp, {recursive:true, force:true}));
+  const preview = path.join(temp, 'preview');
+  const settings = {
+    TCODE_SUBSCRIPTION_PREVIEW_DIR: preview, HOME: path.join(temp, 'host'),
+    TCODE_GO_CLI_DB: path.join(temp,'go.sqlite'), CODEX_HOME: path.join(temp,'cli'),
+    TCODE_CLIENT_BIN_DIR: path.join(temp, 'bin'), TCODE_CLIENT_LOGIN_HOME: path.join(temp, 'login'),
+    TCODE_OPENCODE_BIN: './opencode',
+    OPENAI_API_KEY: 'never', TCODE_GO_PROFILE: '/prior', TCODE_GO_KEY_FILE: '/credential',
+    TCODE_CONFIG_ROOT: '/prior', TCODE_DESKTOP_RUNTIME: '/prior', TCODE_HARNESS_ALLOWED_RUNTIME_IDS:'codex',
+  };
+  const ordinary = createTestInstance(temp, settings);
+  assert.notEqual(ordinary.root, preview);
+  assert(!ordinary.environment.TCODE_GO_CLI_DB && !ordinary.environment.CODEX_HOME && !ordinary.environment.TCODE_CLIENT_LOGIN_HOME);
+  const first = createTestInstance(temp, settings, {previewClients:true});
+  assert.equal(first.root, preview);
+  for (const k of ['TCODE_GO_CLI_DB', 'CODEX_HOME', 'TCODE_CLIENT_BIN_DIR', 'TCODE_CLIENT_LOGIN_HOME']) {
+    assert.equal(first.environment[k], settings[k]);
+  }
+  for (const k of ['TCODE_OPENCODE_BIN','OPENAI_API_KEY','TCODE_GO_KEY_FILE','TCODE_GO_PROFILE',
+    'TCODE_CONFIG_ROOT','TCODE_DESKTOP_RUNTIME','TCODE_HARNESS_ALLOWED_RUNTIME_IDS']) {
+    assert.equal(first.environment[k], undefined);
+  }
+  assert.equal(first.environment.TCODE_EXTERNAL_HARNESSES_ENABLED, '0');
+  assert.equal(first.environment.HOME, path.join(preview, 'home'));
+  const saved = path.join(preview, 'keep');
+  fs.writeFileSync(saved, 'retained');
+  assert.equal(createTestInstance(temp, settings, {previewClients:true}).root, first.root);
+  assert.equal(fs.readFileSync(saved, 'utf8'), 'retained');
+  for (const other of [temp, ordinary.root, 'relative']) {
+    assert.throws(() => createTestInstance(temp, {...settings, TCODE_SUBSCRIPTION_PREVIEW_DIR: other},
+      {previewClients:true}), /订阅体验目录/);
+  }
+});

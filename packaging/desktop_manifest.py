@@ -46,7 +46,7 @@ def _payload(sdk, web, templates):
     modules = _inventory(sdk, modules=True)
     _check(set(REQUIRED) <= modules.keys(), "incomplete file SDK")
     assets = _inventory(web)
-    _check({"desktop.html", "index.html"} <= assets.keys(), "missing Web entry")
+    _check({"desktop.html", "index.html", "molstar.html", "phone.html"} <= assets.keys(), "missing Web entry")
     return {"modules": modules, "web": assets, "templates": _inventory(templates)}
 
 
@@ -98,6 +98,8 @@ def inspect_bundle():
     _check(getattr(sys, "frozen", False), "expected installed backend")
     root, exe = Path(sys._MEIPASS).resolve(), Path(sys.executable).resolve()
     expected = verify_runtime(root, exe)
+    # Startup imports the site provider before the backend can report ready.
+    import tcode_agent.providers.site  # noqa: F401
     from tcode_agent.artifact_sdk import sdk
 
     package = sdk()

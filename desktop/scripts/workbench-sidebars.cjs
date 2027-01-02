@@ -270,7 +270,7 @@ module.exports = async function exerciseSidebars({win,wc,run,until,box,visible,c
   assert.ok(await run(()=>document.activeElement===document.querySelector('.companion-tab[data-active=true] button')));
   console.log('PASS find, close adjacent and reopen');
   await click('.side-chat-trigger');
-  const draft = '.side-chat-panel .side-chat-composer textarea';
+  const draft = '.side-chat-panel [data-side-composer] textarea';
   await field(draft,'未发送草稿 1234');
   await click('.companion-tab[data-active=true] .companion-tab-close[data-delete=true]');
   await visible('dialog[open].feedback-dialog','删除侧聊');
@@ -312,7 +312,7 @@ module.exports = async function exerciseSidebars({win,wc,run,until,box,visible,c
   await key('Enter');
   await visible(draft);
   await delay(240);
-  assert.ok((await visible('.side-chat-composer .composer-tools-right')).inside,'Side chat actions clipped in landscape');
+  assert.ok((await visible('[data-side-composer] .composer-tools-right')).inside,'Side chat actions clipped in landscape');
   await capture('sidebar-landscape');
   console.log('PASS mobile navigation, skill picker and short window composer');
 

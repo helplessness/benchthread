@@ -25,7 +25,7 @@ function describe(origin, data) {
     registration: data.registration, refreshReceipt: data.refresh_receipt === 1 };
 }
 
-function connections({ root, profile, secure, open, confirm, confirmTrust, studio, official = OFFICIAL,
+function connections({ root, profile, secure, open, confirm, confirmTrust, studio, official = OFFICIAL, cloudWorkspace,
   pools = new Map(), send = transport(root, { pools }), storage = store(root, profile, secure), clock = now }) {
   const rows = new Map(storage.load().map(row => [row.id, row]));
   const drafts = new Map();
@@ -107,7 +107,16 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
     vaultReady = storage.available();
     return vaultReady;
   }
-  const snapshot = () => ({ sites: [...rows.values()].map(summary), secure: vaultReady === true, official: officialUrl || '' });
+  const cloud = () => {
+    const current = !closed && cloudWorkspace?.();
+    return current && !rows.has(current.row.id) ? current : undefined;
+  };
+  const snapshot = () => {
+    const extra = cloud();
+    const sites = [...rows.values()].map(summary);
+    if (extra) sites.unshift(extra.summary);
+    return { sites, secure: vaultReady === true, official: officialUrl || '' };
+  };
 
   async function verify(row, guard = signal, interactive = false) {
     unique(row);
@@ -422,14 +431,15 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
     return { ...snapshot(), unconfirmed };
   }
 
-  async function mount(row, expected) {
+  async function mount(row, expected, managed) {
+    const channel = managed?.channel || inference;
     const id = row.id;
     const valid = () => {
-      const next = rows.get(id);
+      const next = managed ? cloud()?.row : rows.get(id);
       // A login attempt is not a change of identity. Keep the verified
       // frame mounted until replacement commits. pageAccess pauses traffic.
       return !closed && next && (next.live || renewing.has(next)) &&
-        inference.binding(next) === expected;
+        channel.binding(next) === expected && (!managed || next.live.expires > clock());
     };
     expect(studio && valid(), invalid);
     if (pending.has(id)) throw new SiteError('正在核对站点账号，请稍后重试', 503);
@@ -437,10 +447,11 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
     if (previous) return previous.origin;
     if (openingPages.has(expected)) return openingPages.get(expected);
     const open = (async () => {
-      const authorize = guard => inference.pageAccess(id, expected, guard);
+      const authorize = guard => channel.pageAccess(id, expected, guard);
       await authorize(signal);
       const page = await require('./studio-page.cjs').createPage({
-        root, ...studio(), station: row.origin, binding: expected, authorize, valid, sharedPools: pools,
+        root: managed?.root || root, ...studio(), station: row.origin, binding: expected,
+        authorize, valid, sharedPools: pools, localFixture: !!managed?.localFixture,
       });
       if (!valid()) { page.close(); throw new SiteError(invalid); }
       discardPage(id);
@@ -461,7 +472,12 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
       probeVault();
       return { ...snapshot(), candidate };
     }
+    const managed = id && cloud()?.row.id === id ? cloud() : undefined;
     if (action === 'check') {
+      if (managed) {
+        if (!payload.binding || payload.binding === managed.summary.binding) await managed.check();
+        return snapshot();
+      }
       const selected = id ? [rows.get(id)].filter(Boolean) : [...rows.values()];
       // A denied/locked vault stays quiet until the user selects a site
       // and explicitly retries. Do not erase the saved binding on denial.
@@ -477,10 +493,11 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
       }));
       return snapshot();
     }
-    const row = rows.get(id) || drafts.get(id);
+    const row = managed?.row || rows.get(id) || drafts.get(id);
     expect(row, invalid);
+    if (managed) expect(['mount', 'release', 'workspace'].includes(action), invalid);
     if (action === 'mount') {
-      const page = await mount(row, payload.binding);
+      const page = await mount(row, payload.binding, managed);
       return { ...snapshot(), page };
     }
     if (action === 'release') {
@@ -494,8 +511,8 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
     if (action === 'workspace') {
       // workspace() validates the binding and uses the same authorization gate
       // as page reads. A pending account choice is a pause, not a revocation.
-      expect(rows.get(id) === row, invalid);
-      const workspace = await inference.workspace(payload);
+      expect(managed || rows.get(id) === row, invalid);
+      const workspace = await (managed?.channel || inference).workspace(payload);
       if (rows.get(id) === row && !row.offline) workspaceSeen.set(row, clock());
       return { ...snapshot(), workspace };
     }
@@ -537,7 +554,7 @@ function connections({ root, profile, secure, open, confirm, confirmTrust, studi
   const inference = relay({
     rows, signal, summary, send, check, clock, profile, renewing: row => renewing.has(row),
   });
-  return { act, close, inference, pages, closePages };
+  return { act, close, inference, pages, closePages, discardPage };
 }
 
 module.exports = { connections, describe };

@@ -69,14 +69,12 @@ def _configure_local_web():
 
 def _configure_job_protocol(stack, args, workdir):
     from ..mcp.manager_auto import MCPManager
-    from ..runtime.tracker_token import ensure_tracker_token
+    from ..runtime.tracker_token import TOKEN_ENV, ensure_tracker_token
     from .managed_job_protocol import (
-        async_enabled, bridge_worker_environment, configured_bridge_gateway, enabled_flag, external_entry,
-        has_gateway_address, loopback_web, managed_job_protocol, read_config, stop_child,
+        async_enabled, configured_bridge_gateway, enabled_flag, external_entry,
+        has_gateway_address, loopback_web, managed_job_protocol, managed_web_bridge, read_config,
     )
-    import subprocess
-
-    from ..maintenance.runtime import background_allowed, child_options
+    from ..maintenance.runtime import background_allowed
     if args.local or not background_allowed():
         return False
     try:
@@ -110,13 +108,10 @@ def _configure_job_protocol(stack, args, workdir):
             tracker_host = "[::1]" if args.host == "::1" else "127.0.0.1"
             os.environ.update(TCODE_ASYNC_EXECUTION_MODE="bridge", TCODE_PROXY_SUBMIT_MODE="bridge",
                               TCODE_ASYNC_WATCHER_ENABLED="1", TCODE_TRACKER_API_BASE=f"http://{tracker_host}:{args.port}")
-            ensure_tracker_token()
-            child = subprocess.Popen([sys.executable, "-m", "tcode_agent.runtime.bridge_worker"],
-                                     stdin=subprocess.PIPE, **child_options(bridge_worker_environment()))
-            started.callback(stop_child, child)
-            marker = Path(workdir) / ".tcode/job-protocol/web-bridge.pid"
-            marker.write_text(str(os.getpid()))
-            started.callback(marker.unlink, missing_ok=True)
+            # The owner has already reserved its paths. Do not turn an implicit
+            # token path into a new override when the Bridge inherits that lease.
+            os.environ[TOKEN_ENV] = ensure_tracker_token(dict(os.environ))
+            started.enter_context(managed_web_bridge(Path(workdir)))
             stack.enter_context(started.pop_all())
             return True
     except (OSError, ValueError, RuntimeError):
@@ -125,7 +120,7 @@ def _configure_job_protocol(stack, args, workdir):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="TCode Agent Web Server",
+        description="BenchThread Agent Web Server",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -251,7 +246,7 @@ def _run(args, workdir):
     static_dir = create_static_dir()
 
     print("=" * 60)
-    print("TCode Agent Web Server")
+    print("BenchThread Agent Web Server")
     print("=" * 60)
     print(f"  Host:       {args.host}")
     print(f"  Port:       {args.port}")

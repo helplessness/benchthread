@@ -1,7 +1,10 @@
+#import "window-read.m"
+#import "notification-access.m"
 #import "file-panel.m"
 #import "navigation.m"
 #import "capture-privacy.m"
 #import "task-cursor.m"
+#import "window-feed.m"
 #include <libproc.h>
 
 // Read one process, including its kernel start time at microsecond resolution.
@@ -102,9 +105,29 @@ static napi_value mouseButtonDown(napi_env env, napi_callback_info info) {
 }
 
 static napi_value initialize(napi_env env, napi_value exports) {
+  exportWindowRead(env, exports, "navigationAsync", navigation);
+  napi_value readback;
+  napi_create_function(env, "navigationReadbackAsync", NAPI_AUTO_LENGTH, navigation, &navigationReadbackMode, &readback);
+  napi_set_named_property(env, exports, "navigationReadbackAsync", readback);
+  exportWindowRead(env, exports, "navigationSurfaceAsync", navigationSurface);
+  exportWindowRead(env, exports, "pageStatusAsync", pageStatus);
+  exportWindowRead(env, exports, "capturePrivacyAsync", capturePrivacy);
+  exportWindowRead(env, exports, "filePanelAsync", filePanel);
+  napi_value surface;
+  napi_create_function(env, "navigationSurface", NAPI_AUTO_LENGTH, navigationSurface, NULL, &surface);
+  napi_set_named_property(env, exports, "navigationSurface", surface);
+  napi_value statusFunction;
+  napi_create_function(env, "pageStatus", NAPI_AUTO_LENGTH, pageStatus, NULL, &statusFunction);
+  napi_set_named_property(env, exports, "pageStatus", statusFunction);
+  napi_value feedFunction;
+  napi_create_function(env, "windowFeed", NAPI_AUTO_LENGTH, windowFeed, NULL, &feedFunction);
+  napi_set_named_property(env, exports, "windowFeed", feedFunction);
   napi_value cursorFunction;
   napi_create_function(env, "taskCursor", NAPI_AUTO_LENGTH, taskCursor, NULL, &cursorFunction);
   napi_set_named_property(env, exports, "taskCursor", cursorFunction);
+  napi_value notificationFunction;
+  napi_create_function(env, "notificationAccess", NAPI_AUTO_LENGTH, notificationAccess, NULL, &notificationFunction);
+  napi_set_named_property(env, exports, "notificationAccess", notificationFunction);
   napi_value privacyFunction;
   napi_create_function(env, "capturePrivacy", NAPI_AUTO_LENGTH, capturePrivacy, NULL, &privacyFunction);
   napi_set_named_property(env, exports, "capturePrivacy", privacyFunction);

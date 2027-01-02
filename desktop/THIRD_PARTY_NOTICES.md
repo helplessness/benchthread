@@ -1,9 +1,9 @@
 # Third-party notices
 
-TCode embeds Cua Driver and `@trycua/cua-driver` 0.35.2 from the
+BenchThread embeds Cua Driver and `@trycua/cua-driver` 0.35.2 from the
 [Cua project](https://github.com/trycua/cua), licensed under the MIT License.
 The standalone driver’s original license and upstream notices are shipped in
-`TCode.app/Contents/Resources/computer/` as `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+`BenchThread.app/Contents/Resources/computer/` as `LICENSE` and `THIRD_PARTY_NOTICES.md`.
 
 Its native Node runtime and UniFFI bindings include Mozilla Public License 2.0
 components (`@trycua/cua-driver-darwin-arm64`, `@ubjs/core`, `@ubjs/node`, and

@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
-const { createTrayPanel, trayActivity } = require('../tray-panel.cjs');
+const { createTrayIcons, createTrayPanel, trayActivity } = require('../tray-panel.cjs');
 
 test('tray reflects actual running state and approved app instead of the enabled switch', () => {
   assert.equal(trayActivity({ enabled: true, status: 'paused' }).running, false);
@@ -21,13 +21,29 @@ test('tray dismisses on native blur, rejects foreign IPC, and clears preview sta
     hide(){if(this.visible){this.visible=false;this.emit('hide');}} destroy(){} async loadFile(){}
   }
   const handlers = new Map(); const tray = new EventEmitter();
-  tray.setImage=()=>{}; tray.setTitle=()=>{}; tray.setToolTip=()=>{};
+  const icons = createTrayIcons({ createFromPath: file => ({
+    file, resize(){return this;}, setTemplateImage(value){this.template=value;},
+  }) });
+  let running = false;
+  tray.setImage=image=>{tray.image=image;}; tray.setTitle=text=>{tray.title=text;}; tray.setToolTip=text=>{tray.tip=text;};
   tray.getBounds=()=>({x:1900,y:0,width:70,height:25});
   const controller = createTrayPanel({ BrowserWindow: Window, tray,
     ipcMain: { handle:(name,fn)=>handlers.set(name,fn), removeHandler:name=>handlers.delete(name) },
     screen: { getDisplayMatching:()=>({workArea:{x:0,y:25,width:1920,height:1000}}) },
-    nativeImage: { createFromPath:()=>({ resize(){return this;}, setTemplateImage(){} }) },
-    getState:()=>({enabled:true,status:'running'}), getPreview:()=>{ previewReads++; return null; }, showWindow(){}, quit(){} });
+    icons, getState:()=>({enabled:true,status:running?'running':'paused'}),
+    getPreview:()=>{ previewReads++; return null; }, showWindow(){}, quit(){} });
+  assert.match(tray.image.file, /benchthreadTemplate\.png$/);
+  assert.equal(tray.image.template, true);
+  assert.equal(tray.title, '');
+  assert.match(tray.tip, /^BenchThread/);
+  running = true; controller.update();
+  assert.match(tray.image.file, /computerTemplate\.png$/);
+  assert.equal(tray.image.template, true);
+  assert.match(tray.tip, /正在操作电脑/);
+  assert.equal(tray.title, '电脑控制中');
+  running = false; controller.update();
+  assert.equal(tray.image, icons.idle);
+  assert.equal(tray.title, '');
   panel.webContents.emit('did-finish-load');
   assert.equal(previewReads, 0, 'hidden tray reads no preview during page load');
   tray.emit('click'); assert.equal(panel.visible,true); assert.equal(panel.bounds.x,1620);

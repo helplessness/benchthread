@@ -37,20 +37,5 @@ static NSDictionary *privacyBounds(pid_t pid, CGWindowID wid) {
 }
 
 static napi_value capturePrivacy(napi_env env, napi_callback_info info) {
-  @autoreleasepool {
-    napi_value args[2], result;
-    size_t argc = 2;
-    int32_t pid = 0;
-    uint32_t wid = 0;
-    napi_get_null(env, &result);
-    if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc != 2 ||
-        napi_get_value_int32(env, args[0], &pid) != napi_ok ||
-        napi_get_value_uint32(env, args[1], &wid) != napi_ok) return result;
-    NSDictionary *bounds = privacyBounds(pid, wid);
-    if (bounds) {
-      NSData *json = [NSJSONSerialization dataWithJSONObject:bounds options:NSJSONWritingSortedKeys error:nil];
-      if (json) napi_create_string_utf8(env, json.bytes, json.length, &result);
-    }
-    return result;
-  }
+  return windowProbe(env, info, privacyBounds);
 }

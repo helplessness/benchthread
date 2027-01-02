@@ -50,55 +50,81 @@ static BOOL containsChildOfURL(id panel, NSURL *url) {
   }
   return NO;
 }
+
+static NSArray *panelRows(id panel, pid_t pid, CGWindowID wid, NSMutableDictionary *current) {
+  NSMutableArray *rows = [NSMutableArray array];
+  NSMutableArray *queue = [NSMutableArray arrayWithObject:panel];
+  NSMutableSet *seen = [NSMutableSet set];
+  for (NSUInteger i=0; i<queue.count && i<900; i++) {
+    id element = queue[i];
+    if ([seen containsObject:element]) continue;
+    [seen addObject:element];
+    NSString *role = attribute(element, @"AXRole");
+    // A nested modal sheet owns input while it is open.
+    if (i && [role isEqual:@"AXSheet"]) { [rows removeAllObjects]; [current removeAllObjects]; break; }
+    [queue addObjectsFromArray:children(element)];
+    id url = attribute(element, @"AXURL");
+    if (![url isKindOfClass:NSURL.class] || ![url isFileURL]) continue;
+    CFArrayRef rawActions = NULL;
+    AXUIElementCopyActionNames((__bridge AXUIElementRef)element,&rawActions);
+    NSArray *actions = CFBridgingRelease(rawActions);
+    if (![actions containsObject:@"AXOpen"]) continue;
+    NSString *token = [@"picker:" stringByAppendingString:NSUUID.UUID.UUIDString];
+    current[token] = @[@(pid),@(wid),panel,element,url];
+    [rows addObject:@{@"role":@"AXRow",@"label":[url lastPathComponent],@"element_token":token}];
+  }
+  return rows;
+}
+
 static NSMutableDictionary *references;
+static NSMutableDictionary *pendingPanels;
 // Accepts pid, window number and optionally an opaque ref from the previous read.
 static napi_value filePanel(napi_env env, napi_callback_info info) {
   @autoreleasepool {
     size_t argc = 3;
     napi_value args[3], result;
-    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    void *mode = NULL;
+    if (napi_get_cb_info(env, info, &argc, args, NULL, &mode) != napi_ok ||
+        (mode && argc != 2) || argc > 3) return NULL;
     int32_t pid = 0; uint32_t wid = 0;
     if (argc < 2 || napi_get_value_int32(env,args[0],&pid) != napi_ok ||
-        napi_get_value_uint32(env,args[1],&wid) != napi_ok) return NULL;
+        napi_get_value_uint32(env,args[1],&wid) != napi_ok || pid <= 0 || !wid) return NULL;
+    NSString *key = [NSString stringWithFormat:@"%d:%u", pid, wid];
+    if (!pendingPanels) pendingPanels = [NSMutableDictionary dictionary];
+    [pendingPanels removeObjectForKey:key];
+    NSMutableDictionary *current = [NSMutableDictionary dictionary];
+    if (argc == 2) {
+      NSObject *ticket = [NSObject new];
+      pendingPanels[key] = ticket;
+      NSArray *prior = references.allValues.firstObject;
+      if (prior && [prior[0] intValue] == pid && [prior[1] unsignedIntValue] == wid) references = nil;
+      __block BOOL found = NO;
+      return readWindowJSON(env, mode == &asyncReadOnly, ^{
+        id panel = picker(pid, wid);
+        found = panel != nil;
+        NSArray *rows = panel ? panelRows(panel, pid, wid, current) : @[];
+        return @{@"state":found ? @"observed" : @"unavailable", @"witness":@"", @"elements":rows};
+      }, ^BOOL(BOOL ok) {
+        if (pendingPanels[key] != ticket) return NO;
+        [pendingPanels removeObjectForKey:key];
+        if (ok && found) references = current;
+        return ok;
+      });
+    }
+
+    // Re-scan and verify the exact object synchronously before AXOpen.
     id panel = picker(pid, wid);
-    NSMutableArray *rows = [NSMutableArray array];
     NSString *state = @"unavailable";
     NSString *witness = @"";
-    if (!references) references = [NSMutableDictionary dictionary];
     if (panel) {
-      NSMutableArray *queue = [NSMutableArray arrayWithObject:panel];
-      NSMutableSet *seen = [NSMutableSet set];
-      NSMutableDictionary *current = [NSMutableDictionary dictionary];
+      char buffer[80] = {0}; size_t len;
       NSString *wanted = nil;
-      if (argc == 3) {
-        char buffer[80] = {0}; size_t len;
-        if (napi_get_value_string_utf8(env,args[2],buffer,sizeof(buffer),&len) == napi_ok)
-          wanted = [NSString stringWithUTF8String:buffer];
-      }
+      if (napi_get_value_string_utf8(env,args[2],buffer,sizeof(buffer),&len) == napi_ok)
+        wanted = [NSString stringWithUTF8String:buffer];
       NSArray *binding = wanted ? references[wanted] : nil;
       state = @"stale";
-      for (NSUInteger i=0; i<queue.count && i<900; i++) {
-        id element = queue[i];
-        if ([seen containsObject:element]) continue;
-        [seen addObject:element];
-        NSString *role = attribute(element, @"AXRole");
-        // A nested modal sheet owns input while it is open.
-        if (i && [role isEqual:@"AXSheet"]) { [rows removeAllObjects]; [current removeAllObjects]; break; }
-        [queue addObjectsFromArray:children(element)];
-        id url = attribute(element, @"AXURL");
-        if (![url isKindOfClass:NSURL.class] || ![url isFileURL]) continue;
-        CFArrayRef rawActions = NULL;
-        AXUIElementCopyActionNames((__bridge AXUIElementRef)element,&rawActions);
-        NSArray *actions = CFBridgingRelease(rawActions);
-        if (![actions containsObject:@"AXOpen"]) continue;
-        NSString *token = [@"picker:" stringByAppendingString:NSUUID.UUID.UUIDString];
-        current[token] = @[@(pid),@(wid),panel,element,url];
-        [rows addObject:@{@"role":@"AXRow",@"label":[url lastPathComponent],@"element_token":token}];
-      }
-      if (!wanted) {
-        [references removeAllObjects]; [references addEntriesFromDictionary:current];
-        state = @"observed";
-      } else if (binding && [current.allValues containsObject:binding] &&
+      if (binding) panelRows(panel, pid, wid, current);
+      if (binding && [current.allValues containsObject:binding] &&
                  [picker(pid,wid) isEqual:panel] && [attribute(binding[3],@"AXEnabled") boolValue]) {
         [references removeAllObjects];
         id owner = attribute(panel, @"AXParent");
@@ -117,7 +143,7 @@ static napi_value filePanel(napi_env env, napi_callback_info info) {
         state = witness.length ? @"observed_change" : error == kAXErrorSuccess ? @"delivered" : @"awaiting_readback";
       }
     }
-    NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"state":state,@"witness":witness,@"elements":argc==2?rows:@[]} options:0 error:nil];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"state":state,@"witness":witness,@"elements":@[]} options:0 error:nil];
     napi_create_string_utf8(env,json.bytes,json.length,&result);
     return result;
   }

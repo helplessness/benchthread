@@ -9,11 +9,21 @@ function trayActivity(state, preview) {
     image: preview?.image || '', observed_at: preview?.observed_at || 0 };
 }
 
-function createTrayPanel({ BrowserWindow, ipcMain, screen, tray, nativeImage, getState, getPreview, showWindow, quit }) {
+function createTrayIcons(nativeImage) {
+  // Electron loads both 18pt and @2x representations when given the base path.
+  const idle = nativeImage.createFromPath(path.join(__dirname, 'assets/benchthreadTemplate.png'));
+  const running = nativeImage.createFromPath(path.join(__dirname, 'assets/computerTemplate.png'))
+    .resize({ width: 18, height: 18 });
+  idle.setTemplateImage(true);
+  running.setTemplateImage(true);
+  return { idle, running };
+}
+
+function createTrayPanel({ BrowserWindow, ipcMain, screen, tray, icons, getState, getPreview, showWindow, quit }) {
   const url = pathToFileURL(path.join(__dirname, 'tray-panel.html')).href;
   const panel = new BrowserWindow({ width: 300, height: 210, show: false, frame: false, resizable: false,
     minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true,
-    title: 'TCode 电脑控制', backgroundColor: '#00000000', transparent: true,
+    title: 'BenchThread 电脑控制', backgroundColor: '#00000000', transparent: true,
     vibrancy: 'menu', visualEffectState: 'active', roundedCorners: true,
     webPreferences: { preload: path.join(__dirname, 'tray-preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true } });
   panel.setAlwaysOnTop(true, 'pop-up-menu');
@@ -24,17 +34,14 @@ function createTrayPanel({ BrowserWindow, ipcMain, screen, tray, nativeImage, ge
   panel.on('hide', () => panel.webContents.send('tray:hidden'));
   let timer;
   let lastIcon;
-  const icons = [false, true].map(running => {
-    const icon = nativeImage.createFromPath(path.join(__dirname, 'assets', running ? 'computerTemplate.png' : 'tcodeTemplate.png')).resize({ width: 18, height: 18 });
-    icon.setTemplateImage(true);
-    return icon;
-  });
   function update() {
     const state = getState();
     const running = state?.enabled === true && state.status === 'running';
     if (running !== lastIcon) {
-      tray.setImage(icons[Number(running)]); tray.setTitle('TCode');
-      tray.setToolTip(running ? 'TCode 正在操作电脑' : 'TCode · 关闭窗口后继续运行'); lastIcon = running;
+      tray.setImage(running ? icons.running : icons.idle);
+      tray.setTitle(running ? '电脑控制中' : '');
+      tray.setToolTip(running ? 'BenchThread 正在操作电脑' : 'BenchThread · 关闭窗口后继续运行');
+      lastIcon = running;
     }
     if (panel.isVisible()) panel.webContents.send('tray:state', trayActivity(state, getPreview()));
   }
@@ -78,4 +85,4 @@ function createTrayPanel({ BrowserWindow, ipcMain, screen, tray, nativeImage, ge
     panel.destroy();
   } };
 }
-module.exports = { createTrayPanel, trayActivity };
+module.exports = { createTrayIcons, createTrayPanel, trayActivity };

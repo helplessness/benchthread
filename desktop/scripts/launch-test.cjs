@@ -23,13 +23,13 @@ if (process.platform === 'darwin' && (!visible || independent)) {
   // Leave the installed Electron and the regular application bundle untouched.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-test-app-'));
   process.once('exit', () => fs.rmSync(root, { recursive: true, force: true }));
-  const bundle = path.join(root, 'TCode Desktop Test.app');
+  const bundle = path.join(root, 'BenchThread Desktop Test.app');
   fs.cpSync(path.resolve(executable, '../../..'), bundle, { recursive: true, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE });
   const plist = path.join(bundle, 'Contents/Info.plist');
   if (!visible) execFileSync('/usr/bin/plutil', ['-replace', 'LSUIElement', '-bool', 'YES', plist]);
   execFileSync('/usr/bin/plutil', ['-replace', 'CFBundleIdentifier', '-string', 'com.tcode.desktop.test', plist]);
-  execFileSync('/usr/bin/plutil', ['-replace', 'CFBundleName', '-string', 'TCode Desktop Test', plist]);
-  execFileSync('/usr/bin/plutil', ['-replace', 'CFBundleDisplayName', '-string', 'TCode Desktop Test', plist]);
+  execFileSync('/usr/bin/plutil', ['-replace', 'CFBundleName', '-string', 'BenchThread Test', plist]);
+  execFileSync('/usr/bin/plutil', ['-replace', 'CFBundleDisplayName', '-string', 'BenchThread Test', plist]);
   if (independent) {
     const entry = path.join(bundle, 'Contents/Resources/app');
     fs.mkdirSync(entry);

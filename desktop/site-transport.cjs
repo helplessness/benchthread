@@ -315,7 +315,11 @@ function direct(url, ip, agent, route, method, payload, bearer, signal, stream, 
       res.on('error', reject);
       res.on('data', chunk => {
         bytes += chunk.length;
-        if (bytes > (binary ? 524288 : (route.startsWith('/api/v1/space/') || route.startsWith('/api/v1/compute/') || route === '/api/v1/workbench') ? 2097152 : route === '/api/v1/inference/models' ? 262144 : 65536)) res.destroy(new SiteError('站点响应过大'));
+        const maximum = binary ? 524288 :
+          (route.startsWith('/api/v1/space/') || route.startsWith('/api/v1/compute/') || route === '/api/v1/workbench') ? 2097152 :
+          ['/v1/desktop/download','/v1/desktop/resources'].includes(route) ? 1048576 :
+          route === '/api/v1/inference/models' ? 262144 : 65536;
+        if (bytes > maximum) res.destroy(new SiteError('站点响应过大'));
         else parts.push(chunk);
       });
       res.on('end', () => {
@@ -400,7 +404,7 @@ async function siteChannel(root, origin, guard, pools, bearer, resolve = lookup,
 // The task list and the transport must agree on the end-to-end read limit.
 const siteReadTimeout = hostname => isIP(hostname) === 4 ? 24000 : 12000;
 
-function transport(root, { resolve = lookup, localFixture = false, pools = new Map() } = {}) {
+function transport(root, { resolve = lookup, localFixture = false, pools = new Map(), desktopIssuer } = {}) {
   // The profile's installed Web pages may reuse an idle socket from the
   // task index. siteChannel keys literal IPs by origin, trust and bearer.
   return async (origin, route, { body, bearer, method = body ? 'POST' : 'GET', signal, stream } = {}) => {
@@ -409,7 +413,9 @@ function transport(root, { resolve = lookup, localFixture = false, pools = new M
     const url = new URL(canonical(origin));
     expect(origin === url.origin && (route.startsWith('/api/v1/compute/')
       ? !!bearer && !stream && computeRoute(route, method)
-      : /^\/(?:\.well-known|api)\/[A-Za-z0-9/-]+$/.test(route)));
+      : /^\/(?:\.well-known|api)\/[A-Za-z0-9/-]+$/.test(route) ||
+        (origin === desktopIssuer && method === 'POST' && !stream &&
+          /^\/v1\/desktop\/(?:sessions|state|authorize|select|logout|resources|download)$/.test(route))));
     // A pinned private host may sit behind a slow VPN. Do not retry writes
     // when the response is late. A caller's shorter budget still wins.
     const timer = AbortSignal.timeout(stream ? 195000 : siteReadTimeout(url.hostname));

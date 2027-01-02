@@ -31,7 +31,8 @@ function routeAllowed(route, method, socket) {
   if (!['POST','GET','HEAD','PUT','PATCH','DELETE'].includes(method) || !name.startsWith('/api/') ||
       /\/\/|%(?:2e|2f|5c|25|00)|\/\.\.?(?:\/|$)/i.test(name)) return false;
   if (name.startsWith('/api/auth/')) return method === 'GET' && ['/api/auth/me','/api/auth/context'].includes(name) ||
-    method === 'POST' && name === '/api/auth/socket';
+    method === 'POST' && (name === '/api/auth/socket' ||
+      /^\/api\/auth\/external\/resources\/inference\/(choices|select|preview|status)$/.test(name));
   return !/^\/api\/(?:admin|desktop|devices|tenants|invitations|registration|artifact-services|mcp\/config|config\/(?:web-models|websearch|internet-content|reload)|v1\/(?:inference|integrations|mcp))(?:\/|$)/.test(name);
 }
 
@@ -71,7 +72,7 @@ async function readDetail(incoming, signal) {
   }
 }
 
-async function createPage({ root, assets, owner, station, binding, authorize, valid, sharedPools }) {
+async function createPage({ root, assets, owner, station, binding, authorize, valid, sharedPools, localFixture = false }) {
   expect(/^http:\/\/127\.0\.0\.1:\d+$/.test(owner));
   const endpoint = new URL(station);
   expect(endpoint.protocol === 'https:' && endpoint.origin === station);
@@ -133,7 +134,7 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
         addEventListener('message', receive);
       </script>`);
     }
-    if (!socket && method === 'GET' && /^\/(?:assets|vendor)\/[\w@./+-]+$/.test(route) &&
+    if (!socket && method === 'GET' && (route === '/favicon.ico' || /^\/(?:assets|vendor)\/[\w@./+-]+$/.test(route)) &&
         !route.includes('..') && Object.hasOwn(mime, path.extname(route))) {
       const data = await asset(base, route.slice(1));
       out.writeHead(200, { ...documentHeaders, 'Content-Type': mime[path.extname(route)] });
@@ -161,7 +162,9 @@ async function createPage({ root, assets, owner, station, binding, authorize, va
     try { access = await authorize(signal); }
     catch (error) { return problem(out, error.status === 401 ? 401 : 503); }
     const guard = AbortSignal.any([signal, AbortSignal.timeout(24000)]);
-    const { url, agent } = await siteChannel(root, station, guard, socket ? null : pools, access);
+    const resolve = localFixture && endpoint.hostname.endsWith('.test')
+      ? async () => [{ address: '127.0.0.1' }] : undefined;
+    const { url, agent } = await siteChannel(root, station, guard, socket ? null : pools, access, resolve, !!resolve);
     if (!alive()) return problem(out, 401);
     guard.throwIfAborted();
     const fields = { Host: url.host, Authorization: 'Bearer ' + access, 'X-TCode-Studio': page };

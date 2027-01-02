@@ -7,17 +7,17 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { startBackend, isLocalNavigation, isExternalLink } = require('./backend.cjs');
-const { assertSender, downloadRoute, reloadDesktopPage, isResearchMapPopup } = require('./native.cjs');
+const { assertSender, clipboardImage, downloadRoute, reloadDesktopPage, isResearchMapPopup } = require('./native.cjs');
 const { createRecoveryController } = require('./recovery.cjs');
-const { ComputerBroker, McpDriverAdapter, approvalPresentation, resolvedApprovalPanelRequest } = require('./computer.cjs');
-const { createTrayPanel } = require('./tray-panel.cjs');
+const { ComputerBroker, McpDriverAdapter, nativeWindowTools, approvalPresentation, resolvedApprovalPanelRequest } = require('./computer.cjs');
+const { createTrayIcons, createTrayPanel } = require('./tray-panel.cjs');
 const { createComputerPreview } = require('./computer-preview.cjs');
 const { TaskCursors } = require('./task-cursors.cjs');
-const { createTaskNotifications } = require('./task-notifications.cjs');
+const { createTaskNotifications, registerResearchNotifications } = require('./task-notifications.cjs');
 const { DesktopBrowser } = require('./browser.cjs');
 const { createTestInstance, credentialStorage } = require('./test-instance.cjs');
 const { installProjectCreationHandlers } = require('./project-create.cjs');
-const { modelSecrets, requestModelSettings } = require('./model-secrets.cjs');
+const { modelSecrets, requestModelSettings, chooseClientAdapter } = require('./model-secrets.cjs');
 
 const { servicePreviewTarget, registerServicePreviewProtocol, openServicePreview } = require('./service-preview.cjs');
 
@@ -30,7 +30,9 @@ if (selectedProfile) {
     throw new Error('请为桌面配置指定本人独享的目录（权限 0700），并使用完整路径');
   }
 }
-const profileDirectory = selectedProfile || path.join(app.getPath('appData'), 'TCode Desktop');
+const pythonRelative = process.platform === 'win32' ? '.desktop-venv/Scripts/python.exe' : '.desktop-venv/bin/python';
+const storageName = 'TCode Desktop';
+const profileDirectory = selectedProfile || path.join(app.getPath('appData'), storageName);
 
 // Maintenance has no renderer, computer broker, native permissions or retries.
 if (process.argv.includes('--maintenance-read-only')) {
@@ -38,7 +40,7 @@ if (process.argv.includes('--maintenance-read-only')) {
   const args = process.argv.slice(process.argv.indexOf('--maintenance-read-only'));
   const runtime = process.env.TCODE_DESKTOP_RUNTIME || path.join(profileDirectory, 'local-v1');
   const executable = app.isPackaged ? path.join(project, 'backend/tcode-backend') :
-    process.env.TCODE_DESKTOP_PYTHON || path.join(project, '.desktop-venv/bin/python');
+    process.env.TCODE_DESKTOP_PYTHON || path.join(project, pythonRelative);
   if (!app.isPackaged) args.unshift('-B', '-m', 'tcode_agent.server.desktop_launcher');
   const result = require('node:child_process').spawnSync(executable, args, {
     cwd: project, stdio: 'inherit', env: {
@@ -49,7 +51,9 @@ if (process.argv.includes('--maintenance-read-only')) {
 }
 
 registerServicePreviewProtocol(protocol);
-app.setName('TCode Desktop');
+// Electron derives the Keychain service and account from the app name before
+// ready. Preserve the existing safeStorage identity until initialization ends.
+app.setName(storageName);
 // Keep desktop Chromium state separate from Electron and the Web runtime.
 app.setPath('userData', profileDirectory);
 if (selectedProfile) app.setPath('sessionData', profileDirectory);
@@ -63,9 +67,13 @@ const testing = isolated || smoke || managedE2E;
 const safeStorage = credentialStorage(require('electron'), testing);
 const { background: backgroundTest, dialog, windowOptions } = configureTestUI(
   { app, dialog: nativeDialog }, testing);
-const testInstance = isolated ? createTestInstance(app.getPath('temp'), process.env) : undefined;
+const previewClients = isolated && !app.isPackaged && process.argv.includes('--preview-clients');
+// A preview can be shown alongside a user's existing desktop without taking focus.
+let showPreviewInactive = previewClients && !backgroundTest && process.argv.includes('--show-inactive');
+if (showPreviewInactive && process.platform === 'darwin') app.setActivationPolicy('accessory');
+const testInstance = isolated ? createTestInstance(app.getPath('temp'), process.env, {previewClients}) : undefined;
 if (testInstance) {
-  app.setName('TCode Desktop Test');
+  app.setName('BenchThread Test');
   app.setPath('userData', testInstance.root);
   app.setPath('sessionData', testInstance.root);
   console.log(`独立测试实例目录：${testInstance.root}（数据与正式实例独立）`);
@@ -82,11 +90,12 @@ let secrets; // Acquired only after the backend proves the committed installatio
 let siteProfile;
 let receiptCache;
 let siteConnections;
+let officialAccount;
 let uiBuild;
 let modelConfigPending = false;
 const runtimeRoot = testInstance || smoke ? path.join(dataRoot, 'runtime') : process.env.TCODE_DESKTOP_RUNTIME || path.join(dataRoot, 'local-v1');
 const logPath = path.join(dataRoot, 'logs/backend.log');
-const python = process.env.TCODE_DESKTOP_PYTHON || path.join(projectRoot, '.desktop-venv/bin/python');
+const python = process.env.TCODE_DESKTOP_PYTHON || path.join(projectRoot, pythonRelative);
 const backendExecutable = app.isPackaged
   ? path.join(process.resourcesPath, 'backend', 'tcode-backend')
   : undefined;
@@ -115,6 +124,29 @@ let closingBridges;
 const lifecycleLog = managedE2E ? process.env.TCODE_DESKTOP_LIFECYCLE_LOG : '';
 let quitReason = '';
 
+function getOfficialAccount() {
+  if (!siteProfile || quitting) return null;
+  if (officialAccount === undefined) {
+    try {
+      const { benchthread, preset } = require('./benchthread.cjs');
+      const config = preset({ trialFile: isolated && !app.isPackaged ? process.env.TCODE_DESKTOP_TRIAL_FILE : undefined });
+      officialAccount = benchthread({ root: dataRoot, profile: siteProfile, config,
+        disconnect: id => siteConnections?.discardPage(id),
+        secure: process.platform === 'win32' ? safeStorage : undefined });
+    } catch {
+      // A bad optional distribution preset must not break local or self-hosted models.
+      officialAccount = null;
+      console.warn('BenchThread 登录配置无效，仍可使用本地和自建服务');
+    }
+  }
+  return officialAccount;
+}
+
+function getInference() {
+  const current = getSiteConnections().inference;
+  return getOfficialAccount()?.combine(current) || current;
+}
+
 function getSiteConnections() {
   if (!siteProfile || quitting) throw new Error('本机还未就绪');
   siteConnections ??= require('./server-connections.cjs').connections({
@@ -132,6 +164,7 @@ function getSiteConnections() {
       return result.response === 0;
     },
     studio: () => ({ owner: origin, assets: uiBuild.directory }),
+    cloudWorkspace: () => getOfficialAccount()?.workspace(),
     open(url) {
       requireInteractiveDesktop();
       if (process.platform === 'darwin') {
@@ -297,7 +330,7 @@ function registerShortcut() {
   shortcutEnabled = globalShortcut.register('CommandOrControl+Shift+Space', () => {
     if (window?.isVisible() && window.isFocused()) window.hide(); else showWindow();
   });
-  if (!shortcutEnabled) void dialog.showMessageBox(window, { message: '全局快捷键未能注册', detail: '⌘⇧Space 可能已被占用。仍可通过菜单栏或 Dock 打开 TCode。' });
+  if (!shortcutEnabled) void dialog.showMessageBox(window, { message: '全局快捷键未能注册', detail: '⌘⇧Space 可能已被占用。仍可通过菜单栏或 Dock 打开 BenchThread。' });
 }
 
 async function resolveWorkspaceFile(payload) {
@@ -327,7 +360,14 @@ async function projectRequests(confirmation = false) {
     const response = await fetch(requestOrigin + route, { method, headers, body: JSON.stringify(body) });
     const data = await response.json().catch(() => ({}));
     check();
-    if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '项目操作失败');
+    if (!response.ok) {
+      const error = new Error(typeof data.detail === 'string' ? data.detail : '项目操作失败');
+      if (body?.action === 'route-save' && (response.status < 500 || response.status === 503)) {
+        error.notApplied = true;
+        error.temporary = response.status === 503;
+      }
+      throw error;
+    }
     return data;
   };
   if (confirmation) {
@@ -343,7 +383,134 @@ function requireInteractiveDesktop() {
   if (backgroundTest) throw new Error('后台测试不打开系统界面。需要交互时请使用 --show-test-ui。');
 }
 
-function installNativeHandlers() {
+let restoreMobileApps;
+let stopMobileManagement;
+function installNativeHandlers(screenLocked) {
+  const phoneHost = require('./mobile-host.cjs').mobileHost({ monitor:powerMonitor, screenLocked });
+  const deployment = require('./directory-deploy.cjs').deployments({
+    python, backendExecutable, projectRoot, temp:app.getPath('temp'),
+    open: url => shell.openExternal(url, { activate:false }),
+    confirmSubdomain: async label => {
+      requireInteractiveDesktop();
+      const result = await dialog.showMessageBox(window, {
+        type:'question', message:'首次使用 Workers，需要开通免费子域名',
+        detail:`将在此 Cloudflare 账户开通 ${label}.workers.dev，供账户下的 Workers 共用。也可以取消，在 Cloudflare 自选名称后重试。`,
+        buttons:['开通并继续','取消'], defaultId:1, cancelId:1,
+      });
+      return result.response === 0;
+    },
+  });
+  stopMobileManagement = () => { phoneHost.stop(); deployment.shutdown(); };
+  const mobile = require('./mobile-access.cjs').mobileControls({
+    requests: projectRequests, powerMonitor, powerSaveBlocker: require('electron').powerSaveBlocker,
+    unlocked: phoneHost.unlocked, deployment, supportsComputer:process.platform === 'darwin',
+    choose: async (title, extensions) => {
+      requireInteractiveDesktop();
+      const result = await dialog.showOpenDialog(window, {
+        title, properties: ['openFile'], filters: [{ name: 'PEM', extensions }],
+      });
+      return result.canceled ? null : result.filePaths[0];
+    },
+  });
+  restoreMobileApps = () => {
+    if (!backend || quitting || !origin || !phoneHost.available() || isolated || smoke) return;
+    const current = backend;
+    void mobile({action:'restore-apps', channel:'quick'}, () => {
+      if (quitting || current !== backend) throw new Error('本次桌面已关闭');
+    }).catch(() => {});
+  };
+  powerMonitor.on('unlock-screen', restoreMobileApps);
+  phoneHost.observe(unlocked => {
+    mobile.hostState(unlocked);
+    if (unlocked) restoreMobileApps();
+  });
+  ipcMain.handle('desktop:mobile-access', async (event, payload) => {
+    const closed = () => quitting || !window || window.isDestroyed() || event.sender.isDestroyed();
+    const verify = () => {
+      if (closed()) throw new Error('桌面已关闭');
+      assertSender(event, window, origin);
+    };
+    try {
+      verify();
+      if (payload?.action === 'restore-apps') throw new Error('此操作仅用于电脑启动');
+      if (!backend) return { error: '本机还未就绪' };
+      if (!phoneHost.available() && !['stop', 'remove', 'route-cancel'].includes(payload?.action)) {
+        return { error: process.platform === 'linux' ? '无法核对图形登录状态，请从本机终端运行 tcode-mobile。' :
+          '桌面缺少锁屏检测组件，请更新完整的桌面端' };
+      }
+      const loginOption = app.isPackaged && process.platform === 'darwin' && !testing;
+      if (payload?.action === 'launch-at-login') {
+        if (!loginOption || typeof payload.enabled !== 'boolean' || !phoneHost.unlocked())
+          throw new Error('请在已解锁的正式桌面端设置');
+        const status = await mobile({action:'status',channel:'quick'}, verify);
+        verify();
+        if (!status.enabled || !status.devices?.some(device=>device.remembered))
+          throw new Error('请先完成手机配对');
+        app.setLoginItemSettings({openAtLogin:payload.enabled});
+        return {...status, launchAtLogin:app.getLoginItemSettings().openAtLogin};
+      }
+      const status = await mobile(payload, verify);
+      return loginOption && status?.devices?.some(device=>device.remembered)
+        ? {...status, launchAtLogin:app.getLoginItemSettings().openAtLogin} : status;
+    } catch (error) {
+      // A poll can finish while Electron is destroying the source frame.
+      // Never read a destroyed frame, or send its response to a replacement.
+      if (closed()) return { cancelled: true };
+      try { verify(); } catch { return { error: '此页面不能调用桌面功能' }; }
+      const message = error?.message || '';
+      if (message.includes('cloudflare.token')) {
+        const reason = message.split('请在 ~/.config/benchthread/')[0];
+        return {error: (reason.length <= 42 && /^[一-龥，、。]+$/u.test(reason) ? reason : '请核对令牌。') +
+          '请在 ~/.config/benchthread/cloudflare.token 更新，文件仅自己可读写。'};
+      }
+      return { error: /^[一-龥]/u.test(message) && !message.includes('/') ? message : '无法连接电脑，请稍后重试' };
+    }
+  });
+  ipcMain.handle('desktop:storage', async (event, action) => {
+    assertSender(event, window, origin);
+    const profile = window.webContents.session;
+    if (action === 'cache') {
+      await profile.clearCache();
+      return { cache: await profile.getCacheSize() };
+    }
+    if (action === 'logs') {
+      const logs = backend?.diagnostics(true);
+      if (logs == null) throw Error('运行日志不可用');
+      return { logs };
+    }
+    if (action === 'summary') {
+      return { cache: await profile.getCacheSize(), logs: backend?.diagnostics() ?? null };
+    }
+    // A previous runtime may still be in use by another installation. Read-only.
+    if (action !== 'legacy' && action !== 'reveal') throw Error('未知的空间操作');
+    const legacy = path.join(dataRoot, 'runtime');
+    const info = await fs.promises.lstat(legacy).catch(() => null);
+    if (!info?.isDirectory() || info.isSymbolicLink()) return {};
+    const old = await fs.promises.realpath(legacy);
+    const current = await fs.promises.realpath(runtimeRoot);
+    if (old === current || current.startsWith(old + path.sep) || old.startsWith(current + path.sep)) return {};
+    if (action === 'reveal') {
+      assertSender(event, window, origin);
+      shell.showItemInFolder(legacy);
+      return {};
+    }
+    const pending = [legacy];
+    const deadline = Date.now() + 10000;
+    let bytes = 0;
+    while (pending.length) {
+      const folder = pending.pop();
+      const dir = await fs.promises.opendir(folder);
+      for await (const entry of dir) {
+        if (Date.now() > deadline) return { legacy: bytes, partial: true };
+        const location = path.join(folder, entry.name);
+        const item = await fs.promises.lstat(location);
+        if (item.dev !== info.dev || item.isSymbolicLink()) continue;
+        if (item.isDirectory()) pending.push(location);
+        if (item.isFile()) bytes += item.size;
+      }
+    }
+    return { legacy: bytes };
+  });
   ipcMain.handle('desktop:set-theme', (event, theme) => {
     assertSender(event, window, origin);
     if (theme !== 'light' && theme !== 'dark') throw new Error('无效的窗口主题');
@@ -433,6 +600,20 @@ function installNativeHandlers() {
     return await request('/api/desktop/projects','POST',{path:selection.filePaths[0],identity:[String(info.dev),String(info.ino)]});
     } finally { await pinned.close(); }
   });
+  ipcMain.handle('desktop:benchthread', async (event, payload) => {
+    assertSender(event, window, origin);
+    const profile = siteProfile;
+    const account = getOfficialAccount();
+    if (!account) return { configured: false };
+    try {
+      const result = await account.act(payload, projectRequests);
+      assertSender(event, window, origin);
+      if (profile !== siteProfile || quitting) throw new Error();
+      return result;
+    } catch {
+      return { error: '操作未完成，请稍后重试' };
+    }
+  });
   ipcMain.handle('desktop:site-account', async (event, payload) => {
     assertSender(event, window, origin);
     if (!siteProfile || quitting) return { error: '本机还未就绪' };
@@ -460,12 +641,24 @@ function installNativeHandlers() {
   });
   ipcMain.handle('desktop:model-settings', async (event, payload) => {
     assertSender(event, window, origin);
-    if (!secrets || modelConfigPending) throw new Error('正在处理模型配置，请稍候');
-    if (!payload || !['list','save','test','default','reset_decision'].includes(payload.action)) throw new Error('无效的模型配置操作');
-    modelConfigPending = true;
+    const query = payload?.action === 'list' || payload?.action === 'subscription_live' ||
+      payload?.action === 'subscription_site_catalog';
+    if (!secrets || (!query && modelConfigPending)) throw new Error('正在处理模型配置，请稍候');
+    if (!payload || !['list','save','test','default','reset_decision','subscription_inspect','subscription_authorize','subscription_refresh',
+      'subscription_select','subscription_revoke','subscription_go_retire','subscription_live','subscription_switch',
+      'subscription_site_catalog','subscription_site_select',
+      'subscription_choose_adapter','subscription_forget_adapter'].includes(payload.action)) throw new Error('无效的模型配置操作');
+    // Read-only composer status never changes the grant. Concurrent model edits
+    // are still serialized here and checked against the server's revision.
+    if (!query) modelConfigPending = true;
     try {
-      return await requestModelSettings(payload, secrets, window.webContents.session.cookies, origin, backend.token);
-    } finally { modelConfigPending=false; }
+      const request = data => requestModelSettings(data, secrets, window.webContents.session.cookies, origin, backend.token);
+      if (payload.action === 'subscription_choose_adapter') {
+        requireInteractiveDesktop();
+        return await chooseClientAdapter(payload, request, dialog, window);
+      }
+      return await request(payload);
+    } finally { if (!query) modelConfigPending=false; }
   });
   ipcMain.handle('desktop:workspace', async (event, payload) => {
     assertSender(event, window, origin);
@@ -534,6 +727,10 @@ function installNativeHandlers() {
     clipboard.writeText(text);
     return { success: true };
   });
+  ipcMain.handle('desktop:copy-image', (event, png) => {
+    assertSender(event, window, origin);
+    clipboard.writeImage(clipboardImage(png, nativeImage));
+  });
   ipcMain.handle('desktop:save-file', (event, resource) => {
     assertSender(event, window, origin);
     window.webContents.downloadURL(origin + downloadRoute(resource));
@@ -541,10 +738,19 @@ function installNativeHandlers() {
   });
   ipcMain.handle('desktop:dismiss-task-notice', (event, id) => {
     assertSender(event, window, origin);
-    if (typeof id === 'string' && /^site-task:[a-f0-9]{64}$/.test(id)) {
+    if (typeof id === 'string' && /^(?:site-task:|research:sha256:)[a-f0-9]{64}$/.test(id)) {
       taskNotifications.dismiss(id);
     }
   });
+  registerResearchNotifications(ipcMain, taskNotifications, event => assertSender(event, window, origin),
+    (sender, id) => {
+      if (window?.isDestroyed() || window?.webContents !== sender) return;
+      showWindow();
+      sender.send('desktop:notification-click', id);
+    }, backgroundTest, {
+      readAccess: process.platform === 'darwin' ? request => require(computerNativePath).notificationAccess(request) : undefined,
+      canRequest: () => !testing && window && !window.isDestroyed() && window.isVisible() && window.isFocused(),
+    });
   ipcMain.handle('desktop:notify', (event, value) => {
     assertSender(event, window, origin);
     if (backgroundTest) return false;
@@ -665,11 +871,11 @@ function showWindow() {
 function showStatus(title, detail, { calibration = false } = {}) {
   const escape = value => value.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const startupCss = fs.readFileSync(path.join(__dirname, 'startup.css'), 'utf8');
-  let visual = '';
+  let visual = fs.readFileSync(path.join(__dirname, 'assets/icon.svg'), 'utf8');
   let script = '';
   let scriptPolicy = '';
   if (calibration) {
-    visual = `<div class="startup-wordmark">BenchThread</div>
+    visual += `<div class="startup-wordmark">BenchThread</div>
       <div class="startup-instrument" aria-hidden="true">
         <div class="startup-tracks">${'<div><i></i></div>'.repeat(4)}</div>
         <div class="startup-ruler"><i class="startup-zero"></i><i class="startup-needle"></i></div>
@@ -681,7 +887,7 @@ function showStatus(title, detail, { calibration = false } = {}) {
     scriptPolicy = `; script-src 'sha256-${hash}'`;
     script = `<script>${animation}</script>`;
   }
-  const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'${scriptPolicy}"><title>TCode Desktop</title><style>${startupCss}</style><main role="status"${calibration ? ' class="startup-calibration"' : ''}>${visual}<h1>${escape(title)}</h1><p>${escape(detail)}</p></main>${script}</html>`;
+  const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'${scriptPolicy}"><title>BenchThread Desktop</title><style>${startupCss}</style><main role="status"${calibration ? ' class="startup-calibration"' : ''}>${visual}<h1>${escape(title)}</h1><p>${escape(detail)}</p></main>${script}</html>`;
   return window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
 }
 
@@ -695,6 +901,8 @@ async function openExternal(url) {
 }
 
 function closeBridges() {
+  officialAccount?.close();
+  officialAccount = undefined;
   siteConnections?.close();
   siteConnections = undefined;
   siteProfile = undefined;
@@ -726,14 +934,14 @@ async function start({ coldStart = false } = {}) {
   try {
     origin = undefined;
     projectLoginEpoch++;
-    await showStatus(coldStart ? '正在启动本地服务' : '正在启动 TCode',
+    await showStatus(coldStart ? '正在启动本地服务' : '正在启动 BenchThread',
       '正在加载本地运行环境与工作台。首次启动可能需要一些时间。', { calibration: true });
     await closeBridges();
     if (backend) await backend.stop();
     if (quitting) return false;
     const runtimeEntry = backendExecutable || python;
     if (!fs.existsSync(runtimeEntry)) throw new Error(app.isPackaged
-      ? '安装包中的 TCode 后端缺失，请重新安装应用。'
+      ? '安装包中的 BenchThread 后端缺失，请重新安装应用。'
       : '未找到桌面 Python 环境。请先运行 scripts/start_desktop.sh，或设置 TCODE_DESKTOP_PYTHON。');
     const environment = testInstance?.environment || process.env;
     secrets = undefined;
@@ -741,30 +949,35 @@ async function start({ coldStart = false } = {}) {
     uiBuild ??= require('./backend.cjs').desktopAssets(projectRoot, app.getPath('temp'), app.isPackaged);
     backend = startBackend({ projectRoot, runtimeRoot, logPath, python, backendExecutable, environment,
       uiRoot: uiBuild.directory,
-      inference: () => getSiteConnections().inference,
+      inference: getInference,
       modelSecret: (key, endpoint) => instanceVault.lookup(key, endpoint),
       onReserved: async ({ background, instance }) => {
         instanceVault = modelSecrets(dataRoot, safeStorage, instance);
         siteProfile = instance;
         secrets = instanceVault;
         const payload = {};
-        if (!background || quitting) return payload;
+        // The native Computer Use driver is macOS-only. Neither desktop socket
+        // broker can be exposed as an ordinary Windows file or network port.
+        if (!background || quitting || process.platform === 'win32') return payload;
         computerStart = (async () => {
-          await computer.start();
-          emitComputerState();
+          if (process.platform === 'darwin') {
+            await computer.start();
+            emitComputerState();
+          }
           if (quitting || closingBridges) return;
           browser = new DesktopBrowser({ BrowserWindow, WebContentsView, session, dialog, shell, Menu, cursors, background: backgroundTest });
           await browser.start();
         })();
         await computerStart;
         if (quitting || closingBridges) throw new Error('桌面服务已关闭');
-        return { ...payload, computer: computer.startupPayload(), browser: browser.startupPayload() };
+        return { ...payload, ...(process.platform === 'darwin' ? {computer:computer.startupPayload()} : {}),
+          browser: browser.startupPayload() };
       }, onExit: (code, signal) => {
       recordLifecycle('backend_exit', { expected: quitting, code, signal });
       void closeBridges();
       if (!starting && !quitting) {
         origin = undefined;
-        void showStatus('正在恢复 TCode', '本地服务意外停止，正在自动恢复任务与工作台。\n远程 MCP 任务会沿用原任务编号，不会重复提交。', { calibration: true });
+        void showStatus('正在恢复 BenchThread', '本地服务意外停止，正在自动恢复任务与工作台。\n远程 MCP 任务会沿用原任务编号，不会重复提交。', { calibration: true });
         recovery?.schedule('backend-exit');
       }
     } });
@@ -774,6 +987,9 @@ async function start({ coldStart = false } = {}) {
       url: origin, name: 'tcode_desktop_gate', value: backend.token,
       httpOnly: true, sameSite: 'strict', path: '/', secure: false,
     });
+    // Restore only existing app grants as soon as the native gate is ready.
+    // Rendering and rehydrating large project histories need not delay DNS.
+    restoreMobileApps?.();
     if (window.isVisible() && !window.isMinimized() &&
         window.webContents.getURL().startsWith('data:text/html;charset=utf-8,')) {
       await window.webContents.executeJavaScript(`new Promise(resolve => {
@@ -782,7 +998,13 @@ async function start({ coldStart = false } = {}) {
         setTimeout(resolve, 1100);
       })`).catch(() => {});
     }
-    await window.loadURL(`${origin}/desktop.html`);
+    const openModels = previewClients && !process.argv.includes('--preview-workspace');
+    await window.loadURL(`${origin}/desktop.html${openModels ? '?settings=models' : ''}`);
+    if (showPreviewInactive) {
+      window.showInactive();
+      showPreviewInactive = false;
+    }
+    if (previewClients) console.log('订阅体验工作台已加载。');
     if (backgroundTest && testInstance) console.log('独立测试工作台已在后台加载。');
     // Loading a large session history can take a while. Do not reclaim focus
     // from an application the user switched to in the meantime.
@@ -863,7 +1085,7 @@ async function start({ coldStart = false } = {}) {
     const help = attempt?.logOpened
       ? `日志：${logPath}\n可从应用菜单查看日志或重试。`
       : '本次尚未建立启动日志。请保留现有数据，可从应用菜单重试。';
-    await showStatus('TCode 启动失败', `${error.message}\n\n${help}`);
+    await showStatus('BenchThread 启动失败', `${error.message}\n\n${help}`);
     if (backgroundTest || smoke) console.error(error.message);
     if (smoke) { process.exitCode = 1; app.quit(); }
     else if (!quitting) recovery?.schedule('startup-failure');
@@ -879,7 +1101,7 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
   });
   app.on('activate', () => {
     // A tray popup already owns focus; raising the main window would dismiss it.
-    if (!trayPanel?.isVisible()) showWindow();
+    if (!showPreviewInactive && !trayPanel?.isVisible()) showWindow();
   });
   app.on('window-all-closed', () => {});
   app.on('before-quit', event => {
@@ -897,6 +1119,7 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
       }
       quitting = true;
       exitCheck = undefined;
+      try { stopMobileManagement?.(); } catch { console.warn('请检查本次临时登录目录是否已清理'); }
       await closeBridges();
       await backend?.stop();
       recovery?.cancel();
@@ -916,6 +1139,9 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
     process.stdin.resume();
   }
   app.whenReady().then(() => {
+    if (!testInstance) app.setName('BenchThread');
+    const appIcon = nativeImage.createFromPath(path.join(__dirname, 'assets/icon.png'));
+    if (!app.isPackaged && !appIcon.isEmpty()) app.dock?.setIcon(appIcon);
     const desktopSession = session.fromPartition('persist:tcode-desktop');
     const { pageRequest } = require('./studio-page.cjs');
     desktopSession.webRequest.onBeforeSendHeaders((details, callback) => {
@@ -931,7 +1157,7 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
           && details.frame === window.webContents.mainFrame
           && window.webContents.getURL().split(/[?#]/)[0] === origin + '/desktop.html'
           && isLocalNavigation(details.url.replace(/^ws/, 'http'), origin)
-          && /^\/(api\/(desktop\/(?:drafts|space(?:\/picked)?|compute|inference\/(?:choices|select|preview|status))|chat\/(?:guide|permission)|subagents\/chat|sessions\/[^/]+\/goal(\/action)?)|ws\/chat)$/.test(new URL(details.url).pathname)) {
+          && /^\/(api\/(desktop\/(?:drafts|git|space(?:\/picked)?|compute|inference\/(?:choices|select|preview|status))|chat\/(?:guide|permission)|subagents\/chat|sessions\/[^/]+\/goal(\/action)?)|ws\/chat)$/.test(new URL(details.url).pathname)) {
         details.requestHeaders['X-TCode-Desktop-Window'] = createHash('sha256')
           .update('desktop-editor:' + backend.token).digest('hex');
       }
@@ -953,29 +1179,30 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
     const packagedDriver = path.join(process.resourcesPath, 'computer', 'cua-driver');
     const developmentDriver = process.env.TCODE_COMPUTER_DRIVER || path.join(projectRoot, 'desktop', 'vendor', 'cua-driver');
     const computerDriverPath = app.isPackaged ? packagedDriver : developmentDriver;
-    let runningProcess = null, runningApplications = null, screenLocked = null, lockEvent = false;
+    let runningProcess = null, runningApplications = null, screenLocked = null, lockEvent = false, windowFeed;
     if (process.platform === 'darwin') {
       try {
         const native = require(computerNativePath);
         screenLocked = native.screenLocked;
         if (!backgroundTest) cursors.draw = native.taskCursor;
-        if (process.env.TCODE_COMPUTER_NATIVE_IDENTITY !== '0') ({runningProcess, runningApplications} = native);
+        if (process.env.TCODE_COMPUTER_NATIVE_IDENTITY !== '0') {
+          ({runningProcess, runningApplications} = native);
+          if (process.env.TCODE_COMPUTER_WINDOW_SIGNALS !== '0') windowFeed = native.windowFeed;
+        }
       }
       catch { console.warn('Computer Use will verify processes with the driver.'); }
     }
     computer = new ComputerBroker({
-      runtimeRoot, cursors, deferStorage: true,
+      runtimeRoot, cursors, windowFeed, deferStorage: true,
       backgroundOnly: true,
       waitTextExecutable: path.join(path.dirname(computerNativePath), 'wait-text'),
       runningProcess, runningApplications,
       screenLocked: () => lockEvent || screenLocked?.() === true,
       enabled: false,
-      driver: fs.existsSync(computerDriverPath) ? new McpDriverAdapter({
+      driver: process.platform === 'darwin' && fs.existsSync(computerDriverPath) ? new McpDriverAdapter({
         executable: computerDriverPath,
         ...(process.platform === 'darwin' ? {
-          capturePrivacy: (...args) => JSON.parse(require(computerNativePath).capturePrivacy(...args)),
-          filePanel: (...args) => JSON.parse(require(computerNativePath).filePanel(...args)),
-          navigation: (...args) => JSON.parse(require(computerNativePath).navigation(...args)),
+          ...nativeWindowTools(() => require(computerNativePath)),
           verifiedInput: (...args) => require(computerNativePath).verifiedInput(...args),
         } : {}),
         hostBundleId: app.isPackaged ? 'com.tcode.desktop' : 'com.github.Electron',
@@ -985,7 +1212,7 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
       }) : null,
       onStateChange: emitComputerState,
       onPermissionRequired: requestComputerPermissionGuidance,
-      hostPermissions: () => ({ accessibility: systemPreferences.isTrustedAccessibilityClient(false),
+      hostPermissions: () => process.platform !== 'darwin' ? {accessibility:false, screen_recording:false} : ({ accessibility: systemPreferences.isTrustedAccessibilityClient(false),
         screen_recording: systemPreferences.getMediaAccessStatus('screen') === 'granted' }),
     });
     if (managedE2E && !app.isPackaged && process.env.TCODE_COMPUTER_TEST_EVIDENCE_APP) {
@@ -996,7 +1223,9 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
     }
     window = new BrowserWindow({
       ...windowOptions,
-      title: testInstance ? 'TCode Desktop · 独立测试' : 'TCode Desktop', width: 1440, height: 960, minWidth: 980, minHeight: 680,
+      icon: appIcon,
+      ...(showPreviewInactive ? { show:false } : {}),
+      title: previewClients ? 'BenchThread · 客户端与额度（隔离体验）' : testInstance ? 'BenchThread · 独立测试' : 'BenchThread', width: 1440, height: 960, minWidth: 980, minHeight: 680,
       backgroundColor: '#f7f8f7',
       webPreferences: { session: desktopSession, preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false, disableDialogs: backgroundTest },
     });
@@ -1009,7 +1238,7 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
       }
       window.webContents.send('desktop:computer-panel-outside');
     });
-    installNativeHandlers();
+    installNativeHandlers(screenLocked);
     desktopSession.on('will-download', (event, item, contents) => {
       // Chromium owns the file picker and streaming write. Do not accept a
       // renderer-provided local destination or buffer entire artifacts in IPC.
@@ -1085,7 +1314,7 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
     recovery = createRecoveryController({
       healthCheck: backendHealthy,
       restart: async () => {
-        if (!await start()) throw new Error('TCode backend restart failed');
+        if (!await start()) throw new Error('BenchThread 本地服务重启失败');
       },
       onHealthy: async reason => {
         if (reason === 'renderer-exit' && origin && !quitting && !window.isDestroyed()) {
@@ -1103,10 +1332,9 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
     powerMonitor.on('lock-screen', () => { lockEvent = true; computer?.revoke('screen_locked'); emitComputerState(); });
     powerMonitor.on('unlock-screen', () => { lockEvent = false; });
     if (!backgroundTest) {
-      const icon = nativeImage.createFromPath(path.join(__dirname, 'assets/tcodeTemplate.png')).resize({ width: 18, height: 18 });
-      icon.setTemplateImage(true);
-      tray = new Tray(icon);
-      trayPanel = createTrayPanel({ BrowserWindow, ipcMain, screen, tray, nativeImage,
+      const icons = createTrayIcons(nativeImage);
+      tray = new Tray(icons.idle);
+      trayPanel = createTrayPanel({ BrowserWindow, ipcMain, screen, tray, icons,
         getState: () => computer?.publicState(), getPreview: computerPreview,
         showWindow, quit: () => requestQuit('tray_quit') });
     }
@@ -1115,8 +1343,8 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
       stop: () => { computer?.revoke('emergency_stop'); emitComputerState(); } });
     if (computer) computer.watchWindow = key => computerPreviewPanel?.watchWindow(key);
     Menu.setApplicationMenu(backgroundTest ? null : Menu.buildFromTemplate([
-      { label: 'TCode Desktop', submenu: [
-        { label: '关于 TCode Desktop', click: () => dialog.showMessageBox(window, { message: 'TCode Desktop · 本地开发版', detail: '关闭窗口后任务继续运行。系统唤醒或本地服务异常退出后会自动恢复；远程任务沿用原任务编号继续跟踪。' }) },
+      { label: 'BenchThread', submenu: [
+        { label: '关于 BenchThread', click: () => dialog.showMessageBox(window, { message: 'BenchThread', detail: '关闭窗口后任务继续运行。系统唤醒或本地服务异常退出后会自动恢复；远程任务沿用原任务编号继续跟踪。' }) },
         { label: '打开运行数据目录', click: () => shell.openPath(runtimeRoot) },
         { label: '查看启动日志', click: () => shell.showItemInFolder(logPath) },
         { label: '重启本地服务…', click: async () => {
@@ -1124,7 +1352,7 @@ if (!app.requestSingleInstanceLock({ backgroundTest })) {
           if (result.response === 0 && await flushWorkflowEdits()) void start();
         } },
         { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' },
-        { type: 'separator' }, { label: '退出 TCode', accelerator: 'Command+Q', click: () => app.quit() },
+        { type: 'separator' }, { label: '退出 BenchThread', accelerator: 'Command+Q', click: () => app.quit() },
       ] },
       { label: '编辑', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
       { label: '显示', submenu: [

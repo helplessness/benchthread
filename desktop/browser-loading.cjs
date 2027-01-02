@@ -48,6 +48,30 @@ function provenLink(page, args, proof = currentRead(page)) {
     args.page_revision === proof.revision && args.ref && !args.channel && !args.public_read_fallback);
 }
 
+// Hold the last explicit scroll on each side of a single verified public
+// navigation. A different revision, unguarded action or manual page drops it.
+// These coordinates never substitute for a fresh observation on return.
+function scrollPositions(page, args, state, prior) {
+  const {guard} = args, view = state.viewport;
+  if (!page.parallelPublic || page.profile || page.manual || page.takenOver || page.closed || page.navigationError ||
+      !guard || args.channel || args.public_read_fallback || args.screenshot_mode !== 'never' ||
+      !view || !page.documentId || state.restricted || state.error || page.httpStatus !== 200 ||
+      !state.url?.startsWith('https://') || looksLikeLogin(state.url) || !state.title || !state.h1 ||
+      !Number.isInteger(state.history_index) || state.page_revision !== page.revision) return;
+  const meta = {id:page.documentId,revision:page.revision};
+  if (guard.kind === 'scroll' && state.scroll?.matched && guard.url === state.url && Number.isFinite(view.y)) {
+    return {...meta, other:prior?.id === page.documentId ? prior.other : undefined,
+      here:{url:state.url,title:state.title,h1:state.h1,index:state.history_index,
+        y:view.y,viewport:view.height,until:performance.now()+8000}};
+  }
+  const from = prior?.here;
+  if (!from || from.url !== guard.url || performance.now() >= from.until ||
+      Math.abs(state.history_index-from.index) !== 1 || new URL(state.url).origin !== new URL(from.url).origin) return;
+  if (guard.kind === 'link' && guard.href === state.url && state.url_changed && state.history_index === from.index+1)
+    return {...meta,other:from};
+  if (guard.kind === 'history' && state.history_matched) return {...meta,other:from};
+}
+
 // After a verified history move Chromium may restore its saved position
 // again at load, even after several exact scrolls. Carry only the original
 // landing and the last verified offset through consecutive guarded steps.
@@ -194,12 +218,20 @@ function assetBudget(page, args) {
   const wc = page.contents, prefix = new URL(source).origin + '/';
   if (page.documentId && page.nativeAssetDocument === page.documentId && wc.getURL() === source) return;
   const active = new Set(), queue = [];
-  let timer, id, done = false;
-  const pool = {count:0, commit() {
+  let timer, id, done = false, promoted = false;
+  // During a parallel cold open, leave capacity for the document, styles
+  // and scripts. One visual request can start immediately, plus a layout
+  // font without waiting behind the icon queue. Never hold up DOM readiness
+  // on the queue itself: restore all three slots at DOM ready or the ceiling.
+  let starting = page.parallelPublic && args.action === 'open' && guard.kind === 'open' &&
+    args.url === source && !!guard.expected_scroll;
+  const capacity = font => starting ? (font ? 2 : 1) : 3;
+  const pool = {count:0, fontPromotions:0, startupWaits:0, commit() {
     const url = wc.getURL();
     if (done || id || !page.documentId || page.httpStatus !== 200 || !url.startsWith(prefix) ||
         looksLikeLogin(url) || page.takenOver || page.closed || page.manual || page.profile) return;
     id = page.documentId;
+    starting = starting && page.loadingDocument && url === source;
     page.scheduledAssets ||= new Set();
     page.assets = pool;
   }, defer(details) {
@@ -216,7 +248,8 @@ function assetBudget(page, args) {
     const key = createHash('sha256').update(details.url).digest('hex');
     if (page.scheduledAssets.has(key)) return;
     page.scheduledAssets.add(key);
-    if (active.size < 3) { active.add(details.id); return; }
+    const font = details.resourceType === 'font';
+    if (active.size < capacity(font)) { active.add(details.id); return; }
     if (pool.count >= 128) return;
     // Start the ceiling at the first actual wait, not at the first asset.
     // A solitary preload can precede the burst by many seconds.
@@ -228,12 +261,14 @@ function assetBudget(page, args) {
       else pool.release();
     }, 700);
     pool.count++;
-    return new Promise(resolve => queue.push({id:details.id, resolve}));
+    if (starting && active.size < 3) pool.startupWaits++;
+    return new Promise(resolve => queue.push({id:details.id, font, resolve}));
   }, finish(request) {
-    if (!active.delete(request) || !queue.length || page.awaitingCommit) return;
-    const next = queue.shift();
-    active.add(next.id);
-    next.resolve();
+    if (active.delete(request)) drain();
+  }, ready() {
+    if (!starting || page.documentId !== id || page.awaitingCommit || page.loadingDocument) return;
+    starting = false;
+    drain();
   }, release() {
     done = true;
     clearTimeout(timer);
@@ -241,6 +276,21 @@ function assetBudget(page, args) {
     active.clear();
     for (const item of queue.splice(0)) item.resolve();
   }};
+  function drain() {
+    if (done || page.awaitingCommit || page.documentId !== id) return;
+    while (queue.length && active.size < capacity(true)) {
+      // Permit a font in the reserved slot. At normal capacity alternate
+      // font promotion and FIFO so an older image cannot starve.
+      const reserved = active.size >= capacity(false);
+      const font = reserved || (!promoted && queue.length >= 3) ? queue.findIndex(item => item.font) : -1;
+      if (reserved && font < 0) return;
+      promoted = font > 0;
+      if (promoted) pool.fontPromotions++;
+      const next = promoted ? queue.splice(font, 1)[0] : queue.shift();
+      active.add(next.id);
+      next.resolve();
+    }
+  }
   return pool;
 }
 
@@ -360,5 +410,5 @@ function prioritizeLink(page, args) {
   return priority;
 }
 
-module.exports = {waitForPage, currentRead, readStillValid, provenLink, scrollLanding, scriptBodyBudget, awaitSearchScript, awaitNavigation, assetBudget, noteTransport,
+module.exports = {waitForPage, currentRead, readStillValid, provenLink, scrollLanding, scrollPositions, scriptBodyBudget, awaitSearchScript, awaitNavigation, assetBudget, noteTransport,
   prioritizeLink, prepareLink, looksLikeLogin};

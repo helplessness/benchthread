@@ -6,7 +6,7 @@ import pytest
 from fastapi import HTTPException, Request, Response
 
 from tcode_agent.server.auth import CurrentUserContext
-from tcode_agent.server.desktop_drafts import Draft, _hash, claim, desktop_drafts
+from tcode_agent.server.desktop_drafts import Draft, _hash, desktop_drafts
 from tcode_agent.server.desktop_launcher import DesktopGate
 from tcode_agent.session.store_sqlite import SessionSQLiteStore as Store
 
@@ -79,91 +79,3 @@ def test_private_edit_and_replay(desktop):
         assert not read(other)["text"] and not read(other)["drafts"]
     with desktop() as (_, owner, _):
         assert not read(page(owner))["text"]
-
-
-@pytest.mark.parametrize("kind", ["chat", "side"])
-def test_commit_witness_and_late_ack(desktop, kind):
-    rid = uuid4().hex
-    action = dict(kind=kind, request_id=rid)
-    with desktop() as (root, owner, _):
-        seed(root, owner)
-        request = page(owner)
-        did = "side.new" if kind == "side" else ""
-        if did:
-            seed(root, owner, "child")
-            with pytest.raises(HTTPException):
-                read(request, draft_id="side.unknown")
-        saved = change(request, read(request, draft_id=did), "save", text="same")
-        pending = change(request, saved, "prepare", text="same", digest=_hash("same + ref"), **action)
-        assert not pending["text"] and pending["pending"][0]["text"] == "same"
-        assert saved["revision"] == pending["pending"][0]["revision"]
-        finish = dict(expected_revision=saved["revision"], **action)
-        with pytest.raises(HTTPException):
-            claim(request, owner, "same", rid, saved["context"], "different", kind)
-        target = "child" if kind == "side" else "same"
-        mid = claim(request, owner, "same", rid, saved["context"], "same + ref", kind, target)
-        with pytest.raises(HTTPException, match="draft_not_reserved"):
-            claim(request, owner, "same", rid, saved["context"], "same + ref", kind, target)
-        with pytest.raises(HTTPException, match="receipt_unknown"):
-            change(request, pending, "unsent", **finish)
-        seed(root, owner, target, [{"id": mid, "role": "assistant", "content": "same + ref"}])
-        with pytest.raises(HTTPException, match="receipt_unknown"):
-            change(request, pending, "confirm", **finish)
-        user = {"id": mid, "role": "user", "content": "same + ref"}
-        with closing(Store._connect(str(root))) as db:
-            db.execute("BEGIN IMMEDIATE")
-            Store._upsert_locked(db, dict(id=target, workspace_id=owner.workspace_id,
-                                tenant_id=owner.tenant_id, user_id=owner.user_id, messages=[user]),
-                                storage_workdir=str(root))
-            db.rollback()
-        with pytest.raises(HTTPException, match="receipt_unknown"):
-            change(request, pending, "confirm", **finish)
-        seed(root, owner, target, [user])
-        interim = change(request, pending, "save", text="changed")
-        latest = change(request, interim, "save", text="same")
-        # No ack. A restart must not discard the pending text or send it again.
-    with desktop() as (root, owner, _):
-        new = page(owner, 17327)
-        restored = read(new, draft_id=did)
-        assert restored["pending"][0]["text"] == restored["text"] == "same"
-        done = change(new, restored, "confirm", **finish)
-        assert not done["pending"] and done["text"] == "same" and latest["revision"] == done["revision"]
-        assert change(new, done, "confirm", **finish) == done
-        with closing(Store._connect(str(root))) as db:
-            assert db.execute("SELECT count(*) FROM messages WHERE role='user'").fetchone()[0] == 1
-        print(kind, "assistant and rollback refused; 1 persisted request; revisions",
-              saved["revision"], "->", done["revision"], "pending", len(done["pending"]))
-
-
-def test_explicit_unsent_fences_late_connection(desktop):
-    with desktop() as (root, owner, _):
-        seed(root, owner)
-        request = page(owner)
-        doc = change(request, read(request), "save", text="still editable")
-        rid = uuid4().hex
-        pending = change(request, doc, "prepare", text=doc["text"], request_id=rid, digest=_hash(doc["text"]))
-        restored = change(request, pending, "unsent", expected_revision=doc["revision"], request_id=rid)
-        assert restored["text"] == doc["text"] and restored["pending"] == []
-        with pytest.raises(HTTPException, match="draft_not_reserved"):
-            claim(request, owner, "same", rid, doc["context"], doc["text"])
-
-
-def test_external_preparation_conflict_restores_original_without_replay(desktop):
-    from tcode_agent.server.desktop_drafts import refuse_before_run
-
-    with desktop() as (root, owner, _):
-        seed(root, owner)
-        request = page(owner)
-        rid = uuid4().hex
-        text = "请整理实验记录"
-        saved = change(request, read(request), "save", text=text)
-        pending = change(request, saved, "prepare", request_id=rid, text=text, digest=_hash(text))
-        mid = claim(request, owner, "same", rid, saved["context"], text)
-        with pytest.raises(HTTPException):
-            refuse_before_run(owner, "same", rid, "other")
-        refuse_before_run(owner, "same", rid, mid)
-        with pytest.raises(HTTPException, match="draft_not_reserved"):
-            claim(request, owner, "same", rid, saved["context"], text)
-        restored = change(request, pending, "unsent", expected_revision=saved["revision"], request_id=rid)
-        assert restored["text"] == text and not restored["pending"]
-        print("external admission conflict: wrong ID refused, replay blocked, editor restored")

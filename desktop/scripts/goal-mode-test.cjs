@@ -18,7 +18,23 @@ app.whenReady().then(async()=>{
         if(url.pathname==='/__goal_fixture'){res.setHeader('Content-Type','text/html');res.end('<div id="root"></div><script type="module" src="/__goal_fixture.tsx"></script>');return;}
         if(url.pathname==='/api/config/rsi'&&req.method==='GET'){send({mode:'off',revision:0,history:[]});return;}
         if(url.pathname==='/api/fixture/mcp-wait'){const start=Date.now()/1000-43200;Object.assign(goal,{status:'waiting_external',mcp_wait_started_at:start,deadline:start+900,rounds_used:1,max_rounds:2});send({});return;}
-        if(url.pathname==='/api/fixture/exhaust'){delete goal.mcp_wait_started_at;goal.deadline=Date.now()/1000+1800;goal.status='budget_exhausted';goal.rounds_used=goal.max_rounds=100;goal.verification_gaps=['待核对开放时间'];send({});return;}
+        if(url.pathname==='/api/fixture/jobs'){
+          const now=Date.now()/1000;
+          goal.external_runtime={source:'local_snapshot',jobs:[
+            {identifier:'LOCAL-A',tool:'拟合校准曲线',status:'completed',validated:true,received_at:now-60,recovered:true},
+            {identifier:'LOCAL-B',tool:'合并校准批次',status:'queued',accepted:true,created_at:now-12},
+            {identifier:'LOCAL-C',tool:'检查仪器漂移',status:'waiting_external',dispatched:true,updated_at:now-27},
+            {identifier:'LOCAL-D',tool:'校准重复读数与不同批次基线之间的误差分析',status:'running',sync_error:true,updated_at:now},
+          ]};
+          send({});return;
+        }
+        if(url.pathname==='/api/fixture/uncertain'){
+          delete goal.mcp_wait_started_at;
+          Object.assign(goal,{deadline:Date.now()/1000+900,status:'needs_input',display_status:'submission_unknown',
+            reason:'操作正在等待审批',external_runtime:{source:'local_snapshot',jobs:[],unconfirmed:1}});
+          send({});return;
+        }
+        if(url.pathname==='/api/fixture/exhaust'){delete goal.mcp_wait_started_at;delete goal.external_runtime;delete goal.display_status;goal.reason='';goal.deadline=Date.now()/1000+1800;goal.status='budget_exhausted';goal.rounds_used=goal.max_rounds=100;goal.verification_gaps=['待核对开放时间'];send({});return;}
         if(url.pathname==='/api/fixture/complete'){goal.status='completed';goal.completion_verified=false;goal.validation={validator:'disabled'};send({});return;}
         if(url.pathname==='/api/fixture/replace'){goal={...goal,id:'goal-replacement-fixture',status:'paused'};send({});return;}
         if(url.pathname==='/api/sessions/second/goal'&&req.method==='GET'){send({goal:null});return;}
@@ -110,7 +126,32 @@ app.whenReady().then(async()=>{
       detail().click();await wait(50);
       const waitText=document.querySelector('dialog').textContent;
       if(!waitText.includes('15 分钟（等待计算，已停表）')||!waitText.includes('预留一轮')||waitText.includes('时间上限')||!button('暂停目标'))throw Error('inconsistent MCP wait budget: '+waitText);
-      button('返回').click();
+      const refreshJobs=async(path,ready)=>{
+        await fetch('/api/fixture/'+path);
+        window.dispatchEvent(new Event('focus'));
+        for(let i=0;i<80;i++){if(ready())return;await wait(50);}
+        throw Error('goal fixture did not refresh: '+path);
+      };
+      const rows=()=>[...document.querySelectorAll('dialog .goal-jobs li')];
+      await refreshJobs('jobs',()=>rows().length===3);
+      if(!rows()[0].textContent.includes('同步异常')||!rows()[1].textContent.includes('执行端已接单')||
+        !rows()[2].textContent.includes('本地已受理'))throw Error('job attention order or dispatch state');
+      button('查看全部作业（4）').click();
+      if(!rows()[3].textContent.includes('已恢复关联'))throw Error('missing recovered receipt');
+      const summary=rows()[0].querySelector('summary');
+      summary.click();summary.focus();
+      await refreshJobs('jobs',()=>rows().length===4);
+      await wait(200);
+      if(!summary.isConnected||!summary.parentElement.open||document.activeElement!==summary)throw Error('poll reset focused job details');
+      summary.click();
+      await refreshJobs('uncertain',()=>!!button('查看作业列表'));
+      if(button('继续目标')||document.querySelector('dialog').textContent.includes('等待审批')||
+        !document.querySelector('dialog').textContent.includes('提交结果待核对'))throw Error('ambiguous approval suggests replay');
+      let jobList;
+      window.addEventListener('tcode-open-goal-jobs',e=>jobList=e.detail,{once:true});
+      button('查看作业列表').click();await wait(50);
+      if(document.querySelector('dialog')||jobList?.sessionId!=='fixture'||jobList.workspaceId!=='workspace')
+        throw Error('job list navigation lost the current session or workspace');
       await fetch('/api/fixture/exhaust');await wait(2200);
       if(detail().dataset.status!=='budget_exhausted')throw Error('budget state not shown');
       if(document.querySelector('dialog'))throw Error('polling must not open an overlay');
@@ -153,6 +194,7 @@ app.whenReady().then(async()=>{
     assert.deepEqual(writes.at(-1),{workspace_id:'workspace-b',objective:'工作区 B 的新目标',from_chat:true,reasoning_effort:'medium',max_rounds:8,max_minutes:30,auto_approve_reviews:false,max_auto_computations:3});
     assert.equal(writes[5].extra_rounds,4);assert.equal(writes[5].extra_minutes,15);
     console.log('PASS: desktop goal opt-in, pause/resume, budget confirmation, stop and hidden IDs');
+    console.log('PASS: approval reconciliation, job progress, attention order and disclosure focus survive refresh');
     window.setSize(440,760);
     await window.loadURL(`http://127.0.0.1:${server.httpServer.address().port}/tests/acceptance/goal-experiments.html`);
     await window.webContents.executeJavaScript(`(async()=>{

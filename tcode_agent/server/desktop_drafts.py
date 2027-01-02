@@ -16,9 +16,11 @@ from typing import Literal
 from fastapi import HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..file_lock import state_thread_lock
 from ..maintenance.runtime import current
 from ..session import preflight
 from ..session.store_sqlite import SessionSQLiteStore as Store
+from ..sqlite_runtime import connect as sqlite_connect
 from . import workdirs
 from .auth import require_current_user
 
@@ -91,35 +93,51 @@ def trusted_window(connection):
 
 
 @contextmanager
-def _open(owner, sid):
+def _open(owner, sid, *, read_only=False, allow_side=False):
     control = current()
     _match(control and control.scope.get("desktop") == "committed"
            and (owner.tenant_id, owner.user_id) == ("local", "local-" + control.state["instance_id"]),
            "desktop_owner_required")
     root = str(control.root)
-    if sid:
-        _match(preflight.visible(sid, root), "session_unavailable")
-    with workdirs._WORKSPACE_MUTATION_LOCK:
+    with state_thread_lock(workdirs._WORKSPACE_MUTATION_LOCK):
         state = workdirs.workspace_state(root, owner)
         _match(state and state["status"] == "active", "workspace_unavailable")
         from .. import desktop_scope
         try:
             directory = workdirs.resolve_user_workdir_path(root, owner.workspace_id, tenant_id=owner.tenant_id,
                                                            user_id=owner.user_id)
-            generation = desktop_scope.scope(directory)["generation"]
-            _match(generation == state["generation"])
+            # session_record checks journal visibility, directory ownership and
+            # generation together. Do not replay the same archive before entry.
             if sid:
-                desktop_scope.session_record(sid, directory=directory)
+                if allow_side:
+                    path, workspace, meta = desktop_scope.session_record(
+                        sid, tenant_id=owner.tenant_id, user_id=owner.user_id, workspace_id=owner.workspace_id)
+                    # session_record also verifies the isolated execution
+                    # directory, parent owner and generation for a side tab.
+                    _match(str(path) == str(directory) or (
+                        "execution" in workspace and meta.get("side_question")
+                        and (meta.get("agent_workspace") or {}).get("control_workdir") == str(directory)))
+                else:
+                    _, workspace, _ = desktop_scope.session_record(sid, directory=directory)
+            else:
+                workspace = desktop_scope.scope(directory)
+            generation = workspace["generation"]
+            _match(generation == state["generation"])
         except desktop_scope.Unavailable:
             raise HTTPException(409, "session_unavailable") from None
         scope = json.dumps([control.state["instance_id"], owner.tenant_id, owner.user_id,
                             owner.workspace_id, generation], separators=(",", ":"))
-        Store.ensure_initialized(root, force_migration=False)
-        with closing(Store._connect(root)) as db:
-            if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='desktop_text_receipt'").fetchone():
+        if read_only:
+            # A cancelled model lookup must never leave a queued writer or run migrations.
+            connection = sqlite_connect(Store.db_path(root).as_uri() + "?mode=ro", uri=True, timeout=3)
+        else:
+            Store.ensure_initialized(root, force_migration=False)
+            connection = Store._connect(root)
+        with closing(connection) as db:
+            if not read_only and not db.execute("SELECT 1 FROM sqlite_schema WHERE name='desktop_text_receipt'").fetchone():
                 db.executescript(_SCHEMA)
             with db:
-                db.execute("BEGIN IMMEDIATE")
+                db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
                 if sid:
                     _match(db.execute("SELECT 1 FROM sessions WHERE id=? AND tenant_id=? AND user_id=?"
                                       " AND workspace_id=?", (sid, owner.tenant_id, owner.user_id,
@@ -216,8 +234,10 @@ def desktop_drafts(request: Request, payload: Draft, response: Response):
             if draft_id not in ("session", "side.new"):
                 _match(draft_id.startswith("side."))
                 _side(db, scope, p.session_id, draft_id[5:])
-            if p.action == "prepare":
-                _match((p.kind == "side") == draft_id.startswith("side."))
+            if p.action == "prepare" and draft_id.startswith("side."):
+                # The main composer's "单独提问" reserves its own draft as a
+                # side request. A side editor may never submit a main turn.
+                _match(p.kind == "side")
         key = scope, p.session_id, draft_id
         context = hmac.digest(gate.token.encode(), json.dumps(key).encode(), "sha256").hex()
         decision = None
@@ -244,7 +264,7 @@ def claim(connection, owner, sid, request_id, context, message, kind="chat", tar
             _side(db, scope, sid, target)
             row = db.execute("SELECT draft_id FROM desktop_pending WHERE scope=? AND session_id=? AND request_id=?",
                              (scope, sid, request_id)).fetchone()
-            _match(row and row[0] in ("side.new", "side." + target))
+            _match(row and row[0] in ("session", "side.new", "side." + target))
             draft_id = row[0]
         else:
             _match(not target or target == sid)
@@ -264,7 +284,7 @@ def refuse_before_run(owner, sid, request_id, message_id):
     # claimed ID so a replay cannot dispatch while a client restores its text.
     with _open(owner, sid) as (db, scope, _):
         cursor = db.execute("UPDATE desktop_pending SET proof_id='admission_refused' WHERE scope=?"
-                            " AND session_id=? AND request_id=? AND message_id=? AND kind='chat'"
+                            " AND session_id=? AND request_id=? AND message_id=? AND kind IN ('chat','side')"
                             " AND accepted_revision IS NULL AND result IS NULL",
                             (scope, sid, request_id, message_id))
         _match(cursor.rowcount == 1)

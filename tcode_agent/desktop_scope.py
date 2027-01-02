@@ -111,8 +111,12 @@ def check_child(meta, sid, parent, record):
 
 def verify_marker(base, state):
     """Verify provenance only. A caller must independently authorize its subject."""
+    return _verify_marker(base, state, identity()[1])
+
+
+def _verify_marker(base, state, instance):
     from .maintenance.paths import read_json, Blocked
-    owner = {"instance": identity()[1], **{k: state[k] for k in ("tenant_id", "user_id", "workspace_id", "generation")}}
+    owner = {"instance": instance, **{k: state[k] for k in ("tenant_id", "user_id", "workspace_id", "generation")}}
     try:
         require(read_json(_marker(base)) == owner)
     except (Blocked, OSError) as exc:
@@ -122,11 +126,11 @@ def verify_marker(base, state):
 
 def scope(workdir):
     root, instance = identity()
-    return _workspace_record(workdir, root, _subject(instance))
+    return _workspace_record(workdir, root, _subject(instance), instance)
 
 
-def _workspace_record(workdir, root, subject):
-    """Check a workspace's recorded owner. Only scope() authorizes a caller."""
+def _workspace_record(workdir, root, subject, instance):
+    """Check a workspace's recorded owner after caller authorization."""
     require(workdir and Path(workdir).is_absolute())
     path = Path(workdir)
     require(path.is_dir() and path == path.resolve())
@@ -135,7 +139,7 @@ def _workspace_record(workdir, root, subject):
             and (state["tenant_id"], state["user_id"]) == subject)
     from .server.workdirs import workspace_storage_root
     base = workspace_storage_root(str(root)) / state["tenant_id"] / state["user_id"] / state["workspace_id"]
-    owner = verify_marker(base, state)
+    owner = _verify_marker(base, state, instance)
     from .maintenance.paths import Blocked
     try:
         if path != base:
@@ -145,6 +149,23 @@ def _workspace_record(workdir, root, subject):
     except (Blocked, OSError) as exc:
         raise Unavailable("workspace_unavailable") from exc
     return owner
+
+
+def queued_execution(base, path, *, claims, generation):
+    """Read a published Run under the inherited desktop lock, without interactive authority."""
+    from .maintenance import runtime
+    control = current()
+    require(control and control.fd is not None and control.lease is None
+            and control.scope.get("desktop") == "committed" and runtime.background_allowed())
+    runtime.verify_epoch(control.state["dispatch_epoch"])
+    require(os.path.samestat(os.fstat(control.fd), control.lock.lstat()))
+    instance = control.state["instance_id"]
+    owner = _workspace_record(base, control.root, _subject(instance), instance)
+    require("execution" not in owner and generation == owner["generation"]
+            and all(claims.get(k) == owner[k] for k in ("tenant_id", "user_id", "workspace_id")))
+    require(checked(path).is_dir())
+    previous = [Path(old) / base.relative_to(control.root) for old in control.scope.get("previous_roots", [])]
+    return execution_record(base, path, owner, previous=previous)
 
 
 def checked(path):
@@ -293,7 +314,7 @@ def rebase_session(snapshot):
             else:
                 require(meta.get("private_site") == instance)
                 subject = (snapshot.get("tenant_id"), snapshot.get("user_id"))
-            valid = _workspace_record(target, root, subject)
+            valid = _workspace_record(target, root, subject, instance)
             require(all(snapshot.get(k) == valid[k] for k in ("tenant_id", "user_id", "workspace_id"))
                     and meta.get("workspace_generation") == valid["generation"])
             if meta.get("agent_workspace"):

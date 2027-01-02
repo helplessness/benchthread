@@ -6,7 +6,7 @@ function createTaskNotifications(Notification) {
   const delivered = new Set();
   const active = new Map();
 
-  function show(value, open) {
+  function show(value, open, requireShow = false) {
     if (!value || typeof value.id !== 'string' || value.id.length > 256 ||
         typeof value.title !== 'string' || typeof value.body !== 'string') throw new Error('无效通知');
     const { id } = value;
@@ -23,7 +23,7 @@ function createTaskNotifications(Notification) {
     const delivery = new Promise((resolve, reject) => {
       // Do not block future reads forever if a platform never acknowledges show.
       const timer = setTimeout(() => {
-        finish('failed');
+        finish(requireShow ? 'unknown' : 'failed');
         close();
       }, 12000);
       let settled = false;
@@ -42,7 +42,8 @@ function createTaskNotifications(Notification) {
         } else {
           cancelled = true;
           active.delete(id);
-          if (state === 'failed') reject(new Error('系统通知未送达'));
+          if (state === 'unknown') reject(Object.assign(new Error('系统未确认显示'), { code: 'NOT_CONFIRMED' }));
+          else if (state === 'failed') reject(new Error('系统通知未送达'));
           else resolve(false);
         }
       };
@@ -67,7 +68,7 @@ function createTaskNotifications(Notification) {
       // A user dismissal must not cause another banner. Some platforms can
       // still send click from their notification centre after this event.
       if (active.get(id) !== entry) return;
-      finish('shown');
+      finish(requireShow ? 'unknown' : 'shown');
       active.delete(id);
     });
     notice.once('failed', () => finish('failed'));
@@ -75,7 +76,53 @@ function createTaskNotifications(Notification) {
     return delivery;
   }
 
-  return { show, dismiss: id => active.get(id)?.dismiss() };
+  async function research(value, open) {
+    if (!value || !/^research:sha256:[a-f0-9]{64}$/.test(value.id) ||
+        !['instant', 'digest'].includes(value.purpose)) return 'failed';
+    if (!Notification.isSupported()) return 'unsupported';
+    try {
+      const digest = value.purpose === 'digest';
+      const shown = await show({
+        id: value.id, title: digest ? '科研简报' : '科研动态',
+        body: digest ? '有新的研究进展，请回到 BenchThread 查看简报。' : '有一项重要变化，请回到 BenchThread 查看。',
+      }, open, true);
+      return shown ? 'displayed' : 'suppressed';
+    } catch (error) {
+      return error.code === 'NOT_CONFIRMED' ? 'unknown' : 'failed';
+    }
+  }
+  return { show, research, dismiss: id => active.get(id)?.dismiss() };
 }
 
-module.exports = { createTaskNotifications };
+function registerResearchNotifications(ipcMain, notifications, validate, onClick, suppressed = false, options = {}) {
+  const permission = async request => {
+    if (!options.readAccess) return 'system';
+    try {
+      const result = JSON.parse(await options.readAccess(request));
+      return ['allowed', 'denied', 'quiet', 'not_determined'].includes(result?.state) ? result.state : 'unknown';
+    } catch { return 'unknown'; }
+  };
+  ipcMain.handle('desktop:research-notification-access', async (event, request) => {
+    validate(event);
+    // An implicit read must never turn into a prompt. Background tests, hidden
+    // windows and subframes cannot request system authorization.
+    const explicit = request === true && !suppressed && !!options.canRequest?.();
+    return permission(explicit);
+  });
+  ipcMain.handle('desktop:research-notice', async (event, value) => {
+    validate(event);
+    if (suppressed) return 'suppressed';
+    const state = await permission(false);
+    // A missing/failed macOS bridge must never fall through to an OS
+    // permission prompt. Other platforms use their normal system controls.
+    if (state !== 'allowed' && state !== 'system') return 'suppressed';
+    validate(event);
+    const sender = event.sender;
+    return notifications.research(value, () => {
+      if (sender.isDestroyed()) return;
+      onClick(sender, value.id);
+    });
+  });
+}
+
+module.exports = { createTaskNotifications, registerResearchNotifications };

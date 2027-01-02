@@ -20,6 +20,12 @@ instances.createTestInstance = (tmp, env) => {
     const data = require('./sidebar-data.cjs');
     data.configure(profile);
     console.log(data.seed(profile));
+    if (process.argv.includes('--inline-results')) {
+      // Exercise saving a page version to the seeded, disposable project.
+      Object.assign(profile.environment, {
+        TCODE_RESEARCH_ENABLED: '1', TCODE_RESEARCH_ATTRIBUTION_ENABLED: '1', TCODE_RESEARCH_TOPICS_ENABLED: '1',
+      });
+    }
   }
   return profile;
 };
@@ -135,7 +141,7 @@ async function exercise(win, webURL) {
   await delay(500);
   if (populated) {
     await click('.session-row-title', '核对工作台');
-    await visible('.smart-result-open');
+    await visible('.inline-results');
     return require('./workbench-sidebars.cjs')({win,wc,run,until,box,visible,click,capture,populated});
   }
   const workspace = await run(async moreRows => {

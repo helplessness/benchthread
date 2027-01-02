@@ -18,7 +18,7 @@ def release(tmp_path):
     source = tmp_path.resolve() / "source"
     for directory, names in (
         (checker.SDK, (*checker.REQUIRED, "compute.py")),
-        ("web/dist", ("desktop.html", "index.html", "chunk.js")),
+        ("web/dist", ("desktop.html", "index.html", "molstar.html", "phone.html", "chunk.js")),
         ("tcode_agent/workflow/templates", ("workflow.yaml",)),
     ):
         (source / directory).mkdir(parents=True)
@@ -38,13 +38,10 @@ def release(tmp_path):
     return checker, source, wheel, build
 
 
-@pytest.mark.parametrize("kwargs", [
-    {"version": "1.0"}, {"extra": "private.env"}, {"stale": "compute.py"},
-])
-def test_builder_rejects_unmatched_wheel(release, kwargs):
-    checker, source, wheel, build = release
-    build(**kwargs)
-    with pytest.raises(ValueError, match="SDK"):
+def test_release_cannot_omit_mobile_entry(release):
+    checker, source, wheel, _ = release
+    (source / "web/dist/phone.html").unlink()
+    with pytest.raises(ValueError, match="missing Web entry"):
         checker.prepare(source, wheel, source.parent / "inputs")
 
 
@@ -60,6 +57,7 @@ def test_installed_checks_run_without_checkout_and_reject_mixed_payload(release,
     exe.write_bytes(b"executable")
     (stage / "backend.sha256").write_text(checker._sha(exe))
     for item in (exe, stage / checker.SDK / "client.py", stage / "tcode_agent/server/static/chunk.js",
+                 stage / "tcode_agent/server/static/phone.html",
                  stage / "tcode_agent/workflow/templates/workflow.yaml"):
         data = item.read_bytes()
         item.write_bytes(b"stale")

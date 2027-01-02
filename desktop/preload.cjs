@@ -9,9 +9,13 @@ function subscribe(channel, callback) {
 // Previews and MCP frames never receive native capabilities.
 if (process.isMainFrame) {
   contextBridge.exposeInMainWorld('tcodeDesktop', Object.freeze({
+    storage: action => ipcRenderer.invoke('desktop:storage', action),
     taskReceipts: () => ipcRenderer.invoke('desktop:task-receipts'),
     updateTaskReceipt: (key, value) => ipcRenderer.invoke('desktop:task-receipts', key, value),
     siteAccount: payload => ipcRenderer.invoke('desktop:site-account', payload),
+    benchThread: payload => ipcRenderer.invoke('desktop:benchthread', payload),
+    ...(['darwin','win32','linux'].includes(process.platform) &&
+      { mobileAccess: payload => ipcRenderer.invoke('desktop:mobile-access', payload) }),
     setTheme: theme => ipcRenderer.invoke('desktop:set-theme', theme),
     openProject: () => ipcRenderer.invoke('desktop:open-project'),
     selectProjectFolders: draftId => ipcRenderer.invoke('desktop:select-project-folders', draftId),
@@ -28,9 +32,13 @@ if (process.isMainFrame) {
     resolveFile: (workspaceId, path) => ipcRenderer.invoke('desktop:resolve-file', { workspaceId, path }),
     copyFilePath: (workspaceId, path) => ipcRenderer.invoke('desktop:copy-file-path', { workspaceId, path }),
     copyText: text => ipcRenderer.invoke('desktop:copy-text', text),
+    copyImage: png => ipcRenderer.invoke('desktop:copy-image', png),
     saveFile: resource => ipcRenderer.invoke('desktop:save-file', resource),
     onDownloadResult: callback => subscribe('desktop:download-result', callback),
     notify: event => ipcRenderer.invoke('desktop:notify', event),
+    notifyResearch: value => ipcRenderer.invoke('desktop:research-notice', value),
+    researchNotificationAccess: request => ipcRenderer.invoke('desktop:research-notification-access',
+      request === true && navigator.userActivation?.isActive === true),
     dismissTaskNotice: id => ipcRenderer.invoke('desktop:dismiss-task-notice', id),
     browserControl: (session, action) => ipcRenderer.invoke('desktop:browser-control', { session, action }),
     browserInput: (session, input) => ipcRenderer.invoke('desktop:browser-input', { session, input }),

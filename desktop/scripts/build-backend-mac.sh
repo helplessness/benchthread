@@ -12,6 +12,7 @@ NATIVE_BINARY="python${NATIVE_VERSION%.*}"
 [ "$(uname -s)" = Darwin ] || { echo "macOS backend must be built on macOS" >&2; exit 1; }
 [ -x "$PYTHON" ] || { echo "Desktop Python not found: $PYTHON" >&2; exit 1; }
 [ -f "$ROOT/web/dist/desktop.html" ] || { echo "Build web/dist before packaging" >&2; exit 1; }
+"$PYTHON" -B "$ROOT/scripts/sync_web_assets.py"
 mkdir -p "$ROOT/build"
 if ! mkdir "$LOCK" 2>/dev/null; then
     echo "Another desktop backend build is already running" >&2
@@ -20,12 +21,18 @@ fi
 trap 'rm -rf "$LOCK"' EXIT
 
 command -v uv >/dev/null 2>&1 || { echo "uv is required to prepare the macOS backend" >&2; exit 1; }
-uv pip install --python "$PYTHON" --requirement "$ROOT/packaging/requirements-macos.txt"
+# A fresh packaging venv needs the runtime as well as the freezer tools.
+uv pip install --python "$PYTHON" --requirement "$ROOT/pyproject.toml" --extra desktop --extra mobile \
+    --requirement "$ROOT/packaging/requirements-macos.txt"
 
-if ! NATIVE_EXECUTABLE="$(uv python find --managed-python "$NATIVE_PYTHON" 2>/dev/null)"; then
+# A project .venv may use the requested Python but has no standard library of
+# its own. Only stage the exact uv-managed interpreter and its matching lib.
+if ! NATIVE_EXECUTABLE="$(uv python find --system --managed-python "$NATIVE_PYTHON" 2>/dev/null)"; then
     uv python install --no-bin "$NATIVE_PYTHON"
-    NATIVE_EXECUTABLE="$(uv python find --managed-python "$NATIVE_PYTHON")"
+    NATIVE_EXECUTABLE="$(uv python find --system --managed-python "$NATIVE_PYTHON")"
 fi
+NATIVE_PREFIX="$(cd "$(dirname "$NATIVE_EXECUTABLE")/.." && pwd -P)"
+[ -s "$NATIVE_PREFIX/lib/$NATIVE_BINARY/LICENSE.txt" ] || { echo "Missing managed Python standard library" >&2; exit 1; }
 
 cd "$ROOT"
 uv build --wheel --python "$PYTHON" --out-dir "$LOCK/wheel" "$ROOT/packages/artifact-sdk"
@@ -39,9 +46,9 @@ uv build --wheel --python "$PYTHON" --out-dir "$LOCK/wheel" "$ROOT/packages/arti
 
 STAGED="$LOCK/dist/tcode-backend"
 test -x "$STAGED/tcode-backend"
+"$PYTHON" -B "$ROOT/scripts/public_release.py" --desktop "$STAGED"
 shasum -a 256 "$STAGED/tcode-backend" | awk '{ print $1 }' > "$STAGED/backend.sha256"
 "$STAGED/tcode-backend" --check-release
-NATIVE_PREFIX="$(cd "$(dirname "$NATIVE_EXECUTABLE")/.." && pwd -P)"
 BUNDLED_PYTHON="$STAGED/native-python"
 mkdir -p "$BUNDLED_PYTHON/bin" "$BUNDLED_PYTHON/lib"
 install -m 0755 "$NATIVE_EXECUTABLE" "$BUNDLED_PYTHON/bin/$NATIVE_BINARY"

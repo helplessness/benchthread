@@ -11,6 +11,7 @@ from contextlib import ExitStack
 import hmac
 from http.cookies import SimpleCookie
 import json
+import logging
 import os
 from pathlib import Path
 import signal
@@ -46,7 +47,10 @@ def bind_socket(runtime: Path) -> socket.socket:
     except (OSError, ValueError, AttributeError):
         preferred = 0
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         sock.bind(("127.0.0.1", preferred))
     except OSError:
@@ -268,7 +272,8 @@ def _prepare(owner, background, stack, *, negotiate):
     return stack.enter_context(bind_socket(owner.root)), payload
 
 
-async def serve(token: str, project: Path, runtime: Path, computer: dict | None = None, browser: dict | None = None) -> None:
+async def serve(token: str, project: Path, runtime: Path, computer: dict | None = None,
+                browser: dict | None = None, *, console=None) -> None:
     """Standalone entry uses the same pre-admission path as the packaged host."""
     configure_environment(project, runtime, None)
     with ExitStack() as stack:
@@ -277,10 +282,10 @@ async def serve(token: str, project: Path, runtime: Path, computer: dict | None 
             sock, _ = _prepare(owner, background, stack, negotiate=False)
         sock = None
         stack.enter_context(maintenance.running(runtime, desktop=prepare))
-        await _serve(token, project, runtime, computer, browser, stack, sock)
+        await _serve(token, project, runtime, computer, browser, stack, sock, console=console)
 
 
-async def _serve(token, project, runtime, computer, browser, stack, sock):
+async def _serve(token, project, runtime, computer, browser, stack, sock, *, console=None):
     import uvicorn
 
     port = sock.getsockname()[1]
@@ -298,21 +303,30 @@ async def _serve(token, project, runtime, computer, browser, stack, sock):
     job_url = start_optional_job_protocol(project, runtime, stack) if enabled else ""
     if job_url:
         os.environ['TCODE_PLUGIN_JOB_PROTOCOL_URL'] = job_url.removesuffix('/mcp')
-    from .desktop_blender import start_optional_blender, stop_blender
-    blender_worker = start_optional_blender(project, runtime) if enabled else None
-    if blender_worker is not None:
-        stack.callback(stop_blender, blender_worker)
+    from .desktop_bridges import start_optional_bridges
+    bridges = start_optional_bridges(project, runtime, stack) if enabled else {}
     from .desktop_config import prepare_services
     if enabled:
-        prepare_services(project, runtime, managed_job_url=job_url)
+        prepare_services(project, runtime, managed_job_url=job_url, bridges=bridges)
     from ..runtime.tracker_token import ensure_tracker_token
     tracker_token = ensure_tracker_token() if enabled else ""
     from .app import app, uvicorn_log_config
     from .desktop_api import desktop_router
-    app.include_router(desktop_router(token))
+    from .mobile.controller import PhoneAccess
+    mobile = PhoneAccess(maintenance.current(), local_user)
+    app.include_router(desktop_router(token, mobile=mobile))
 
     gate = DesktopGate(app, token=token, port=port, tracker_token=tracker_token, local_user=local_user)
-    server = uvicorn.Server(uvicorn.Config(
+    gate.phone = mobile
+    class DesktopServer(uvicorn.Server):
+        async def shutdown(self, sockets=None):
+            # The ASGI lifespan runs after uvicorn has waited for WebSocket
+            # handlers. Fence off new turns while an old stream is draining.
+            from ..providers.go_metering import stop_admission
+            stop_admission()
+            await super().shutdown(sockets=sockets)
+
+    server = DesktopServer(uvicorn.Config(
         gate, host="127.0.0.1", port=port, log_config=uvicorn_log_config(desktop=True),
         timeout_graceful_shutdown=5,
     ))
@@ -340,7 +354,7 @@ async def _serve(token, project, runtime, computer, browser, stack, sock):
         local = os.environ.get(LOCAL_URL) or start_optional_job_protocol(project, runtime, stack)
         if server.should_exit or not maintenance.background_allowed():
             return False
-        prepare_services(project, runtime, managed_job_url=local)
+        prepare_services(project, runtime, managed_job_url=local, bridges=bridges)
         if os.environ.get("TCODE_DESKTOP_REMOTE_STATE") != "configured":
             return False
         start_workers()
@@ -361,7 +375,8 @@ async def _serve(token, project, runtime, computer, browser, stack, sock):
         sys.stdin.read()
         server.should_exit = True
 
-    threading.Thread(target=parent_watch, daemon=True).start()
+    if console is None:
+        threading.Thread(target=parent_watch, daemon=True).start()
 
     async def announce_ready():
         while not server.started and not server.should_exit:
@@ -371,6 +386,14 @@ async def _serve(token, project, runtime, computer, browser, stack, sock):
         if enabled:
             start_workers()
             app.state.ensure_desktop_jobs = ensure_jobs
+        if console is not None:
+            # In-process control only. No native credential, desktop API or
+            # readiness FD is exposed to the terminal or the phone.
+            try:
+                await console(mobile)
+            finally:
+                server.should_exit = True
+            return
         with os.fdopen(3, "w", closefd=False) as ready:
             ready.write(json.dumps({"type": "ready", "protocol": 1, "port": port, "maintenance": maintenance.status()}) + "\n")
             ready.flush()
@@ -378,9 +401,16 @@ async def _serve(token, project, runtime, computer, browser, stack, sock):
     announce = asyncio.create_task(announce_ready())
     try:
         await server.serve(sockets=[sock])
+        if console is not None and announce.done() and not announce.cancelled():
+            announce.result()
     finally:
         announce.cancel()
         await asyncio.gather(announce, return_exceptions=True)
+        try:
+            await mobile.shutdown()
+        except Exception:
+            # A failed save leaves the binding store marked dirty. Continue shutting down the desktop.
+            logging.getLogger(__name__).warning("Mobile access closed without preserving device authorizations.")
         if getattr(app.state, "ensure_desktop_jobs", None) is ensure_jobs:
             del app.state.ensure_desktop_jobs
         if startup is not None:
@@ -403,7 +433,7 @@ async def _serve(token, project, runtime, computer, browser, stack, sock):
 
 def _launch():
     if sys.version_info < (3, 12):
-        raise RuntimeError("TCode Desktop requires Python 3.12+")
+        raise RuntimeError("BenchThread Desktop requires Python 3.12+")
     import argparse
     from ..maintenance.deployment import environment
     parser = argparse.ArgumentParser(allow_abbrev=False)
@@ -422,6 +452,8 @@ def _launch():
     configure_environment(project, runtime, None)
     from ..config.options import use_desktop_channel
     from ..providers import site as site_inference
+    from .desktop_channels import channel, prepare_descriptors
+    prepare_descriptors()
     with ExitStack() as stack:
         def prepare(owner, background):
             nonlocal sock, payload
@@ -429,8 +461,8 @@ def _launch():
 
         sock, payload = None, {}
         stack.enter_context(maintenance.running(runtime, desktop=prepare))
-        site_inference.attach(5 if payload.get("inference_channel") is True else None)
-        use_desktop_channel(4 if payload.get("model_channel") is True else None)
+        site_inference.attach(channel(5, stack) if payload.get("inference_channel") is True else None)
+        use_desktop_channel(channel(4, stack) if payload.get("model_channel") is True else None)
         previous = signal.signal(signal.SIGTERM, lambda *_: None)
         try:
             asyncio.run(_serve(payload["token"], project, runtime, payload.get("computer"),
@@ -443,6 +475,10 @@ def _launch():
 
 def main():
     # The packaged executable imports this entry point instead of running -m.
+    if sys.argv[1:] == ["--mobile-directory-deploy"]:
+        from .mobile.worker_admin import desktop
+        desktop()
+        return
     try:
         _launch()
     except maintenance.Blocked as exc:

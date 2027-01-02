@@ -663,7 +663,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
         await select('open from header', 'button.task-goal-summary[aria-label*="等待已有计算"]');
         await click('等待实验数据');
         await run(() => {
-          const input = document.querySelector('dialog .goal-entry textarea');
+          const input = document.querySelector('dialog .goal-entry input:not([type="datetime-local"])');
           input.value = '等待第二批重复读数';
           input.dispatchEvent(new Event('input', {bubbles:true}));
         });
@@ -753,7 +753,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
           input.files = transfer.files;
           input.dispatchEvent(new Event('change', {bubbles:true}));
         });
-        await fill('读数列名','drift');
+        await until('selected column',()=>run(()=>[...document.querySelectorAll('dialog .goal-entry select')].some(s=>s.value==='drift')));
         await click('预览并核对');
         await until('negative result is retained', () => ui('均值未达标'));
         assert.equal((await getGoal(scope)).batches?.length || 0, 0);
@@ -771,7 +771,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
         await fill('批次名称','校准后');
         await fill('对照基线',saved.batches[0].id);
         await fill('实验条件','不同条件');
-        await fill('原始读数','0.09, 0.10, 0.11');
+        for (const [i,value] of ['0.09','0.10','0.11'].entries()) await fill('读数 '+(i+1),value);
         await click('预览并核对');
         await until('mismatch visible', () => ui('条件不同'));
         assert.equal(await button('保存并继续分析'),false);

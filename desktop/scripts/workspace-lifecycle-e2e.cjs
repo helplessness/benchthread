@@ -19,11 +19,11 @@ const backend = startBackend({ projectRoot, runtimeRoot, python, environment: in
   try {
     const origin = await backend.ready;
     let cookie = `tcode_desktop_gate=${backend.token}`;
-    const api = async (route, method = 'GET', body) => {
+    const api = async (route, method = 'GET', body, expectedStatus) => {
       const response = await fetch(origin + route, { method, headers: { Cookie: cookie, Origin: origin, 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body) });
       const value = await response.json();
-      assert(response.ok, `${method} ${route}: ${JSON.stringify(value)}`);
+      assert(expectedStatus ? response.status === expectedStatus : response.ok, `${method} ${route}: ${JSON.stringify(value)}`);
       if (response.headers.get('set-cookie')) cookie += '; ' + response.headers.get('set-cookie').split(';')[0];
       return value;
     };
@@ -56,10 +56,14 @@ SharedTracker.record_result(task_id=t['id'],status=status,job_ref={'job_id':'old
     assert(!fs.existsSync(workspace.path));
     assert.equal((await create(workspace.name)).name, workspace.name);
     const active = await create('pending-remote'); seed(active, 'running');
-    const blocked = await purge(active.name);
-    assert.equal(blocked.status, 'purge_failed');
-    assert(blocked.error.includes('任务服务当前未连接'));
-    assert(!blocked.error.includes('not found'));
+    await api('/api/workdirs/' + active.name, 'DELETE');
+    const route = '/api/workdirs/' + active.name + '/purge';
+    // The task check now rejects the request before the destructive stage.
+    const blocked = await api(route, 'POST', { confirm_workspace_id: active.name }, 423);
+    assert.match(blocked.detail, /运行中或结果待核实/);
+    assert.equal((await api(route)).status, 'deleted');
+    const usage = await api('/api/workdirs/storage');
+    assert(usage.workspaces.some(row => row.workspace_id === active.name && row.status === 'deleted'));
     assert(fs.existsSync(active.path), 'Unconfirmed remote job must retain files');
     assert.equal((await create('new-after-failed-purge')).name, 'new-after-failed-purge');
     console.log(JSON.stringify({ passed: true, isolatedRoot: instance.root,

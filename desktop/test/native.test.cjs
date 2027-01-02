@@ -1,6 +1,19 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { assertSender, downloadRoute, reloadDesktopPage } = require('../native.cjs');
+const { assertSender, clipboardImage, downloadRoute, reloadDesktopPage } = require('../native.cjs');
+
+test('clipboard accepts bounded PNG data only and rejects undecodable pictures', () => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR30AAAAASUVORK5CYII=', 'base64');
+  const image = {isEmpty: () => false};
+  const native = {createFromBuffer: data => { assert.deepEqual(data, png); return image; }};
+  assert.equal(clipboardImage(new Uint8Array(png), native), image);
+  assert.throws(() => clipboardImage(png, {createFromBuffer: () => ({isEmpty: () => true})}), /内容/);
+  assert.throws(() => clipboardImage('file.png', native), /大小/);
+  assert.throws(() => clipboardImage(Buffer.alloc(40), native), /格式/);
+  const huge = Buffer.from(png);
+  huge.writeUInt32BE(100000, 16);
+  assert.throws(() => clipboardImage(huge, native), /尺寸/);
+});
 const { isResearchMapPopup } = require('../native.cjs');
 
 test('research map popup only allows a named blank window from the trusted desktop entry', () => {

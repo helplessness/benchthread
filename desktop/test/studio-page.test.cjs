@@ -58,6 +58,7 @@ test('a local port alone grants no access, only packaged assets are delivered an
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const owner = 'http://127.0.0.1:9345';
   await fs.writeFile(path.join(root,'index.html'),'<html><head></head></html>');
+  await fs.writeFile(path.join(root,'favicon.ico'),'installed icon');
   await fs.writeFile(path.join(root,'molstar.html'),'<html>installed viewer</html>');
   await fs.mkdir(path.join(root,'assets'));
   await fs.writeFile(path.join(root,'assets','main.js'),'installed');
@@ -82,6 +83,10 @@ test('a local port alone grants no access, only packaged assets are delivered an
   const bootstrap = await sandbox.text();
   assert.ok(bootstrap.includes(page.origin) && !bootstrap.includes(page.gate));
   assert.equal(await (await fetch(url+'assets/main.js',{headers})).text(),'installed');
+  assert.equal((await fetch(url+'favicon.ico')).status,403);
+  const icon = await fetch(url+'favicon.ico',{headers});
+  assert.equal(icon.headers.get('content-type'),'image/x-icon');
+  assert.equal(await icon.text(),'installed icon');
   assert.equal((await fetch(url+'api/desktop/space',{headers})).status,403);
   assert.equal((await fetch(url,{headers:{...headers,Cookie:'foreign'}})).status,403);
   assert.equal((await fetch(url,{headers:{...headers,Origin:owner}})).status,403);

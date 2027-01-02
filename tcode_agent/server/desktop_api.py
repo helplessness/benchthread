@@ -53,14 +53,16 @@ async def _probe_artifact_service(url: str, service_id: str = '') -> str:
         return "disconnected"
 
 
-def desktop_router(token: str) -> APIRouter:
+def desktop_router(token: str, *, mobile=None) -> APIRouter:
     from .desktop_drafts import desktop_drafts
     router = APIRouter(prefix="/api/desktop", include_in_schema=False)
     router.add_api_route("/drafts", desktop_drafts, methods=["POST"])
     from .desktop_inference import router as model_router
     from .desktop_files import router as file_router
+    from .desktop_git import router as git_router
     router.include_router(model_router)
     router.include_router(file_router)
+    router.include_router(git_router)
     from .desktop_compute import router as compute_router
     router.include_router(compute_router)
 
@@ -98,6 +100,34 @@ def desktop_router(token: str) -> APIRouter:
             if expected is not None and expected != getattr(context, field):
                 raise HTTPException(409, "账号或租户已切换，操作已取消")
         return context
+
+    @router.post("/resources")
+    async def resources(request: Request, payload: dict):
+        workspace = payload.get("workspace_id")
+        if not isinstance(workspace, str) or not workspace:
+            raise HTTPException(422, "请先选择本地项目")
+        if not all(request.headers.get("x-tcode-dialog-"+key) for key in ("user-id", "tenant-id")):
+            raise HTTPException(403, "请重新确认本机账号")
+        context = native_scope(request, workspace)
+        workdirs.assert_workspace_active(ServerState.get_workdir(), context)
+        directory = _resolve_user_workdir_path(context.workspace_id, context).resolve(strict=True)
+        from ..resource_packages import desktop_action
+        return await desktop_action(directory, payload)
+
+    if mobile is not None:
+        @router.post("/mobile")
+        async def phone_access(request: Request, payload: dict):
+            context = native_scope(request, "")
+            try:
+                return await mobile.act(context, payload)
+            except HTTPException:
+                raise
+            except (ValueError, OSError, KeyError, TypeError):
+                if payload.get("channel") == "quick":
+                    raise HTTPException(400, "无法开启远程访问，请检查连接组件和电脑网络") from None
+                raise HTTPException(400, "请核对局域网地址、证书和匹配的 PEM 私钥") from None
+            except Exception:
+                raise HTTPException(503, "暂时无法连接，请检查移动访问设置") from None
 
     @router.get("/chat-permissions")
     async def chat_permissions(request: Request, session_id: str):
@@ -254,13 +284,14 @@ def desktop_router(token: str) -> APIRouter:
         if not hmac.compare_digest(request.headers.get('x-tcode-desktop-native', ''), token):
             raise HTTPException(403, '模型配置只能通过桌面设置修改')
         from .auth_api import _require_tenant_admin
-        _require_tenant_admin(request)
+        actor = _require_tenant_admin(request)
         from .desktop_models import model_settings
-        return await model_settings(payload)
+        return await model_settings(payload, actor=actor)
 
     @router.get("/services")
     async def service_status(request: Request, retry: bool = False):
-        require_current_user(request)
+        user = require_current_user(request)
+        from ..mcp.personal_binding import allows_owner
         from ..mcp.manager_auto import MCPManager
         from ..runtime.workspace_registry import registry_workspace
 
@@ -276,7 +307,7 @@ def desktop_router(token: str) -> APIRouter:
             except Exception:
                 state = "disconnected"
         # Do not expose endpoint credentials or raw network exception strings.
-        from .desktop_config import local_development_services, remote_url
+        from .desktop_config import local_development_services, missing_local_targets, remote_url
         source = Path(os.environ.get("TCODE_DESKTOP_MCP_CONFIG", ""))
         try:
             config = json.loads(source.read_text(encoding="utf-8")) if source.is_file() else {}
@@ -299,8 +330,19 @@ def desktop_router(token: str) -> APIRouter:
             artifact_state = next((item['state'] for item in artifacts if item['default']), 'unconfigured')
         except (ValueError, TypeError):
             artifact_state = 'invalid'
+        protocol = {"state": state, "url": job_url, "managed": managed}
+        if isinstance(config, dict):
+            # The desktop lists personal file bindings for both direct and
+            # asynchronous MCPs. This counts registrations, not health checks.
+            protocol["personal_file_bindings"] = sum(
+                1 for name, entry in config.items()
+                if not name.startswith("$") and isinstance(entry, dict) and entry.get("enabled", True)
+                and entry.get("personal_artifact_id") and allows_owner(entry, user.tenant_id, user.user_id)
+            )
+        if missing := await asyncio.to_thread(missing_local_targets):
+            protocol["missing_local_targets"] = missing
         return {"remote": state, "config_file": os.environ.get("TCODE_DESKTOP_MCP_CONFIG", ""),
-                "job_protocol": {"state": state, "url": job_url, "managed": managed},
+                "job_protocol": protocol,
                 "artifact": {"state": artifact_state, "url": artifact_url},
                 "artifacts": artifacts,
                 "artifact_configured": bool(artifacts) or artifact_configured,

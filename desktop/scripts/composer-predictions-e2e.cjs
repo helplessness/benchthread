@@ -9,18 +9,25 @@ const fixtures = require('../test-instance.cjs');
 
 app.commandLine.appendSwitch('use-mock-keychain');
 const reply = '我可以先列出本次改动的验收场景。';
+const arithmetic = '7 × 8 等于几？请只回复数字。';
 const suggestion = '先列出验收场景，暂时不要修改文件。';
 const reloadPrompt = '请列出页面重新加载后的验证步骤。';
 const recoveredReply = '页面重新加载后，先确认会话仍然存在。';
 const recoveredSuggestion = '再检查重新加载前的回复是否已保存。';
-const sidePrompt = '在侧聊中单独讨论邮件标题，先只列方向。';
-const sideReply = '侧聊里可以先比较正式和轻松两种标题。';
-const sideSuggestion = '先给我三个语气轻松的邮件标题。';
+const sidePrompt = '邮件标题不能再写成日报，应该改为周报。这样改更合适吗？';
+const sideReply = '现在的报告覆盖整周，标题用周报更准确。';
+const sideSuggestion = '把这个问题告诉主线程';
+const followUp = '如何核对这次调整是否生效？';
+const mainPrompt = '写一行邮件标题，暂定为日报。';
+const relaySummary = '报告覆盖整周，用户要求把标题改为周报。';
+const corrected = '本周工作周报';
+let mainRequested, releaseMain;
+const mainStarted = new Promise(resolve => { mainRequested = resolve; });
+const mainHeld = new Promise(resolve => { releaseMain = resolve; });
+const relayCalls = [];
 const predictionCalls = [];
-let releaseInitialPrediction;
-const initialPredictionReleased = new Promise(resolve => { releaseInitialPrediction = resolve; });
-let releaseSidePrediction;
-const sidePredictionReleased = new Promise(resolve => { releaseSidePrediction = resolve; });
+const inlineAnswers = [];
+let sideAnswers = 0;
 let signalReloadTurnStarted, releaseReloadTurn;
 const reloadTurnStarted = new Promise(resolve => { signalReloadTurnStarted = resolve; });
 const reloadTurnReleased = new Promise(resolve => { releaseReloadTurn = resolve; });
@@ -35,23 +42,54 @@ const provider = http.createServer(async (request, response) => {
   const body = JSON.parse(Buffer.concat(chunks).toString());
   const prediction = body.messages.some(message => message.role === 'system' && message.content.includes('聊天输入框的预测器'));
   if (prediction) predictionCalls.push(body);
+  const instruction = body.messages.find(m => ['system', 'user'].includes(m.role)
+    && String(m.content).includes('[客户端格式提示') && String(m.content).includes('<tcode-next>'));
+  const inline = Boolean(instruction);
+  if (instruction?.role === 'user') assert.equal(instruction, body.messages.at(-2));
+  assert(!body.messages.some(m => m.role === 'assistant' && String(m.content).includes('<tcode-next>')),
+    'a suggestion must not be replayed in model-visible assistant history');
   const userIncludes = text => body.messages.some(message => message.role === 'user' && String(message.content).includes(text));
   const isSideTurn = userIncludes(sidePrompt);
-  const isReloadTurn = !isSideTurn && userIncludes(reloadPrompt);
-  if (prediction && isSideTurn) await sidePredictionReleased;
-  if (prediction && !isSideTurn && !isReloadTurn) await initialPredictionReleased;
+  const isMainTurn = !isSideTurn && userIncludes(mainPrompt);
+  const isReloadTurn = !isMainTurn && !isSideTurn && userIncludes(reloadPrompt);
+  const isArithmetic = String(body.messages.findLast(message => message.role === 'user')?.content).includes(arithmetic);
+  const relayed = userIncludes(relaySummary);
+  const canRelay = body.tools?.some(tool => tool.function?.name === 'relay_to_main');
+  if (canRelay) relayCalls.push({isSideTurn, requested:userIncludes(sideSuggestion)});
+  if (isMainTurn && body.stream && !prediction && !relayed) {
+    mainRequested();
+    await mainHeld;
+    if (response.destroyed) return;
+  }
   if (isReloadTurn && body.stream && !prediction) {
     signalReloadTurnStarted();
     await reloadTurnReleased;
   }
-  const content = prediction
-    ? JSON.stringify({ suggestion: isSideTurn ? sideSuggestion : isReloadTurn ? recoveredSuggestion : suggestion })
-    : isSideTurn ? sideReply : isReloadTurn ? recoveredReply : reply;
+  // A model occasionally prints a tool request in plain text. It must
+  // neither reach the user/predictor nor trigger an actual tool.
+  const malformed = isSideTurn && body.stream && !prediction && !canRelay && ++sideAnswers === 1;
+  const answer = isArithmetic ? '56' : malformed ? '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="relay_to_main">'
+      : isSideTurn ? sideReply : isMainTurn ? (relayed ? corrected : '旧标题日报') : isReloadTurn ? recoveredReply : reply;
+  const invoke = canRelay && isSideTurn && userIncludes(sideSuggestion);
+  const hint = inline && !malformed && !invoke && !isMainTurn
+    ? (isSideTurn ? sideSuggestion : isReloadTurn ? recoveredSuggestion : suggestion) : '';
+  if (hint) {
+    inlineAnswers.push(isSideTurn ? 'side' : isReloadTurn ? 'reload' : 'primary');
+    if (isSideTurn) assert(instruction.content.includes('这是侧聊'));
+  }
+  const tail = hint ? '\n<tcode-next>' + hint + '</tcode-next>' : '';
+  const content = answer + tail;
+  const message = invoke ? {role:'assistant', tool_calls:[{
+    id:'relay_one', type:'function', function:{name:'relay_to_main',
+      arguments:JSON.stringify({summary:relaySummary})},
+  }]} : {role:'assistant', content};
+  const finish = invoke ? 'tool_calls' : 'stop';
   const envelope = { id: 'fixture-completion', created: 1, model: 'offline' };
   if (body.stream) {
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-    const finish = isReloadTurn ? 'partial_output_budget' : 'stop';
-    for (const [delta, finish_reason] of [[{ role: 'assistant', content }, null], [{}, finish]]) {
+    const first = invoke ? {...message, tool_calls:[{...message.tool_calls[0], index:0}]} : message;
+    const parts = tail ? [{...first, content:answer + tail.slice(0,3)}, {content:tail.slice(3,9)}, {content:tail.slice(9)}] : [first];
+    for (const [delta, finish_reason] of [...parts.map(part => [part, null]), [{}, finish]]) {
       response.write(`data: ${JSON.stringify({
         ...envelope, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason }],
       })}\n\n`);
@@ -61,7 +99,7 @@ const provider = http.createServer(async (request, response) => {
     response.writeHead(200, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify({
       ...envelope, object: 'chat.completion',
-      choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+      choices: [{ index: 0, message, finish_reason: finish }],
     }));
   }
 });
@@ -89,7 +127,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
   started = true;
   const run = (fn, ...args) => win.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`);
   try {
-    const conversation = run(async (expectedReply, expectedSuggestion, promptAfterReload) => {
+    const conversation = run(async (expectedReply, expectedSuggestion, promptAfterReload, shortPrompt) => {
       async function wait(label, check) {
         for (let i = 0; i < 160; i++) {
           const value = check();
@@ -99,8 +137,10 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
         throw Error(`${label}; prediction requests: ${JSON.stringify(requests)}\n${document.body.innerText.slice(-1200)}`);
       }
       const requests = [];
+      let startedPredictions = 0;
       const fetchRequest = window.fetch.bind(window);
       window.fetch = async (resource, init) => {
+        if (String(resource).endsWith('/composer-prediction')) startedPredictions++;
         const response = await fetchRequest(resource, init);
         if (String(resource).endsWith('/composer-prediction')) {
           requests.push({ status: response.status, body: await response.clone().json() });
@@ -126,6 +166,26 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
         input.dispatchEvent(new Event('input', { bubbles: true }));
       };
       const key = key => input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      type(shortPrompt);
+      (await wait('submit arithmetic', () => input.form.querySelector('button[type="submit"]:enabled'))).click();
+      await wait('short answer', () => [...document.querySelectorAll('[data-message-result-body]')]
+        .some(row => row.innerText.split('\n').some(line => line.trim() === '56')));
+      const sessions = await (await fetch('/api/sessions')).json();
+      const sessionId = sessions.sessions.find(session => session.workspace_id === 'composer-prediction').session_id;
+      const readSession = async () => (await fetch(`/api/sessions/${sessionId}`)).json();
+      let last;
+      for (let i = 0; i < 80; i++) {
+        last = (await readSession()).messages.at(-1);
+        if (last?.metadata?.native_chat_request_id) break;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      if (!last?.metadata?.skip_composer_prediction || last?.content !== '56') {
+        throw Error('short answer lacks the closed-turn marker');
+      }
+      await new Promise(resolve => setTimeout(resolve, 650));
+      if (startedPredictions || input.getAttribute('aria-describedby')) {
+        throw Error('simple arithmetic started a prediction');
+      }
       type('只分析此次改动，暂时不要修改文件。');
       const send = await wait('send enabled', () => input.form.querySelector('button[type="submit"]:enabled'));
       send.click();
@@ -141,9 +201,12 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       if (input.value || key('Tab') || input.value !== expectedSuggestion) throw Error('Tab did not turn the suggestion into a draft');
       type('');
       await wait('same suggestion after removing the accepted draft', () => input.placeholder === expectedSuggestion);
-      const sessions = await (await fetch('/api/sessions')).json();
-      const sessionId = sessions.sessions.find(session => session.workspace_id === 'composer-prediction').session_id;
-      const session = await (await fetch(`/api/sessions/${sessionId}`)).json();
+      const session = await readSession();
+      const final = session.messages.at(-1);
+      if (final.content !== expectedReply || final.metadata?.composer_suggestion !== expectedSuggestion
+          || !final.metadata?.skip_composer_prediction || startedPredictions) {
+        throw Error('expected a clean assistant reply and one separate hint in its metadata');
+      }
       if (session.messages.some(message => message.role === 'user' && message.content === expectedSuggestion)) {
         throw Error('Tab sent the suggestion instead of staging it');
       }
@@ -163,33 +226,11 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       type(promptAfterReload);
       await wait('send the second turn', () => input.form.querySelector('button[type="submit"]:enabled')).then(button => button.click());
       return requests;
-    }, reply, suggestion, reloadPrompt);
-    const progress = run(async () => {
-      const label = '正在生成建议…';
-      const indicator = input => [...input.closest('.composer-input-card').querySelectorAll('span[aria-hidden="true"]')]
-        .some(span => span.textContent === label && span.getClientRects().length);
-      for (let i = 0; i < 240; i++) {
-        const input = document.querySelector('[data-composer] textarea[aria-label="消息输入"]');
-        if (input && indicator(input)) {
-          if (document.getElementById(input.getAttribute('aria-describedby'))?.textContent !== label) {
-            throw Error('prediction progress was not announced');
-          }
-          input.value = '提前编辑草稿';
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-          if (indicator(input)) throw Error('prediction progress did not hide while typing');
-          input.value = '';
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-          if (!indicator(input)) throw Error('prediction progress did not return after clearing the input');
-          return;
-        }
-        await new Promise(resolve => setTimeout(resolve, 50));
-      }
-      throw Error('the composer did not show prediction progress while the model response was held');
-    }).then(() => releaseInitialPrediction());
-    const [result] = await Promise.all([conversation, progress]);
-    assert.deepEqual(result, [{ status: 200, body: { suggestion } }]);
-    assert.equal(predictionCalls.length, 1);
-    assert(!predictionCalls[0].tools?.length);
+    }, reply, suggestion, reloadPrompt, arithmetic);
+    assert.deepEqual(await conversation, []);
+    assert.equal(predictionCalls.length, 0);
+    assert.equal(inlineAnswers.filter(x => x === 'primary').length, 1);
+    console.log('PASS: simple chat skipped the hint, the open reply supplied it without a prediction request');
 
     await reloadTurnStarted;
     const reload = async () => {
@@ -213,7 +254,8 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
     await expectRestoredSuggestion();
     await reload();
     await expectRestoredSuggestion();
-    assert.equal(predictionCalls.length, 2);
+    assert.equal(predictionCalls.length, 0);
+    assert.equal(inlineAnswers.filter(x => x === 'reload').length, 1);
 
     await run(async prompt => {
       const wait = async check => {
@@ -222,7 +264,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
           if (result) return result;
           await new Promise(resolve => setTimeout(resolve, 60));
         }
-        throw Error('side chat did not become ready');
+        throw Error('side chat did not become ready: ' + document.body.innerText.slice(-1200));
       };
       const open = await wait(() => document.querySelector('button.side-chat-trigger'));
       open.click();
@@ -237,9 +279,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       input.value = prompt;
       input.dispatchEvent(new Event('input', { bubbles: true }));
       input.form.requestSubmit();
-      await wait(() => card.textContent.includes('正在生成建议…'));
     }, sidePrompt);
-    releaseSidePrediction();
     await run(async (expectedReply, expectedSuggestion, mainSuggestion) => {
       const panel = document.querySelector('[data-testid="side-chat-panel"]');
       const input = panel.querySelector('textarea[aria-label="侧聊问题"]');
@@ -247,6 +287,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
         await new Promise(resolve => setTimeout(resolve, 60));
       }
       if (input.placeholder !== expectedSuggestion) throw Error('side chat did not display its own suggestion');
+      if (panel.innerText.includes('DSML') || panel.innerText.includes('tcode-next')) throw Error('internal markup in the side chat');
       if (!panel.querySelector('.main-chat-row--user .message-enter')
           || !panel.querySelector('.main-chat-row--agent [data-message-result-body]')?.textContent.includes(expectedReply)) {
         throw Error('side chat did not render the shared user and assistant bubbles');
@@ -264,18 +305,91 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       const main = document.querySelector('textarea[aria-label="消息输入"]');
       if (main.value || main.placeholder !== mainSuggestion) throw Error('side chat altered the main composer');
     }, sideReply, sideSuggestion, recoveredSuggestion);
-    assert.equal(predictionCalls.length, 3);
-    const sideContext = JSON.parse(predictionCalls[2].messages.find(message => message.role === 'user').content);
-    assert.deepEqual(sideContext, [{ role: 'user', content: sidePrompt }, { role: 'assistant', content: sideReply }]);
+    assert.equal(predictionCalls.length, 0);
+    assert.equal(sideAnswers, 2, 'text-only tool proposals must be regenerated exactly once');
+    assert.deepEqual(inlineAnswers, ['primary', 'reload', 'side']);
+    assert.deepEqual(relayCalls, []);
+    const unconfirmedDrafts = () => run(() => [...document.querySelectorAll('[data-local-drafts] summary')]
+      .filter(row => row.textContent.includes('发送待核实')).map(row => row.textContent));
+    const beforeMain = await unconfirmedDrafts();
+    const mainId = await run(prompt => {
+      const input = document.querySelector('textarea[aria-label="消息输入"]');
+      input.value = prompt;
+      input.dispatchEvent(new Event('input', { bubbles:true }));
+      input.form.requestSubmit();
+      return document.querySelector('[data-session-id][aria-current="true"]').dataset.sessionId;
+    }, mainPrompt);
+    await mainStarted;
+    assert.deepEqual(await unconfirmedDrafts(), beforeMain,
+      'a live main request should not add a draft that needs manual reconciliation');
+    const turnLog = () => fs.readFileSync(path.join(fixture.root, 'runtime/.tcode/session_events', mainId + '.jsonl'), 'utf8')
+      .trim().split('\n').map(line => JSON.parse(line)).filter(event => event.event_type === 'turn.state');
+    const turn = turnLog().at(-1).payload.turn_id;
+    await run(async (id, text) => {
+      const side = document.querySelector('[data-testid="side-chat-panel"]');
+      const input = side.querySelector('textarea[aria-label="侧聊问题"]');
+      const key = key => input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles:true, cancelable:true }));
+      const queue = async () => (await (await fetch('/api/chat/guidance/' + id)).json()).items;
+      if (input.placeholder !== text || key('Tab') || input.value !== text || (await queue()).length) {
+        throw Error('a prediction must remain only a draft until sent');
+      }
+      key('Enter');
+      for (let i = 0; i < 160; i++) {
+        if (side.querySelector('[data-side-drafts] details')) throw Error('manual reconciliation during a live side request');
+        if (side.innerText.includes('已转达主线程') && (await queue()).length) return;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      throw Error('side chat did not submit a relay during the held main call');
+    }, mainId, sideSuggestion);
+    // The default native policy handles a steer at a safe point. Let the old
+    // answer return and verify that it cannot finish the turn uncorrected.
+    releaseMain();
+    await run(async (id, expected, summary) => {
+      const side = document.querySelector('[data-testid="side-chat-panel"]');
+      for (let i = 0; i < 240; i++) {
+        const main = document.querySelector('[data-chat-timeline]');
+        if ([...main.querySelectorAll('[data-message-result-body]')].at(-1)?.innerText.includes(expected)
+          && main.innerText.includes(summary)
+          && main.querySelectorAll('.side-relay-source button').length === 1
+          && side.innerText.includes('主线程已在本轮接入') && !side.querySelector('[data-side-drafts] details')) {
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      const queue = (await (await fetch('/api/chat/guidance/' + id)).json()).items;
+      const main = document.querySelector('[data-chat-timeline]');
+      throw Error('missing in-turn adjustment ' + JSON.stringify({queue,
+        answer:[...main.querySelectorAll('[data-message-result-body]')].at(-1)?.innerText,
+        hasSummary:main.innerText.includes(summary), links:main.querySelectorAll('.side-relay-source button').length,
+        pending:side.querySelector('[data-side-drafts] details')?.innerText, side:side.innerText.slice(-120),
+      }));
+    }, mainId, corrected, relaySummary);
+    await run(async suggestion => {
+      const input = document.querySelector('textarea[aria-label="侧聊问题"]');
+      for (let i = 0; i < 80 && input.placeholder !== suggestion; i++) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      if (input.placeholder !== suggestion) throw Error('missing a follow-up question after relaying');
+      input.dispatchEvent(new KeyboardEvent('keydown', { key:'Escape', bubbles:true, cancelable:true }));
+      if (input.value || input.placeholder === suggestion || !input.isConnected) {
+        throw Error('Esc must dismiss just the side suggestion');
+      }
+    }, followUp);
+    const accepted = await run(async id => (await (await fetch('/api/chat/guidance/' + id)).json()).items, mainId);
+    assert.deepEqual(accepted.map(g => [g.runtime_id, g.mode, g.status, g.source, g.target_turn_id]),
+      [['tcode-native', 'steer', 'applied', 'side_chat', turn]]);
+    assert.deepEqual(relayCalls, [{isSideTurn:true, requested:true}]);
+    assert.equal(predictionCalls.length, 0);
+    assert.equal(turnLog().at(-1).payload.turn_id, turn);
+    console.log('PASS: only an explicit side message changed the held main response, with no queued or extra turn');
     console.log('PASS: the main and side chat share rendering and prediction interactions, with isolated drafts and model context');
   } catch (error) {
     console.error(error, `model prediction requests: ${predictionCalls.length}, fixture: ${fixture?.root}`);
     process.exitCode = 1;
   } finally {
     clearTimeout(timer);
-    releaseInitialPrediction();
-    releaseSidePrediction();
     releaseReloadTurn();
+    releaseMain();
     provider.close();
     app.quit();
   }

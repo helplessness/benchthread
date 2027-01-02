@@ -1,8 +1,6 @@
 body{margin:0;background:#f7f8f7;color:#20352a;font:16px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;display:grid;place-items:center;min-height:100vh}main{max-width:640px;padding:40px;text-align:center}h1{font-size:24px;margin:28px 0 12px}p{line-height:1.8;color:#617168;white-space:pre-wrap;font-size:14px}
 
-body:has(.startup-calibration) {
-  background: radial-gradient(ellipse 54% 54% at 50% 43%, #e4ece1, #eef2ee 41%, #f7f8f7 85%);
-}
+main > svg { display: block; width: 80px; height: 80px; margin: 0 auto 18px; }
 .startup-calibration {
   box-sizing: border-box;
   width: min(100%, 512px);
@@ -10,7 +8,7 @@ body:has(.startup-calibration) {
   font-family: 'Avenir Next', 'PingFang SC', 'Microsoft YaHei', sans-serif;
 }
 .startup-wordmark {
-  color: #304b32;
+  color: #262533;
   font: 600 clamp(35px, 6vw, 52px)/1.08 Georgia, serif;
   letter-spacing: -.052em;
 }

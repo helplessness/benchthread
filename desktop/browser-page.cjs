@@ -1,8 +1,12 @@
 // All DOM functions run in the existing isolated Chromium world. They never
 // activate the window, touch the system pointer or read a user's browser.
 function script(fn, value) {
-  const probe = [observe, waitForContent, interact, captureLayout, readableDocument, restoreScroll].includes(fn) ? ', ' + contentProbe.toString() : '';
-  return '(' + fn.toString() + ')(' + JSON.stringify(value) + probe + ')';
+  const useProbe = [observe, waitForContent, interact, captureLayout, readableDocument, restoreScroll, correctScrollOffset].includes(fn)
+    || (fn === scrollSample && value?.goal);
+  const probe = useProbe ? ', ' + contentProbe.toString() : '';
+  const sample = (fn === interact && value?.scrollGoal) || (fn === observe && value?.receipt) ||
+    fn === correctScrollOffset ? ', ' + scrollSample.toString() : '';
+  return '(' + fn.toString() + ')(' + JSON.stringify(value) + probe + sample + ')';
 }
 
 // The initial read and the wake-up check must agree about visibility. A
@@ -24,12 +28,40 @@ function contentProbe() {
     && normalize(el.innerText || el.getAttribute('aria-label')) === expected && rendered(el);
   const identity = visit => !visit || (document.title === visit.title &&
     (document.querySelector('h1')?.innerText?.trim().slice(0,180) || '') === visit.h1);
-  const text = literal => {
-    if (!document.body?.innerText.includes(literal)) return false;
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const el = node.parentElement;
-      if (node.nodeValue.includes(literal) && el && rendered(el) && el.innerText?.includes(literal)) return true;
+  const text = (literal, watch) => {
+    if (!document.body) return false;
+    const visible = root => {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const el = node.parentElement;
+        if (!el) continue;
+        if (node.nodeValue.includes(literal) && rendered(el) && el.innerText?.includes(literal)) return true;
+        // Search highlights can split one visible title into several text
+        // nodes. Do not concatenate unrelated rows, hidden labels or inputs.
+        const parent = el.tagName === 'MARK' && el.parentElement;
+        if (parent && parent.childNodes.length <= 64 && rendered(parent) && parent.innerText?.includes(literal) &&
+            Array.from(parent.childNodes).every(child => child.nodeType === 3 || child.nodeType === 8 ||
+              (child.tagName === 'MARK' && !child.childElementCount && rendered(child)))) return true;
+      }
+      return false;
+    };
+    if (document.body.innerText?.includes(literal) && visible(document.body)) return true;
+    // A document observer cannot see inside open web components. Only
+    // return a boolean for the requested visible text. Never export a new
+    // control, pierce a closed root, traverse a frame or read form values.
+    if (!NodeFilter.SHOW_ELEMENT) return false;
+    const roots = [document.body];
+    let budget = 8192;
+    for (const root of roots) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (let host = walker.nextNode(); host && budget-- > 0; host = walker.nextNode()) {
+        const shadow = host.shadowRoot;
+        if (shadow?.mode !== 'open' || roots.length >= 64 || !rendered(host)) continue;
+        watch?.(shadow);
+        if (shadow.querySelector('dialog[open],[aria-modal="true"],input[type="password"],input[autocomplete="one-time-code"]')) continue;
+        if (shadow.textContent?.includes(literal) && visible(shadow)) return true;
+        roots.push(shadow);
+      }
     }
     return false;
   };
@@ -49,12 +81,17 @@ function contentProbe() {
   // While deferred scripts are pending, a name alone is not enough. Only a
   // rendered, unambiguous, ordinary link to another public document can be
   // bound. Re-run this check in the same JS turn as the actual click.
-  const plainLink = (name, target) => {
+  const plainLink = (name, target, bounds) => {
     let href;
     for (const el of document.querySelectorAll('a[href]')) {
       if (!matches(el, name)) continue;
       if (href && el.href !== href) return null;
       href = el.href;
+      if (bounds) {
+        const {left, top, width, height} = el.getBoundingClientRect();
+        if (bounds.length >= 16 || !(width > 0 && height > 0)) return null;
+        bounds.push(left, top, width, height);
+      }
       if (el.closest('form,button,[role="button"],[aria-disabled="true"],[onclick]') ||
           el.matches('[download],[ping],[data-action],[target]:not([target="_self"])') ||
           el.getAttribute('role') && el.getAttribute('role') !== 'link') return null;
@@ -72,7 +109,71 @@ function contentProbe() {
 // A deferred script may keep DOMContentLoaded pending long after parsing.
 // Sample only a specific read or scroll, without building refs or executing
 // page handlers. The host also pins the document, origin and revision.
-function readableDocument({url, scroll, literal, link, waitMs}, getProbe = contentProbe) {
+function readableDocument({url, scroll, literal, link, waitMs, stableMs, watch}, getProbe = contentProbe) {
+  // The lifetime is one pending read in this isolated document. Check the
+  // actual target twice, even when the first sample is already usable. A
+  // resize, stylesheet or route change can undo provisional readiness.
+  if (stableMs > 0 && waitMs > 0 && location.href === url) {
+    return new Promise(resolve => {
+      let deadline, queued, retry, previous, since, sizes, mutations, ended = false;
+      const finish = value => {
+        if (ended) return;
+        ended = true;
+        mutations?.disconnect();
+        sizes?.disconnect();
+        clearTimeout(deadline);
+        clearTimeout(queued);
+        clearTimeout(retry);
+        document.removeEventListener('DOMContentLoaded', leave);
+        document.removeEventListener('readystatechange', parsed);
+        document.removeEventListener('load', wake, true);
+        globalThis.removeEventListener('pagehide', leave);
+        resolve(value);
+      };
+      const leave = () => finish(null);
+      const check = () => {
+        if (ended) return;
+        clearTimeout(queued);
+        clearTimeout(retry);
+        queued = null;
+        if (location.href !== url || document.readyState === 'complete' ||
+            performance.getEntriesByType?.('navigation')?.[0]?.domContentLoadedEventStart > 0) return leave();
+        let sample;
+        try { sample = readableDocument({url, scroll, literal, link, watch:subscribe}, getProbe); }
+        catch { return leave(); }
+        const snapshot = sample && JSON.stringify(sample);
+        if (!snapshot || snapshot !== previous) {
+          previous = snapshot;
+          since = performance.now();
+        }
+        const remaining = stableMs - (performance.now() - since);
+        if (snapshot && remaining <= 0) return finish(sample);
+        retry = setTimeout(check, snapshot ? Math.max(1, remaining) : 160);
+      };
+      const wake = () => { if (!ended) queued ??= setTimeout(check, 16); };
+      const subscribe = root => mutations.observe(root, {subtree:true, childList:true, characterData:true, attributes:true,
+        attributeFilter:['class','style','hidden','inert','aria-busy','aria-label','href','open']});
+      // Parser mutations can arrive by the thousands. Until interactive,
+      // not even an apparently complete title and viewport can pass check().
+      const parsed = () => {
+        if (ended || document.readyState === 'loading') return;
+        if (document.readyState !== 'interactive' || location.href !== url) return leave();
+        document.removeEventListener('readystatechange', parsed);
+        mutations = new MutationObserver(wake);
+        sizes = typeof ResizeObserver === 'function' && document.documentElement
+          ? new ResizeObserver(wake) : null;
+        sizes?.observe(document.documentElement);
+        subscribe(document);
+        document.addEventListener('load', wake, true);
+        check();
+      };
+      document.addEventListener('DOMContentLoaded', leave);
+      document.addEventListener('readystatechange', parsed);
+      globalThis.addEventListener('pagehide', leave);
+      deadline = setTimeout(leave, Math.min(waitMs, 2000));
+      parsed();
+    });
+  }
   // A parser-blocking resource can leave an empty document for seconds.
   // Listen in the isolated world instead of repeatedly crossing the bridge.
   // Waking up never establishes readiness; recheck the new state below.
@@ -92,7 +193,7 @@ function readableDocument({url, scroll, literal, link, waitMs}, getProbe = conte
   const probe = getProbe();
   if (probe.restricted() || probe.busy()) return null;
   const href = link && probe.plainLink(link);
-  if (literal ? !probe.text(literal) : link ? !href : !scroll || !probe.canScroll(scroll)) return null;
+  if (literal ? !probe.text(literal, watch) : link ? !href : !scroll || !probe.canScroll(scroll)) return null;
   const h1 = document.querySelector('h1');
   if (!literal && (!h1 || !h1.innerText.trim() || !probe.rendered(h1))) return null;
   return {title:document.title, h1:h1?.innerText.trim().slice(0,180) || '', ...(href && {href, link}),
@@ -121,9 +222,11 @@ function captureLayout(_options, getProbe = contentProbe) {
   return {width:innerWidth, height:innerHeight, rects};
 }
 
-function observe(options, getProbe = contentProbe) {
-  const {revision, expected, search:wantSearch, upcoming, literal, previousContent} = typeof options === 'number' ? {revision:options} : options;
+function observe(options, getProbe = contentProbe, sample) {
+  const {revision, expected, search:wantSearch, upcoming, literal, previousContent, receipt} = typeof options === 'number' ? {revision:options} : options;
   const probe = getProbe();
+  globalThis.tcodeEndWatch?.();
+  globalThis.tcodeEndWatch = globalThis.tcodePressReady = undefined;
   globalThis.tcodeRefs=new Map();
   const elements = [];
   const forms = new Map();
@@ -159,7 +262,19 @@ function observe(options, getProbe = contentProbe) {
     try { return /^https?:$/.test(location.protocol) && new URL(form.action, location.href).origin === location.origin; }
     catch { return false; }
   };
-  const candidates = document.querySelectorAll('a,button,input,textarea,select,[role="button"]');
+  // A closed scroll-only tail needs a fresh landing and the usual page
+  // evidence, but no action refs. Recheck after settling, in this read.
+  // A mismatch always rebuilds the full control list.
+  let rechecked = false;
+  if (receipt && !blocked && !expected && !wantSearch && !upcoming && !literal && !previousContent) {
+    try {
+      const now = sample({layoutOnly:true,goal:receipt.goal},getProbe);
+      rechecked = !!now.target && now.target === receipt.target && now.height === receipt.height && now.y === receipt.y &&
+        (!receipt.confirm || (!now.pending && !now.reserved));
+    } catch { /* The full observation below remains authoritative. */ }
+  }
+  if (receipt?.confirm && !rechecked) return null;
+  const candidates = rechecked ? [] : document.querySelectorAll('a,button,input,textarea,select,[role="button"]');
   // Rank the literal requested controls before applying the observation
   // limit, retaining duplicate labels with different destinations.
   let ordered = candidates;
@@ -203,15 +318,68 @@ function observe(options, getProbe = contentProbe) {
       }
     }
     globalThis.tcodeRefs.set(ref, el);
-    controls.set(ref, {el, form:el.form, kind:entry.kind, signature:signature(el)});
+    controls.set(ref, {el, form:el.form, kind:entry.kind, signature:signature(el),
+      container:el.closest('dialog,[role="dialog"],[role="menu"],[popover]')});
     elements.push(entry);
     if (elements.length >= 200) break;
   }
+  // A sheet may open and close between reads. Retain just a revocation bit,
+  // never the mutation records, form contents or focus events.
+  const originalFocus = document.activeElement;
+  let lost = false, allowedFocus, watch;
+  const changed = event => { if (event.target !== allowedFocus) lost = true; };
+  if (elements.some(item => item.kind === 'search')) {
+    const boundary = 'dialog,[aria-modal="true"],[role="dialog"],[role="menu"],[popover]';
+    const inspect = records => {
+      for (const row of records) {
+        if (row.type === 'attributes') {
+          if (row.target.matches?.(boundary) || row.oldValue === 'true' && row.attributeName === 'aria-modal' ||
+              row.attributeName === 'role' && ['dialog','menu'].includes(row.oldValue)) lost = true;
+        } else {
+          for (const nodes of [row.addedNodes, row.removedNodes]) for (const n of nodes)
+            if (n.matches?.(boundary) || n.querySelector?.(boundary)) lost = true;
+        }
+      }
+    };
+    if (document.documentElement && typeof MutationObserver === 'function') {
+      watch = new MutationObserver(inspect);
+      watch.observe(document.documentElement, {subtree:true, childList:true, attributes:true,
+        attributeOldValue:true, attributeFilter:['open','aria-modal','role','popover','hidden']});
+    }
+    document.addEventListener?.('focusin', changed, true);
+    document.addEventListener?.('beforetoggle', changed, true);
+    let timer;
+    const endWatch = globalThis.tcodeEndWatch = () => {
+      lost = true;
+      watch?.disconnect();
+      if (timer) clearTimeout(timer);
+      globalThis.removeEventListener?.('pagehide',endWatch);
+      document.removeEventListener?.('focusin', changed, true);
+      document.removeEventListener?.('beforetoggle', changed, true);
+    };
+    globalThis.addEventListener?.('pagehide',endWatch,{once:true});
+    timer = globalThis.setTimeout?.(endWatch,120000);
+    timer?.unref?.();
+    globalThis.tcodeFormCurrent = (field, focus) => {
+      if (watch) inspect(watch.takeRecords());
+      if (lost || !field || field.ownerDocument && field.ownerDocument !== document) return false;
+      if (focus) {
+        if (document.activeElement !== originalFocus) return false;
+        allowedFocus = field;
+        try { field.focus(); } finally { allowedFocus = undefined; }
+        if (watch) inspect(watch.takeRecords());
+        return !lost && document.activeElement === field;
+      }
+      return document.activeElement === originalFocus && (!originalFocus || originalFocus === field ||
+        originalFocus === document.body || originalFocus === document.documentElement);
+    };
+  } else globalThis.tcodeFormCurrent = undefined;
   // Kept inside this isolated world. A token is usable only while it still
   // names the same control with the same destination and value.
   globalThis.tcodeCheck = (ref, el, kind) => {
     const c = controls.get(ref);
-    if (!c || c.el !== el || !el.isConnected || c.form !== el.form || c.signature !== signature(el) || !shown(el)) return false;
+    if (!c || c.el !== el || !el.isConnected || c.form !== el.form || c.signature !== signature(el) || !shown(el) ||
+        c.container !== el.closest('dialog,[role="dialog"],[role="menu"],[popover]')) return false;
     if (!kind) return true;
     if (blocked || probe.restricted()
         || el.matches(':disabled,[aria-disabled="true"]')) return false;
@@ -254,7 +422,8 @@ function observe(options, getProbe = contentProbe) {
     ...(previousContent && {route_pending:!probe.route() || probe.route() === previousContent}),
     ...(ambiguous.size && {ambiguous_links:[...ambiguous]}),
     ...(literal && {wait_text_matched:!blocked && probe.text(literal)}),
-    pending_controls:!elements.length && !!document.querySelector('a,button,input,textarea'),
+    ...(rechecked && {scroll_rechecked:true,elements_truncated:true}),
+    pending_controls:!rechecked && !elements.length && !!document.querySelector('a,button,input,textarea'),
     h1:document.querySelector('h1')?.innerText?.trim().slice(0,180) || ''};
 }
 
@@ -265,15 +434,21 @@ function observe(options, getProbe = contentProbe) {
 function waitForContent({timeout, expected, busy, search, visit, literal, retryOnly, previousContent, scroll}, getProbe = contentProbe) {
   return new Promise(resolve => {
     const check = getProbe();
-    let timer, queued, css;
+    let timer, queued, css, ended = false;
     const finish = () => {
+      if (ended) return;
+      ended = true;
       observer.disconnect();
+      sizes?.disconnect();
+      document.removeEventListener?.('load', wake, true);
+      globalThis.removeEventListener?.('pagehide', finish);
       clearTimeout(timer);
       clearTimeout(queued);
       clearTimeout(css);
       resolve(true);
     };
     const probe = () => {
+      if (ended) return;
       clearTimeout(queued);
       clearTimeout(css);
       queued = null;
@@ -283,7 +458,7 @@ function waitForContent({timeout, expected, busy, search, visit, literal, retryO
       if (previousContent && (!check.route() || check.route() === previousContent)) return;
       if (!check.canScroll(scroll)) return;
       if (literal) {
-        if (check.text(literal)) finish();
+        if (check.text(literal, subscribe)) finish();
         return;
       }
       if (expected) {
@@ -304,15 +479,22 @@ function waitForContent({timeout, expected, busy, search, visit, literal, retryO
       } else if ([...document.querySelectorAll('a,button,input,textarea')].some(check.rendered) ||
           (!document.querySelector('a,button,input,textarea') && document.body?.innerText.trim())) finish();
     };
-    const observer = new MutationObserver(() => { queued ??= setTimeout(probe, 16); });
-    observer.observe(document, {subtree:true, childList:true, characterData:true, attributes:true,
+    const wake = () => { if (!ended) queued ??= setTimeout(probe, 16); };
+    const observer = new MutationObserver(wake);
+    const sizes = typeof ResizeObserver === 'function' && document.documentElement
+      ? new ResizeObserver(wake) : null;
+    sizes?.observe(document.documentElement);
+    document.addEventListener?.('load', wake, true);
+    globalThis.addEventListener?.('pagehide', finish);
+    const subscribe = root => observer.observe(root, {subtree:true, childList:true, characterData:true, attributes:true,
       attributeFilter:['class','style','hidden','disabled','inert','aria-busy','aria-label','href']});
+    subscribe(document);
     timer = setTimeout(finish, timeout);
     probe();
   });
 }
 
-function interact(args, getProbe = contentProbe) {
+function interact(args, getProbe = contentProbe, sample) {
   const {action, ref, selector, guard} = args;
   const target = () => {
     if (ref) return globalThis.tcodeRefs?.get(ref);
@@ -350,6 +532,17 @@ function interact(args, getProbe = contentProbe) {
     const result = {before, delta, expected, initial:scrollY, height:document.scrollingElement.scrollHeight};
     if (args.cursor) result.pointer = { x: 0.96, y: 0.5, scroll: true };
     if (guard?.kind === 'scroll' && !args.delta_x) result.guardedURL = guard.url;
+    // Include a first, read-only measurement in the scroll receipt. A DOM
+    // failure after scrollBy must never turn into a reason to repeat input.
+    if (args.scrollGoal && sample && result.guardedURL === args.scrollGoal.url &&
+        Math.abs(scrollY-expected) <= 1 && Math.abs(expected-before-delta) <= 1) {
+      try {
+        const goal = {...args.scrollGoal,y:expected};
+        if (goal.tail && args.early) goal.visit = args.early;
+        result.initialSample = sample({layoutOnly:true,goal},getProbe);
+      }
+      catch { /* collect the first sample independently in the host */ }
+    }
     return result;
   }
   const el = target();
@@ -365,6 +558,7 @@ function interact(args, getProbe = contentProbe) {
   if (guard?.input) {
     const field = globalThis.tcodeRefs?.get(guard.input);
     if (!field || !globalThis.tcodeCheck?.(guard.input, field, 'search') || !field.form ||
+        !globalThis.tcodeFormCurrent?.(field) ||
         field.form !== el.form || field.value !== guard.text) return {error:'stale_ref'};
   }
   if (guard?.kind === 'link' && guard.href && el.href !== guard.href) return {error:'stale_ref'};
@@ -399,7 +593,8 @@ function interact(args, getProbe = contentProbe) {
     if (guard?.kind === 'link' && el.tagName === 'A') result.linkURL = el.href;
     el.click();
   } else if (['fill','type'].includes(action)) {
-    el.focus();
+    if (!guard) el.focus();
+    else if (!globalThis.tcodeFormCurrent?.(el) || !globalThis.tcodeFormCurrent(el, true)) return {error:'stale_ref'};
     if (guard && (el !== document.activeElement || !globalThis.tcodeCheck?.(ref, el, 'search'))) return {error:'stale_ref'};
     const setter = Object.getOwnPropertyDescriptor(el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, 'value')?.set;
     if (!setter || el.readOnly || !el.isConnected) return {error:'browser_input_unavailable'};
@@ -409,16 +604,24 @@ function interact(args, getProbe = contentProbe) {
     el.dispatchEvent(new Event('change', {bubbles:true}));
     result.valueMatched = el.value === value;
   } else if (action === 'press') {
-    el.focus();
+    if (!guard) el.focus();
+    else {
+      // A search submission must use the field that was already active.
+      // Do not reacquire focus if a dialog or another field took it.
+      const ready = () => location.href === guard.url && document.activeElement === el &&
+        globalThis.tcodeFormCurrent?.(el) && globalThis.tcodeCheck?.(ref, el, 'search');
+      if (!ready()) return {error:'stale_ref'};
+      globalThis.tcodePressReady = ready;
+    }
     if (el !== document.activeElement) return {error:'browser_input_unavailable'};
     if (guard && !globalThis.tcodeCheck?.(ref, el, 'search')) return {error:'stale_ref'};
   }
   return result;
 }
 
-// Keep the clock in the host. Background tab timers can be throttled for
-// hundreds of milliseconds, while a synchronous probe is available immediately.
-function scrollSample({layoutOnly = false} = {}) {
+// Background pages can throttle both timers and animation frames. Only the
+// host schedules wakeups. Each read in the isolated document is synchronous.
+function scrollSample({layoutOnly = false, goal} = {}, getProbe) {
   let reserved = false;
   const fonts = document.fonts?.status === 'loading';
   const images = Array.from(document.images).some(image => {
@@ -439,10 +642,14 @@ function scrollSample({layoutOnly = false} = {}) {
     return true;
   });
   const sample = {y:scrollY, height:document.scrollingElement?.scrollHeight, pending:fonts || images, reserved};
+  if (goal) {
+    sample.images = images;
+    sample.fonts = fonts;
+  }
   // A font anywhere in the document can keep fonts.status pending. When
   // the caller only needs DOM coordinates, verify viewport geometry too.
   // Do not include any page text or treat unknown image sizes as stable.
-  if (layoutOnly && fonts && !images && document.elementFromPoint && document.readyState !== 'loading' &&
+  if (layoutOnly && (fonts || goal) && !images && document.elementFromPoint && document.readyState !== 'loading' &&
       innerWidth > 0 && innerHeight > 0 && sample.height) {
     const layout = [innerWidth, innerHeight];
     for (const y of [0.2, 0.5, 0.8]) {
@@ -450,15 +657,69 @@ function scrollSample({layoutOnly = false} = {}) {
       if (!rect || !(rect.width > 0 && rect.height > 0)) return sample;
       layout.push(rect.left, rect.top, rect.width, rect.height);
     }
-    if (layout.every(Number.isFinite)) sample.layout = layout.join(',');
+    if (fonts && layout.every(Number.isFinite)) sample.layout = layout.join(',');
+    const distance = goal && Math.abs(scrollY-goal.y);
+    const shifted = goal?.allowOffset && goal.link && !reserved && distance > 1 &&
+      distance <= Math.min(96,innerHeight/8) && Math.max(scrollY,goal.y)+2*innerHeight <= sample.height;
+    if (goal && location.href === goal.url && (distance <= 1 || shifted) && !globalThis.scrollX) {
+      const probe = (getProbe || contentProbe)();
+      if (probe.restricted() || probe.busy() || !probe.canScroll(goal.dy)) return sample;
+      if (goal.visit && (document.readyState !== 'interactive' || !document.body || document.contentType !== 'text/html' ||
+          goal.visit.height !== sample.height || goal.visit.viewport !== innerHeight || goal.visit.width !== innerWidth ||
+          !probe.identity(goal.visit) || !probe.rendered(document.querySelector('h1')))) return sample;
+      const bounds = [];
+      const href = goal.link && probe.plainLink(goal.link, null, bounds);
+      if (goal.link && (!href || !bounds.length)) return sample;
+      if (layout.every(Number.isFinite) && bounds.every(Number.isFinite)) {
+        if (shifted) {
+          // A stable *wrong* position can only justify a correction. It
+          // must never be counted as one of the requested landing samples.
+          if (probe.canScroll(goal.y-scrollY)) sample.offset = JSON.stringify([layout,href,bounds]);
+          return sample;
+        }
+        if (goal.history) {
+          // Three equal viewport and heading samples can finish the scroll.
+          // Neither a history entry nor its destination is inferred here.
+          const heading = document.querySelector('h1');
+          if (!document.title || !heading || !probe.rendered(heading) || !heading.innerText.trim()) return sample;
+          sample.target = JSON.stringify([layout,document.title.slice(0,250),heading.innerText.trim().slice(0,180)]);
+          return sample;
+        }
+        sample.target = JSON.stringify([layout, href, bounds]);
+        // A long ancestor extending below the viewport can grow as the
+        // footer loads. Preserve top, width and all actual link rectangles.
+        if (href && !reserved && scrollY + 2*innerHeight <= sample.height) {
+          const visible = layout.slice();
+          for (let i=2; i<visible.length; i+=4)
+            visible[i+3] = Math.min(visible[i+3],innerHeight-visible[i+1]);
+          sample.localTarget = JSON.stringify([visible,href,bounds]);
+          sample.maxGrowth = Math.min(160,innerHeight/4);
+        }
+      }
+    }
   }
   return sample;
 }
 
+// Repeat the full link and viewport check in the same turn as the only
+// absolute correction. A failed check performs no input.
+function correctScrollOffset({goal,y,height,offset},getProbe = contentProbe,read = scrollSample) {
+  if (!offset || !goal.allowOffset || location.href !== goal.url || scrollY !== y ||
+      !['interactive','complete'].includes(document.readyState)) return false;
+  const current = read({layoutOnly:true,goal},getProbe);
+  if (current.y !== y || current.height !== height || current.offset !== offset) return false;
+  window.scrollTo({top:goal.y,behavior:'instant'});
+  return true;
+}
+
 // One absolute correction only. A late layout change can put the viewport
 // back at its exact origin after the requested position was already reached.
-function restoreScroll({url, y, height, target, landing}, getProbe = contentProbe) {
-  if (location.href !== url || scrollY !== y || document.readyState !== 'complete' ||
+function restoreScroll({url, y, height, target, landing, history}, getProbe = contentProbe) {
+  if (history && (globalThis.history?.scrollRestoration !== 'auto' || !landing || globalThis.scrollX)) return false;
+  // Only an already committed and verified history entry can be settled
+  // while noncritical resources are pending. Other repairs require load.
+  const ready = document.readyState === 'complete' || (history && document.readyState === 'interactive');
+  if (location.href !== url || scrollY !== y || !ready ||
       document.scrollingElement?.scrollHeight !== height || Math.abs(target - y) > innerHeight) return false;
   const probe = getProbe();
   if (landing && (landing.viewport !== innerHeight || !probe.identity(landing) ||
@@ -468,4 +729,4 @@ function restoreScroll({url, y, height, target, landing}, getProbe = contentProb
   return true;
 }
 
-module.exports = {script, observe, interact, waitForContent, scrollSample, captureLayout, readableDocument, restoreScroll};
+module.exports = {script, observe, interact, waitForContent, scrollSample, correctScrollOffset, captureLayout, readableDocument, restoreScroll};

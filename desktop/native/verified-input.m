@@ -12,8 +12,7 @@ static NSString *fieldDigest(NSString *text) {
   return [[NSData dataWithBytes:hash length:sizeof(hash)] base64EncodedStringWithOptions:0];
 }
 
-static NSDictionary *fieldFrame(id item) {
-  id position = attribute(item, @"AXPosition"), size = attribute(item, @"AXSize");
+static NSDictionary *fieldFrameFromValues(id position, id size) {
   CGPoint p; CGSize s;
   if (!position || !size || CFGetTypeID((__bridge CFTypeRef)position) != AXValueGetTypeID()
       || CFGetTypeID((__bridge CFTypeRef)size) != AXValueGetTypeID()
@@ -23,6 +22,10 @@ static NSDictionary *fieldFrame(id item) {
   return @{@"x":@(p.x), @"y":@(p.y), @"w":@(s.width), @"h":@(s.height)};
 }
 
+static NSDictionary *fieldFrame(id item) {
+  return fieldFrameFromValues(attribute(item, @"AXPosition"), attribute(item, @"AXSize"));
+}
+
 static BOOL fieldRole(NSString *role) {
   return [role isEqual:@"AXTextField"] || [role isEqual:@"AXSearchField"] || [role isEqual:@"AXTextArea"];
 }
@@ -30,10 +33,44 @@ static BOOL fieldRole(NSString *role) {
 static BOOL fieldBackground(pid_t pid) {
   NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
   NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-  return app && !app.active && !app.terminated && front && front.processIdentifier != pid;
+  NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+  return session && ![session[@"CGSSessionScreenIsLocked"] boolValue] && app && !app.active && !app.terminated &&
+    front && front.processIdentifier != pid && ![front.bundleIdentifier isEqualToString:@"com.apple.loginwindow"];
 }
 
-static NSDictionary *fieldIdentity(id item, id window) {
+// Consult this application's AX focus only. Preserve a genuine "no focus"
+// result but reject IPC failure, a different window, a menu or a sheet. No
+// focus setters, AX value reads or system-wide keyboard events here.
+static NSArray *fieldContext(id window) {
+  pid_t pid = 0;
+  if (AXUIElementGetPid((__bridge AXUIElementRef)window, &pid) != kAXErrorSuccess || pid <= 0) return nil;
+  id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+  AXUIElementRef process = (__bridge AXUIElementRef)app;
+  AXUIElementSetMessagingTimeout(process, 0.08f);
+  NSMutableArray *context = [NSMutableArray array];
+  for (NSString *key in @[@"AXFocusedWindow", @"AXFocusedUIElement"]) {
+    CFTypeRef raw = NULL;
+    AXError code = AXUIElementCopyAttributeValue(process, (__bridge CFStringRef)key, &raw);
+    id item = CFBridgingRelease(raw);
+    if (code == kAXErrorNoValue) { [context addObject:NSNull.null]; continue; }
+    if (code != kAXErrorSuccess || !item || CFGetTypeID((__bridge CFTypeRef)item) != AXUIElementGetTypeID()) return nil;
+    if (![item isEqual:window]) {
+      if (!context.count || ![attribute(item, @"AXWindow") isEqual:window]) return nil;
+      id node = item;
+      for (int depth = 0; depth < 24 && node && ![node isEqual:window]; depth++) {
+        NSString *role = attribute(node, @"AXRole");
+        if (!role || [@[@"AXSheet",@"AXDialog",@"AXMenu",@"AXMenuItem",@"AXPopover",@"AXAlert"] containsObject:role])
+          return nil;
+        node = attribute(node, @"AXParent");
+      }
+      if (![node isEqual:window]) return nil;
+    }
+    [context addObject:item];
+  }
+  return context;
+}
+
+static NSDictionary *fieldIdentity(id item, id window, NSArray *context) {
   NSString *role = attribute(item, @"AXRole");
   NSString *subrole = attribute(item, @"AXSubrole") ?: @"";
   if (!fieldRole(role) || ![@[@"", @"AXSearchField", @"AXStandardTextField"] containsObject:subrole]
@@ -44,7 +81,7 @@ static NSDictionary *fieldIdentity(id item, id window) {
       || !editable) return nil;
   NSDictionary *frame = fieldFrame(item);
   id parent = attribute(item, @"AXParent");
-  if (!frame || !parent) return nil;
+  if (!frame || !parent || !context) return nil;
   NSMutableArray *names = [NSMutableArray array];
   for (NSString *key in @[@"AXDescription", @"AXTitle", @"AXPlaceholderValue", @"AXIdentifier"]) {
     id text = attribute(item, key);
@@ -54,7 +91,7 @@ static NSDictionary *fieldIdentity(id item, id window) {
     [names addObject:text];
   }
   if (!names.count) return nil;
-  return @{@"role":role, @"subrole":subrole, @"parent":parent, @"frame":frame, @"names":names,
+  return @{@"role":role, @"subrole":subrole, @"parent":parent, @"frame":frame, @"names":names, @"context":context,
            @"title":attribute(window, @"AXTitle") ?: NSNull.null};
 }
 
@@ -72,8 +109,8 @@ static NSString *fieldValue(id item) {
   return [value isKindOfClass:NSString.class] && [value length] <= 100000 ? value : nil;
 }
 
-static void bindField(id item, id window, NSMutableDictionary *entries, NSMutableArray *rows) {
-  NSDictionary *identity = fieldIdentity(item, window);
+static void bindField(id item, id window, NSArray *context, NSMutableDictionary *entries, NSMutableArray *rows) {
+  NSDictionary *identity = fieldIdentity(item, window, context);
   if (!identity) return;
   NSString *value = fieldValue(item);
   id selection = fieldSelection(item);
@@ -90,22 +127,24 @@ static void bindField(id item, id window, NSMutableDictionary *entries, NSMutabl
 // enforces task, grant, generation, process lifetime, window and observation.
 static NSString *replaceField(pid_t pid, CGWindowID wid, NSString *token, NSString *replacement) {
   NSString *key = [NSString stringWithFormat:@"%d:%u", pid, wid];
+  [pendingNavigation removeObjectForKey:key];
   NSDictionary *binding = fieldBindings[key][token];
   [fieldBindings removeObjectForKey:key];
   if (!binding || NSProcessInfo.processInfo.systemUptime - [binding[@"at"] doubleValue] > 120
       || !fieldBackground(pid) || !fieldDigest(replacement)) return @"stale";
   id item = binding[@"item"], window = navigationWindow(pid, wid);
   if (!window || ![window isEqual:binding[@"window"]]
-      || ![fieldIdentity(item, window) isEqual:binding[@"identity"]]
+      || ![fieldIdentity(item, window, fieldContext(window)) isEqual:binding[@"identity"]]
       || ![fieldSelection(item) isEqual:binding[@"selection"]]) return @"stale";
   NSString *current = fieldValue(item);
-  if (!current || ![fieldDigest(current) isEqual:binding[@"hash"]] || !fieldBackground(pid)) return @"stale";
+  if (!current || ![fieldDigest(current) isEqual:binding[@"hash"]] || !fieldBackground(pid)
+      || ![fieldContext(window) isEqual:binding[@"identity"][@"context"]]) return @"stale";
   if (![current isEqualToString:replacement]) {
     // AX can return an IPC error after an edit took effect. Never resubmit it.
     AXUIElementSetAttributeValue((__bridge AXUIElementRef)item, kAXValueAttribute, (__bridge CFTypeRef)replacement);
   }
   if (!fieldBackground(pid) || ![navigationWindow(pid, wid) isEqual:window]
-      || ![fieldIdentity(item, window) isEqual:binding[@"identity"]]
+      || ![fieldIdentity(item, window, fieldContext(window)) isEqual:binding[@"identity"]]
       || ![fieldValue(item) isEqualToString:replacement]) return @"unknown";
   return @"confirmed";
 }

@@ -5,8 +5,12 @@ const { readdirSync } = require('node:fs');
 const { join } = require('node:path');
 
 module.exports = function sealLocalMac({ electronPlatformName, appOutDir, packager }) {
-  if (electronPlatformName !== 'darwin' || packager.platformSpecificBuildOptions.identity !== null) return;
+  if (electronPlatformName !== 'darwin') return;
   const bundle = join(appOutDir, packager.appInfo.productFilename + '.app');
+  execFileSync(process.env.TCODE_DESKTOP_PYTHON || 'python3', [
+    '-B', join(__dirname, '../../scripts/public_release.py'), '--desktop', bundle,
+  ], { stdio: 'inherit' });
+  if (packager.platformSpecificBuildOptions.identity !== null) return;
   const frameworks = join(bundle, 'Contents', 'Frameworks');
   const sign = (...args) => execFileSync('/usr/bin/codesign', args, { stdio: 'inherit' });
   const local = ['--force', '--sign', '-', '--timestamp=none'];

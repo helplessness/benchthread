@@ -11,6 +11,35 @@ const sha = value => createHash('sha256').update(value).digest('hex');
 const tag = value => typeof value === 'string' && value.length > 0 && value.length <= 200 &&
   !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
 
+function quota(data) {
+  const { percent, low, settling } = data;
+  expect(Number.isSafeInteger(percent) && percent >= 0 && percent <= 100 &&
+    typeof low === 'boolean' && (!low || percent === 0) && typeof settling === 'boolean');
+  return { percent, low, settling };
+}
+
+function resourceTerms(value) {
+  const result = {};
+  if (value.kind === 'compute' && value.shared_credit) {
+    expect(value.balance && !value.tokens && value.remaining == null);
+    result.balance = quota(value.balance);
+  }
+  if (value.kind === 'compute' && value.quote) {
+    const { basis, ceiling, cost, specification, unit_size, unit_rate } = value.quote;
+    const positive = n => Number.isSafeInteger(n) && n > 0 && n <= 1e9;
+    expect(positive(ceiling));
+    if (basis === 'execution' || basis === 'specification') {
+      expect(positive(cost) && cost <= ceiling && (basis !== 'specification' || tag(specification)));
+      result.quote = { basis, ceiling, cost, ...(basis === 'specification' && {specification}) };
+    } else {
+      expect(['quantity', 'cpu_ms', 'gpu_ms'].includes(basis)
+        && positive(unit_rate) && unit_rate <= ceiling && positive(unit_size));
+      result.quote = { basis, ceiling, unit_size, unit_rate };
+    }
+  }
+  return result;
+}
+
 function relay({ rows, summary, check, send, signal, clock, profile, renewing = () => false }) {
   // Short-lived, one-use grants never leave the main process. The backend
   // rechecks the local file versions and user decision after the round trip.
@@ -64,7 +93,7 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
 
   async function exchange(row, route, guard, options = {}) {
     const read = (!options.body && (!options.method || options.method === 'GET')) ||
-      (route === '/api/v1/workbench' && ['jobs', 'review_project'].includes(options.body?.action));
+      (route === '/api/v1/workbench' && ['jobs', 'review_project', 'storage', 'review_chats'].includes(options.body?.action));
     for (let attempt = 0; ; ++attempt) {
       let value;
       try {
@@ -97,8 +126,21 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
     expect(tag(id) && tag(name) && tag(recipient) && /^sha256:[a-f0-9]{64}$/.test(version) &&
       typeof tools === 'boolean' && purpose === 'chat' && streaming === true &&
       Array.isArray(inputs) && inputs.includes('text') && inputs.every(v => v === 'text' || v === 'png'));
-    const ref = 'site:' + sha(JSON.stringify([binding(row), id, version, recipient, name, tools, inputs]));
-    return { ...identity(row), ref, id, version, name, inputs, recipient, tools };
+    const selection = [binding(row), id, version, recipient, name, tools, inputs];
+    let catalog;
+    if (item.catalog !== undefined) {
+      const value = item.catalog;
+      expect(value && /^sha256:[a-f0-9]{64}$/.test(value.ref) && tag(value.label) && tag(value.product)
+        && tag(value.payer)
+        && [value.version, value.revision, value.expires_at].every(
+          n => Number.isSafeInteger(n) && n > 0));
+      const { ref, product, label, version, revision, payer, expires_at } = value;
+      catalog = { ref, product, label, version, revision, payer, expires_at };
+      // A payer, version or entitlement change requires a fresh selection.
+      selection.push(ref, product, label, version, revision, payer, expires_at);
+    }
+    const ref = 'site:' + sha(JSON.stringify(selection));
+    return { ...identity(row), ref, id, version, name, inputs, recipient, tools, ...(catalog && { catalog }) };
   }
 
   async function list(row, guard) {
@@ -107,7 +149,7 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
     expect(data.instance_id === row.instance && Array.isArray(data.models) && data.models.length <= 64);
     const models = data.models.map(item => model(row, item));
     expect(new Set(models.map(m => m.id)).size === models.length);
-    return models;
+    return data.balance ? { models, balance: quota(data.balance) } : { models };
   }
 
   async function run(command, frame, abort) {
@@ -141,12 +183,15 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
       } finally { streams.delete(key); }
     }
     if (action === 'models') {
-      const candidates = [...rows.values()].filter(eligible);
+      // An explicit catalog preview must not touch accounts in another tab.
+      expect(command.official === undefined || typeof command.official === 'boolean');
+      const candidates = [...rows.values()].filter(row => eligible(row) &&
+        (command.official === undefined || !!summary(row).official === command.official));
       return Promise.all(candidates.map(async row => {
         try {
-          return { ...identity(row), models: await list(row, guard) };
+          return { ...identity(row), ...await list(row, guard) };
         } catch (e) {
-          return { site: row.id, origin: row.origin, label: summary(row).alias || row.name, models: [],
+          return { site: row.id, origin: row.origin, official: !!summary(row).official, label: summary(row).alias || row.name, models: [],
             error: e.status === 401 ? 'credential_expired' : e.status === 403 ? 'authorization_revoked' : 'unavailable' };
         }
       }));
@@ -155,7 +200,7 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
     if (!row || binding(row) !== target?.binding || model(row, { ...target, streaming: true, purpose: 'chat' }).ref !== target.ref)
       throw new SiteError('原站点身份或模型已变更', 409);
     if (action === 'check') {
-      if (!(await list(row, guard)).some(item => item.ref === target.ref))
+      if (!(await list(row, guard)).models.some(item => item.ref === target.ref))
         throw new SiteError('站点授权或模型版本已变化', 403);
       return true;
     }
@@ -179,7 +224,8 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
       const bearer = live.live.access;
       const permit = await send(row.origin, ROOT + '/authorize', {
         body: { inference_id: rid, model: target.id, version: target.version, purpose: 'chat',
-          profile: 'jcs-v1', digest: signature }, bearer, signal: guard,
+          profile: 'jcs-v1', digest: signature, ...(target.catalog && { catalog_ref: target.catalog.ref }) },
+        bearer, signal: guard,
       });
       const latest = current(live, guard);
       if (latest.live.access !== bearer) throw new SiteError('授权已更新，请重新确认', 409);
@@ -246,4 +292,4 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
   return { run, detach, binding, workspace, pageAccess };
 }
 
-module.exports = { relay, REFRESH_WINDOW };
+module.exports = { relay, REFRESH_WINDOW, resourceTerms, quota };

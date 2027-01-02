@@ -11,7 +11,29 @@ const {checkedRegions, maskImage} = require('./capture-privacy.cjs');
 const {pageToken, quickCommand} = require('./browser-quick.cjs');
 
 const {waitForPage, currentRead, readStillValid, provenLink, awaitSearchScript, awaitNavigation, prioritizeLink, prepareLink,
-  assetBudget, noteTransport, scriptBodyBudget, scrollLanding, looksLikeLogin} = require('./browser-loading.cjs');
+  assetBudget, noteTransport, scriptBodyBudget, scrollLanding, scrollPositions, looksLikeLogin} = require('./browser-loading.cjs');
+
+function scrollGoal(guard, parallelPublic) {
+  if (guard?.kind !== 'scroll' || guard.expected_search ||
+      !guard.url?.startsWith('https://') || looksLikeLogin(guard.url)) return;
+  const {url,expected_link:link,expected_scroll:dy} = guard;
+  if (guard.next_history) {
+    // A scroll-only plan cannot also require history. Keep the full controls if the hints conflict.
+    if (parallelPublic && guard.next_history === true && !guard.scroll_only && !guard.final_scroll && link == null && dy == null)
+      return {url,history:true};
+    return;
+  }
+  if (typeof link === 'string' && link.trim() && link.length <= 160 && dy == null)
+    return {url,link:link.replace(/\s+/g,' ').trim().toLowerCase()};
+  const tail = !!parallelPublic && !guard.upcoming_links;
+  if (link == null && Number.isInteger(dy) && dy && Math.abs(dy) <= 2400)
+    return {url,dy,tail:tail && guard.scroll_only === true && !guard.final_scroll};
+  if (guard.final_scroll === true && link == null && dy == null) return {url,tail};
+}
+
+function scrollReceipt(goal, sample) {
+  return {goal, target:sample.target, height:sample.height, y:sample.y};
+}
 
 // A guarded return is an explicit one-entry move in the current isolated
 // tab. Chromium may omit script-driven entries from canGoBack()/goBack().
@@ -306,8 +328,8 @@ class DesktopBrowser {
         page = await this.create(key, {session:'account-' + profile}, profile);
         const host = new URL(url).hostname;
         const sameSite = host.replace(/^(www|passport)\./, '');
-        const renderHost = value => page.window.setTitle(`TCode 登录 — ${new URL(value).hostname || host}`);
-        page.window.setTitle(`TCode 登录 — ${host}`);
+        const renderHost = value => page.window.setTitle(`BenchThread 登录 — ${new URL(value).hostname || host}`);
+        page.window.setTitle(`BenchThread 登录 — ${host}`);
         for (const event of ['will-navigate', 'will-redirect']) {
           page.contents.on(event, (navigation, target) => {
             const next = new URL(typeof target === 'string' ? target : navigation.url);
@@ -327,7 +349,7 @@ class DesktopBrowser {
       this.accountBusy.delete(profile);
     }
   }
-  async create(key, args, profile = '') {
+  async create(key, args, profile = '', verifiedOpen) {
     if (this.pages.size >= 4) throw new Error('browser_session_limit: close an existing browser session');
     const existing = profile && this.accountSessions.get(profile);
     // A random, non-persistent partition can reuse cacheable resources within
@@ -337,6 +359,16 @@ class DesktopBrowser {
     if (profile) this.accountSessions.set(profile, isolated);
     isolated.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
     isolated.setPermissionCheckHandler(() => false);
+    // Start one connection while Chromium constructs the hidden renderer.
+    // Only execute() can supply the checked initial destination. The actual
+    // GET and every redirect still go through their normal URL checks.
+    if (verifiedOpen && !profile && args.parallel_public && args.action === 'open' &&
+        args.screenshot_mode === 'never' && !args.channel && !args.public_read_fallback &&
+        args.guard?.kind === 'open' && args.guard.url === args.url &&
+        verifiedOpen.startsWith('https://') && !looksLikeLogin(verifiedOpen)) {
+      try { isolated.preconnect?.({url:new URL(verifiedOpen).origin, numSockets:1}); }
+      catch { /* A transport hint is never required for navigation. */ }
+    }
     if (!existing) isolated.on('will-download', (event, item) => {
       if (this.background || profile || args.parallel_public) return event.preventDefault();
       if (!page.takenOver || !page.downloadsEnabled) return event.preventDefault();
@@ -425,7 +457,7 @@ class DesktopBrowser {
         callback({ cancel: true });
       });
     });
-    const window = new this.BrowserWindow({ title: 'Tcode 浏览器', width: 1200, height: 850, show: false,
+    const window = new this.BrowserWindow({ title: 'BenchThread 浏览器', width: 1200, height: 850, show: false,
       ...(this.background || args.parallel_public ? hiddenWindow : {}),
       webPreferences: { session: isolated, sandbox: true, contextIsolation: true, nodeIntegration: false,
         webSecurity: true, allowRunningInsecureContent: false, devTools: false, disableDialogs: this.background || !!args.parallel_public } });
@@ -472,7 +504,11 @@ class DesktopBrowser {
     contents.on('did-fail-load', (_event, _code, _reason, _url, mainFrame) => {
       if (mainFrame) page.mainRead = null;
     });
-    const loaded = () => { page.loadingDocument = page.awaitingCommit = false; page.earlyRead = null; };
+    const loaded = () => {
+      page.loadingDocument = page.awaitingCommit = false;
+      page.earlyRead = null;
+      page.assets?.ready();
+    };
     contents.on('dom-ready', loaded);
     contents.on('did-stop-loading', loaded);
     contents.on('did-navigate', (_event, _url, status) => {
@@ -775,12 +811,13 @@ class DesktopBrowser {
     if (!page) {
       if (args.close_parallel && args.action === 'close') return { closed: true };
       if (!['open', 'navigate'].includes(args.action)) throw new Error('browser_session_missing: open first');
-      await allowedURL(args.url);
+      const destination = await allowedURL(args.url);
       if (profile && this.accountBusy.has(profile)) throw new Error('browser_account_busy');
       // A second open can finish DNS validation first. Reuse its queue,
       // never replace the page under a still-running call.
       if (signal?.aborted) return { error: 'browser_session_closed' };
-      page = this.pages.get(key) || await this.create(key, args, profile);
+      page = this.pages.get(key) || await this.create(key, args, profile,
+        typeof callId === 'string' && callId ? destination : undefined);
     }
     const controlled = () => page.takenOver || page.takeoverPending || page.manual;
     if (page.parallelPublic && !args.parallel_public && !args.close_parallel) return { error: 'browser_session_missing' };
@@ -814,6 +851,8 @@ class DesktopBrowser {
       if (priority?.count && result._browser_timing) result._browser_timing.deferred_reads = priority.count;
       if (prepared?.count && result._browser_timing) result._browser_timing.prepared_reads = prepared.count;
       if (assets?.count && result._browser_timing) result._browser_timing.queued_assets = assets.count;
+      if (assets?.startupWaits && result._browser_timing) result._browser_timing.startup_waits = assets.startupWaits;
+      if (assets?.fontPromotions && result._browser_timing) result._browser_timing.promoted_fonts = assets.fontPromotions;
       prepareLink(page, args, result);
       if (result.login_required && progress && ['open', 'navigate'].includes(args.action)) page.loginBlocking = true;
       page.results.set(callId, result); return result;
@@ -881,14 +920,47 @@ class DesktopBrowser {
       if (page.takenOver && !page.closed) await this.control(page.session, 'release');
     }
   }
+  // The first sample was collected synchronously after scrollBy. A
+  // provisional document must keep both its identity and the same three
+  // viewport rectangles. Host timers are interruptible by DOM readiness.
+  async confirmScrollTail(page, source, tail, valid) {
+    const {effect, target, sequence, proof, wc} = tail;
+    const first = effect.initialSample;
+    const current = () => valid() && page.parallelPublic && page.earlyRead === proof &&
+      !page.takeoverPending && !page.loginBlocking && page.contents === wc &&
+      page.navigationSequence === sequence && wc.getTitle() === source.title;
+    if (!current() || !first?.target || first.height !== source.height ||
+        first.y !== effect.initial || effect.before !== source.y || effect.delta !== source.scroll) return;
+    const goal = {...target, y:effect.expected, visit:source};
+    const probe = browserPage.script(browserPage.scrollSample,{layoutOnly:true,goal});
+    const metrics = {scroll_samples:1,scroll_requests:0,scroll_probe_ms:0,scroll_seeded:true,
+      scroll_goal:target.dy ? 'scroll' : 'position'};
+    let extra = first.pending || first.reserved || !target.dy;
+    if (first.fonts) metrics.saw_pending_fonts = true;
+    do {
+      await waitForPage(page, () => !current(), 16);
+      if (!current()) return;
+      const start = performance.now();
+      const sample = await this.evaluate(page, probe, current);
+      metrics.scroll_probe_ms += performance.now()-start;
+      metrics.scroll_requests++;
+      if (!current() || sample?.target !== first.target || sample.y !== first.y || sample.height !== first.height) return;
+      metrics.scroll_samples++;
+      if (sample.fonts) metrics.saw_pending_fonts = true;
+      extra ||= sample.pending || sample.reserved;
+    } while (extra && metrics.scroll_samples < 3);
+    return {receipt:scrollReceipt(goal,first), metrics};
+  }
   async waitForDocument(page, goal, timeout = 30000) {
     const deadline = performance.now() + timeout;
-    const done = () => !page.loadingDocument || page.takenOver || page.closed;
+    // A parallel takeover is queued behind this action. Do not make the
+    // sampler wait for that queue to advance before it can yield control.
+    const done = () => !page.loadingDocument || page.takenOver || page.takeoverPending || page.closed;
     // Keep the real loading flag intact. Only an isolated, committed HTTPS
     // document can give a provisional read. A follow-up to a scroll must
     // prove the very same layout and the next target, never infer a form.
-    let last, probes = 0;
-    while (goal && !done() && probes++ < 32) {
+    let probes = 0;
+    while (goal && !done() && probes++ < 4) {
       if (page.awaitingCommit) {
         await waitForPage(page, () => done() || !page.awaitingCommit, Math.max(1, deadline-performance.now()));
         if (done() || performance.now() >= deadline) break;
@@ -900,25 +972,57 @@ class DesktopBrowser {
           (source && (source.id !== id || source.url !== url || source.revision + 1 !== revision)) ||
           !url.startsWith('https://') || looksLikeLogin(url) || new URL(url).origin !== goal.origin) break;
       const valid = () => !done() && !page.awaitingCommit && page.documentId === id &&
+        !page.profile && !page.manual && !page.navigationError && page.httpStatus === 200 &&
         page.revision === revision && page.contents.getURL() === url;
       const remaining = deadline - performance.now();
       if (remaining <= 0) break;
-      await waitForPage(page, () => !valid(), Math.min(last ? 55 : source ? 35 : 100, remaining));
-      if (!valid() || performance.now() >= deadline) break;
       try {
-        const sample = await this.evaluate(page, browserPage.script(browserPage.readableDocument,
-          {url, scroll:goal.scroll, literal:goal.literal, link:goal.link, waitMs:deadline-performance.now()}), valid);
+        if (source && goal.tail) {
+          const result = await this.confirmScrollTail(page, source, goal.tail, valid);
+          if (!result || !valid() || performance.now() >= deadline) break;
+          const {effect} = goal.tail;
+          effect.receipt = result.receipt;
+          effect.scrollTiming = {...result.metrics, target_verified:true, continued_scroll:true};
+          // A terminal receipt proves only a position. It cannot authorize
+          // any later scroll, click, form or navigation.
+          page.earlyRead = {id, url, revision:revision+1, title:source.title, h1:source.h1,
+            viewport:source.viewport, width:source.width, height:source.height, y:result.receipt.y,
+            ...(goal.scroll ? {scroll:goal.scroll, continued:true} : {position:true})};
+          return page.earlyRead;
+        }
+        const check = {url, scroll:goal.scroll, literal:goal.literal, link:goal.link};
+        const follows = row => row && row.title === source.title && row.h1 === source.h1 &&
+          row.viewport === source.viewport && row.width === source.width && row.height === source.height &&
+          Math.abs(row.y-source.y-source.scroll) <= 1 && (!row.href || !looksLikeLogin(row.href));
+        let sample;
+        if (source) {
+          // The parser already yielded a usable, committed document before
+          // this scroll. Background renderer timers can slip by hundreds of
+          // ms. Keep both identity checks and the stability period in the
+          // host, and let DOM readiness interrupt the second check.
+          const expression = browserPage.script(browserPage.readableDocument, check);
+          const first = await this.evaluate(page, expression, valid);
+          if (!valid()) break;
+          if (first) {
+            if (!follows(first) || deadline-performance.now() < 55) break;
+            await waitForPage(page, () => !valid(), 55);
+            if (!valid()) break;
+            sample = await this.evaluate(page, expression, valid);
+            if (!sample || sample.y !== first.y || sample.href !== first.href) break;
+          }
+        }
+        // A missing target can still be rendered by a deferred script.
+        if (!sample) {
+          sample = await this.evaluate(page, browserPage.script(browserPage.readableDocument,
+            {...check, waitMs:remaining, stableMs:55}), valid);
+        }
         if (!valid() || performance.now() >= deadline) break;
-        if (source && (!sample || sample.title !== source.title || sample.h1 !== source.h1 ||
-            sample.viewport !== source.viewport || sample.width !== source.width || sample.height !== source.height ||
-            Math.abs(sample.y - source.y - source.scroll) > 1 || (sample.href && looksLikeLogin(sample.href)))) break;
-        if (sample && sample.title === page.contents.getTitle() && last &&
-            JSON.stringify(last) === JSON.stringify(sample)) {
+        if (source && !follows(sample)) break;
+        if (sample && sample.title === page.contents.getTitle()) {
           // action() advances the observation revision immediately after settle.
           page.earlyRead = {...sample, id, url, revision:revision + 1, scroll:goal.scroll, literal:goal.literal};
-          return;
+          return page.earlyRead;
         }
-        last = sample;
       } catch {
         // A replaced execution context is not a reason to retry the action.
         page.context = null;
@@ -927,40 +1031,121 @@ class DesktopBrowser {
     }
     if (page.loadingDocument && !done()) await waitForPage(page, done, Math.max(1, deadline-performance.now()));
     if (page.closed || page.contents.isDestroyed?.()) throw new Error('browser_session_closed');
-    if (page.loadingDocument && page.takenOver) throw new Error('browser_human_control_active');
+    if (page.loadingDocument && (page.takenOver || page.takeoverPending)) throw new Error('browser_human_control_active');
     if (page.loadingDocument) throw new Error('browser_navigation_timeout');
   }
-  async settle(page, action, effect, revision, layoutOnly = false, goal) {
+  async settle(page, action, effect, revision, layoutOnly = false, goal, guard) {
     if (!page.contents) return;
     const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
     const wc = page.contents;
     if (action === 'scroll' && effect) {
       // Wait for lazy content and layout anchoring, then read back the actual
       // offset. A correction is absolute, bounded and never replays the wheel.
-      const current = () => !page.closed && !page.takenOver && !page.loadingDocument && page.revision === revision + 1;
-      const deadline = performance.now()+850;
+      const id = page.documentId, sequence = page.navigationSequence;
+      const sameDocument = () => !page.closed && !page.takenOver && !page.takeoverPending && !page.loadingDocument &&
+        wc === page.contents && id === page.documentId && sequence === page.navigationSequence &&
+        (!guard || (!page.manual && !page.profile && !page.awaitingCommit && wc.getURL() === guard.url));
+      const readOnly = !!effect.sameScroll;
+      const current = effect.sameScroll || (() => sameDocument() && page.revision === revision + 1);
+      const start = performance.now(), deadline = start + 850;
       const fontsOnly = layoutOnly && effect.guardedURL?.startsWith('https://') &&
         !looksLikeLogin(effect.guardedURL) && !page.manual && !page.profile &&
         page.httpStatus === 200 && Math.abs(effect.initial-effect.expected) <= 1 &&
         Math.abs(effect.expected-effect.before-effect.delta) <= 1;
-      const probe = browserPage.script(browserPage.scrollSample, {layoutOnly});
-      let last = {y:effect.initial, height:effect.height}, stable = 0;
+      const target = fontsOnly && id && guard?.url === effect.guardedURL && Math.abs(effect.delta) <= 2400 &&
+        !page.awaitingCommit && current() && scrollGoal(guard, page.parallelPublic);
+      if (target) target.y = effect.expected;
+      if (target?.link && page.parallelPublic && !effect.landing && !readOnly) target.allowOffset = true;
+      const probe = browserPage.script(browserPage.scrollSample, {layoutOnly,goal:target || undefined});
+      let inline = target && effect.initialSample;
+      delete effect.initialSample;
+      let last = {y:effect.initial,height:effect.height}, prior, stable = 0, matched = 0;
+      let correctionTried = false, readNow = !!target;
+      const metrics = effect.scrollTiming = {scroll_samples:0,scroll_requests:0,scroll_probe_ms:0};
+      if (target) metrics.scroll_goal = target.link ? 'link' : target.dy ? 'scroll' : target.history ? 'history' : 'position';
+      if (inline) metrics.scroll_seeded = true;
       do {
-        await pause(Math.min(last.pending && !(fontsOnly && last.layout) ? 75 : 32,
-          Math.max(1,deadline-performance.now())));
+        if (!readNow) {
+          await pause(Math.min(target && (last.target || last.offset) ? 16 : last.pending && !(fontsOnly && last.layout) ? 75 : 32,
+            Math.max(1,deadline-performance.now())));
+        }
+        readNow = false;
         if (!current()) return;
-        const sample = await this.evaluate(page, probe, current);
-        if (!sample) return;
+        // Keep the host timer. A pre-history scroll still needs three
+        // matching heading/viewport samples: the wheel receipt, one fresh
+        // probe and the independently timed observation. Never omit a
+        // requested control, or authorize the history move from a receipt.
+        const finalSample = target?.tail && metrics.scroll_samples === 1;
+        const historySample = target?.history && !guard.upcoming_links && metrics.scroll_samples === 2 &&
+          matched === 1 && !prior.pending && !prior.reserved && !metrics.layout_shift;
+        if (!readOnly && (finalSample || historySample) && !effect.landing && !effect.adjusted &&
+            metrics.scroll_seeded && last.target && !last.pending && !last.reserved) {
+          effect.receipt = {...scrollReceipt(target,last), confirm:true};
+          effect.sameScroll = () => sameDocument() && page.httpStatus === 200 &&
+            !page.navigationError && page.revision === revision + 2;
+          return;
+        }
+        let sample = inline;
+        inline = null;
+        if (!sample) {
+          const started = performance.now();
+          sample = await this.evaluate(page, probe, current);
+          metrics.scroll_probe_ms += performance.now()-started;
+          metrics.scroll_requests++;
+        }
+        if (!sample || !current()) return;
+        metrics.scroll_samples++;
+        if (sample.images) metrics.images_pending = true;
+        if (sample.fonts) metrics.saw_pending_fonts = true;
+        if (sample.height !== last.height || sample.y !== last.y) metrics.layout_shift = true;
+        // Font swaps can anchor the viewport a few pixels off target.
+        // Waiting for every font won't move it back. Only a hidden public
+        // page with two matching offset measurements may correct early.
+        if (target?.allowOffset && !correctionTried && sample.offset && sample.offset === last.offset &&
+            sample.y === last.y && sample.height === last.height &&
+            (metrics.saw_pending_fonts || sample.height !== effect.height)) {
+          correctionTried = true;
+          const correction = browserPage.script(browserPage.correctScrollOffset,
+            {goal:target, y:sample.y, height:sample.height, offset:sample.offset});
+          const adjusted = await this.evaluate(page, correction, current);
+          if (!current()) return;
+          if (adjusted) {
+            effect.adjusted = true;
+            metrics.offset_corrected = true;
+            prior = undefined;
+            last = {y:effect.expected,height:sample.height};
+            stable = matched = 0;
+            readNow = true;
+            continue;
+          }
+        }
+        // This proof only ends the wait. Feedback still reads the offset,
+        // and any subsequent action binds its own fresh control and version.
+        matched = target && sample.target && sample.target === last.target &&
+          last.y === sample.y && last.height === sample.height ? matched + 1 : 0;
+        const local = target?.link && sample.localTarget && sample.localTarget === last.localTarget &&
+          sample.localTarget === prior?.localTarget && last.y === sample.y && prior.y === sample.y &&
+          Math.max(prior.height,last.height,sample.height)-Math.min(prior.height,last.height,sample.height) <= sample.maxGrowth;
         stable = last.y === sample.y && last.height === sample.height && last.layout === sample.layout ? stable + 1 : 0;
+        prior = last;
         last = sample;
-        if (stable >= (sample.reserved ? 4 : 2) && !sample.pending) break;
+        if (local || matched >= (sample.reserved || sample.pending || target?.link || target?.history ? 2 : 1)) {
+          if (local && matched < 2) metrics.viewport_verified = true;
+          metrics.target_verified = true;
+          if (target.tail && !effect.landing && !effect.adjusted) effect.receipt = scrollReceipt(target,sample);
+          if (sample.fonts) effect.fontsPending = true;
+          break;
+        }
+        if (stable >= (sample.reserved ? 4 : 2) && !sample.pending &&
+            (!target || (performance.now()-start >= 64 && (!sample.target || metrics.scroll_samples >= 4)))) break;
         if (fontsOnly && sample.layout && stable >= 4 && Math.abs(sample.y-effect.expected) <= 1 &&
             current() && wc.getURL() === effect.guardedURL) {
           effect.fontsPending = true;
           break;
         }
       } while (performance.now() < deadline);
-      if (last && current() && Math.abs(effect.initial-effect.expected) <= 1 && Math.abs(last.y-effect.expected) > 1) {
+      if (performance.now() >= deadline) metrics.scroll_budget_elapsed = true;
+      if (!readOnly && !correctionTried && last && current() && Math.abs(effect.initial-effect.expected) <= 1 && Math.abs(last.y-effect.expected) > 1) {
         if (Math.abs(last.y-effect.expected) <= 256) {
           effect.adjusted = true;
           await this.evaluate(page, 'if(scrollY===' + Number(last.y) + ')window.scrollTo({top:' + Number(effect.expected) + ',behavior:"instant"})',current);
@@ -988,6 +1173,40 @@ class DesktopBrowser {
     }
     await this.waitForDocument(page, goal);
   }
+  async checkHistoryPosition(page, saved, state, retry) {
+    const wc = page.contents, id = page.documentId, revision = page.revision, sequence = page.navigationSequence;
+    const current = () => page.parallelPublic && !page.closed && !page.takenOver && !page.manual && !page.profile &&
+      !page.loadingDocument && !page.navigationError && !page.awaitingCommit && page.httpStatus === 200 &&
+      page.contents === wc && page.documentId === id && page.revision === revision && sequence === page.navigationSequence &&
+      performance.now() < saved.until && !wc.isDestroyed?.() && wc.navigationHistory.getActiveIndex() === saved.index &&
+      wc.getURL() === saved.url && wc.getTitle() === saved.title;
+    if (!current() || state.restricted || state.h1 !== saved.h1 || state.viewport?.height !== saved.viewport) return false;
+    const landed = y => Math.abs(saved.y-y) <= 1;
+    // Chromium can finish restoring the history position after DOM ready.
+    // Give that restoration priority over any bounded absolute adjustment.
+    const probe = browserPage.script(browserPage.scrollSample,{layoutOnly:true});
+    let last, stable = 0;
+    for (let i=0; i<7; i++) {
+      if (i) await new Promise(resolve => setTimeout(resolve,i<3 ? 20 : 60));
+      if (!current()) return false;
+      const sample = await this.evaluate(page,probe,current);
+      if (!sample || !current()) return false;
+      if (landed(sample.y)) return landed(state.viewport.y) ? true : retry && 'observe';
+      if (!retry) return false;
+      stable = last && last.height === sample.height && last.y === sample.y && last.layout === sample.layout ? stable+1 : 0;
+      if (stable >= (sample.pending || sample.reserved || sample.y === 0 ? 2 : 1) &&
+          (!sample.pending || sample.layout) && (Math.abs(sample.y-saved.y) <= Math.min(96,saved.viewport/8) || sample.y === 0)) {
+        const moved = await this.evaluate(page,browserPage.script(browserPage.restoreScroll,{
+          url:saved.url,y:sample.y,height:sample.height,target:saved.y,landing:saved,history:true,
+        }),current);
+        if (!moved || !current()) return false;
+        await new Promise(resolve => setTimeout(resolve,20));
+        return current() && 'restored';
+      }
+      last = sample;
+    }
+    return false;
+  }
   async checkScrollPosition(page, effect, state, revision, retry) {
     const wc = page.contents;
     const current = () => !page.closed && !page.takenOver && !page.manual && !page.profile &&
@@ -1000,6 +1219,7 @@ class DesktopBrowser {
     if (!sample || !current()) return false;
     const same = Math.abs(sample.y - state.viewport.y) <= 1;
     if (same && state.scroll.matched && Math.abs(sample.y-effect.before-effect.delta) <= 1) return true;
+    if (effect.scrollTiming?.offset_corrected) return false;
     const landing = effect.landing;
     // A different position after capture invalidates the old frame. Only
     // the exact saved history position plus a proven reflow can be repaired.
@@ -1024,7 +1244,7 @@ class DesktopBrowser {
     await new Promise(resolve => setTimeout(resolve,35));
     return current() ? 'restored' : false;
   }
-  async observePage(page, action, interactive, expectedLink, hints = {}, timing) {
+  async observePage(page, action, interactive, expectedLink, hints = {}, timing, receipt) {
     const normalize = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const expected = normalize(expectedLink);
     const literal = hints.wait_for_text;
@@ -1041,8 +1261,8 @@ class DesktopBrowser {
       const revision = page.revision;
       let state;
       try {
-        const options = expected || search || upcoming || literal || previousContent ?
-          {revision, expected, search, upcoming, literal, previousContent} : revision;
+        const options = expected || search || upcoming || literal || previousContent || receipt ?
+          {revision, expected, search, upcoming, literal, previousContent, receipt} : revision;
         state = await this.evaluate(page, browserPage.script(browserPage.observe, options));
       } catch (error) {
         // A navigation can replace the isolated JS context between reading
@@ -1052,12 +1272,21 @@ class DesktopBrowser {
         page.context = null;
       }
       if (!interactive || !page.contents) return state;
+      if (receipt && (page.takenOver || page.takeoverPending)) throw new Error('browser_human_control_active');
       const proof = currentRead(page);
+      const rechecked = state?.scroll_rechecked === true;
+      if (receipt?.confirm && !rechecked) return null;
+      if (rechecked) {
+        delete state.scroll_rechecked;
+        if (timing) timing.scroll_rechecked = true;
+      }
       const early = proof && state && !state.restricted && !state.pending_content && proof.h1 === state.h1 &&
+        (!(proof.continued || proof.position) || (receipt && rechecked && page.parallelPublic && action === 'scroll')) &&
         (literal ? proof.literal === literal && state.wait_text_matched :
           proof.y === state.viewport?.y && proof.viewport === state.viewport?.height &&
           Math.abs(proof.height-proof.viewport-state.viewport.max_y) <= 1 &&
-          (scroll && proof.scroll === scroll || expected && proof.link === expected &&
+          (scroll && proof.scroll === scroll || proof.position && hints.final_scroll === true ||
+           expected && proof.link === expected &&
            !state.ambiguous_links?.includes(expected) && state.elements?.some(el =>
              el.tag === 'a' && !el.excluded && el.href === proof.href && normalize(el.text) === expected)));
       const loading = (page.loadingDocument && !early) || revision !== page.revision;
@@ -1133,12 +1362,15 @@ class DesktopBrowser {
     const previousSequence = page.navigationSequence;
     const landing = page.scrollLanding;
     page.scrollLanding = null;
+    const saved = page.scrollPositions;
+    page.scrollPositions = null;
+    const positions = saved && saved.id === page.documentId && saved.revision === page.revision ? saved : null;
     if (args.wait_for_text != null && (typeof args.wait_for_text !== 'string' ||
         !args.wait_for_text.trim() || args.wait_for_text.length > 160 || /[\u0000-\u001F]/.test(args.wait_for_text) ||
         !['wait','click','press','open','navigate','observe'].includes(action) || args.guard || page.profile ||
         page.manual || page.takenOver || verifyTarget || args.channel_read || args.public_read_fallback))
       return {error:'invalid_browser_wait_target'};
-    let effect;
+    let effect, reflowWait, scrollTarget;
     const revisionBefore = page.revision;
     if (action === 'close') { page.loginWait?.(false); page.resumeAgent?.(); page.resumeAgent = null; this.detach(page); page.closed = true; for (const [key, item] of this.pages) if (item === page) this.pages.delete(key); if (page.view) wc.close(); page.forceClose = true; page.window.close(); return { closed: true }; }
     if (args.guard && page.takenOver) throw new Error('browser_human_control_active');
@@ -1176,17 +1408,25 @@ class DesktopBrowser {
       if (!ref && !args.selector && !['scroll', 'press'].includes(action)) throw new Error('browser_target_required');
       if (args.guard && ((page.loadingDocument && !earlyScroll && !earlyLink) || page.takenOver || page.profile || page.manual || !page.contents || wc.getURL() !== args.guard.url ||
           (!ref && action !== 'scroll'))) throw new Error('stale_ref');
+      if (action === 'scroll' && interactive && !args.channel && !args.delta_x &&
+          args.screenshot_mode === 'never' && page.httpStatus === 200 && page.documentId && !page.awaitingCommit &&
+          Math.abs(args.delta_y) <= 2400) scrollTarget = scrollGoal(args.guard, page.parallelPublic);
       const interact = early => this.evaluate(page, browserPage.script(browserPage.interact, {
         action, ref, selector:args.selector, text:args.text, delta_x:args.delta_x, delta_y:args.delta_y, guard:args.guard,
+        scrollGoal:scrollTarget,
         early, cursor: Boolean(this.cursors && !page.profile && !page.manual && !args.channel && !args.public_read_fallback),
-      }), args.guard ? () => !page.takenOver && page.revision === revision && !page.closed &&
+      }), args.guard ? () => !page.takenOver && !page.takeoverPending && page.revision === revision && !page.closed &&
         (early ? page.navigationSequence === previousSequence && readStillValid(page, proof) : !page.loadingDocument) : undefined);
       effect = await interact(earlyScroll || earlyLink ? proof : undefined);
       if ((earlyLink || earlyScroll) && effect?.error === 'stale_ref' && effect.reflow) {
         // Only the explicit pre-dispatch result can take this path. Do not
         // repeat input on a timeout, missing response or changed target.
-        await new Promise(resolve => setTimeout(resolve, 65));
-        effect = await interact({...proof, ...effect.reflow});
+        const beforeWait = performance.now();
+        await new Promise(resolve => setTimeout(resolve,65));
+        reflowWait = performance.now()-beforeWait;
+        const measured = {...proof, ...effect.reflow};
+        effect = await interact(measured);
+        if (earlyScroll && effect && !effect.error) effect.source = measured;
         if (earlyLink && effect && !effect.error) effect.linkRechecked = true;
       }
       if (args.guard && !effect) throw new Error('stale_ref');
@@ -1203,6 +1443,16 @@ class DesktopBrowser {
       if (action === 'press') {
         const keys = { Enter: 'Return', Return: 'Return', Tab: 'Tab', Escape: 'Escape', Backspace: 'Backspace', ArrowDown: 'Down', ArrowUp: 'Up' };
         const keyCode = keys[args.key]; if (!keyCode) throw new Error('unsupported_browser_key');
+        if (args.guard) {
+          const context = page.context;
+          const same = () => context && context === page.context && page.contents === wc && !page.closed &&
+            !page.takenOver && !page.profile && !page.manual && !page.awaitingCommit && !page.loadingDocument &&
+            page.revision === revision && page.documentNumber === previousDocument &&
+            page.navigationSequence === previousSequence && wc.getURL() === args.guard.url;
+          if (keyCode !== 'Return' || !same() ||
+              !await this.evaluate(page, 'globalThis.tcodePressReady?.() === true', same) || !same())
+            throw new Error('stale_ref: action was not dispatched');
+        }
         if (keyCode === 'Return') {
           // Deliver Enter to the page's own Chromium input target without focusing the OS window.
           const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
@@ -1216,6 +1466,10 @@ class DesktopBrowser {
     } else if (action === 'back' || action === 'forward') {
       effect = moveHistory(page, args);
       if (!effect) return {error:'browser_history_unavailable'};
+      const other = positions?.other, visit = args.guard?.visit;
+      if (other && visit && args.screenshot_mode === 'never' && performance.now() < other.until &&
+          other.url === visit.url && other.index === visit.index && other.title === visit.title && other.h1 === visit.h1)
+        effect.savedPosition = other;
     }
     else if (action === 'reload') await this.navigate(wc, wc.getURL());
     else if (action === 'wait' && !args.wait_for_text) await new Promise(resolve => setTimeout(resolve, /^\d+$/.test(String(args.text || '')) ? Math.min(Number(args.text), 15000) : 1000));
@@ -1223,19 +1477,38 @@ class DesktopBrowser {
     // boundary. Ordinary interactions wait on the main document, never on all
     // fonts, lazy images and third-party frames.
     const dispatched = performance.now();
-    let searchRecovery = 0, linkRecovery = 0;
+    let searchRecovery = 0, linkRecovery = 0, scrollDocumentWait = 0, followProof;
     if (interactive) {
       if (earlyScroll && page.loadingDocument) {
         const next = args.guard.expected_link;
         const link = typeof next === 'string' && next.length <= 160 && next.replace(/\s+/g, ' ').trim().toLowerCase();
         const distance = Number.isInteger(scroll) && Math.abs(scroll) <= 2400 ? scroll : 0;
-        const follow = args.screenshot_mode === 'never' && (link || distance) &&
+        const tail = scrollTarget?.tail && !effect.landing && effect.initialSample?.target &&
+          (scrollTarget.dy || proof.continued) && {target:scrollTarget,effect,proof,wc,sequence:previousSequence};
+        const follow = args.screenshot_mode === 'never' && (link || distance || tail) &&
           Math.abs(effect.initial - effect.expected) <= 1 && Math.abs(effect.expected - proof.y - proof.scroll) <= 1;
-        await this.waitForDocument(page, follow ? {source:proof, origin:new URL(proof.url).origin,
-          link, scroll:link ? undefined : distance} : undefined);
+        followProof = await this.waitForDocument(page, follow ? {source:effect.source || proof, origin:new URL(proof.url).origin,
+          link, scroll:link ? undefined : distance, tail} : undefined);
+        scrollDocumentWait = performance.now()-dispatched;
+        if (scrollDocumentWait > 100 || (tail && !followProof)) delete effect.initialSample;
       }
       try {
-        await this.settle(page, action, effect, revisionBefore, args.screenshot_mode === 'never' && !!args.guard, goal);
+        // The wheel has already been dispatched. A navigation here invalidates
+        // the receipt, including any pending absolute position correction.
+        const guardedScroll = action === 'scroll' && args.guard?.kind === 'scroll' ? args.guard : undefined;
+        const changed = () => guardedScroll && (page.closed || page.takenOver || page.takeoverPending || page.manual || page.profile ||
+          wc !== page.contents || previousDocument !== page.documentNumber || previousSequence !== page.navigationSequence ||
+          page.revision !== revisionBefore + 1 || wc.getURL() !== guardedScroll.url);
+        if (changed()) throw new Error('browser_observation_timeout');
+        // The landing was proved twice on the same provisional document.
+        // The normal layout sampler cannot run while loadingDocument is true.
+        // Go straight to the independent DOM readback in that case only.
+        const measured = guardedScroll && page.parallelPublic && page.loadingDocument &&
+          (followProof?.scroll || followProof?.position) && followProof === page.earlyRead && !page.awaitingCommit &&
+          followProof.id === page.documentId && followProof.revision === page.revision + 1;
+        if (!measured) await this.settle(page, action, effect, revisionBefore,
+          args.screenshot_mode === 'never' && !!args.guard && !args.channel, goal, guardedScroll);
+        if (changed()) throw new Error('browser_observation_timeout');
       } catch (error) {
         const start = performance.now();
         if (error.message !== 'browser_navigation_timeout') throw error;
@@ -1373,15 +1646,19 @@ class DesktopBrowser {
     }
     const settled = performance.now();
     const timing = {dispatch_ms:dispatched-started, settle_ms:settled-dispatched, observation_ms:0, capture_ms:0};
+    if (reflowWait) timing.reflow_wait_ms = reflowWait;
+    if (scrollDocumentWait) timing.scroll_document_wait_ms = scrollDocumentWait;
     if (earlyLink) timing.early_link = true;
     if (effect?.linkRechecked) timing.link_rechecked = true;
     if (searchRecovery) timing.search_recovery_ms = searchRecovery;
     if (linkRecovery) timing.link_recovery_ms = linkRecovery;
     if (effect?.restored) timing.scroll_restored = true;
+    if (effect?.scrollTiming) Object.assign(timing, effect.scrollTiming);
     if (effect?.fontsPending) timing.fonts_pending = true;
     const result = await this.feedback(page, args, interactive, effect, 1, timing);
     if (interactive && !result.error) {
       page.scrollLanding = scrollLanding(page, args, result, effect);
+      page.scrollPositions = scrollPositions(page, args, result, positions);
       const nav = result.documentTiming;
       if (nav) {
         noteTransport(page, nav);
@@ -1402,8 +1679,28 @@ class DesktopBrowser {
         wc.getURL().split('#')[0] !== effect.beforeURL.split('#')[0]) {
       hints.previousContent = effect.previousContent;
     }
-    const state = await this.observePage(page, action, interactive, hints.expected_link, hints, timing);
+    const state = await this.observePage(page, action, interactive, hints.expected_link, hints, timing, effect?.receipt);
     timing.observation_ms += performance.now()-before;
+    if (effect?.sameScroll && !effect.sameScroll()) return {error:'browser_observation_timeout'};
+    if (effect?.receipt?.confirm) {
+      if (!state) {
+        // Re-read only. The input has already been consumed and the first
+        // measurement can no longer seed a second attempt.
+        delete effect.receipt;
+        const resume = performance.now();
+        await this.settle(page,action,effect,page.revision,true,undefined,args.guard);
+        if (!effect.sameScroll()) return {error:'browser_observation_timeout'};
+        timing.settle_ms += performance.now()-resume;
+        effect.scrollTiming.scroll_samples += timing.scroll_samples;
+        effect.scrollTiming.scroll_requests += timing.scroll_requests;
+        effect.scrollTiming.scroll_probe_ms += timing.scroll_probe_ms;
+        Object.assign(timing,effect.scrollTiming);
+        if (effect.fontsPending) timing.fonts_pending = true;
+        return this.feedback(page,args,interactive,effect,retries,timing);
+      }
+      timing.target_verified = timing.settled_inline = true;
+      timing.scroll_samples++;
+    }
     const observationRevision = page.revision;
     if (action === 'screenshot' && interactive && !page.takenOver && !state.restricted && !looksLikeLogin(wc.getURL()))
       state.visual_read_allowed = true;
@@ -1430,6 +1727,16 @@ class DesktopBrowser {
           state.history_matched = state.url_changed && wc.getURL() === effect.destination
             && effect.index === state.history_index && page.httpStatus === 200 && !state.restricted
             && wc.getTitle() === args.guard.visit.title && state.h1 === args.guard.visit.h1;
+          if (state.history_matched && effect.savedPosition) {
+            const start = performance.now();
+            const status = await this.checkHistoryPosition(page,effect.savedPosition,state,retries);
+            timing.observation_ms += performance.now()-start;
+            if (!status) return {error:'browser_observation_timeout'};
+            if (status !== true) {
+              if (status === 'restored') timing.scroll_restored = true;
+              return this.feedback(page,args,interactive,effect,0,timing);
+            }
+          }
         }
       } else if (['fill','type'].includes(action)) {
         state.value_matched = effect.valueMatched;
@@ -1468,7 +1775,9 @@ class DesktopBrowser {
       screenshotWarning = '未取得可安全使用的截图，无法据此确认视觉内容或位置';
     }
     if (!interactive || args.screenshot_mode !== 'never') timing.capture_ms += performance.now()-captureStart;
-    if (currentRead(page)) timing.early_read = true;
+    const proof = currentRead(page);
+    if (proof) timing.early_read = true;
+    if (proof?.position && timing.scroll_rechecked) timing.early_position = true;
     if (interactive && (observationRevision !== page.revision || (page.loadingDocument && !currentRead(page)))) {
       // A redirect landed during capture. Never pair a stale frame or
       // element table with the destination URL.
@@ -1479,7 +1788,7 @@ class DesktopBrowser {
       return this.feedback(page, args, true, effect, retries - 1, timing);
     }
     if (interactive && action === 'scroll' && effect?.guardedURL && state.scroll &&
-        (args.screenshot_mode !== 'never' || (effect.landing && !state.scroll.matched))) {
+        (args.screenshot_mode !== 'never' || effect.scrollTiming?.offset_corrected || (effect.landing && !state.scroll.matched))) {
       const checkStart = performance.now();
       const position = await this.checkScrollPosition(page, effect, state, observationRevision, retries);
       timing.observation_ms += performance.now()-checkStart;

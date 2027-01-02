@@ -24,9 +24,10 @@ function buildNative(output, sources, options) {
 
 if (process.platform === 'darwin') {
   const headers = path.resolve(path.dirname(fs.realpathSync(process.execPath)), '../include/node');
-  buildNative('preview-input.node', ['preview-input.m', 'file-panel.m', 'navigation.m', 'verified-input.m', 'capture-privacy.m', 'task-cursor.m'], [
+  buildNative('preview-input.node', ['preview-input.m', 'window-read.m', 'notification-access.m', 'file-panel.m', 'navigation.m', 'verified-input.m', 'capture-privacy.m', 'task-cursor.m', 'window-feed.m'], [
     '-bundle', '-undefined', 'dynamic_lookup', '-I', headers,
-    '-framework', 'Cocoa', '-framework', 'ApplicationServices',
+    '-framework', 'Cocoa', '-framework', 'UserNotifications', '-framework', 'ApplicationServices',
+    '-weak_framework', 'ScreenCaptureKit', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
   ]);
   buildNative('wait-text', ['wait-text.m'], [
     '-framework', 'Foundation', '-framework', 'Vision', '-framework', 'CoreGraphics',

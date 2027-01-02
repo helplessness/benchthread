@@ -334,12 +334,16 @@ test('native navigation is exact-window, single-action, background only with no 
   const executable = path.join(root, 'cua-driver');
   fs.writeFileSync(executable, 'fixture');
   const calls = [];
-  let elements = [{role:'AXWindow'}], actions = 0, complete = false;
+  let elements = [{role:'AXWindow'}], actions = 0, complete = false, rawReads = 0;
   const driver = {
     metadata: async () => ({ embedded: true, pid: 77, driverVersion: '0.35.2', hostBundleId: 'com.tcode.desktop' }),
     callTool: async tool => {
       calls.push(tool);
-      return { structuredJson: JSON.stringify({elements, native_navigation_count: 99}), images: [], text: '', rawJson: '{}' };
+      return { structuredJson: complete ? '{invalid' : JSON.stringify({elements, native_navigation_count: 99}),
+        images: [], text: '', get rawJson() {
+          rawReads++;
+          return JSON.stringify({structuredContent:{elements, native_navigation_count:99}});
+        }};
     }, uniffiDestroy() {},
   };
   const adapter = new McpDriverAdapter({executable, navigation: (pid, wid, token) => {
@@ -360,9 +364,11 @@ test('native navigation is exact-window, single-action, background only with no 
   const target = {pid:7, window_id:11};
   const view = await adapter.call('get_window_state', target);
   assert.equal(view.elements[0].element_token, 'nav:page');
+  assert.equal(rawReads,0);
   assert.equal(view.native_navigation_count, undefined);
   complete = true;
   assert.equal((await adapter.call('get_window_state', target)).native_navigation_count, 1);
+  assert.ok(rawReads > 0);
   elements = [{role:'AXPage', label:'page'}];
   assert.equal((await adapter.call('get_window_state', target)).native_navigation_count, undefined);
   const args = {...target, element_token:'nav:page', delivery_mode:'background'};
@@ -1573,6 +1579,53 @@ test('message scope binds recipient and body, then requires one exact send appro
   assert.equal((await broker.handle({ ...message(broker, 'press_key', { task_id: 'wx-task', app, window, key: 'return', delivery_mode: 'background' }), request_id: '9'.repeat(32) })).error_code, 'message_already_sent');
 });
 
+test('phone Agent needs a new host grant and only sees its own approved frame', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-phone-control-'));
+  const app = { bundle_id: 'fixture.app', name: 'Test window', pid: 42, process_start_identity: 'test-1' };
+  const broker = ready(new ComputerBroker({runtimeRoot: root, driver: {call: async tool => {
+    if (tool === 'check_permissions') return permissions;
+    if (tool === 'list_apps') return {apps: [app]};
+    if (tool === 'list_windows') return {windows: [{pid: 42, window_id: 7}]};
+    assert.equal(tool, 'get_window_state');
+    return {
+      capture_id: 'phone-image', _image: {mime_type: 'image/png', data: fakePng(100, 100).data}, elements: [],
+      geometry: {x:0, y:0, width:100, height:100}, display:{id:'test-1',scale:2},
+      coordinate_transform: {source:'capture_pixels',target:'screen_points'},
+      screenshot_width:100, screenshot_height:100, screenshot_scale:1,
+    };
+  }}}));
+  t.after(async () => { await broker.stop(); fs.rmSync(root, {recursive:true, force:true}); });
+  const intent = {phone:'Android', phone_preview:true, task_id:'test-task', text:'查看测试窗口',
+    turn_id:'turn-example', user_message_id:'example'};
+  const proof = crypto.createHmac('sha256', Buffer.from(broker.secret, 'hex')).update(JSON.stringify(intent)).digest('hex');
+  const request = (op, args={}) => broker.handle({...message(broker, op, {task_id:intent.task_id,
+    ...args}), request_id:crypto.randomBytes(16).toString('hex')});
+  const apps = await request('list_apps');
+  const windows = await request('list_windows', {target_ref:apps.result.apps[0].target_ref});
+  const panel = await request('status', {phone_turn:intent.turn_id});
+  assert.equal(panel.result.frame, '');
+  const read = request('observe', {target_ref:windows.result.windows[0].target_ref, task_intent:intent,
+    task_intent_proof:proof, screenshot_service:'test', delivery_mode:'background'});
+  await new Promise(resolve => setImmediate(resolve));
+  const grant = broker.publicState().pending_approval;
+  assert.ok(grant);
+  assert.match(JSON.stringify(grant.action_summary), /手机/);
+  assert.equal(grant.action_summary.phone_initiated, true);
+  assert.equal(grant.action_summary.background_only, true);
+  assert.equal(grant.action_summary.phone_preview, true);
+  assert.equal(grant.action_summary.remember_app_proposal, false);
+  broker.grantPending({...grant, duration:'task', remember_app:true, allow_foreground:true});
+  const result = await read;
+  assert.equal(result.status, 'completed_known', result.error_code);
+  assert.equal(broker.taskGrants.get(intent.task_id).allow_foreground, false);
+  assert.equal(broker.appPolicies.size, 0);
+  const frame = async turn => (await request('status', {phone_turn:turn})).result.frame;
+  assert.equal(await frame('turn-stale'), '');
+  assert.equal(await frame(intent.turn_id), result.result.model_image.sha256);
+  broker.revoke();
+  assert.equal(await frame(intent.turn_id), '');
+});
+
 test('observed images use private files and revoke removes them', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-computer-'));
   const png = fakePng(100, 100).data;
@@ -2002,21 +2055,22 @@ test('element tokens are collected from nested driver snapshots', async () => {
   assert.equal((await written).status, 'completed_known');
 });
 
-async function feedbackFixture(t, nav = null) {
+async function feedbackFixture(t, nav = null, windowFeed, bundleId = 'fixture.app', preview) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tcode-cu-feedback-'));
-  const app = { bundle_id: 'fixture.app', name: 'Fixture', pid: 42, running: true };
-  const fixture = { lists: 0, writes: 0, reads: 0, current: { ...app, process_start_identity: 'mac:1000:1234' } };
-  const broker = ready(new ComputerBroker({runtimeRoot: root, runningProcess: () => fixture.current,
-    driver: {call: async tool => {
+  const app = { bundle_id: bundleId, name: 'Fixture', pid: 42, running: true };
+  const fixture = { lists: 0, writes: 0, reads: 0, current: { ...app, active:false, process_start_identity: 'mac:1000:1234' } };
+  const broker = ready(new ComputerBroker({runtimeRoot: root, windowFeed, runningProcess: () => fixture.current,
+    backgroundOnly:preview?.background, driver: {navigation:preview?.native, call: async (tool,args) => {
       if (tool === 'check_permissions') return permissions;
       if (tool === 'list_apps') { fixture.lists++; return {apps: [app]}; }
       if (tool === 'list_windows') return {windows: [{pid: 42, window_id: 7, title: nav?.window_title},
         {pid: 42, window_id: 8, title: nav?.window_title}]};
       if (tool === 'get_window_state') {
         fixture.reads++;
+        preview?.calls.push(args);
         if (fixture.onRead) await fixture.onRead();
         if (nav) return {...nav};
-        return { elements: [{role: 'AXButton', label: 'Next', enabled: true, element_token: 'frame-' + fixture.reads}],
+        return { ...(windowFeed && {screenshot_frame_valid:true}), elements: [{role: 'AXButton', label: 'Next', enabled: true, element_token: 'frame-' + fixture.reads}],
           snapshot: { elements: [{role: 'AXMenu', element_token: 'menu-outside-target'}] } };
       }
       if (tool === 'click') {
@@ -2036,12 +2090,286 @@ async function feedbackFixture(t, nav = null) {
   const apps = await broker.handle(request('list_apps'));
   const windows = await broker.handle(request('list_windows', {target_ref: apps.result.apps[0].target_ref}));
   const [target, other] = windows.result.windows.map(row => row.target_ref);
-  const first = await requestAndApprove(broker, request('observe', {target_ref: target}), taskId, 'observe');
+  const observe = request('observe', {target_ref:target,...(preview?.hint && {navigation_preview:true})});
+  const first = await (async () => {
+    if (!preview) return requestAndApprove(broker, observe, taskId, 'observe');
+    const pending=broker.handle(observe);
+    await new Promise(resolve => setImmediate(resolve));
+    broker.grantPending({...broker.publicState().pending_approval,navigation:preview.granted});
+    return pending;
+  })();
   const click = () => broker.handle(request('click_element', {target_ref: target,
     observation_id: first.result.observation_ref, element_id: nav?.elements[1].element_token || 'frame-1'}));
   const read = (action, extra) => broker.handle(request('observe', {target_ref: target, feedback_for: action.action_id, ...extra}));
   return Object.assign(fixture, {broker, click, read, target, other, request, first});
 }
+
+test('a background change wakes the exact task without preview and vetoes a stale write', async t => {
+  let changed = false, closed = 0;
+  const f = await feedbackFixture(t, null, (...args) => {
+    if (args.length === 3) return 44;
+    if (args.length === 1) { closed++; return; }
+    return JSON.stringify({frames:3, changes:+changed, pixels:560, video:true, rect:[.25,.5,.45,.8]});
+  });
+  assert.equal(f.first.audit.timing.perception.windows, 1);
+  const probe = {target_ref:f.target, observation_id:f.first.result.observation_ref, wait_ms:0, mode:'plan'};
+  const read = extra => f.broker.handle(f.request('window_signal', {...probe,...extra}));
+  assert.deepEqual((await read()).result,{state:'idle'});
+  for (const bad of [{target_ref:f.other},{task_id:'else'},{wait_ms:9000},{mode:'write'}])
+    assert.equal((await read(bad)).status,'rejected');
+  const waiter = read({wait_ms:700, mode:'condition'});
+  changed = true;
+  assert.equal((await read()).result.state, 'changed');
+  assert.deepEqual((await waiter).result, {state:'changed'});
+  assert.equal((await f.click()).error_code,'stale_observation');
+  assert.equal(f.writes,0);
+  assert.equal(f.reads,1);
+  f.current.active = true;
+  assert.equal((await read()).status, 'cancelled');
+  assert.equal(closed,1);
+  assert.equal(f.broker.pendingApproval,null);
+});
+
+test('pending signal cannot cross a new observation, task end, lock or revocation', async t => {
+  for (const end of ['observe','end_task','lock','revoke']) {
+    const f = await feedbackFixture(t, null, (...a) => a.length === 3 ? 1 : '{"frames":1,"changes":0}');
+    const waiting = f.broker.handle(f.request('window_signal', {target_ref:f.target,
+      observation_id:f.first.result.observation_ref, wait_ms:1000, mode:'plan'}));
+    if (end === 'lock') f.broker.screenLocked = () => true;
+    else if (end === 'revoke') f.broker.revoke();
+    else await f.broker.handle(f.request(end, end === 'end_task' ? {terminal_id:'done'} : {target_ref:f.target}));
+    assert.equal((await waiting).status, 'cancelled', end);
+    assert.equal(f.broker.signals.feeds.size,end === 'observe' ? 1 : 0);
+    assert.equal(f.writes,0);
+  }
+});
+
+test('async window tools queue reads only and never replay a failed probe', async () => {
+  const {nativeWindowTools} = require('../computer.cjs');
+  const calls = [], native = {
+    navigation(...args) { calls.push(args); return '{"state":"delivered"}'; },
+    async navigationAsync(...args) { calls.push(args); return '{"state":"observed"}'; },
+    filePanel(...args) { calls.push(args); return '{"state":"observed_change"}'; },
+    async filePanelAsync() { throw new Error('worker refused'); },
+    capturePrivacy() { return '{"rects":[]}'; },
+  };
+  const tools = nativeWindowTools(() => native);
+  assert.equal((await tools.navigation(7,11)).state,'observed');
+  assert.equal(tools.navigation(7,11,'nav:one').state,'delivered');
+  await assert.rejects(tools.filePanel(7,11), /worker refused/);
+  assert.equal(tools.filePanel(7,11,'picker:one').state,'observed_change');
+  assert.deepEqual(calls,[[7,11],[7,11,'nav:one'],[7,11,'picker:one']]);
+  assert.deepEqual(tools.capturePrivacy(7,11),{rects:[]});
+  assert.equal(tools.pageStatus(7,11),null);
+});
+
+test('async window reads bracket the capture and withhold an unverified frame', async () => {
+  for (const fault of ['ok','before','after','panel','closed']) {
+    const calls = [];
+    const adapter = new McpDriverAdapter({
+      async capturePrivacy() {
+        const side = calls.length ? 'after' : 'before';
+        await new Promise(resolve=>setImmediate(resolve));
+        calls.push(side);
+        if (fault === side) throw new Error('probe unavailable');
+        return {x:0,y:0,width:80,height:60,rects:[]};
+      },
+      async filePanel() {
+        calls.push('panel');
+        if (fault === 'closed') return null;
+        return {elements:fault === 'panel' ? [{role:'AXRow'}] : []};
+      },
+      async navigation() { calls.push('nav'); return {elements:[{role:'AXPage',label:'first'}],complete_group:true}; },
+    });
+    adapter.connection = {generation:'read'};
+    adapter.driver = {async callTool() {
+      calls.push('capture');
+      return {images:[{mimeType:'image/png',dataBase64:'dGVzdA=='}],structuredJson:JSON.stringify({
+        capture_id:'frame',screenshot_width:80,screenshot_height:60,elements:[],
+      })};
+    }};
+    const pending = adapter.call('get_window_state',{pid:7,window_id:11});
+    if (fault === 'closed') await assert.rejects(pending,{safeCode:'stale_observation'});
+    else {
+      const result = await pending;
+      const safe = fault === 'ok' || fault === 'panel';
+      assert.equal(!!result._image,safe);
+      assert.equal(!!result.capture_id,safe);
+      assert.equal(result.elements[0].role,fault === 'panel' ? 'AXRow' : 'AXPage');
+    }
+    assert.deepEqual(calls, ['before','capture','after','panel',...(['panel','closed'].includes(fault)?[]:['nav'])]);
+    assert.equal(adapter.activeCalls.size,0);
+  }
+});
+
+test('async window read cancellation fences both privacy probes and later bindings', {timeout:2000}, async () => {
+  for (const block of ['before','after','panel','nav']) {
+    let release, entered;
+    const held = new Promise(resolve=>{release=resolve;});
+    const started = new Promise(resolve=>{entered=resolve;});
+    const calls = [];
+    const visit = async name=>{
+      calls.push(name);
+      if (name === block) { entered(); await held; }
+      return {elements:[],rects:[]};
+    };
+    const adapter = new McpDriverAdapter({
+      capturePrivacy:()=>visit(calls.length?'after':'before'),
+      filePanel:()=>visit('panel'), navigation:()=>visit('nav'),
+    });
+    adapter.connection = {generation:'old'};
+    adapter.driver = {callTool:()=>visit('capture')};
+    const response = assert.rejects(adapter.call('get_window_state',{pid:7,window_id:11}), {code:'outcome_unknown'});
+    await started;
+    try {
+      await adapter.stop();
+      await response;
+      assert.equal(adapter.activeCalls.size,0);
+    } finally { release(); }
+    await new Promise(resolve=>setImmediate(resolve));
+    const order = ['before','capture','after','panel','nav'];
+    assert.deepEqual(calls,order.slice(0,order.indexOf(block)+1));
+  }
+});
+
+test('async AX feedback cannot publish after grant loss, driver retirement or window movement', async () => {
+  for (const fault of ['grant','driver','moved','disabled']) {
+    let allowed = true, probes = 0;
+    const adapter = new McpDriverAdapter({
+      async navigationSurface(pid,window_id) {
+        probes++;
+        return {pid,window_id,on_current_space:true,is_on_screen:true,is_minimized:false,
+          title:'Book.pdf',bounds:{x:probes === 2 ? 20:0,y:0,width:90,height:100}};
+      },
+      async pageStatus() {
+        await new Promise(resolve=>setImmediate(resolve));
+        if (fault === 'grant') allowed = false;
+        if (fault === 'driver') adapter.driver = {};
+        if (fault === 'disabled') { adapter.setEnabled(false); adapter.setEnabled(true); }
+        return {documentKey:'key',caption:'Book.pdf Page 2 of 3'};
+      },
+    });
+    adapter.driver = {};
+    const result = adapter.pageFeedback({pid:7,window_id:11,session:'s'},
+      {title:'Book.pdf',total:3,documentKey:'key'}, {}, ()=>allowed);
+    if (fault === 'moved') assert.equal(await result,undefined);
+    else await assert.rejects(result,{safeCode:'stale_observation'});
+    assert.equal(probes,fault === 'moved'?2:1);
+  }
+});
+
+test('async AX navigation brackets one receipt in a single job and only enumerates for a missing first surface', async () => {
+  const {nativeWindowTools} = require('../computer.cjs');
+  const args = {session:'s',pid:7,window_id:11};
+  const win = {pid:7,window_id:11,title:'Book',bounds:{x:0,y:0,width:200,height:100},
+    on_current_space:true,is_on_screen:true,is_minimized:false};
+  const old = crypto.randomUUID(), next = crypto.randomUUID();
+  const controls = ['First','Next'].map((name,i)=>['nav:'+old+':'+i,name]);
+  const expected = {controls,token:controls[1][0],role:'AXRadioButton',title:'Book'};
+  const group = {state:'observed',complete_group:true,feedback:{token:expected.token,caption:win.title},
+    elements:controls.map(([,label],i)=>({role:expected.role,label,selected:!!i,actions:['AXPress'],element_token:'nav:'+next+':'+i}))};
+  for (const fault of ['ok','moved','title','owner','space','missing','token','enumerate','old','revoked']) {
+    let current = true;
+    const calls = [];
+    const native = {
+      navigationSurface() { calls.push('surface'); return JSON.stringify(win); },
+      navigation(...a) { assert.equal(a.length,2); calls.push('ax'); return JSON.stringify(group); },
+      async navigationReadbackAsync(...a) {
+        assert.deepEqual(a,[7,11]);
+        calls.push('combined');
+        await new Promise(resolve=>setImmediate(resolve));
+        if (fault==='revoked') current = false;
+        if (fault==='enumerate') return '{"enumerate":true}';
+        if (fault==='missing') return null;
+        const last = {...win};
+        if (fault==='moved') last.bounds={...win.bounds,x:1};
+        if (fault==='title') last.title='Other';
+        if (fault==='owner') last.pid=8;
+        if (fault==='space') last.on_current_space=false;
+        const fresh = fault==='token' ? {...group,feedback:{...group.feedback,token:controls[0][0]}} : group;
+        return JSON.stringify({first:win,last,group:fresh,ax_ms:10,surface_ms:17});
+      },
+    };
+    if (fault==='old') delete native.navigationReadbackAsync;
+    const adapter = new McpDriverAdapter(nativeWindowTools(()=>native));
+    adapter.driver = {};
+    adapter.call = async tool=>{calls.push(tool);return {windows:[win]};};
+    const timing = {};
+    const pending=adapter.navigationFeedback(args,expected,timing,()=>current);
+    if (fault==='revoked') await assert.rejects(pending,{safeCode:'stale_observation'});
+    else assert.equal(!!(await pending)?.native_navigation_only,['ok','enumerate','old'].includes(fault),fault);
+    if (fault==='ok') assert.deepEqual(timing,{navigation_ax_ms:10,navigation_surface_ms:17});
+    assert.deepEqual(calls,fault==='old'?['surface','ax','surface']:
+      fault==='enumerate'?['combined','list_windows','ax']:['combined'],fault);
+  }
+});
+
+test('single-window feedback brackets a fresh receipt and rejects a changed surface', async () => {
+  for (const fault of ['ok','inactive','hidden','moved','swapped','title','disabled','missing']) {
+    const group = crypto.randomUUID(), newGroup = crypto.randomUUID();
+    const labels = ['First','Next'];
+    const controls = labels.map((label,i)=>['nav:'+group+':'+i,label]);
+    const expected = {title:'Book', role:'AXRadioButton',controls,token:controls[1][0]};
+    const args = {session:'session',pid:100,window_id:36};
+    const win = {pid:100,window_id:36,on_current_space:true,is_on_screen:true,is_minimized:false,
+      title:'Book',bounds:{x:0,y:0,width:92,height:100}};
+    let probes=0, reads=0, lists=0;
+    const adapter = new McpDriverAdapter({
+      navigationSurface() {
+        probes++;
+        if (fault==='hidden') return null;
+        if (fault==='inactive') return {...win,on_current_space:false};
+        if (probes === 2 && fault==='moved') return {...win,bounds:{...win.bounds,x:40}};
+        if (probes === 2 && fault==='swapped') return {...win,pid:101};
+        if (probes === 2 && fault==='title') return {...win,title:'Other'};
+        return win;
+      },
+      navigation() {
+        reads++;
+        return {state:'observed',complete_group:true,feedback:{caption:'Book',token:fault==='missing'?'':expected.token},
+          elements:labels.map((label,i)=>({role:expected.role,label,selected:!!i,actions:['AXPress'],element_token:'nav:'+newGroup+':'+i}))};
+      }
+    });
+    adapter.driver = {};
+    adapter.setEnabled(fault!=='disabled');
+    adapter.call = async tool => {
+      assert.equal(tool,'list_windows'); lists++;
+      return {windows:fault==='inactive'?[]:[win]};
+    };
+    const timing={};
+    const read = await adapter.navigationFeedback(args,expected,timing);
+    assert.equal(!!read, ['ok','hidden'].includes(fault),fault);
+    assert.equal(lists, ['hidden','inactive'].includes(fault)?1:0);
+    assert.equal(reads, ['disabled','inactive'].includes(fault)?0:1);
+    if (fault==='ok') assert.ok(timing.navigation_ax_ms>=0 && timing.navigation_surface_ms>=0);
+  }
+});
+
+test('a navigation preview changes only the first signed background frame, keeping the AX walk and recovery', async t => {
+  const id=crypto.randomUUID();
+  const controls=['Start','Next'].map((label,i)=>({label, role:'AXRadioButton', actions:['AXPress'],
+    selected:i===0,element_token:'nav:'+id+':'+i}));
+  const initial={window_title:'Book',screenshot_frame_valid:true,native_navigation_count:2,
+    elements:[...controls,{role:'AXWindow',label:'Book'}]};
+  for (const change of [{},{background:false},{hint:false},{granted:false},{native:null},{ordinary:true}]) {
+    const preview={background:true,granted:true,native:()=>{},hint:true,calls:[],...change};
+    const f=await feedbackFixture(t,change.ordinary?null:initial,undefined,'fixture.app',preview);
+    assert.equal(f.first.status,'completed_known');
+    const [args]=preview.calls;
+    assert.equal(args.max_dimension,Object.keys(change).length ? 1024 : 384);
+    assert.equal(args.tree_format,'elements');
+    assert.deepEqual(Object.keys(args).sort(),['max_dimension','pid','session','tree_format','window_id']);
+    if (Object.keys(change).length) continue;
+    const click=await f.click();
+    assert.equal(click.status,'completed_known');
+    assert.equal((await f.read(click)).status,'completed_known');
+    assert.equal(preview.calls[1].max_dimension,1024);
+    const again=await f.broker.handle(f.request('observe',{target_ref:f.target,navigation_preview:true}));
+    assert.equal(again.status,'completed_known');
+    assert.equal(preview.calls[2].max_dimension,1024);
+    assert.equal(f.writes,1);
+  }
+});
 
 test('navigation feedback binds the delivered token to fresh AX state or falls back to one full read', async t => {
   for (const fault of ['', 'receipt', 'incomplete', 'selection', 'window', 'title', 'token', 'duplicate', 'modal']) {
@@ -2095,6 +2423,106 @@ test('native PDF navigation checks the new page, document title and total withou
   assert.equal(read('Doc — 页码 2/2').native_navigation_count, 2);
   assert.equal(read('Doc Page 2 of 2').native_navigation_only, true);
   for (const title of ['Doc', 'Other Page 2 of 2', 'Doc Page 1 of 2', 'Doc 页码 2/3']) assert.equal(read(title), undefined);
+});
+
+test('PDF wait reads only the live caption and never borrows a page from another scope', async t => {
+  for (const fault of ['ok','document','total','modal','revoke','layout','layout-doc','moved','switch','wrong-app','final']) {
+    const key = crypto.randomUUID();
+    const initial = {window_title:'Book.pdf',screenshot_frame_valid:true,native_navigation_count:2,
+      elements:[...[1,2].map(n=>({role:'AXPage',label:'第 '+n+' 页',element_token:'nav:'+key+':'+n,
+        actions:['AXScrollToVisible']})),{role:'AXWindow',label:'Book.pdf – 页码：1/2'}]};
+    if (fault==='modal') initial.elements.push({role:'AXPopover'});
+    let layout = false, changed = false, probes = 0;
+    const f = await feedbackFixture(t, initial, (...a) => a.length === 3 ? 1 :
+      JSON.stringify({frames:1,changes:0,video:true,structural:layout}),fault==='wrong-app'?'other.app':'com.apple.Preview');
+    const adapter = new McpDriverAdapter({
+      navigationSurface(pid,window_id) {
+        probes++;
+        return {pid,window_id,title:'Book.pdf',on_current_space:true,is_on_screen:true,is_minimized:false,
+          bounds:{x:fault==='moved' && probes===4?5:0,y:0,width:300,height:200}};
+      },
+      pageStatus() {
+        if (fault==='revoke' && changed) f.current = null;
+        return {documentKey:['document','layout-doc'].includes(fault) && changed?'replacement':'never-expose-this-key',
+          caption:changed?'Book.pdf – 页码：2/'+(fault==='total'?3:2):'Book.pdf – 页码：1/2'};
+      }
+    });
+    adapter.driver={};
+    adapter.setEnabled(true);
+    f.broker.driver.pageFeedback = adapter.pageFeedback.bind(adapter);
+    const probe = extra => f.broker.handle(f.request('observe',{target_ref:f.target,local_wait_probe:true,...extra}));
+    const a = await probe();
+    assert.equal(a.status,'completed_known',fault);
+    const ref = a.result.observation_ref;
+    assert.equal(JSON.stringify(a).includes('never-expose-this-key'),false);
+    if (['modal','wrong-app'].includes(fault)) {
+      assert.ok(!a.result.page_status_ready);
+      assert.equal(probes,0);
+      continue;
+    }
+    assert.equal(a.result.page_status_ready,true,fault);
+    changed=true;
+    layout=fault==='layout'||fault==='layout-doc';
+    initial.elements.at(-1).label='Book.pdf – 页码：2/2';
+    if (fault==='switch') await probe();
+    const b=await probe({local_wait_page_ref:ref,local_wait_final:fault==='final'});
+    if (['ok','layout','moved'].includes(fault)) {
+      assert.equal(b.status,'completed_known',fault);
+      assert.equal(b.result.elements.at(-1).label,'Book.pdf – 页码：2/2');
+      assert.equal(f.reads,fault==='ok'?2:3);
+      if (fault==='ok') {
+        assert.equal(b.result.native_page_status,true);
+        assert.equal(b.result.elements.length,1);
+        assert.ok(!b.result.model_image_path && !b.result.capture_id && !b.result.elements[0].element_token);
+        assert.equal(JSON.stringify(b).includes('never-expose-this-key'),false);
+        assert.equal((await probe({local_wait_page_ref:ref})).error_code,'stale_observation');
+      }
+    } else {
+      assert.notEqual(b.status,'completed_known',fault);
+      assert.ok(!b.result?.elements,fault);
+    }
+    assert.equal(f.writes,0);
+  }
+});
+
+test('PDF wait can reuse fresh discovery identity but must read a new page, never its old value', async t => {
+  for (const fault of ['ok','expired','ambiguous','title','total','changed','malformed','text']) {
+    const initial = {window_title:'Report.pdf',screenshot_frame_valid:true,native_navigation_count:2,
+      elements:[...[1,2].map(n=>({role:'AXPage',label:'第 '+n+' 页',element_token:'nav:'+crypto.randomUUID()+':'+n,
+        actions:['AXScrollToVisible']})),{role:'AXWindow',label:'Report.pdf – 页码：1/2'}]};
+    if (fault==='ambiguous') initial.elements.push({role:'AXStaticText',label:'Report.pdf 1/2'});
+    const f = await feedbackFixture(t,initial,(...a)=>a.length===3 ? 1 :
+      JSON.stringify({frames:1,changes:0,video:true}),'com.apple.Preview');
+    let page=1;
+    const adapter = new McpDriverAdapter({
+      navigationSurface:(pid,window_id)=>({pid,window_id,title:'Report.pdf',on_current_space:true,
+        is_on_screen:true,is_minimized:false,bounds:{x:0,y:0,width:300,height:200}}),
+      pageStatus:()=>({documentKey:fault==='changed' && page===2?'other':'first',caption:'Report.pdf – 页码：'+page+'/2'}),
+    });
+    adapter.driver={};
+    adapter.setEnabled(true);
+    f.broker.driver.pageFeedback = adapter.pageFeedback.bind(adapter);
+    const read = payload => f.broker.handle(f.request('observe',{target_ref:f.target,...payload}));
+    const full = await read();
+    assert.equal(full.status,'completed_known');
+    assert.equal(full.result.page_status_ready,undefined);
+    assert.equal(f.reads,2);
+    if (fault==='expired') f.broker.taskGrants.get('gui_'+'d'.repeat(32)).last_observations['com.apple.Preview'].at -= 3000;
+    page=2;
+    initial.elements[2].label='Report.pdf – 页码：2/2';
+    const anchors = [fault==='title'?'Other':'Report',fault==='total'?'/3':'/2'];
+    const receipt = await read({local_wait_probe:true,...(fault==='text'?{}:
+      {local_wait_page_anchors:fault==='malformed'?[7,'/2']:anchors})});
+    if (['changed','malformed'].includes(fault)) {
+      assert.equal(receipt.error_code,fault==='changed'?'stale_observation':'protocol_error');
+    } else {
+      assert.equal(receipt.status,'completed_known',fault);
+      assert.equal(!!receipt.result.native_page_status,fault==='ok',fault);
+      assert.equal(f.reads,fault==='ok'?2:3,fault);
+      assert.equal(receipt.result.elements.find(e=>e.role==='AXWindow').label,'Report.pdf – 页码：2/2');
+    }
+    assert.equal(f.writes,0);
+  }
 });
 
 test('feedback never releases a stale frame if the process changes while the driver reads', async t => {
@@ -2232,6 +2660,78 @@ test('automatic feedback consumes only the latest same-task, same-window, same-s
   assert.equal((await f.read(action)).error_code, 'feedback_unavailable');
   assert.equal(f.reads, 2);
   assert.equal(f.writes, 1);
+});
+
+test('background dispatch never retries a partial ledger write or leaves an input in flight', async t => {
+  const f = await feedbackFixture(t);
+  const append = fs.appendFileSync;
+  let attempts = 0;
+  t.mock.method(fs, 'appendFileSync', (file, line, options) => {
+    if (file !== f.broker.ledgerPath || JSON.parse(line).status !== 'dispatching')
+      return append(file, line, options);
+    attempts++;
+    throw Object.assign(new Error('write interrupted'), {code:'ENOENT', syscall:'write'});
+  });
+  await assert.rejects(f.click(), /write interrupted/);
+  assert.equal(attempts, 1);
+  assert.equal(f.writes, 0);
+  assert.equal(f.broker.inflight.size, 0);
+  assert.equal(f.broker.dispatch.running.size, 0);
+});
+
+test('background dispatch rechecks a single process snapshot after the driver yields', async t => {
+  for (const [change, expected] of [
+    [{}, null], [{active:true}, 'background_unavailable'], [{active:undefined}, 'background_unavailable'],
+    [{process_start_identity:'mac:1000:9999'}, 'target_not_found'], [null, 'target_not_found'],
+  ]) {
+    const f = await feedbackFixture(t);
+    f.broker.backgroundOnly = true;
+    const call = f.broker.driver.call;
+    let probes = 0, final;
+    f.broker.runningProcess = () => { probes++; return f.current; };
+    f.broker.driver.call = async (tool, args, beforeInput) => {
+      if (tool === 'click') {
+        await Promise.resolve();
+        f.current = change && {...f.current, ...change};
+        probes = 0;
+        final = beforeInput();
+        if (final) throw Object.assign(new Error(final), {code:'failed_known', safeCode:final});
+      }
+      return call(tool, args);
+    };
+    await f.click();
+    assert.equal(final, expected);
+    assert.equal(probes, 1);
+    assert.equal(f.writes, Number(!expected));
+  }
+});
+
+test('background dispatch sees layout revocation on the same poll that starts feedback', async t => {
+  for (const structural of [false, true]) {
+    let inGate = false, reads = 0, final;
+    const f = await feedbackFixture(t, null, (...args) => {
+      if (args.length === 3) return 7;
+      if (args.length === 1) return;
+      if (inGate) reads++;
+      return JSON.stringify({frames:3, changes:0, structural:inGate && structural});
+    });
+    f.broker.backgroundOnly = true;
+    const call = f.broker.driver.call;
+    const adapter = new McpDriverAdapter({executable:permissions._driver_identity.binary_path});
+    adapter.call = async (tool, args, beforeInput) => {
+      if (tool === 'click') {
+        inGate = true;
+        try { final = beforeInput(); } finally { inGate = false; }
+        if (final) throw Object.assign(new Error(final), {code:'failed_known', safeCode:final});
+      }
+      return call(tool, args);
+    };
+    f.broker.driver = adapter;
+    const result = await f.click();
+    assert.equal(final, structural ? 'stale_observation' : null, result.error_code);
+    assert.equal(reads, 1);
+    assert.equal(f.writes, Number(!structural));
+  }
 });
 
 test('native process revalidation fails closed even for same-second PID reuse before click and feedback', async t => {

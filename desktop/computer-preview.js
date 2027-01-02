@@ -147,7 +147,7 @@ video.addEventListener('resize', renderPointers);
 video.addEventListener('playing', renderPointers);
 window.computerPreview.onState(state => {
   renderCards(state);
-  document.getElementById('app').textContent = state?.app || 'TCode';
+  document.getElementById('app').textContent = state?.app || 'BenchThread';
   frame.hidden = !state || state.collapsed;
   const next = state && !state.collapsed ? state.key : '';
   // Retry a failed connection only on fresh broker evidence, not every status tick.

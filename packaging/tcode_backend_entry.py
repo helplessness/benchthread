@@ -47,7 +47,7 @@ def main() -> None:
             from tcode_agent.ontology_core.document_parser import main as parser_main
 
             raise SystemExit(parser_main(sys.argv[3:]))
-        if name == "blender-proxy":
+        if name == "mcp-proxy":
             from fastmcp.cli import app
 
             del sys.argv[1:3]

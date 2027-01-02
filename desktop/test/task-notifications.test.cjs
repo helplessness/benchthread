@@ -101,3 +101,84 @@ test('unavailable platform signals the in-app fallback without acknowledging del
   f.notices[0].emit('show');
   assert.equal(await retry, true);
 });
+
+
+test('N12 research popup never exposes user text and requires an OS acknowledgement', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const banners = [];
+  let clicks = 0;
+  class Notice extends EventEmitter {
+    static isSupported() { return true; }
+    constructor(options) { super(); banners.push(this); this.options = options; }
+    show() {}
+    close() { this.closed = true; }
+  }
+  const sender = createTaskNotifications(Notice);
+  const send = key => sender.research({id:'research:sha256:'+key.repeat(64), purpose:'digest',
+    title:'SENSITIVE',body:'private-path'},()=>clicks++);
+  const first = send('a');
+  assert.equal(clicks, 0);
+  assert.doesNotMatch(JSON.stringify(banners[0].options), /SENSITIVE|private-path/);
+  banners[0].emit('show');
+  assert.equal(await first,'displayed');
+  assert.equal(await send('a'),'suppressed');
+  banners[0].emit('click');
+  assert.equal(clicks,1);
+  const lost = send('b');
+  t.mock.timers.tick(12000);
+  assert.equal(await lost,'unknown');
+  banners[1].emit('click');
+  assert.equal(clicks,1);
+  const closed = send('c');
+  banners[2].emit('close');
+  assert.equal(await closed,'unknown');
+  const denied = send('d');
+  banners[3].emit('failed');
+  assert.equal(await denied,'failed');
+  Notice.isSupported = () => false;
+  assert.equal(await send('e'),'unsupported');
+  assert.equal(banners.length,4);
+});
+
+
+test('N12 permission reads cannot prompt and background/foreign frames cannot request access', async () => {
+  const {registerResearchNotifications}=require('../task-notifications.cjs');
+  for(const [background,focused] of [[true,true],[false,false],[false,true]]) {
+    const calls=[], handlers={};
+    let showCount=0;
+    const receiver={sender:{isDestroyed:()=>false}};
+    const validate=e=>{if (e!==receiver) throw Error('foreign');};
+    registerResearchNotifications({handle:(k,fn)=>{handlers[k]=fn;}},
+      {research:async()=>{showCount++;return 'displayed';}},validate,()=>{},background,{
+        canRequest:()=>focused,readAccess:async request=>{calls.push(request);return JSON.stringify({state:'not_determined'});},
+      });
+    const permission=handlers['desktop:research-notification-access'];
+    await assert.rejects(permission({},true), /foreign/);
+    assert.equal(await permission(receiver,false),'not_determined');
+    assert.equal(await permission(receiver,'yes'),'not_determined');
+    assert.equal(await permission(receiver,true),'not_determined');
+    assert.deepEqual(calls,[false,false,focused&&!background]);
+    assert.equal(await handlers['desktop:research-notice'](receiver,value),'suppressed');
+    assert.equal(showCount,0);
+    if (!background) assert.equal(calls.at(-1),false);
+  }
+});
+
+
+test('N12 a missing macOS authorization result is fail-closed, only an allowed state shows',async()=>{
+  const {registerResearchNotifications}=require('../task-notifications.cjs');
+  for (const access of ['denied','quiet','unknown','unexpected','broken','allowed','system']) {
+    const handlers={};
+    let shows=0;
+    const readAccess=access==='system' ? undefined : async request=>{
+      assert.equal(request,false);
+      if (access==='broken') throw Error('bridge unavailable');
+      return JSON.stringify({state:access});
+    };
+    registerResearchNotifications({handle:(k,fn)=>{handlers[k]=fn;}},
+      {research:async()=>{shows++;return 'displayed';}},()=>{},()=>{},false,{readAccess});
+    const expected=['system','allowed'].includes(access);
+    assert.equal(await handlers['desktop:research-notice']({sender:{}},value), expected?'displayed':'suppressed');
+    assert.equal(shows,Number(expected));
+  }
+});

@@ -2,16 +2,18 @@
   "name": "tcode-desktop",
   "version": "0.0.4-alpha.1",
   "private": true,
-  "description": "TCode macOS development desktop",
+  "description": "BenchThread macOS development desktop",
   "main": "main.cjs",
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.19.0"
   },
   "scripts": {
     "predev": "node scripts/prepare-preview-input.cjs",
     "dev": "electron .",
     "predev:test": "node scripts/prepare-preview-input.cjs",
     "dev:test": "node scripts/launch-test.cjs",
+    "predev:subscriptions": "node scripts/prepare-preview-input.cjs",
+    "dev:subscriptions": "node scripts/launch-test.cjs --preview-clients --show-test-ui",
     "test": "node --test test/*.test.cjs",
     "smoke": "node scripts/launch-test.cjs --smoke-test",
     "test:electron": "node scripts/launch-test.cjs --fixture",
@@ -24,7 +26,7 @@
     "test:computer-feedback": "node scripts/launch-test.cjs --fixture computer-feedback-test.cjs",
     "pretest:computer-field": "node scripts/prepare-preview-input.cjs",
     "test:computer-field": "node scripts/launch-test.cjs --fixture computer-field-test.cjs",
-    "build:web": "npm --prefix ../web run build",
+    "build:web": "npm --prefix ../web run build:sync",
     "build:icon:mac": "./scripts/build-icon-mac.sh",
     "build:backend:mac": "./scripts/build-backend-mac.sh",
     "smoke:backend:mac": "node ./scripts/smoke-backend-mac.cjs",
@@ -35,10 +37,14 @@
   },
   "devDependencies": {
     "electron": "44.4.3",
-    "electron-builder": "26.15.3"
+    "electron-builder": "26.15.3",
+    "sharp": "0.35.5"
   },
   "dependencies": {
     "@trycua/cua-driver": "0.35.2",
+    "wrangler": "4.177.0"
+  },
+  "optionalDependencies": {
     "@trycua/cua-driver-darwin-arm64": "0.35.2"
   }
 }

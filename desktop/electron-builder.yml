@@ -1,6 +1,6 @@
 appId: com.tcode.desktop
-productName: TCode
-artifactName: TCode-${version}-${arch}.${ext}
+productName: BenchThread
+artifactName: BenchThread-${version}-${arch}.${ext}
 asar: true
 afterPack: scripts/seal-local-mac.cjs
 asarUnpack:
@@ -23,7 +23,14 @@ files:
   - test-instance.cjs
   - test-ui.cjs
   - project-create.cjs
+  - mobile-access.cjs
+  - mobile-host.cjs
+  - directory-deploy.cjs
+  - wrangler-node.cjs
   - server-connections.cjs
+  - benchthread.cjs
+  - resource-packages.cjs
+  - benchthread.json
   - site-store.cjs
   - site-transport.cjs
   - site-inference.cjs
@@ -34,6 +41,7 @@ files:
   - computer.cjs
   - computer-dispatch.cjs
   - navigation-feedback.cjs
+  - window-signals.cjs
   - task-cursors.cjs
   - task-notifications.cjs
   - task-receipts.cjs
@@ -52,6 +60,9 @@ files:
   - tray-panel.js
   - tray-preload.cjs
   - assets/*Template.png
+  - assets/*Template@2x.png
+  - assets/icon.png
+  - assets/icon.svg
   - THIRD_PARTY_NOTICES.md
   - package.json
 
@@ -81,7 +92,7 @@ mac:
   identity: null
 
 dmg:
-  title: TCode ${version}
+  title: BenchThread ${version}
   icon: assets/icon.icns
   contents:
     - x: 180

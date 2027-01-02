@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const {script, observe, interact, scrollSample, waitForContent, readableDocument, captureLayout} = require('../browser-page.cjs');
 const {DesktopBrowser} = require('../browser.cjs');
-const {scrollLanding} = require('../browser-loading.cjs');
+const {scrollLanding, scrollPositions} = require('../browser-loading.cjs');
 
 function fixture() {
   const location = new URL('https://docs.example.org/');
@@ -401,6 +401,212 @@ test('a stable scroll needs only two host samples, but layout shifts restart the
   context.document.images = [{complete:false,getBoundingClientRect:()=>({top:599,bottom:700})}];
   assert(vm.runInNewContext(script(scrollSample,{}),context).pending);
 });
+test('guarded scroll never corrects a different document after dispatch', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  for (const kind of ['redirect','same-url','during-probe','takeover']) {
+    const url = 'https://example.org/start';
+    let calls = 0, current = url;
+    const page = {revision:2,documentNumber:4,documentId:'d',navigationSequence:1,httpStatus:200,
+      contents:{getURL:()=>current}};
+    browser.evaluate = async () => {
+      calls++;
+      if (kind === 'redirect') current = url + '/other';
+      if (kind === 'same-url') page.documentNumber++;
+      if (kind === 'takeover') page.takenOver = true;
+      if (calls === 1) return {guardedURL:url,before:100,delta:300,expected:400,initial:400,height:2000};
+      page.navigationSequence++;
+      return {y:280,height:2000};
+    };
+    const args = {action:'scroll',delta_y:300,page_revision:2,screenshot_mode:'never',
+      guard:{kind:'scroll',url,final_scroll:true}};
+    await assert.rejects(browser.action(page,args), /browser_observation_timeout/);
+    assert.equal(calls,kind === 'during-probe' ? 2 : 1,kind);
+  }
+});
+
+test('guarded scroll samples prove only a ready target and keep the click separate', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  for (const kind of ['link','scroll','position','wrong','login','modal','shift','new-document','takeover']) {
+    const f = fixture(), url = f.location.href;
+    const page = {revision:4,documentId:'doc',navigationSequence:1,httpStatus:200,contents:{getURL:()=>url}};
+    Object.assign(f.document,{readyState:'interactive',images:[],fonts:{status:'loaded'},elementFromPoint:()=>f.field});
+    let count = 0;
+    browser.evaluate = async (_,expr) => {
+      count++;
+      const result = vm.runInContext(expr,f.context);
+      if (kind === 'new-document') page.documentId = 'other';
+      if (kind === 'takeover') page.takenOver = true;
+      if (kind === 'shift') f.link.getBoundingClientRect=()=>({left:10,top:11+count,width:20,height:20});
+      return result;
+    };
+    if (kind === 'modal') f.document.querySelector = () => ({});
+    if (kind === 'login') page.profile = 'private';
+    const guard = {kind:'scroll',url, ...(kind === 'scroll' ? {expected_scroll:100} :
+      kind === 'position' ? {final_scroll:true} : {expected_link:kind === 'wrong' ? 'Absent' : 'Guide'})};
+    const effect = {guardedURL:url,before:100,delta:300,expected:400,initial:400,height:2000};
+    await browser.settle(page,'scroll',effect,3,true,undefined,guard);
+    assert.equal(!!effect.scrollTiming.target_verified,['link','scroll','position'].includes(kind),kind);
+    assert.equal(f.clicks(),0);
+    if (kind === 'link') assert.equal(count,3);
+    if (['new-document','takeover'].includes(kind)) assert.equal(count,1);
+  }
+});
+
+test('scroll samples use the host clock, including when a distant footer changes during font loading', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  for (const kind of ['stable','footer','late-link','link','href','moved','width','large','near-end','modal',
+      'spinner','image','reserved','redirect','takeover','navigating','revision','error']) {
+    const f = fixture(), url = f.location.href;
+    const {document,context,location,field,link} = f;
+    const page = {revision:4,documentId:'doc',navigationSequence:1,httpStatus:200,contents:{getURL:()=>url}};
+    Object.assign(document,{readyState:'interactive',images:[],fonts:{status:'loading'},elementFromPoint:()=>field});
+    let scheduled = 0;
+    context.setTimeout = context.requestAnimationFrame = () => { scheduled++; throw new Error('throttled renderer'); };
+    if (kind === 'near-end') document.scrollingElement.scrollHeight = 1100;
+    if (kind === 'late-link') link.innerText = 'Pending';
+    field.getBoundingClientRect = () => ({left:0,top:-400,width:700,height:document.scrollingElement.scrollHeight});
+    if (kind === 'error') document.elementFromPoint = () => { throw Error('DOM replaced'); };
+    context.scrollY = 100;
+    const guard = {url,kind:'scroll',expected_link:'Guide'};
+    const effect = f.send({action:'scroll',guard,delta_y:300,scrollGoal:{url,link:'guide'}});
+    assert.equal(context.scrollY,400);
+    assert.equal(!!effect.initialSample,kind !== 'error');
+    document.elementFromPoint = () => field;
+    let calls = 0;
+    browser.evaluate = async (_,expr) => {
+      calls++;
+      // Vary the last of the three samples to catch premature confirmation.
+      if (calls === 2) {
+        if (kind === 'link') link.innerText = 'Other';
+        if (kind === 'href') link.href = location.href + 'changed';
+        if (kind === 'moved') link.getBoundingClientRect = () => ({left:10,top:11,width:50,height:20});
+        if (kind === 'width') context.innerWidth++;
+        if (kind === 'modal') document.querySelector = () => ({});
+        if (kind === 'spinner') field['aria-busy'] = 'true';
+        if (kind === 'image' || kind === 'reserved') document.images = [{...link,complete:false,
+          width:kind === 'reserved' ? 50 : 0,height:20}];
+        if (kind === 'redirect') location.pathname = '/redirect';
+        if (kind === 'takeover') page.takenOver = true;
+        if (kind === 'navigating') page.navigationSequence++;
+        if (kind === 'revision') page.revision++;
+      }
+      if (kind === 'late-link') link.innerText = 'Guide';
+      if (kind !== 'stable') document.scrollingElement.scrollHeight += kind === 'large' ? 90 : 8;
+      if (calls === 3 && !['late-link','error'].includes(kind)) page.closed = true;
+      return vm.runInContext(expr,context);
+    };
+    await browser.settle(page,'scroll',effect,3,true,undefined,guard);
+    const m = effect.scrollTiming;
+    assert.equal(scheduled,0);
+    assert.equal(m.scroll_requests,calls);
+    assert.equal(!!m.target_verified,['stable','footer','late-link','error'].includes(kind),kind);
+    assert.equal(!!m.viewport_verified,['footer','late-link','error'].includes(kind),kind);
+    if (kind === 'stable' || kind === 'footer') {
+      assert.equal(m.scroll_seeded,true);
+      assert.equal(m.scroll_samples,3);
+      assert.equal(m.scroll_requests,2);
+      assert.equal(m.saw_pending_fonts,true);
+    }
+    assert.equal(context.scrollY,400);
+    assert.equal(f.clicks(),0);
+  }
+});
+
+test('scroll anchoring during font loading permits one checked correction and requires fresh landing samples', async t => {
+  const browser=new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  for (const fault of ['ok','moved','replaced','modal','spinner','image','height','url','wide','unsteady','visible',
+      'takeover','second-shift','history']) {
+    const f=fixture(), url=f.location.href;
+    Object.assign(f.document,{readyState:'interactive',images:[],fonts:{status:'loading'},elementFromPoint:()=>f.field});
+    const page={revision:4,documentId:'doc',navigationSequence:1,httpStatus:200,parallelPublic:fault!=='visible',
+      contents:{getURL:()=>url}};
+    let reads=0, attempts=0, corrections=0;
+    const effect={guardedURL:url,before:100,delta:300,expected:400,initial:400,height:2000};
+    if (fault==='history') effect.landing={};
+    f.context.scrollY=fault==='wide'?520:428;
+    f.context.window.scrollBy=()=>assert.fail('never replay the original scroll');
+    f.context.window.scrollTo=({top,behavior})=>{
+      corrections++;
+      assert.equal(behavior,'instant');
+      assert.equal(top,400);
+      f.context.scrollY=top;
+    };
+    browser.evaluate=async(_,expr,current)=>{
+      if (expr.startsWith('(function correctScrollOffset')) {
+        attempts++;
+        if (fault==='moved') f.context.scrollY++;
+        if (fault==='replaced') f.link.href+='2';
+        if (fault==='modal') f.document.querySelector=()=>({});
+        if (fault==='spinner') f.field['aria-busy']='true';
+        if (fault==='image') f.document.images=[{...f.field,complete:false}];
+        if (fault==='height') f.document.scrollingElement.scrollHeight++;
+        if (fault==='url') f.location.pathname='/replacement';
+        if (fault==='takeover') page.takenOver=true;
+      } else {
+        reads++;
+        if (fault==='unsteady') f.context.scrollY++;
+        if (fault==='second-shift' && corrections) f.context.scrollY=425;
+        if (reads>5 && fault!=='ok') page.closed=true;
+      }
+      return current() ? vm.runInContext(expr,f.context) : null;
+    };
+    await browser.settle(page,'scroll',effect,3,true,undefined,{kind:'scroll',url,expected_link:'Guide'});
+    assert.equal(attempts,['wide','visible','unsteady','history'].includes(fault)?0:1,fault);
+    assert.equal(corrections,['ok','second-shift'].includes(fault)?1:0,fault);
+    assert.equal(!!effect.scrollTiming.offset_corrected,!!corrections,fault);
+    assert.equal(!!effect.scrollTiming.target_verified,fault==='ok',fault);
+    if (fault==='ok') {
+      assert.equal(effect.scrollTiming.scroll_samples,5);
+      const state={viewport:{y:400},scroll:{matched:true}};
+      assert.equal(await browser.checkScrollPosition(page,effect,state,4,1),true);
+      f.context.scrollY+=2;
+      assert.equal(await browser.checkScrollPosition(page,effect,state,4,1),false);
+    }
+  }
+});
+
+test('guarded scroll excludes unknown image size, busy content, off-document and clamped goals', () => {
+  const f = fixture();
+  Object.assign(f.document,{readyState:'interactive',images:[],fonts:{status:'loading'},elementFromPoint:()=>f.field});
+  const probe = x => vm.runInContext(script(scrollSample,{layoutOnly:true,goal:{url:f.location.href,y:400,dy:180,...x}}),f.context);
+  assert.ok(probe().target);
+  assert.equal(probe({dy:1600}).target,undefined);
+  assert.equal(probe({url:'https://other.example.org/'}).target,undefined);
+  f.field['aria-busy']='true';
+  assert.equal(probe().target,undefined);
+  delete f.field['aria-busy'];
+  f.document.images=[{...f.field,complete:false}];
+  assert.equal(probe().target,undefined);
+  assert.equal(probe().images,true);
+});
+
+test('a transient form boundary and changed active element revoke guarded submissions without refocusing', () => {
+  for (const type of ['ok','menu','focus','replaced','after']) {
+    const f = fixture();
+    let events = [], focused = 0;
+    f.field.focus = () => { focused++; };
+    f.document.activeElement = f.field;
+    f.document.documentElement = {};
+    f.context.MutationObserver = class { observe(){} disconnect(){} takeRecords(){ return events.splice(0); } };
+    f.view();
+    if (type === 'menu') events.push({type:'childList',addedNodes:[],removedNodes:[{matches:()=>true}]});
+    if (type === 'focus') f.document.activeElement = f.button;
+    if (type === 'replaced') f.field.form = {...f.form};
+    const result = f.send({action:'press',ref:'r1-e0',guard:{url:f.location.href,kind:'search',input:'r1-e0',text:'term'}});
+    assert.equal(result.error,['ok','after'].includes(type) ? undefined : 'stale_ref',type);
+    assert.equal(focused,0);
+    if (type === 'after') {
+      assert.equal(f.context.tcodePressReady(),true);
+      f.document.activeElement = f.button;
+      assert.equal(f.context.tcodePressReady(),false);
+    }
+  }
+});
+
 test('a pending scroll never corrects after the user took control', async t=>{
   const browser = new DesktopBrowser({});
   t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
@@ -492,7 +698,7 @@ test('an observation following a DOM mutation is evaluated again, without repeat
   t.after(() => fs.rmSync(browser.root, {recursive:true, force:true}));
   let probes = 0, changes = 0;
   browser.evaluate = async (_, expression) => {
-    if (expression.includes('MutationObserver')) { changes++; return true; }
+    if (expression.startsWith('(function waitForContent(')) { changes++; return true; }
     probes++;
     return {text:'Test', headings:[changes ? 'Result' : 'Searching…'], elements:[]};
   };
@@ -535,7 +741,7 @@ test('navigation chrome alone cannot satisfy a delayed link, field or history he
       {tag:'a',text:'Full Name',href:'https://docs.example.org/guide'};
     let waits = 0, reads = 0;
     browser.evaluate = async (_, expr) => {
-      if (expr.includes('MutationObserver')) { waits++; return true; }
+      if (expr.startsWith('(function waitForContent(')) { waits++; return true; }
       reads++;
       return {text:'Header',elements:waits ? [nav,ready] : [nav],h1:waits ? 'Docs' : 'Old'};
     };
@@ -543,6 +749,531 @@ test('navigation chrome alone cannot satisfy a delayed link, field or history he
     await browser.observePage(p, 'back', true, kind==='link' ? 'full name' : '', hints);
     assert.deepEqual([reads,waits],[2,1]);
   }
+});
+
+test('a provisional scroll rechecks the link twice on the host clock and discards a stale document', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  for (const kind of ['same','changed','height','title','link','offset','redirect','commit','takeover']) {
+    const f = fixture(), url = f.location.href;
+    const source = {id:'doc',url,revision:2,title:'Guide',h1:'Guide',height:2000,width:700,viewport:500,y:100,scroll:300};
+    Object.assign(f.document,{title:'Guide',readyState:'interactive',contentType:'text/html',
+      querySelector:selector=>selector==='h1'?f.link:null});
+    const page = {revision:3,contents:{getURL:()=>url,getTitle:()=>f.document.title},
+      httpStatus:200,documentId:'doc',loadingDocument:true};
+    let calls = 0;
+    browser.evaluate = async (_,expr) => {
+      calls++;
+      if (calls === 2) {
+        if (kind === 'height') f.document.scrollingElement.scrollHeight++;
+        if (kind === 'title') f.document.title = 'Other';
+        if (kind === 'link') f.link.href = url+'other';
+        if (kind === 'offset') f.context.scrollY++;
+        if (kind === 'redirect') f.location.pathname = '/other';
+        if (kind === 'commit') page.loadingDocument = false;
+        if (kind === 'changed') page.documentId = 'replacement';
+        if (kind === 'takeover') page.takenOver = true;
+      }
+      return vm.runInContext(expr,f.context);
+    };
+    const waiting = browser.waitForDocument(page,{origin:f.location.origin,source,link:'guide'},110);
+    if (kind==='same') {
+      await waiting;
+      assert.equal(page.earlyRead.href,f.link.href);
+      assert.equal(page.earlyRead.revision,4);
+    } else {
+      if (kind==='commit') await waiting;
+      else await assert.rejects(waiting,/browser_navigation_timeout|browser_human_control_active/);
+      assert.equal(page.earlyRead,undefined);
+    }
+    assert.equal(calls,2,kind);
+    assert.equal(f.clicks(),0);
+  }
+});
+
+test('a proved follow-up scroll keeps both checks and independent feedback without another layout delay', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  const settle = browser.settle.bind(browser);
+  for (const kind of ['same','loaded','ordinary','lost','replaced','takeover']) {
+    const f = fixture(), url = f.location.href;
+    Object.assign(f.document,{title:'Guide',readyState:'interactive',contentType:'text/html',
+      querySelector:s=>s==='h1'?f.link:null,images:[],elementFromPoint:()=>f.field});
+    const earlyRead = {...vm.runInContext(script(readableDocument,{url,scroll:300}),f.context),
+      url,id:'doc',revision:2,scroll:300};
+    const page = {revision:2,contents:{getURL:()=>url,getTitle:()=>f.document.title},
+      httpStatus:200,documentId:'doc',documentNumber:1,navigationSequence:1,
+      loadingDocument:true,parallelPublic:kind!=='ordinary',earlyRead};
+    const args = {action:'scroll',delta_y:300,page_revision:2,screenshot_mode:'never',
+      guard:{kind:'scroll',url,expected_scroll:-120}};
+    let samples=0, observations=0, inputs=0, generic=0;
+    browser.evaluate = async (p,expr,valid) => {
+      if (valid && !valid()) return null;
+      if (expr.startsWith('(function interact')) inputs++;
+      if (expr.startsWith('(function observe')) observations++;
+      const result = vm.runInContext(expr,f.context);
+      if (expr.startsWith('(function readableDocument') && ++samples===2 && kind==='loaded') {
+        p.loadingDocument=false;
+        p.earlyRead=null;
+        f.document.readyState='complete';
+      }
+      return result;
+    };
+    const wait = DesktopBrowser.prototype.waitForDocument.bind(browser);
+    browser.waitForDocument = async (p,goal)=>{
+      const proof=await wait(p,goal);
+      if (kind==='lost') { p.earlyRead=null; p.loadingDocument=false; }
+      if (kind==='replaced') p.navigationSequence++;
+      if (kind==='takeover') p.takenOver=true;
+      return proof;
+    };
+    browser.settle = async (...params)=>{ generic++; return settle(...params); };
+    if (['takeover','replaced'].includes(kind)) {
+      await assert.rejects(browser.action(page,args),/browser_observation_timeout/);
+    } else {
+      const result=await browser.action(page,args);
+      assert.equal(result.scroll?.matched,true,kind);
+      assert.equal(result.viewport.y,700);
+      assert.equal(observations,1);
+      assert.equal(generic,kind==='same'?0:1,kind);
+    }
+    assert.equal(samples,2);
+    assert.equal(inputs,1);
+    assert.equal(f.context.scrollY,700);
+  }
+});
+
+function scrollTailFixture(browser, pending = true) {
+  const f = fixture(), url = f.location.href;
+  const wc = new (require('node:events').EventEmitter)();
+  wc.getURL = () => f.location.href;
+  wc.getTitle = () => f.document.title;
+  Object.assign(f.document,{title:'Guide',readyState:'interactive',contentType:'text/html',
+    querySelector:s=>s==='h1'?f.link:null,images:[],elementFromPoint:()=>f.field});
+  const initial = vm.runInContext(script(readableDocument,{url,scroll:300}),f.context);
+  const page = {revision:2,contents:wc,httpStatus:200,documentId:'doc',documentNumber:1,navigationSequence:1,
+    loadingDocument:pending,parallelPublic:true,earlyRead:pending && {...initial,url,id:'doc',revision:2,scroll:300}};
+  const events = [], inputs = [];
+  const run = (delta, hints, revision = page.revision) => browser.action(page,{action:'scroll',delta_y:delta,
+    page_revision:revision,screenshot_mode:'never',guard:{kind:'scroll',url,...hints}});
+  f.context.window.scrollBy = ({top}) => { inputs.push(top); f.context.scrollY += top; };
+  const load = () => {
+    page.loadingDocument = false;
+    page.earlyRead = null;
+    f.document.readyState = 'complete';
+    wc.emit('dom-ready');
+  };
+  browser.evaluate = async (_,expr,valid) => {
+    if (valid && !valid()) return null;
+    const kind = /^\(function (\w+)/.exec(expr)?.[1];
+    events.push(kind);
+    f.beforeRead?.(kind);
+    return vm.runInContext(expr,f.context);
+  };
+  return Object.assign(f,{page,events,inputs,run,load});
+}
+
+test('scroll-only tail rechecks both landings, invalidates refs and never grants a third action', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  for (const mode of ['interactive','fonts','reserved','loaded']) {
+    const f = scrollTailFixture(browser,mode!=='loaded');
+    if (mode==='fonts') f.document.fonts = {status:'loading'};
+    if (mode==='reserved') f.document.images = [{...f.link,complete:false,width:50,height:20}];
+    assert.ok(f.view(2).elements.length);
+    const first = await f.run(300,{scroll_only:true,expected_scroll:-120});
+    assert.equal(first.viewport.y,700);
+    assert.equal(first._browser_timing.scroll_samples,['fonts','reserved'].includes(mode)?3:2);
+    if (mode!=='loaded') assert.equal(f.page.earlyRead.scroll,-120);
+    assert.equal(f.context.tcodeRefs.size,0);
+    await assert.rejects(f.run(-120,{final_scroll:true},2),/stale_ref/);
+    const last = await f.run(-120,{final_scroll:true},first.page_revision);
+    for (const row of [first,last]) {
+      assert.equal(row.scroll.matched,true);
+      assert.equal(row._browser_timing.scroll_rechecked,true);
+      assert.equal(!!row._browser_timing.continued_scroll,mode!=='loaded');
+      assert.equal(row.elements_truncated,true);
+      assert.equal(row.elements.length,0);
+      assert.equal(row.h1,'Guide');
+      assert.equal(row.text,'Guide');
+      assert.equal(row.restricted,false);
+    }
+    assert.equal(last.viewport.y,580);
+    assert.equal(last.page_revision,6);
+    assert.equal(f.events.filter(k=>k==='observe').length,2);
+    assert.ok(!f.events.includes('readableDocument'));
+    if (mode==='loaded') {
+      assert.deepEqual(f.events,['interact','observe','interact','observe']);
+      for (const row of [first,last]) {
+        assert.equal(row._browser_timing.settled_inline,true);
+        assert.equal(row._browser_timing.scroll_samples,2);
+        assert.equal(row._browser_timing.scroll_requests,0);
+      }
+    }
+    if (mode!=='loaded') {
+      assert.equal(last._browser_timing.early_position,true);
+      assert.equal(f.page.earlyRead.scroll,undefined);
+      assert.equal(f.page.earlyRead.position,true);
+      assert.equal(f.page.loadingDocument,true);
+      assert.equal(last._browser_timing.scroll_samples,3);
+      // A new command cannot inherit the terminal receipt as a scroll.
+      const wait = browser.waitForDocument;
+      browser.waitForDocument = async (_,goal) => { assert.equal(goal,undefined); throw Error('must load'); };
+      await assert.rejects(f.run(100,{final_scroll:true}),/must load/);
+      browser.waitForDocument = wait;
+    }
+    assert.deepEqual(f.inputs,[300,-120]);
+    assert.equal(f.page.contents.eventNames().length,0);
+  }
+});
+
+test('scroll-only sampling stops on change without replaying input or carrying a stale receipt', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  for (const mode of ['loaded','size','rect','hidden','image','busy','modal','title','observe','takeover','replaced']) {
+    const f = scrollTailFixture(browser);
+    let changed = false;
+    f.beforeRead = kind => {
+      if (changed || kind !== (mode==='observe'?'observe':'scrollSample')) return;
+      changed = true;
+      if (mode==='loaded') return f.load();
+      if (mode==='size') f.context.innerWidth++;
+      if (mode==='rect' || mode==='observe') f.document.elementFromPoint = () => null;
+      if (mode==='hidden') f.link.checkVisibility = () => false;
+      if (mode==='image') f.document.images = [{...f.link,complete:false}];
+      if (mode==='busy') f.field['aria-busy'] = 'true';
+      if (mode==='modal') f.document.querySelector = () => f.link;
+      if (mode==='title') f.document.title = 'Different';
+      if (mode==='takeover') f.page.takenOver = true;
+      if (mode==='replaced') f.page.navigationSequence++;
+      setImmediate(() => {
+        f.document.images = [];
+        f.document.elementFromPoint = () => f.field;
+        delete f.field['aria-busy'];
+        f.document.querySelector = s=>s==='h1'?f.link:null;
+        f.load();
+      });
+    };
+    const run = f.run(300,{scroll_only:true,expected_scroll:-120});
+    if (['takeover','replaced'].includes(mode)) {
+      await assert.rejects(run,/browser_human_control_active|browser_observation_timeout/);
+    } else {
+      const result = await run;
+      assert.equal(result._browser_timing.early_read,undefined,mode);
+      assert.equal(result.viewport.y,700);
+      assert.equal(result.scroll.matched,true);
+      assert.equal(f.page.earlyRead,null);
+    }
+    assert.equal(changed,true);
+    assert.deepEqual(f.inputs,[300]);
+    assert.equal(f.page.contents.eventNames().length,0);
+  }
+});
+
+test('scroll-only combined read rejects a late font, moved viewport or changed document without sending input', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  for (const mode of ['font','shift','moved','replaced','takeover','failure']) {
+    const f = scrollTailFixture(browser,false);
+    let seen=0;
+    f.context.window.scrollTo = () => assert.fail('a confirmation read must not correct the page');
+    f.beforeRead = kind => {
+      if (kind!=='observe' || ++seen!==1) return;
+      if (mode==='font') f.document.fonts = {status:'loading'};
+      if (mode==='shift') f.document.scrollingElement.scrollHeight++;
+      if (mode==='moved') f.context.scrollY+=14;
+      if (mode==='replaced') f.page.documentId='other';
+      if (mode==='takeover') f.page.takeoverPending=true;
+      if (mode==='failure') throw Error('browser_dom_action_failed');
+    };
+    const task = f.run(300,{scroll_only:true,expected_scroll:-120});
+    if (mode==='takeover') await assert.rejects(task,/browser_human_control_active/);
+    else {
+      const result=await task;
+      if (mode==='replaced') assert.equal(result.error,'browser_observation_timeout');
+      else {
+        assert.equal(result._browser_timing.settled_inline,undefined);
+        assert.equal(seen,2,mode);
+        assert.equal(result.scroll.matched,mode!=='moved');
+        assert.equal(result.viewport.y,mode==='moved'?714:700);
+        assert.ok(f.events.includes('scrollSample'));
+      }
+    }
+    assert.deepEqual(f.inputs,[300]);
+  }
+});
+
+test('scroll-only takeover requests stop sampling before the takeover itself can leave the queue', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  for (const at of ['scrollSample','observe']) {
+    const f = scrollTailFixture(browser);
+    f.beforeRead = kind => { if (kind===at) f.page.takeoverPending = true; };
+    const wait = DesktopBrowser.prototype.waitForDocument.bind(browser);
+    browser.waitForDocument = (page,goal) => wait(page,goal,200);
+    await assert.rejects(f.run(300,{scroll_only:true,expected_scroll:-120}),/browser_human_control_active/);
+    assert.deepEqual(f.inputs,[300]);
+    assert.equal(f.events.at(-1),at);
+    assert.equal(f.page.contents.eventNames().length,0);
+    assert.equal(f.page.loadingDocument,true);
+  }
+});
+
+test('scroll-only final hint by itself cannot skip a deferred document load', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  const f = scrollTailFixture(browser);
+  const wait = browser.waitForDocument.bind(browser);
+  browser.waitForDocument = (page,goal) => {
+    assert.equal(goal,undefined);
+    setImmediate(f.load);
+    return wait(page,goal,200);
+  };
+  const row = await f.run(300,{final_scroll:true});
+  assert.equal(row._browser_timing.early_position,undefined);
+  assert.equal(row._browser_timing.early_read,undefined);
+  assert.equal(row.viewport.y,700);
+  assert.equal(f.page.loadingDocument,false);
+  assert.deepEqual(f.inputs,[300]);
+});
+
+test('scroll-only hints never trim required controls or an unverified observation', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  for (const mode of ['ordinary','upcoming','unplanned','moved','link','history']) {
+    const f = scrollTailFixture(browser,false);
+    if (mode==='ordinary') f.page.parallelPublic = false;
+    if (mode==='moved') f.beforeRead = kind => { if (kind==='observe') f.context.scrollY += 12; };
+    const hints = mode==='link'?{expected_link:'Guide'}:mode==='history'?{next_history:true}:{expected_scroll:-120};
+    if (mode!=='unplanned') hints.scroll_only = true;
+    if (mode==='upcoming') hints.upcoming_links = ['Guide'];
+    const row = await f.run(300,hints);
+    assert.ok(row.elements.some(e=>e.text==='Guide'),mode);
+    assert.equal(row._browser_timing.scroll_rechecked,undefined,mode);
+    assert.equal(row.scroll.matched,mode!=='moved');
+    assert.deepEqual(f.inputs,[300]);
+  }
+});
+
+test('a provisional read ignores parser churn until interactive, including cancellation', async () => {
+  for (const outcome of ['parsed','left','redirect','timeout','complete']) {
+    const f = fixture(), events = new Map();
+    let observed = 0, detached = 0;
+    const hooks = {addEventListener:(k,v)=>events.set(k,v),
+      removeEventListener:(k,v)=>{ if (events.get(k) === v) events.delete(k); }};
+    Object.assign(f.context,{...hooks, performance, setTimeout, clearTimeout,
+      MutationObserver:class {observe(){observed++} disconnect(){detached++}}});
+    Object.assign(f.document,{...hooks,title:'Guide',readyState:'loading',contentType:'text/html',
+      querySelector:s=>s==='h1'?f.link:null});
+    const pending = vm.runInContext(script(readableDocument,{
+      url:f.location.href,scroll:300,waitMs:outcome==='timeout'?15:300,stableMs:20,
+    }),f.context);
+    assert.equal(observed,0);
+    assert.equal(events.has('load'),false);
+    if (outcome==='left') events.get('pagehide')();
+    else if (outcome!=='timeout') {
+      if (outcome==='redirect') f.location.pathname='/new';
+      f.document.readyState=outcome==='complete'?'complete':'interactive';
+      events.get('readystatechange')();
+    }
+    const read = await pending;
+    assert.equal(read?.h1,outcome==='parsed'?'Guide':undefined);
+    assert.equal(observed,outcome==='parsed'?1:0);
+    assert.equal(detached,observed);
+    assert.equal(events.size,0);
+  }
+});
+
+test('async readback leaves all three pre-history scroll checks runnable', {timeout:3000}, async t => {
+  const {McpDriverAdapter} = require('../computer.cjs');
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  const f = fixture(), url = f.location.href;
+  Object.assign(f.document,{title:'Guide',readyState:'interactive',images:[],fonts:{status:'loaded'},
+    elementFromPoint:()=>f.field,querySelector:s=>s==='h1'?f.link:null});
+  f.context.scrollY = 380;
+  const page = {revision:4,documentId:'doc',parallelPublic:true,navigationSequence:1,
+    httpStatus:200,contents:{getURL:()=>url}};
+  let release, entered, samples = 0, finished = false;
+  const started = new Promise(resolve=>{entered=resolve;});
+  const blocked = new Promise(resolve=>{release=resolve;});
+  const adapter = new McpDriverAdapter({
+    async navigationSurface(pid,window_id) {
+      return {pid,window_id,on_current_space:true,is_on_screen:true,is_minimized:false,
+        title:'Book',bounds:{x:0,y:0,width:300,height:200}};
+    },
+    async navigation() { entered(); await blocked; finished = true; return {state:'stale'}; },
+  });
+  adapter.driver = {};
+  const reading = adapter.navigationFeedback({session:'s',pid:7,window_id:11}, {controls:[]});
+  await started;
+  browser.evaluate = async (_,expr)=>{
+    assert.equal(finished,false);
+    samples++;
+    return vm.runInContext(expr,f.context);
+  };
+  try {
+    const effect = {guardedURL:url,before:0,delta:380,expected:380,initial:380,height:2000};
+    await browser.settle(page,'scroll',effect,3,true,undefined,{kind:'scroll',url,next_history:true});
+    assert.equal(effect.scrollTiming.target_verified,true);
+    assert.equal(samples,3);
+    assert.equal(f.context.scrollY,380);
+    assert.equal(f.clicks(),0);
+  } finally {
+    release();
+    assert.equal(await reading,undefined);
+  }
+});
+
+test('async readback uses the independent observation as the third pre-history sample only when stable', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  for (const fault of ['ready','new-heading','resized','busy','fonts','reserved','upcoming','replaced','takeover']) {
+    const f = scrollTailFixture(browser,false);
+    f.context.setTimeout = (_,ms) => assert.equal(ms,120000,'only reference cleanup uses a renderer timer');
+    f.context.window.scrollTo = () => assert.fail('a confirmation read cannot replay or correct an input');
+    let seen = 0;
+    f.beforeRead = kind => {
+      if (kind==='scrollSample' && fault==='fonts') f.document.fonts = {status:'loading'};
+      if (kind==='scrollSample' && fault==='reserved')
+        f.document.images = [{...f.link,complete:false,width:50,height:20}];
+      if (kind!=='observe' || ++seen!==1) return;
+      if (fault==='new-heading') f.link.innerText = 'Updated';
+      if (fault==='resized') f.document.scrollingElement.scrollHeight+=10;
+      if (fault==='busy') {
+        f.document.querySelector = s=>s==='h1'?f.link:{};
+        setImmediate(()=>{ f.document.querySelector = s=>s==='h1'?f.link:null; });
+      }
+      if (fault==='replaced') f.page.documentId = 'other';
+      if (fault==='takeover') f.page.takeoverPending = true;
+    };
+    const result = f.run(380,{next_history:true,...(fault==='upcoming'?{upcoming_links:['Guide']}:{})});
+    if (fault==='replaced') {
+      assert.equal((await result).error,'browser_observation_timeout');
+    } else if (fault==='takeover') {
+      await assert.rejects(result,/browser_human_control_active/);
+    } else {
+      const r = await result, m = r._browser_timing;
+      assert.equal(r.viewport.y,780);
+      assert.equal(r.scroll.matched,true);
+      assert.equal(m.target_verified,true,fault);
+      assert.equal(m.scroll_requests,f.events.filter(k=>k==='scrollSample').length,fault);
+      if (fault==='ready') {
+        assert.deepEqual(f.events,['interact','scrollSample','observe']);
+        assert.equal(m.scroll_samples,3);
+        assert.equal(m.scroll_requests,1);
+        assert.equal(m.scroll_rechecked,true);
+        assert.equal(m.settled_inline,true);
+      } else {
+        assert.equal(m.settled_inline,undefined,fault);
+        assert.ok(m.scroll_requests>=2,fault);
+        if (['new-heading','resized','busy'].includes(fault)) assert.equal(seen,2,fault);
+      }
+    }
+    assert.deepEqual(f.inputs,[380]);
+    assert.equal(f.clicks(),0);
+  }
+});
+
+test('scroll before history requires three stable samples and never performs a history action', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  for (const kind of ['ready','new-heading','modal','spinner','conflict','ordinary','replaced']) {
+    const f = fixture(), url = f.location.href;
+    const page = {revision:4,documentId:'doc',parallelPublic:kind!=='ordinary',navigationSequence:1,
+      httpStatus:200,contents:{getURL:()=>url}};
+    Object.assign(f.document,{title:'Guide',readyState:'interactive',images:[],fonts:{status:'loaded'},
+      elementFromPoint:()=>f.field,querySelector:s=>s==='h1'?f.link:kind==='modal'?{}:null});
+    if (kind==='spinner') f.link.innerText='Loading…';
+    let count = 0;
+    browser.evaluate = async (_,expr)=>{
+      count++;
+      if (count===2 && kind==='new-heading') f.link.innerText='Next';
+      if (count===2 && kind==='replaced') page.documentId='different';
+      return vm.runInContext(expr,f.context);
+    };
+    const guard = {kind:'scroll',url,next_history:true,...(kind==='conflict'?{expected_scroll:200}:{})};
+    const effect = {guardedURL:url,before:100,delta:300,expected:400,initial:400,height:2000};
+    await browser.settle(page,'scroll',effect,3,true,undefined,guard);
+    assert.equal(!!effect.scrollTiming.target_verified,['ready','new-heading'].includes(kind),kind);
+    if (kind==='ready') assert.equal(count,3);
+    if (kind==='new-heading') assert.equal(count,4);
+    assert.equal(f.clicks(),0);
+    assert.equal(f.context.scrollY,400);
+  }
+});
+
+test('a provisional read survives hydration only after stable geometry in its own document', async () => {
+  for (const outcome of ['reflow','redirect','pagehide','restricted','timeout']) {
+    const f = fixture();
+    let changed, resize, left = 0;
+    const events = new Map();
+    const hooks = {
+      addEventListener:(k,v)=>events.set(k,v),
+      removeEventListener:(k,v)=>{ if (events.get(k) === v) events.delete(k); },
+    };
+    let blocked = false;
+    Object.assign(f.context,{...hooks, performance, setTimeout, clearTimeout,
+      MutationObserver:class {constructor(cb){ changed=cb; } observe(){} disconnect(){ left++; }},
+      ResizeObserver:class {constructor(cb){ resize=cb; } observe(){} disconnect(){ left++; }}});
+    Object.assign(f.document,{...hooks,documentElement:{}, title:'Guide',
+      readyState:'interactive',contentType:'text/html',querySelector:s=>s==='h1'?f.link:blocked?{}:null});
+    const pending = vm.runInContext(script(readableDocument,{
+      url:f.location.href,scroll:300,waitMs:outcome==='timeout'?8:190,stableMs:40,
+    }),f.context);
+    if (outcome === 'pagehide') events.get('pagehide')();
+    else if (outcome === 'redirect') f.location.pathname = '/new';
+    else if (outcome === 'restricted') blocked = true;
+    else if (outcome === 'reflow') f.document.scrollingElement.scrollHeight = 2200;
+    resize(); changed(); changed();
+    const answer = await pending;
+    if (outcome === 'reflow') assert.equal(answer.height,2200);
+    else assert.equal(answer,null);
+    assert.equal(left,2);
+    assert.equal(events.size,0);
+    assert.equal(f.clicks(),0);
+  }
+});
+
+test('open components wake on visible highlighted titles without exposing extra controls', async () => {
+  const f = fixture();
+  const literal = 'Class.method()';
+  let wake, detached = false;
+  const roots = new Set();
+  const shadow = {mode:'open',querySelector:()=>null,textContent:''};
+  const host = {...f.link,shadowRoot:shadow};
+  const title = {...f.link,innerText:literal,childNodes:[]};
+  const mark = {...f.link,tagName:'MARK',innerText:'Class.method',parentElement:title};
+  title.childNodes = [{nodeType:8},mark,{nodeType:3,nodeValue:'()'}];
+  f.document.createTreeWalker = (root, kind) => {
+    const list = kind === 1 && root === f.document.body ? [host] :
+      kind === 4 && root === shadow ? [{parentElement:mark,nodeValue:mark.innerText}] : [];
+    return {nextNode:()=>list.shift()};
+  };
+  Object.assign(f.context, {NodeFilter:{SHOW_TEXT:4,SHOW_ELEMENT:1}, setTimeout,clearTimeout,
+    MutationObserver:class {
+      constructor(cb) { wake=cb; }
+      observe(root) { roots.add(root); }
+      disconnect() { detached = true; }
+    }});
+  const pending = vm.runInContext(script(waitForContent,{literal,timeout:600}), f.context);
+  assert.ok(roots.has(shadow));
+  shadow.textContent = literal;
+  wake();
+  await pending;
+  assert.equal(detached,true);
+  const read = () => f.view({revision:2,literal});
+  assert.equal(read().wait_text_matched,true);
+  assert.ok(!read().elements.some(e=>e.text===literal));
+  mark.checkVisibility = () => false;
+  assert.equal(read().wait_text_matched,false);
+  mark.checkVisibility = () => true;
+  shadow.mode = 'closed';
+  assert.equal(read().wait_text_matched,false);
+  shadow.mode = 'open';
+  shadow.querySelector = () => ({});
+  assert.equal(read().wait_text_matched,false);
+  assert.equal(f.clicks(),0);
 });
 
 test('a delayed literal must be rendered and does not execute selector syntax', async () => {
@@ -597,6 +1328,100 @@ test('explicit text timeout reports missing evidence, never repeats the interact
     assert.equal((await browser.action(p,{...args,...bad})).error,'invalid_browser_wait_target');
   }
   assert.equal(sends,1);
+});
+
+test('history offsets follow a verified public link and an adjacent return only', () => {
+  const a='https://docs.example.org/one', b='https://docs.example.org/two';
+  const page={parallelPublic:true,revision:3,documentId:'doc1',httpStatus:200};
+  const pos={url:a,title:'One',h1:'One',page_revision:3,viewport:{y:400,height:500},
+    history_index:0,scroll:{matched:true}};
+  const scroll={guard:{kind:'scroll',url:a},screenshot_mode:'never'};
+  for (const flag of [{manual:true},{profile:'private'},{takenOver:true},{parallelPublic:false},{revision:4}])
+    assert.equal(scrollPositions({...page,...flag},scroll,pos),undefined);
+  for (const flag of [{scroll:{matched:false}},{restricted:true},{url:b}])
+    assert.equal(scrollPositions(page,scroll,{...pos,...flag}),undefined);
+  const prior=scrollPositions(page,scroll,pos);
+  const clicked={...pos,url:b,title:'Two',h1:'Two',history_index:1,url_changed:true,page_revision:4};
+  const second={...page,documentId:'doc2',revision:4};
+  const link={guard:{kind:'link',url:a,href:b},screenshot_mode:'never'};
+  assert(!scrollPositions(second,link,{...clicked,history_index:2},prior));
+  assert(!scrollPositions(second,link,{...clicked,url:b+'/redirect'},prior));
+  assert(!scrollPositions(second,link,clicked,{...prior,here:{...prior.here,until:0}}));
+  const pair=scrollPositions(second,link,clicked,prior);
+  assert.equal(pair.other.y,400);
+  const again=scrollPositions(second,{...scroll,guard:{kind:'scroll',url:b}},
+    {...clicked,viewport:{y:300,height:500}},pair);
+  assert.equal(again.other.url,a);
+  assert.equal(again.here.y,300);
+  const returned=scrollPositions(page,{...scroll,guard:{kind:'history',url:b}},{...pos,history_matched:true},again);
+  assert.equal(returned.other.url,b);
+});
+
+test('history position waits for native restoration and never repeats navigation or manual scrolling', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(()=>fs.rmSync(browser.root,{recursive:true,force:true}));
+  for (const mode of ['ok','zero','font','already','native','manual','wrong-heading','far','switch','expired','retry','takeover']) {
+    const f=fixture(), url=f.location.href;
+    const saved={url,index:0,y:400,h1:'Guide',title:'Guide',viewport:500,until:performance.now()+8000};
+    const page={parallelPublic:true,httpStatus:200,documentId:'doc',revision:4,
+      contents:{getURL:()=>url,getTitle:()=>saved.title,navigationHistory:{getActiveIndex:()=>0}}};
+    Object.assign(f.document,{readyState:'complete',images:[],title:saved.title,querySelector:s=>s==='h1'?f.link:null});
+    f.context.scrollY=['zero','font'].includes(mode)?0:mode==='far'?620:mode==='already'?400:428;
+    if (mode==='font')
+      Object.assign(f.document,{readyState:'interactive',fonts:{status:'loading'},elementFromPoint:()=>f.field});
+    f.context.history={scrollRestoration:mode==='manual'?'manual':'auto'};
+    if (mode==='wrong-heading') f.link.innerText='Changed';
+    if (mode==='expired') saved.until=0;
+    const state={h1:saved.h1,viewport:{y:f.context.scrollY,height:500}};
+    let moves=0, reads=0;
+    f.context.window.scrollTo=({top})=>{moves++; f.context.scrollY=top;};
+    browser.evaluate=async(_,expr,current)=>{
+      if (++reads===2) {
+        if (mode==='native') f.context.scrollY=400;
+        if (mode==='switch') page.documentId='replaced';
+        if (mode==='takeover') page.takenOver=true;
+      }
+      return current()?vm.runInContext(expr,f.context):null;
+    };
+    const result=await browser.checkHistoryPosition(page,saved,state,mode==='retry'?0:1);
+    assert.equal(result,['ok','zero','font'].includes(mode)?'restored':mode==='native'?'observe':mode==='already',mode);
+    assert.equal(moves,['ok','zero','font'].includes(mode)?1:0,mode);
+    assert.equal(f.clicks(),0);
+  }
+});
+
+test('history feedback discards the zero-position read and rejects a second reset without replay', async t => {
+  const browser = new DesktopBrowser({});
+  t.after(() => fs.rmSync(browser.root, {recursive:true, force:true}));
+  for (const resetsAgain of [false, true]) {
+    const f = fixture(), url = f.location.href;
+    const saved = {url, index:0, y:760, h1:'Guide', title:'Guide', viewport:850, until:performance.now()+8000};
+    const page = {parallelPublic:true, httpStatus:200, documentId:'doc', revision:5, contents:{
+      getURL:() => url, getTitle:() => saved.title, navigationHistory:{getActiveIndex:() => 0},
+    }};
+    Object.assign(f.document, {readyState:'interactive', images:[], fonts:{status:'loading'}, title:saved.title,
+      querySelector:s => s==='h1' ? f.link : null, elementFromPoint:() => f.field});
+    Object.assign(f.context, {scrollY:0, innerHeight:850, history:{scrollRestoration:'auto'}});
+    let moves = 0, reads = 0;
+    f.context.window.scrollTo = ({top}) => { moves++; f.context.scrollY = top; };
+    browser.evaluate = async (_, expr, current) => current() ? vm.runInContext(expr, f.context) : null;
+    browser.observePage = async () => {
+      if (++reads === 2 && resetsAgain) f.context.scrollY = 0;
+      return {h1:saved.h1, viewport:{y:f.context.scrollY, height:saved.viewport}, text:'read '+reads};
+    };
+    const args = {action:'back', screenshot_mode:'never', guard:{kind:'history', visit:saved}};
+    const effect = {beforeURL:f.link.href, destination:url, index:0, savedPosition:saved};
+    const result = await browser.feedback(page,args,true,effect);
+    assert.equal(reads,2);
+    assert.equal(moves,1);
+    assert.equal(f.clicks(),0);
+    if (resetsAgain) assert.equal(result.error,'browser_observation_timeout');
+    else {
+      assert.equal(result.history_matched,true);
+      assert.equal(result.text,'read 2');
+      assert.equal(result.viewport.y,760);
+    }
+  }
 });
 
 test('only consecutive verified steps can carry a history landing across scrolls', () => {
@@ -748,7 +1573,7 @@ test('a click waits for enough scrollable height without issuing scroll input', 
   const p = {revision:2,httpStatus:200,contents:{}};
   let waits = 0;
   browser.evaluate = async (_,expr) => {
-    if (expr.includes('MutationObserver')) {
+    if (expr.startsWith('(function waitForContent(')) {
       assert.match(expr,/"scroll":600/);
       waits++;
       return true;

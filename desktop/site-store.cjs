@@ -128,4 +128,4 @@ function store(root, profile, secure = sessionKey(root, profile)) {
   return { load, save, seal, open, available };
 }
 
-module.exports = { atomic, token, digest, id, isId, label, principal, same, store };
+module.exports = { atomic, token, digest, id, isId, label, principal, same, store, sessionKey };

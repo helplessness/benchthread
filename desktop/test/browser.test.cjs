@@ -192,6 +192,108 @@ test('only concurrent reads on a verified page can bridge a slow handoff, for at
   }
 });
 
+test('only a checked isolated HTTPS open warms a single origin before renderer creation', async () => {
+  const origin = 'https://93.184.216.34';
+  const url = origin + '/doc?q=test#anchor';
+  const args = {session:'public', parallel_public:true, action:'open', url,
+    screenshot_mode:'never', guard:{kind:'open',url,expected_scroll:400}};
+  const run = async (values, options = {}) => {
+    const trace = [];
+    const browser = new DesktopBrowser({
+      session:{fromPartition(){return {
+        setPermissionRequestHandler(){},setPermissionCheckHandler(){},on(){},
+        webRequest:{onBeforeRequest(){}},
+        preconnect(hint) {
+          trace.push(hint);
+          if (options.fail) throw new Error('socket warming unavailable');
+        },
+      }}},
+      BrowserWindow:class { constructor() { trace.push('renderer'); throw new Error('stop at renderer'); }},
+    });
+    const request = {owner:'user',call_id:'c',args:{...args,...values},...options.request};
+    const pending = browser.execute(request,undefined,options.signal);
+    if (options.signal?.aborted) assert.equal((await pending).error,'browser_session_closed');
+    else await assert.rejects(pending,options.reject || /stop at renderer/);
+    return trace;
+  };
+  for (const fail of [true,false])
+    assert.deepEqual(await run({}, {fail}), [{url:origin,numSockets:1}, 'renderer']);
+  for (const change of [{channel:'channel'}, {action:'navigate'}, {parallel_public:false},
+    {screenshot_mode:'auto'}, {guard:undefined}, {guard:{...args.guard,url:origin}}])
+    assert.deepEqual(await run(change), ['renderer']);
+  for (const url of ['http://93.184.216.34/',origin+'/login'])
+    assert.deepEqual(await run({url,guard:{...args.guard,url}}), ['renderer']);
+  assert.deepEqual(await run({},{request:{call_id:''}}), ['renderer']);
+  assert.deepEqual(await run({},{signal:{aborted:true}}), []);
+  for (const url of ['https://127.0.0.1/docs','https://user@93.184.216.34/'])
+    assert.deepEqual(await run({url,guard:{...args.guard,url}},{reject:/browser_url_blocked/}), []);
+});
+
+test('a parallel cold open reserves room for a font and drains images at DOM ready', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {page, args, read} = departingPage();
+  Object.assign(page,{parallelPublic:true,loadingDocument:true});
+  args.action='open'; args.url=args.guard.url;
+  Object.assign(args.guard,{kind:'open',expected_scroll:480});
+  const pool=assetBudget(page,args);
+  pool.commit();
+  const fetch = (id, resourceType='image') => pool.defer({...read,id,resourceType,url:read.url+'?n='+id});
+  const order=[];
+  assert(!fetch(1));
+  const a=fetch(2).then(()=>order.push(2));
+  const b=fetch(3).then(()=>order.push(3));
+  assert(!fetch(4,'font'));
+  assert(!fetch(5,'script'));
+  assert(!fetch(6,'stylesheet'));
+  assert(!fetch(7,'xhr'));
+  assert.equal(pool.startupWaits,2);
+  pool.ready();
+  pool.finish(4);
+  await Promise.resolve();
+  assert.deepEqual(order,[]);
+  page.loadingDocument=false;
+  pool.ready();
+  await Promise.all([a,b]);
+  assert.deepEqual(order,[2,3]);
+  const pending=fetch(8);
+  assert(pending instanceof Promise);
+  pool.finish(1);
+  await pending;
+  assert.equal(pool.startupWaits,2);
+  pool.release();
+});
+
+test('parallel visual limits never strand a request on replacement, timeout or a multiplexed page', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const reason of ['replace','timeout','multiplexed','nonparallel','already-ready']) {
+    const {page,args,read}=departingPage();
+    page.parallelPublic=reason!=='nonparallel';
+    page.loadingDocument=reason!=='already-ready';
+    args.action='open'; args.url=args.guard.url;
+    Object.assign(args.guard,{kind:'open',expected_scroll:480});
+    const pool=assetBudget(page,args);
+    pool.commit();
+    const send=id=>pool.defer({...read,id,resourceType:'image',url:read.url+'?n='+id});
+    assert(!send(1));
+    const next=send(2);
+    if (reason==='nonparallel'||reason==='already-ready') {
+      assert(!next && !send(3));
+      assert.equal(pool.startupWaits,0);
+      pool.release();
+      continue;
+    }
+    assert(next instanceof Promise);
+    if (reason==='replace') {
+      page.documentId='next';
+      pool.finish(1);
+      pool.release();
+    } else if (reason==='multiplexed') noteTransport(page,{multiplexed:true});
+    else t.mock.timers.tick(700);
+    await next;
+    assert.equal(page.assets,null);
+  }
+});
+
 test('a visual burst is bounded to the same temporary document and frees slots on completion', async t => {
   t.mock.timers.enable({apis:['setTimeout']});
   const {page,args,read} = departingPage();
@@ -225,6 +327,31 @@ test('a visual burst is bounded to the same temporary document and frees slots o
   t.mock.timers.tick(1);
   assert.equal(page.assets,null);
   await last;
+});
+
+test('a font can pass a backlog of images but never starve the oldest one or increase concurrency', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {page,args,read} = departingPage();
+  args.guard.expected_scroll = 500;
+  const pool = assetBudget(page,args);
+  pool.commit();
+  const send = (id,resourceType = 'image') => pool.defer({...read,resourceType,id,url:read.url+'?id='+id});
+  for (const id of [1,2,3]) assert(!send(id));
+  const starts = [];
+  const pending = [4,5,6,7,8].map(id => send(id,[6,7].includes(id) ? 'font' : 'image').then(()=>starts.push(id)));
+  await Promise.resolve();
+  assert.deepEqual(starts,[]);
+  for (const id of [1,2,3]) {
+    pool.finish(id);
+    await Promise.resolve();
+    assert.equal(starts.length,id);
+  }
+  assert.deepEqual(starts,[6,4,7]);
+  assert.equal(pool.fontPromotions,2);
+  t.mock.timers.tick(700);
+  await Promise.all(pending);
+  assert.deepEqual(starts,[6,4,7,5,8]);
+  assert.equal(page.assets,null);
 });
 
 test('multiplexed transport frees the visual queue only for the current guarded source',async()=>{

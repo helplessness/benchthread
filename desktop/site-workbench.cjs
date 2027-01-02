@@ -25,6 +25,16 @@ function confirmation(value) {
 function command(value) {
   if (!value) return undefined;
   expect(Object.getPrototypeOf(value) === Object.prototype);
+  if (value.action === 'remove_chat') {
+    expect(Object.keys(value).length === 5);
+    return {action: value.action, ...project(value), session_id: id(value.session_id),
+      confirmation_token: confirmation(value.confirmation_token)};
+  }
+  if (['storage', 'review_chats', 'clean_history'].includes(value.action)) {
+    const clean = value.action === 'clean_history';
+    expect(Object.keys(value).length === (clean ? 2 : 1));
+    return { action: value.action, ...(clean ? { confirmation_token: confirmation(value.confirmation_token) } : {}) };
+  }
   if (value.action === 'jobs') {
     expect(Object.keys(value).length === 3 && value.limit <= 100);
     return { action: 'jobs', after: integer(value.after), limit: integer(value.limit, 1) };
@@ -161,6 +171,36 @@ function projectReply(data, cmd, row) {
     });
     return { projects, deleted };
   }
+  if (cmd.action === 'review_chats') {
+    expect(Array.isArray(data.result?.chats));
+    return { chats: data.result.chats.map(item => {
+      expect(typeof item.archived === 'boolean' && typeof item.protected === 'boolean' && Number.isFinite(item.updated));
+      return {...project(item), session_id:id(item.session_id), title:label(text(item.title, 480).replace(/\p{C}/gu, ' '), 480),
+        updated:item.updated, archived:item.archived, protected:item.protected, size:integer(item.size),
+        children:integer(item.children), confirmation_token:confirmation(item.confirmation_token)};
+    }) };
+  }
+  if (cmd.action === 'remove_chat') {
+    const {status, deleted, freed} = data.result;
+    if (status === 'skipped') return {status};
+    expect(['deleted', 'partial'].includes(status) && Array.isArray(deleted));
+    expect(status !== 'deleted' || deleted.includes(cmd.session_id));
+    return {status, deleted:deleted.map(id), freed:integer(freed)};
+  }
+  if (cmd.action === 'storage') {
+    const r = data.result;
+    expect(Array.isArray(r?.workspaces) && typeof r.partial === 'boolean');
+    const workspaces = r.workspaces.map(item => {
+      expect(['active', 'deleted', 'deleting', 'purging', 'purge_failed', 'purged'].includes(item.status));
+      return { ...project(item), status: item.status, display_name: label(item.display_name, 200),
+        list_alias: label(item.list_alias, 200), files: integer(item.files), history: integer(item.history) };
+    });
+    return { workspaces, partial: r.partial, warning_bytes: integer(r.warning_bytes), count: integer(r.count),
+      retired_bytes: integer(r.retired_bytes), batch_bytes: integer(r.batch_bytes), confirmation_token: confirmation(r.confirmation_token) };
+  }
+  if (cmd.action === 'clean_history')
+    return { cleaned: integer(data.result.cleaned), failed: integer(data.result.failed),
+      ...(data.result.freed != null && { freed: integer(data.result.freed) }) };
   if (cmd.action === 'jobs') return jobsPage(data.result, cmd, row.instance);
   if (cmd.action === 'project') return { workspace_id: id(data.result.workspace_id) };
   if (cmd.action === 'organize') {

@@ -90,20 +90,23 @@ _REVIEW_INSTRUCTIONS = (
 )
 
 
-async def request_user_approval(session_id, tool_name, arguments, *, send=None):
+async def request_user_approval(session_id, tool_name, arguments, *, send=None, timeout=120):
     request_id = str(uuid.uuid4())
     event = permission_request_event(
         request_id=request_id, session_id=session_id, tool_name=tool_name, arguments=arguments,
     )
     future = ServerState.create_permission_future(session_id, request_id, event)
     try:
-        await ServerState.send_session_event(session_id, event)
+        # The cloud approval is visible only on its original socket and
+        # the same verified account's filtered status read.
+        if not arguments.get("cloud_suggestion"):
+            await ServerState.send_session_event(session_id, event)
         if send:
             try:
                 await send(event)
             except (RuntimeError, OSError):
                 pass  # The session status also carries the pending request after reconnect.
-        answer = await asyncio.wait_for(future, timeout=120)
+        answer = await asyncio.wait_for(future, timeout=timeout)
         return "once" if arguments.get("sandbox_escalation") and answer == "always" else answer
     except asyncio.TimeoutError:
         return "reject"

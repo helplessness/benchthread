@@ -4,7 +4,7 @@ const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
 const crypto=require('node:crypto');
-const {modelSecrets,requestModelSettings}=require('../model-secrets.cjs');
+const {modelSecrets,requestModelSettings,chooseClientAdapter}=require('../model-secrets.cjs');
 
 test('profile-local encrypted vault persists and refuses insecure storage',()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'tcode-vault-test-'));
@@ -75,4 +75,31 @@ test('ambiguous saves retain the attempted credential and do not resend',async()
     assert.equal(result.ok,false);assert.match(result.message,/保存状态待确认/);
     assert.deepEqual(events,['cookies','write','send']);assert.equal(stored,'replacement');
   }
+});
+
+
+test('the desktop chooses an ACP file locally and never accepts renderer paths',async()=>{
+  const data = {action:'subscription_choose_adapter', source:'aider', revision:'latest'};
+  const state = {clients:[{id:'aider', name:'Aider', adapter_pick:true}], revision:data.revision, grants:{}};
+  let picked=0;
+  const requests=[];
+  const request=async p=>{ requests.push(p); return {subscriptions:state}; };
+  const dialog={showOpenDialog:async (_window, options)=>{
+    assert.match(options.title,/Aider/);
+    picked++;
+    return {canceled:picked===1, filePaths:['/host/adapter']};
+  }};
+  for (const extra of [{file:'/other'},{argv:['x']},{action:'subscription_register_adapter'}])
+    assert.equal((await chooseClientAdapter({...data, ...extra},request,dialog)).ok,false);
+  assert.equal(requests.length,0);
+  for (const extra of [{source:'claude'}, {revision:'old'}])
+    assert.equal((await chooseClientAdapter({...data, ...extra},request,dialog)).ok,false);
+  assert.equal(picked,0);
+  assert.equal((await chooseClientAdapter(data,request,dialog)).canceled,true);
+  assert.ok(requests.every(r=>r.action==='list'));
+  await chooseClientAdapter(data,request,dialog);
+  assert.deepEqual(requests.at(-1),{...data,action:'subscription_register_adapter',file:'/host/adapter'});
+  state.grants.aider={};
+  assert.equal((await chooseClientAdapter(data,request,dialog)).ok,false);
+  assert.equal(picked,2);
 });

@@ -401,11 +401,14 @@ test('P7-A-10 requests inside the background refresh window wait for the new gra
   const [target] = await f.run({ action: 'compute-sites' });
   f.elapse(275); // 25s remaining. The background check already considers this grant due.
   const baseline = f.calls.length;
+  // Looking for official models must not query or rotate a private server.
+  assert.deepEqual(await f.run({ action: 'models', official: true }), []);
+  assert.equal(f.calls.length, baseline);
   const calls = await Promise.all([
     f.run({ action: 'file', target, op: 'open', body: {} }),
     f.run({ action: 'compute', target, op: 'requests/original' }),
     f.act('workspace', id, { binding: target.binding }),
-    f.run({ action: 'models' }),
+    f.run({ action: 'models', official: false }),
     f.act('check', id),
   ]);
   assert.equal(f.server(A).count, 1);
@@ -879,6 +882,39 @@ test('folder errors distinguish a running task from a stale confirmation without
     assert.match(conflict.message, /内容已变化/);
     assert.doesNotMatch(conflict.message + locked.message, /secret/);
   }
+});
+
+test('storage is bound to the current account and accepts only a reviewed cleanup', async t => {
+  const f = scenario(t);
+  const id = await f.login(A, false);
+  const binding = (await f.act('list')).sites[0].binding;
+  const call = async command => (await f.act('workspace', id, { binding, command })).workspace;
+  const size = f.calls.length;
+  const confirmation_token = 'a'.repeat(64);
+  for (const invalid of [{action:'storage', user_id:'other'}, {action:'clean_history'},
+    {action:'clean_history', confirmation_token, path:'/tmp'}, {action:'clean_history', confirmation_token:'bad'}])
+    await assert.rejects(call(invalid));
+  assert.equal(f.calls.length, size);
+  const item = { workspace_id:'demo', generation:1, display_name:'Demo', list_alias:'', files:100, history:25, status:'active' };
+  const result = { workspaces:[item], partial:false, warning_bytes:200, retired_bytes:12, batch_bytes:12, count:1, confirmation_token };
+  f.server(A).workbench = row => ({ ...row, result: { ...result, workspaces:[{...item, path:'private'}], owner:'private' } });
+  assert.deepEqual(await call({action:'storage'}), result);
+  item.files = -1;
+  await assert.rejects(call({action:'storage'}));
+  f.server(A).workbench = row => ({ ...row, result: {cleaned:1, failed:0, freed:8, path:'private'} });
+  assert.deepEqual(await call({action:'clean_history', confirmation_token}), {cleaned:1, failed:0, freed:8});
+  const ref = {workspace_id:'demo', generation:1, session_id:'history', confirmation_token};
+  const chat = {...ref, title:'Old', size:2000, archived:true, protected:false, children:2, updated:123};
+  f.server(A).workbench = row => ({ ...row, result: {chats:[{...chat, messages:['private']}] } });
+  assert.deepEqual(await call({action:'review_chats'}), {chats:[chat]});
+  const remove = {action:'remove_chat', ...ref};
+  await assert.rejects(call({...remove, path:'/tmp'}));
+  await assert.rejects(call({...remove, confirmation_token:'invalid'}));
+  const removed = {status:'deleted', deleted:['history','one','two'], freed:1500};
+  f.server(A).workbench = row => ({...row, result:{...removed, path:'private'}});
+  assert.deepEqual(await call(remove), removed);
+  removed.deleted = ['foreign'];
+  await assert.rejects(call(remove));
 });
 
 test('station folder views persist only validated references and display fields', async t => {

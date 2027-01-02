@@ -40,6 +40,8 @@ function modelSecrets(root, safeStorage, instance = '') {
 }
 async function requestModelSettings(payload, secrets, cookies, origin, token, send = fetch) {
   const saving = payload.action === 'save';
+  const changesGrant = ['subscription_authorize','subscription_revoke','subscription_select',
+    'subscription_go_retire','subscription_switch','subscription_site_select','subscription_register_adapter','subscription_forget_adapter'].includes(payload.action);
   const uncertain = {ok:false, message:'保存状态待确认，请重新打开模型设置核对后再操作。'};
   let dispatched = false;
   try {
@@ -77,7 +79,31 @@ async function requestModelSettings(payload, secrets, cookies, origin, token, se
     }
     return {...await response.json(), secure_storage:secrets.available()};
   } catch {
+    if (changesGrant && dispatched) return {ok:false, message:'连接已中断。请重新检测，核对当前来源和绑定后再操作。'};
     return saving && dispatched ? uncertain : {ok:false, message:'无法完成模型配置，请检查本地服务和系统密钥存储后重试'};
   }
 }
-module.exports = { modelSecrets, requestModelSettings };
+
+// Never expose subscription_register_adapter on the renderer IPC allowlist.
+// Only the native file picker supplies the path. Registration does not run it.
+async function chooseClientAdapter(payload, request, dialog, window) {
+  const {source, revision} = payload;
+  if (payload.action !== 'subscription_choose_adapter' || typeof source !== 'string' || typeof revision !== 'string' ||
+      Object.keys(payload).some(k=>!['action','source','revision'].includes(k)))
+    return {ok:false, message:'请从本机选择 ACP 适配器。'};
+  const list = await request({action:'list'});
+  if (list.ok === false) return list;
+  const state = list.subscriptions;
+  const item = state?.clients.find(c=>c.id === source && c.adapter_pick);
+  if (!item || state.revision !== revision || state.grants[source])
+    return {ok:false, message:'来源已改变，请重新检测再选择。'};
+  const choice = await dialog.showOpenDialog(window, {
+    title:'选择 ' + item.name + ' 的 ACP 适配器',
+    message:'仅选择可信的独立 ACP 可执行文件。选择不会执行程序或授权使用模型。',
+    buttonLabel:'选择适配器', properties:['openFile'],
+    ...(process.platform === 'win32' ? {filters:[{name:'可执行文件', extensions:['exe']}]} : {}),
+  });
+  if (choice.canceled || choice.filePaths.length !== 1) return {...list, canceled:true};
+  return request({action:'subscription_register_adapter', source, revision, file:choice.filePaths[0]});
+}
+module.exports = { modelSecrets, requestModelSettings, chooseClientAdapter };

@@ -34,10 +34,11 @@ function fixture() {
       assert.equal(options.bearer, row.live.access);
       requests.push([row.id, path]);
       assert.ok(path.startsWith('/api/v1/inference/'));
-      if (path.endsWith('/models')) return { instance_id: row.instance,
-        models: row.id === 'empty' ? [] : [state.changed ? { ...model, version: digest('two') } : model] };
+      if (path.endsWith('/models')) return { instance_id: row.instance, balance: state.balance,
+        models: row.id === 'empty' ? [] : [state.exposed || (state.changed ? { ...model, version: digest('two') } : model)] };
       if (path.endsWith('/authorize')) {
         assert.ok(!JSON.stringify(options).includes('private text'));
+        state.authorized = options.body;
         if (state.receipt) return { receipt: { status: 'unknown' } };
         return { inference_id: rid, permit: 'p'.repeat(43) };
       }
@@ -72,6 +73,37 @@ test('same ID on two sites, empty directory and no credential in model metadata'
   await assert.rejects(f.run('send', { ...a, site: 'two' }, { body }));
   await assert.rejects(f.run('write', a, { body }));
   assert.equal(f.posts.length, 2);
+});
+
+test('catalog selection follows the payer and version, never forwards the directory to a model', async () => {
+  const f = fixture();
+  const catalog = { ref: digest('offer'), version: 1, revision: 2, product: 'sample', payer: 'Lab',
+    label: 'Sample', expires_at: 2000000000 };
+  f.balance = { percent: 76, low: false, settling: false, total: 1000 };
+  f.exposed = { ...model, catalog: { ...catalog, remaining: 4, subject: 'omit', internal: 'omit',
+    tokens: { percent: 76, total: 1000, remaining: 760 } } };
+  const selected = (await f.run('models'))[0].models[0];
+  assert.deepEqual(selected.catalog, catalog);
+  await f.auth(selected);
+  assert.equal(f.authorized.catalog_ref, catalog.ref);
+  assert.equal(f.authorized.payer, undefined);
+  await f.run('send', selected, { body });
+  assert.deepEqual(f.posts, [['https://one.test', body]]);
+  f.balance.percent = 65;
+  const group = (await f.run('models'))[0];
+  assert.deepEqual(group.balance, { percent:65, low:false, settling:false });
+  assert.equal(group.models[0].ref, selected.ref);
+  assert(!('tokens' in group.models[0].catalog));
+  delete f.balance;
+  delete f.exposed.catalog.tokens;
+  const legacy = (await f.run('models'))[0].models[0];
+  assert(!('remaining' in legacy.catalog) && !('tokens' in legacy.catalog));
+  await f.run('check', selected);
+  f.exposed.catalog.ref = digest('changed');
+  await assert.rejects(f.run('check', selected), { status: 403 });
+  await assert.rejects(f.auth({ ...selected, catalog: { ...catalog, payer: 'Other' } }));
+  f.exposed.catalog.ref = 'invalid';
+  assert.equal((await f.run('models'))[0].models.length, 0);
 });
 
 test('renew before grant, never replay previous receipt or transfer on token rotation', async () => {
