@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import sqlite3
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
 
@@ -9,6 +11,7 @@ from ..runtime.shared_tracker import SharedTracker
 from ..runtime.workspace_registry import registry_workspace
 from ..session.manager import SessionManager
 from ..tools.base import ToolContext
+from .goal_jobs import unresolved_claims
 from .goal_mode import public_goal, owner, change_goal, goal_budget_clock, sync_goal_mcp_clock
 from .state import ServerState
 
@@ -18,11 +21,15 @@ async def auto_approve_computation(review, session):
     from datetime import datetime, timezone
     from ._shared import _delegated_session_lock
     from ..runtime.task_runtime import TaskRuntimeStore
+    from ..research.experiment_rounds import is_round_review
+    if is_round_review(review.get("review_data") or {}):
+        return False
     async with _delegated_session_lock(f'goal-control:{session.id}'):
         session = await SessionManager.get(session.id, **owner(session))
         goal = public_goal(session)
         data = review.get('review_data') or {}
         if (not goal or not goal.get('auto_approve_reviews')
+                or (data.get('goal_computation') or {}).get("research_execution")
                 or data.get('session_id') != session.id
                 or goal['status'] not in {'ready', 'running', 'needs_input', 'waiting_external'}
                 or goal_budget_clock(goal) >= goal['deadline'] or goal['rounds_used'] > goal['max_rounds']
@@ -46,6 +53,104 @@ def _resume_interrupted(review):
     # Prior versions already persisted this outcome on cancelled callbacks.
     return (review.get('resume_status') == 'skipped'
             and (review.get('resume_result') or {}).get('reason') == 'review_resume_outcome_unknown')
+
+
+_HELD = {'paused', 'stopped', 'completed', 'budget_exhausted', 'waiting_data'}
+_CHECK_SUBMISSION = '暂时无法确认计算是否已受理。请核对作业列表，系统不会重复提交。'
+
+
+def _record_acceptance(session, goal, key, claim, *, prepare=False):
+    from ..task.outcome_planner import requests_workspace_work
+
+    goal.setdefault('computation_reviews', {})[key] = claim
+    # The optional preparation turn only has file tools. Pure remote
+    # experiments should wait without spending a turn or proposing file I/O.
+    if prepare and (goal.get('files') or requests_workspace_work(
+            '\n'.join([goal['objective'], goal['criteria'], *(goal.get('guidance') or [])]))):
+        goal['pending_preparation_job'] = claim['identifier']
+    if goal['status'] not in _HELD:
+        goal.update(status='waiting_external', reason='计算已受理，收到结果后继续处理')
+    goal['updated_at'] = time.time()
+    # A restart may be days later. Only a confirmed assignment can restore
+    # this interval. A manual pause must still settle at the actual wall time.
+    start = goal['updated_at']
+    if claim.get('recovered') and goal['status'] == 'waiting_external':
+        start = min(start, claim['accepted_at'])
+    sync_goal_mcp_clock(session, goal, goal['status'], start, accepted_identifier=claim['identifier'])
+    session.metadata['goal_mode'] = goal
+
+
+def _confirmed_reservation(session, goal, key, claim):
+    """Join a consumed grant to its exact tracker row. Never search by tool or arguments."""
+    review = SharedTracker.get_review(review_id=key, workdir=session.workdir)
+    if not review or review['status'] != 'approved' or review.get('execution_disposition') == 'revise_before_execute':
+        return None
+    data = review.get('review_data') or {}
+    grant = data.get('goal_computation') or {}
+    origin = data.get('origin_request_id')
+    scope = owner(session)
+    if (data.get('session_id') != session.id or data.get('proxy_source') != 'job_protocol_submit'
+            or any(data.get(k) and data[k] != v for k, v in scope.items())
+            or grant.get('goal_id') != goal['id'] or grant.get('max_submissions') != 1
+            or not origin or origin not in goal.get('run_ids', [])):
+        return None
+    reservation = claim.get('reservation') or {}
+    if reservation and reservation.get('origin') != origin:
+        return None
+    # Pre-reservation versions sometimes persisted the exact acceptance in the
+    # review callback. A tool/session match alone would be ambiguous.
+    prior = (review.get('resume_result') or {}).get('approved_action') or {}
+    task_id = reservation.get('task_id') or prior.get('id')
+    identifier = reservation.get('identifier') or prior.get('identifier')
+    if not task_id or not identifier or not identifier.startswith('LOCAL-'):
+        return None
+    if any(prior.get(k) and prior[k] != v for k, v in (('id', task_id), ('identifier', identifier))):
+        return None
+    task = SharedTracker.get_task(task_id=task_id, workdir=session.workdir)
+    if not task or task.get('identifier') != identifier or task.get('session_id') != session.id:
+        return None
+    workspace = task.get('workspace') or {}
+    generation = session.metadata.get('workspace_generation')
+    deduped = reservation.get('deduped', prior.get('status') == 'deduped')
+    task_origin = (task.get('resume_data') or {}).get('origin_request_id')
+    if (any(workspace.get(k) != v for k, v in scope.items())
+            or (generation and workspace.get('workspace_generation') != generation)
+            or (task_origin != origin and not (deduped and task_origin in goal.get('run_ids', [])))
+            or task.get('tool_server') != review.get('tool_server') or task.get('tool_name') != review.get('tool_name')):
+        return None
+    return dict(status='deduped' if deduped else 'queued', max_submissions=1, identifier=identifier,
+                accepted_at=reservation.get('claimed_at') or time.time(), server=task['tool_server'],
+                tool=task['tool_name'], await_receipt=True, recovered=True)
+
+
+async def _reconcile_claims(session, goal):
+    from ._shared import _delegated_session_lock
+    async with _delegated_session_lock(f'goal-computation:{session.id}'):
+        current = await SessionManager.get(session.id, **owner(session))
+        latest = public_goal(current)
+        if not latest or latest['id'] != goal['id']:
+            return
+        for key, claim in unresolved_claims(latest).items():
+            confirmed = await asyncio.to_thread(_confirmed_reservation, current, latest, key, claim)
+            if not confirmed and claim['status'] == 'submission_unknown' and latest['status'] in _HELD | {'needs_input'}:
+                continue
+
+            def reconcile(stored):
+                updated = public_goal(stored)
+                if (not updated or updated['id'] != goal['id']
+                        or unresolved_claims(updated).get(key) != claim):
+                    return
+                if confirmed:
+                    # No preparation, replay of the grant, or extra delivery round.
+                    _record_acceptance(stored, updated, key, confirmed)
+                else:
+                    updated['computation_reviews'][key]['status'] = 'submission_unknown'
+                if unresolved_claims(updated) and updated['status'] not in _HELD:
+                    updated.update(status='needs_input', reason=_CHECK_SUBMISSION)
+                updated['updated_at'] = time.time()
+                stored.metadata['goal_mode'] = updated
+
+            await SessionManager.mutate(session.id, reconcile, **owner(session))
 
 
 async def resume_approved_computation(review, *, decision='approved'):
@@ -138,13 +243,20 @@ async def resume_approved_computation(review, *, decision='approved'):
             return await reject(safety.reason, safety.reason)
         from ..mcp._proxy import _validate_target_args_contract
         try:
-            from .goal_research import check_goal_sources, input_revision
+            from .goal_research import check_goal_sources, input_revision, verify_computation_binding
             expected_revision = saved_data['goal_computation'].get('input_revision') or input_revision(goal)
             try:
+                await asyncio.to_thread(verify_computation_binding, session, goal, saved_data["goal_computation"],
+                                        server_name, tool_name, args)
                 await asyncio.to_thread(check_goal_sources, session, goal, expected_revision=expected_revision)
             except (ValueError, LookupError, OSError) as exc:
                 return await reject('research_input_changed', f'已阻止提交，实验数据需要复核。{exc}')
             invalid = await _validate_target_args_contract(target_server=server_name, target_tool=tool_name, tool_args=args, context=context)
+            expected = saved_data["goal_computation"].get("tool_version")
+            if invalid is None and expected:
+                from ..presentation.research_result import version_for
+                if version_for(context, server_name, tool_name) != expected:
+                    return await reject("tool_version_changed", "审批后的工具版本已变化，请重新核对。")
             if invalid is None:
                 latest = public_goal(await SessionManager.get(session_id, **owner(session)))
         except asyncio.CancelledError:
@@ -164,7 +276,7 @@ async def resume_approved_computation(review, *, decision='approved'):
             return await reject(*denial)
 
         @asynccontextmanager
-        async def admission():
+        async def admission(*, task_id='', identifier='', deduped=False):
             # Only the durable queue write holds the control lock. Artifact
             # imports and service calls happen before it; refresh happens after.
             async with _delegated_session_lock(f'goal-control:{session_id}'):
@@ -181,6 +293,8 @@ async def resume_approved_computation(review, *, decision='approved'):
                 # Contract reads and file staging may have taken minutes.
                 # Recheck the exact approved inputs before consuming the grant.
                 try:
+                    await asyncio.to_thread(verify_computation_binding, snapshot, current, saved_data["goal_computation"],
+                                            server_name, tool_name, args)
                     await asyncio.to_thread(check_goal_sources, snapshot, current, expected_revision=expected_revision)
                 except (ValueError, LookupError, OSError) as exc:
                     raise RuntimeError(f'已阻止提交，实验数据需要复核。{exc}') from exc
@@ -188,7 +302,12 @@ async def resume_approved_computation(review, *, decision='approved'):
                 if denial:
                     raise PermissionError(denial[1])
                 # Claim BEFORE the queue write: ambiguous failures never retry.
-                claims[key] = {'status': 'claimed', 'max_submissions': 1}
+                # Bind the proposed queue identity to this grant *before* the
+                # SQLite commit. A reservation is never proof of acceptance.
+                claims[key] = {'status': 'claimed', 'max_submissions': 1,
+                               'reservation': {'task_id': task_id, 'identifier': identifier,
+                                               'deduped': deduped, 'origin': saved_data['origin_request_id'],
+                                               'claimed_at': time.time()}}
                 await change_goal(session_id, owner(session), goal['id'], computation_reviews=claims)
                 denial = _approved_proxy_access_denial(context, server_name, tool_name)
                 if denial:
@@ -210,28 +329,36 @@ async def resume_approved_computation(review, *, decision='approved'):
             latest = public_goal(current)
             if not latest or latest['id'] != goal['id']:
                 return
+            if accepted:
+                claim = dict(status=result['status'], identifier=result['identifier'], max_submissions=1,
+                             tool=tool_name, server=server_name, accepted_at=time.time())
+                if durable:
+                    claim['await_receipt'] = True
+                prepare = durable and result['status'] == 'queued' and not result.get('interrupted_after_acceptance')
+                _record_acceptance(current, latest, key, claim, prepare=prepare)
+                return
             claims = dict(latest.get('computation_reviews') or {})
-            if accepted or key in claims or result.get('error') not in {'goal_not_active', 'goal_budget_exhausted'}:
+            if result.get('status') == 'submission_unknown' and key in claims:
+                claims[key] = {**claims[key], 'status': 'submission_unknown'}
+            elif key in claims or result.get('error') not in {'goal_not_active', 'goal_budget_exhausted'}:
                 claims[key] = {'status': result.get('status', 'failed'), 'identifier': result.get('identifier', ''),
-                               'max_submissions': 1, 'tool': tool_name, 'server': server_name,
-                               **({'accepted_at': time.time()} if accepted else {}),
-                               **({'await_receipt': True} if durable else {})}
+                               'max_submissions': 1, 'tool': tool_name, 'server': server_name}
             latest['computation_reviews'] = claims
-            # Only a fresh durable admission arms preparation. Replayed approvals,
-            # deduplication and legacy tasks must not schedule another attempt.
-            if durable and result.get('status') == 'queued' and not result.get('interrupted_after_acceptance'):
-                latest['pending_preparation_job'] = result['identifier']
-            if latest['status'] not in {'paused', 'stopped', 'completed', 'budget_exhausted', 'waiting_data'}:
-                latest.update(status='waiting_external' if accepted else 'needs_input',
-                              reason='已批准的一次计算已受理，等待结果；不会重复提交' if accepted else str(result.get('error') or '计算未受理，请检查后重新申请'))
+            if latest['status'] not in _HELD:
+                latest.update(status='needs_input', reason=str(result.get('error') or '计算未受理，请检查后重新申请'))
             latest['updated_at'] = time.time()
-            # Record acceptance without a second, fallible runtime-store read.
-            # The supervisor reconciles the live job(s) on its next tick.
-            sync_goal_mcp_clock(current, latest, latest['status'], latest['updated_at'],
-                                accepted_identifier=result.get('identifier') if accepted else None)
+            sync_goal_mcp_clock(current, latest, latest['status'], latest['updated_at'])
             current.metadata['goal_mode'] = latest
         try:
             await SessionManager.mutate(session_id, finish, **owner(session))
+        except (OSError, sqlite3.Error):
+            if not durable:
+                raise
+            # The original queue write succeeded. An immediate reconciliation
+            # is only a hint; the next startup/sweep uses the persisted identity.
+            from .goal_mode import goal_service
+            logging.getLogger(__name__).exception('Goal acceptance link pending recovery for session %s', session_id)
+            goal_service.wake(session_id, goal['id'])
         except asyncio.CancelledError:
             if not accepted:
                 raise
@@ -246,6 +373,12 @@ async def resume_approved_computation(review, *, decision='approved'):
 async def dispatch_approved_computations(session):
     """A paused approval is deferred until explicit Resume; ordinary goals bypass."""
     goal = public_goal(session)
+    if goal and unresolved_claims(goal) and goal['status'] not in {'completed', 'stopped', 'running'}:
+        await _reconcile_claims(session, goal)
+        session = await SessionManager.get(session.id, **owner(session))
+        goal = public_goal(session)
+        if not goal or unresolved_claims(goal):
+            return
     if not goal or goal['status'] not in {'ready', 'waiting_external', 'recovering', 'needs_input'}:
         return
     if goal.get('auto_approve_reviews'):

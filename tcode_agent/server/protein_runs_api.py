@@ -23,6 +23,7 @@ from ..workspace.protein_run import (
 from . import workdirs as workdir_utils
 from .auth import auth_required, current_user_from_request
 from .state import ServerState
+from .job_replay import FRESH_REVIEW, protected_run
 
 
 router = APIRouter(prefix="/api/protein-runs", tags=["protein-runs"])
@@ -488,6 +489,7 @@ def _delete_policy(
 def _run_action_policy(
     attempts: list[dict[str, Any]],
     checkpoint: dict[str, Any],
+    manifest: dict[str, Any],
 ) -> dict[str, Any]:
     active = _active_attempt(attempts)
     status = str(active.get("status") or "unknown").strip().lower()
@@ -514,6 +516,8 @@ def _run_action_policy(
         retry_reason = f"当前 attempt 状态是 {status or 'unknown'}，只有失败或取消的任务才能重试。"
     elif not str(active.get("job_id") or "").strip():
         retry_reason = "当前 attempt 尚未记录真实 job_id，无法按原参数重试。"
+    elif protected_run(manifest):
+        retry_reason = FRESH_REVIEW
     elif input_valid is False:
         retry_reason = "Run 输入已经变化，禁止直接重试。"
 
@@ -671,7 +675,7 @@ async def get_protein_run(run_id: str, request: Request):
         "recovery": _recovery_view(manifest, checkpoint, summary=summary),
         "attempts": attempts,
         "active_attempt": _active_attempt(attempts),
-        "action_policy": _run_action_policy(attempts, checkpoint),
+        "action_policy": _run_action_policy(attempts, checkpoint, manifest),
         "watcher": _watcher_health(),
     }
 
@@ -870,7 +874,7 @@ def _retry_gate(
         session_id=str(manifest.get("session_id") or ""),
         message_id=action_id,
         call_id=action_id,
-        agent=str(manifest.get("agent_name") or "protein_orchestrator"),
+        agent=str(manifest.get("agent_name") or "agent"),
         abort=None,
         messages=[],
         extra={
@@ -911,7 +915,7 @@ async def retry_protein_run_attempt(
     active = _active_attempt(attempts)
     if str(active.get("attempt_id") or "") != str(attempt.get("attempt_id") or ""):
         raise HTTPException(409, "只能重试当前有效 attempt。")
-    policy = _run_action_policy(attempts, checkpoint).get("retry") or {}
+    policy = _run_action_policy(attempts, checkpoint, manifest).get("retry") or {}
     if not bool(policy.get("available")):
         raise HTTPException(409, str(policy.get("reason") or "当前 attempt 不可重试。"))
 
@@ -1055,7 +1059,7 @@ async def cancel_protein_run_attempt(
     active = _active_attempt(attempts)
     if str(active.get("attempt_id") or "") != str(attempt.get("attempt_id") or ""):
         raise HTTPException(409, "只能取消当前有效 attempt。")
-    policy = _run_action_policy(attempts, checkpoint).get("cancel") or {}
+    policy = _run_action_policy(attempts, checkpoint, manifest).get("cancel") or {}
     if not bool(policy.get("available")):
         raise HTTPException(409, str(policy.get("reason") or "当前 attempt 不可取消。"))
 

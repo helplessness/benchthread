@@ -10,6 +10,8 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -26,11 +28,42 @@ _RECOVERY_CONTINUATION_STATUSES = {"queued", "running", "waiting_external_job", 
 _RECOVERY_FILE_CACHE_LIMIT = 4096
 
 
+# Reserved names cannot be recreated or mutated by a generic restart, proposal,
+# manual stage endpoint, or by supplying a different metadata dictionary.
+_research_writer = ContextVar("research_writer", default=None)
+
+
+def research_managed(run) -> bool:
+    return bool(run and (str(getattr(run, "run_id", "")).startswith("wf-study-") or
+                         (getattr(run, "metadata", {}) or {}).get("research_dispatch")))
+
+
+@contextmanager
+def research_write(run_id, operation_id, binding, workdir, fence):
+    token = _research_writer.set((run_id, operation_id, binding, Path(workdir).resolve(), fence))
+    try:
+        yield
+    finally:
+        _research_writer.reset(token)
+
+
+def _check_research_write(run, workdir):
+    if not research_managed(run):
+        return
+    writer = _research_writer.get()
+    if (not writer or not workdir or writer[:4] != (run.run_id, run.metadata.get("research_dispatch"),
+                                                     run.metadata.get("binding_digest"), Path(workdir).resolve())):
+        raise ValueError("请从课题中的原始审批记录核对这次运行")
+    writer[-1]()
+
+
 def _file_signature(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _recovery_phase(run: WorkflowRun) -> _RecoveryPhase | None:
+    if research_managed(run):
+        return None
     if run.status == "terminated" and run.metadata.get("termination_cleanup_pending"):
         return "termination"
     if run.status in _RECOVERY_CONTINUATION_STATUSES and not run.metadata.get("terminated"):
@@ -245,8 +278,10 @@ class WorkflowRunManager:
         expected_version: Optional[int] = None,
         increment_version: bool = True,
         allow_terminated_restart: bool = False,
+        defer_journal: bool = False,
     ) -> WorkflowRun:
         with cls._LOCK:
+            _check_research_write(run, workdir)
             path = cls._run_path(run.run_id, workdir)
             was_existing = path.exists()
             stored = None
@@ -288,7 +323,10 @@ class WorkflowRunManager:
                     return run  # reserved only, no projection until linked
                 from .desktop_actions import terminal
                 terminal(run, workdir)
-            if increment_version or not was_existing:
+            if research_managed(run):
+                # The durable research operation projects its own validated result once.
+                return run
+            if not defer_journal and (increment_version or not was_existing):
                 _append_research_workflow_snapshot(run, workdir)
             return run
 
@@ -617,6 +655,22 @@ class WorkflowRunManager:
         workdir: Optional[str | Path] = None,
     ) -> WorkflowRun:
         """Instantiate a run from a validated immutable template snapshot."""
+        run = cls.prepare_run_from_template(template=template, session_id=session_id,
+                                            input_payload=input_payload, metadata=metadata,
+                                            run_id=run_id, workdir=workdir)
+        return cls._save(run, workdir, increment_version=False,
+                         expected_version=0 if desktop.managed() or research_managed(run) else None)
+
+    @classmethod
+    def prepare_run_from_template(
+        cls, *, template: WorkflowTemplate, session_id: str,
+        input_payload: Optional[dict[str, Any]] = None,
+        metadata: Optional[dict[str, Any]] = None, run_id: Optional[str] = None,
+        workdir: Optional[str | Path] = None,
+    ) -> WorkflowRun:
+        """Validate and freeze a run without writing its file or research journal."""
+        from .approval import require_workflow_approval
+        input_payload = require_workflow_approval(template.template_key, workdir, input_payload)
         resolved_run_id = cls._normalize_run_id(run_id or f"wf-{uuid.uuid4().hex[:12]}")
         run = WorkflowRun.from_template(
             run_id=resolved_run_id,
@@ -638,8 +692,33 @@ class WorkflowRunManager:
         run.metadata["template_version"] = str(
             (template.metadata or {}).get("version") or "1"
         )
-        return cls._save(run, workdir, increment_version=False,
-                         expected_version=0 if desktop.managed() else None)
+        return run
+
+    @classmethod
+    @contextmanager
+    def linked_creation(cls, workdir: str | Path):
+        """Wrap a database transaction linking one new run. Never journal an uncommitted link."""
+        created = None
+
+        def save(run):
+            nonlocal created
+            if created is not None:
+                raise ValueError("Only one new workflow can be linked in this transaction")
+            created = cls._save(run, workdir, increment_version=False, expected_version=0, defer_journal=True)
+
+        with cls._LOCK:
+            try:
+                yield save
+            except BaseException:
+                if created is not None:
+                    # expected_version=0 excludes any pre-existing file. Never
+                    # remove a run changed by another writer after this save.
+                    path = cls._run_path(created.run_id, workdir)
+                    if path.is_file() and json.loads(path.read_text(encoding="utf-8")) == created.to_dict():
+                        path.unlink(missing_ok=True)
+                raise
+        if created is not None:
+            _append_research_workflow_snapshot(created, workdir)
 
     @classmethod
     def reject_run_inputs(
@@ -917,6 +996,7 @@ class WorkflowRunManager:
             run = cls._load(run_id, workdir)
             if run is None:
                 raise KeyError(f"workflow run not found: {run_id}")
+            _check_research_write(run, workdir)
             if cls._run_is_active(run):
                 raise ValueError(
                     "workflow run is active; terminate it before deletion"
@@ -1017,10 +1097,12 @@ class WorkflowRunManager:
         expected_version: Optional[int] = None,
     ) -> WorkflowRun:
         """Mark a stage as running and persist the updated run."""
+        from .approval import require_workflow_approval
 
         run = cls._load(run_id, workdir)
         if run is None:
             raise KeyError(f"workflow run not found: {run_id}")
+        require_workflow_approval(run.template_key, workdir, run.input_payload)
         stage = cls._get_stage(run, stage_id)
         if stage.status != "pending":
             raise ValueError(
@@ -1032,7 +1114,8 @@ class WorkflowRunManager:
                 "workflow stage dependencies are not committed: "
                 + ", ".join(missing_dependencies)
             )
-        if (run.metadata or {}).get("experiment_id"):
+        _check_research_write(run, workdir)
+        if (run.metadata or {}).get("experiment_id") and not research_managed(run):
             from ..research.experiment_store import ResearchExperimentStore
             ResearchExperimentStore.verify_run_inputs(run, workdir=str(workdir) if workdir else None)
         stage.mark_running()

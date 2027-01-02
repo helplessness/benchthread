@@ -958,6 +958,7 @@ class ResearchDerivationStore:
         idempotency_key: str = "",
         workdir: str | None = None,
         settings: ResearchSettings | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         resolved = settings or load_research_settings()
         now = utc_now_iso()
@@ -972,7 +973,7 @@ class ResearchDerivationStore:
                 }
             )
         )
-        conn = cls._connect(workdir, resolved)
+        conn = connection if connection is not None else cls._connect(workdir, resolved)
         try:
             owner = conn.execute(
                 "SELECT tenant_id, user_id, workspace_id FROM research_projects "
@@ -1010,11 +1011,15 @@ class ResearchDerivationStore:
                 ),
             )
             row = conn.execute(
-                "SELECT * FROM research_change_events WHERE idempotency_key = ?",
-                (normalized_key,),
+                "SELECT * FROM research_change_events WHERE idempotency_key = ? AND tenant_id=? "
+                "AND user_id=? AND workspace_id=? AND research_id=?",
+                (normalized_key, tenant_id, user_id, workspace_id, research_id),
             ).fetchone()
         finally:
-            conn.close()
+            if connection is None:
+                conn.close()
+        if not row:
+            raise ValueError("变更号已使用")
         return cls._change_row(row)
 
     @staticmethod

@@ -19,6 +19,7 @@ from typing import Any, Iterable
 from .attribution_models import AttributionCorrectionInput, ResearchEventLinkInput
 from .config import ResearchSettings, load_research_settings
 from .models import canonical_json, sha256_text, utc_now_iso
+from .decision_schema import PROJECT_TABLES
 from .store import ResearchEventStore
 from .topic_store import ResearchTopicStore
 
@@ -572,10 +573,7 @@ class ResearchProjectDeletionManager:
         ):
             direct(table)
         for table in (
-            "research_continuations",
-            "research_snapshots",
-            "research_experiments",
-            "research_hypotheses",
+            *PROJECT_TABLES,
             "research_conflicts",
             "research_findings",
             "research_checkpoints",
@@ -876,6 +874,8 @@ class ResearchProjectDeletionManager:
         if str(confirmation or "").strip().lower() != "yes":
             raise ValueError("permanent deletion requires confirmation: yes")
 
+        from .autonomy import retire_projects
+        retire_projects(*self._owner, self.workdir, normalized_id)
         deletion_id = f"project-delete-{uuid.uuid4().hex}"
         report = ResearchProjectDeletionReport(
             deletion_id=deletion_id,

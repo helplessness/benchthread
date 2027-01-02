@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -18,20 +19,25 @@ from core.report import print_summary, summarize_jsonl
 from core.runner import run_eval
 
 
-def main() -> int:
+def _slug(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", value.strip()).strip("-") or "agent"
+
+
+def main(*, default_dataset: str | None = None, prefix: str = "", max_tasks: int = 0, timeout: int = 900) -> int:
     parser = argparse.ArgumentParser(
         description="Run TCode agent eval tasks and write JSONL results.",
     )
-    parser.add_argument("--dataset", type=Path, help="JSONL input, relative to --workdir or absolute")
+    parser.add_argument("--dataset", type=Path, default=default_dataset,
+                        help="JSONL input, relative to --workdir or absolute")
     parser.add_argument("--adapter", default="fixture", choices=["fixture", "tcode", "command"])
     parser.add_argument("--agent", default="fixture")
     parser.add_argument("--model", default="")
     parser.add_argument("--trials", type=int, default=1)
-    parser.add_argument("--out", default="evals/results/latest.jsonl")
+    parser.add_argument("--out", default="")
     parser.add_argument("--workdir", default=str(TCODE_ROOT))
     parser.add_argument("--command", default="")
-    parser.add_argument("--timeout", type=int, default=900)
-    parser.add_argument("--max-tasks", type=int, default=0)
+    parser.add_argument("--timeout", type=int, default=timeout)
+    parser.add_argument("--max-tasks", type=int, default=max_tasks)
     args = parser.parse_args()
 
     workdir = Path(args.workdir).expanduser().resolve()
@@ -40,10 +46,17 @@ def main() -> int:
     if dataset is None:
         dataset = (EVAL_ROOT / "datasets/source_receipts_smoke.jsonl" if args.adapter == "fixture"
                    else Path("evals/datasets/lite.jsonl"))
-    dataset = (workdir / dataset).resolve()
+    dataset = (workdir / dataset.expanduser()).resolve()
     if not dataset.is_file():
         parser.error(f"dataset unavailable: {dataset}. Specify a JSONL file with --dataset.")
-    out = (workdir / args.out).resolve() if not Path(args.out).is_absolute() else Path(args.out)
+    if args.out.strip():
+        out = (workdir / Path(args.out).expanduser()).resolve()
+    elif prefix:
+        out = EVAL_ROOT / "results" / f"{prefix}-{_slug(args.adapter)}-{_slug(args.agent)}.jsonl"
+    else:
+        out = workdir / "evals/results/latest.jsonl"
+    if out.resolve() == dataset:
+        parser.error("--out must be different from --dataset.")
 
     result_path = run_eval(
         dataset=dataset,
@@ -54,7 +67,7 @@ def main() -> int:
         out=out,
         workdir=workdir,
         command=args.command,
-        timeout=args.timeout,
+        timeout=max(1, args.timeout),
         max_tasks=max(0, args.max_tasks),
     )
 

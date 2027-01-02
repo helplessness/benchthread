@@ -33,6 +33,7 @@ from .knowledge_models import (
     KNOWLEDGE_SUBJECT_TYPES,
 )
 from .models import canonical_json, sha256_text, utc_now_iso
+from .finding_reviews import review_advisory_count
 from .pack import ResearchPackValidator, _sha256_file
 from .pack_import_store import ResearchPackImportStore
 from .pack_asset_store import ResearchPackAssetStore
@@ -296,7 +297,19 @@ class ResearchPackArchiveInspector:
             mcp = self._read_json(pack_folder / "reproducibility/mcp.json")
             if mcp.get("servers_auto_registered") not in {False, None}:
                 raise ValueError("ResearchPack requests automatic MCP registration")
-            data = self._load_data_v2(pack_folder) if include_data else {}
+            from .study_transfer import inspect_study
+            study = inspect_study(pack_folder, manifest)
+            data = self._load_data_v2(pack_folder) if include_data or study else {}
+            if study:
+                if (any(data.get(key) for key in _V2_JSONL_FILES.values() if key not in {"project_scopes"})
+                        or data.get("paper_records") or data.get("artifact_files")
+                        or data.get("artifacts_manifest", {}).get("artifacts")
+                        or data.get("papers_manifest", {}).get("papers")
+                        or len(data.get("projects", [])) != 1):
+                    raise ValueError("只读专题报告不能夹带其他活动或可执行材料")
+                data["study_report"] = study
+                if not include_data:
+                    data = {}
             if include_data:
                 self._semantic_validate_v2(data)
             conflicts = list(data.get("conflicts") or []) if include_data else []
@@ -849,6 +862,9 @@ class ResearchPackImporter:
             "episodes": len(data.get("episodes") or []),
             "checkpoints": len(data.get("checkpoints") or []),
             "findings": len(data.get("findings") or []),
+            "findings_for_review": review_advisory_count(data.get("findings") or []),
+            "hypotheses": len(data.get("hypotheses") or []),
+            "experiments": len(data.get("experiments") or []),
             "changes": len(data.get("changes") or []),
             "conflicts": len(data.get("conflicts") or []),
             "resolutions": len(data.get("resolutions") or []),
@@ -1115,6 +1131,12 @@ class ResearchPackImporter:
                     }
                 )
 
+        if study := data.get("study_report"):
+            append("study_report", [{
+                **study,
+                "source_research_ids": [data["projects"][0]["research_id"]],
+                "report_id": study["source"],
+            }], "report_id", default_distribution="reference_only")
         append("research", list(data.get("projects") or []), "research_id")
         append("checkpoint", list(data.get("checkpoints") or []), "checkpoint_id")
         append("finding", list(data.get("findings") or []), "finding_id")
@@ -1249,6 +1271,9 @@ class ResearchPackImporter:
             },
             "overlay": {"state": "empty", "local_object_count": 0},
         }
+        if "study_report" in manifest:
+            asset_summary["conflict_gate"].update(continuation_blocked=True, reason="study_read_only")
+            asset_summary["overlay"]["state"] = "sealed"
         objects = self._v2_object_rows(data, materialized_maps)
         scopes = self._v2_scopes(data)
         source_research_ids = _strings(

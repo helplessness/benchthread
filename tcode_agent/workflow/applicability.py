@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import re
@@ -318,21 +317,19 @@ async def assess_workflow_applicability(
     try:
         from ..runtime.verification import verification_chat
 
-        response = await asyncio.wait_for(
-            verification_chat(
-                provider, source="workflow_applicability", session=usage_session,
-                messages=[
-                    ChatMessage(
-                        role="system",
-                        content="你是 Workflow 运行前的独立适用性检查器，不执行 Workflow。",
-                    ),
-                    ChatMessage(role="user", content=prompt),
-                ],
-                tools=None,
-                temperature=0,
-                max_tokens=500,
-            ),
-            timeout=_PREFLIGHT_TIMEOUT_SECONDS,
+        response = await verification_chat(
+            provider, source="workflow_applicability", session=usage_session,
+            decision_timeout=_PREFLIGHT_TIMEOUT_SECONDS,
+            messages=[
+                ChatMessage(
+                    role="system",
+                    content="你是 Workflow 运行前的独立适用性检查器，不执行 Workflow。",
+                ),
+                ChatMessage(role="user", content=prompt),
+            ],
+            tools=None,
+            temperature=0,
+            max_tokens=500,
         )
         parsed = _extract_json_object(getattr(response, "content", "") or "")
     except Exception:

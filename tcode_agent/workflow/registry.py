@@ -35,24 +35,26 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
         return Path(__file__).resolve().parent / "templates"
 
     @classmethod
+    def _preset_paths(cls):
+        from ..plugins.packaged import contributions, package_file
+        paths = {}
+        for source, keys in contributions("presets"):
+            for key in keys:
+                cls._normalize_template_key(key)
+                if key in paths:
+                    raise ValueError("Duplicate installed workflow preset")
+                paths[key] = package_file(source, f"templates/{key}/workflow.json")
+        return paths
+
+    @classmethod
     def _template_paths(cls) -> list[Path]:
         root = cls.template_root()
-        if not root.exists():
-            return []
-        flat_paths = [path for path in root.glob("*.json") if path.is_file()]
-        folder_paths = [
-            path / cls._WORKFLOW_JSON_NAME
-            for path in root.iterdir()
-            if path.is_dir() and (path / cls._WORKFLOW_JSON_NAME).is_file()
-        ]
-        return sorted(
-            [*flat_paths, *folder_paths],
-            key=lambda path: (
-                cls._template_path_key(path),
-                1 if cls._is_folder_template_path(path) else 0,
-                str(path),
-            ),
-        )
+        paths = []
+        if root.is_dir():
+            paths.extend(p for p in root.glob("*.json") if p.is_file())
+            paths.extend(p for p in root.glob("*/workflow.json") if p.is_file())
+        return [*sorted(paths, key=lambda path: (cls._template_path_key(path),
+                int(cls._is_folder_template_path(path)), str(path))), *cls._preset_paths().values()]
 
     @classmethod
     def _is_folder_template_path(cls, path: Path) -> bool:
@@ -101,6 +103,8 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
 
         normalized = cls._normalize_template_key(template_key)
         root = cls.template_root().resolve()
+        if preset := cls._preset_paths().get(normalized):
+            return preset
         folder_path = (root / normalized / cls._WORKFLOW_JSON_NAME).resolve()
         path = folder_path if folder_path.exists() else (root / f"{normalized}.json").resolve()
         try:
@@ -656,7 +660,7 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
         if desktop.managed():
             raise ValueError("installation_read_only")
         template = cls.validate_payload(payload)
-        if template.template_key in cls._plugin_templates:
+        if template.template_key in cls._plugin_templates or template.template_key in cls._preset_paths():
             raise FileExistsError(
                 f"workflow template is owned by an active plugin: {template.template_key}"
             )
@@ -678,6 +682,8 @@ class WorkflowTemplateRegistry(metaclass=WorkspaceRegistryMeta):
             raise ValueError("installation_read_only")
         normalized = cls._normalize_template_key(template_key)
         root = cls.template_root().resolve()
+        if normalized in cls._preset_paths():
+            raise ValueError("installation_read_only")
         flat_path = (root / f"{normalized}.json").resolve()
         folder_path = (root / normalized / cls._WORKFLOW_JSON_NAME).resolve()
         deleted = False

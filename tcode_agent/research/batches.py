@@ -83,14 +83,23 @@ def _csv_values(data: BatchInput) -> tuple[bytes, list[float]]:
 def review_batches(batches):
     """Compute supersession and downstream review flags without altering any saved verdict."""
     replaced = {b["supersedes_id"]: b["label"] for b in batches if b.get("supersedes_id")}
+    # Historical exports may appear in a different order from the original notebook.
+    children = {}
+    for b in batches:
+        if b.get("baseline_id"):
+            children.setdefault(b["baseline_id"], set()).add(b["id"])
     rows, affected = [], set(replaced)
+    pending = list(affected)
+    while pending:
+        unseen = children.get(pending.pop(), set()) - affected
+        affected.update(unseen)
+        pending.extend(unseen)
     for batch in batches:
         row = dict(batch)
         if batch["id"] in replaced:
             row["review_note"] = "已由「" + replaced[batch["id"]] + "」更正"
-        elif batch.get("baseline_id") in affected:
+        elif batch["id"] in affected:
             row["review_note"] = "原基线已更正，比较需复核"
-            affected.add(batch["id"])
         rows.append(row)
     return rows
 

@@ -8,6 +8,8 @@ from .models import WorkflowRun
 
 
 def build_workflow_delivery_record(run: WorkflowRun) -> dict[str, Any]:
+    from .report_delivery import delivery_error
+    blocked = delivery_error(run)
     stages = list(run.stage_states or [])
     artifacts: list[dict[str, Any]] = []
     checks_total = 0
@@ -38,10 +40,10 @@ def build_workflow_delivery_record(run: WorkflowRun) -> dict[str, Any]:
         "stage_summary": {"completed": completed, "total": len(stages)},
         "attempts": sum(max(0, int(stage.attempt or 0)) for stage in stages),
         "validation": {"passed": checks_passed, "total": checks_total},
-        "artifacts": artifacts,
+        "artifacts": [] if blocked else artifacts,
         "unresolved": unresolved,
-        "final_report": str((run.metadata or {}).get("final_report") or ""),
-        "acceptance": acceptance,
+        "final_report": blocked or str((run.metadata or {}).get("final_report") or ""),
+        "acceptance": "not_ready" if blocked else acceptance,
     }
     for key in ("accepted_by", "feedback", "decided_at"):
         if previous.get(key) not in (None, ""):

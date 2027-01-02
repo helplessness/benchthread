@@ -196,6 +196,8 @@ class ResearchPackDocumentIndex:
         )
         if asset is None:
             raise ValueError("ResearchPack asset not found")
+        if "study_report" in asset.manifest:
+            raise ValueError("专题报告不作为原始证据建立索引")
         return asset
 
     def _fingerprints(self) -> dict[str, str]:

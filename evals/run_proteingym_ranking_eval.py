@@ -60,12 +60,9 @@ def _prepare_dataset(
     top_percentile: float,
     min_score_spread: float,
 ) -> None:
-    if dataset.exists() and not regenerate:
+    if dataset.is_file() and not regenerate:
         print(f"dataset exists: {dataset}")
         return
-
-    if not parquet.exists():
-        raise FileNotFoundError(f"ProteinGym parquet not found: {parquet}")
 
     script = EVAL_ROOT / "scripts" / "prepare_proteingym_ranking_tasks.py"
     cmd = [
@@ -133,6 +130,10 @@ def main() -> int:
     workdir = Path(args.workdir).expanduser().resolve()
     parquet = _resolve_under_workdir(args.parquet, workdir=workdir)
     dataset = _resolve_under_workdir(args.dataset, workdir=workdir)
+    if (args.regenerate or not dataset.is_file()) and not parquet.is_file():
+        if args.regenerate:
+            parser.error(f"--regenerate requires a local --parquet file: {parquet}")
+        parser.error(f"dataset unavailable: {dataset}. Specify an existing --dataset or --parquet file.")
     out = (
         _resolve_under_workdir(args.out, workdir=workdir)
         if str(args.out or "").strip()

@@ -19,12 +19,14 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
 from typing import Any, Iterable, Optional
 from ..sqlite_runtime import connect as sqlite_connect
+from .entity_profiles import entity_label, evidence_profile
 
 from ..memory.retriever import (
     build_embedding_with_version,
@@ -34,16 +36,26 @@ from ..memory.retriever import (
 )
 
 
+_query_root = ContextVar("read_only_evidence_root", default=None)
+
+
+@contextmanager
+def local_evidence_reads(workdir):
+    """Bound a background search and its nested evidence lookups to local persisted data."""
+    path = Path(workdir).resolve()
+    current = _query_root.get()
+    if current is not None and current != path:
+        raise PermissionError("工作区发生变化，已停止检索")
+    token = _query_root.set(path)
+    try:
+        yield
+    finally:
+        _query_root.reset(token)
+
+
 EVIDENCE_ID_RE = re.compile(
     r"(?:\[evidence:([A-Za-z0-9_.:-]+)\]|evidence[_ -]?id\s*[:=]\s*([A-Za-z0-9_.:-]+))",
     re.IGNORECASE,
-)
-METRIC_ENTITY_RE = re.compile(
-    r"^(?:km|kcat|kcat/km|tm|pH|activity|yield|conversion|selectivity|enantioselectivity|kinetics)$",
-    re.IGNORECASE,
-)
-MUTATION_ENTITY_RE = re.compile(
-    r"\b(?:[A-Z][a-z]{2}|[A-Z])\d{1,4}(?:[A-Z][a-z]{2}|[A-Z])\b"
 )
 INCREASE_RE = re.compile(
     r"\b(?:increase[sd]?|increasing|improve[sd]?|improvement|enhance[sd]?|higher|greater|"
@@ -59,23 +71,7 @@ NO_CHANGE_RE = re.compile(
     r"\b(?:no\s+(?:significant\s+)?(?:change|effect|difference)|unchanged|not\s+(?:improved|increased|reduced))\b",
     re.IGNORECASE,
 )
-GENERIC_ENTITY_TERMS = {
-    "activity",
-    "assay",
-    "condition",
-    "enzyme",
-    "evidence",
-    "fact",
-    "figure",
-    "kinetics",
-    "metric",
-    "page",
-    "paper",
-    "protein",
-    "substrate",
-    "table",
-    "variant",
-}
+GENERIC_ENTITY_TERMS = {"condition", "evidence", "fact", "figure", "metric", "page", "paper", "table"}
 EVIDENCE_SCHEMA_VERSION = 2
 SEARCH_INDEX_VERSION = 1
 EVIDENCE_STATUSES = {"active", "stale", "retracted", "superseded"}
@@ -148,15 +144,6 @@ def _fingerprint(value: Any) -> str:
 
 def _graph_node_id(node_type: str, label: Any) -> str:
     return f"{node_type}:{_fingerprint(label)}"
-
-
-def _classify_entity(value: str) -> str:
-    text = _clean_string(value)
-    if MUTATION_ENTITY_RE.search(text):
-        return "mutation"
-    if METRIC_ENTITY_RE.search(text):
-        return "metric"
-    return "entity"
 
 
 def _normalize_entity(value: Any) -> str:
@@ -439,11 +426,12 @@ def _claim_observations(records: Iterable[EvidenceRecord]) -> list[dict[str, Any
     observations: list[dict[str, Any]] = []
     for record in records:
         claims = record.claims or ([record.content] if record.content else [])
-        normalized_entities = [
-            _normalize_entity(entity)
-            for entity in record.entities
-            if _normalize_entity(entity) and _normalize_entity(entity) not in GENERIC_ENTITY_TERMS
-        ]
+        terms, matchers = evidence_profile(record)
+        normalized_entities = [key for entity in record.entities
+                               if (key := _normalize_entity(entity)) and key not in GENERIC_ENTITY_TERMS
+                               and key not in terms]
+        typed = {key for entity in record.entities if (key := _normalize_entity(entity))
+                 and entity_label(_clean_string(entity), matchers) != "entity"}
         for claim in claims:
             claim_text = _clean_string(claim)
             polarity = _claim_polarity(claim_text)
@@ -464,6 +452,7 @@ def _claim_observations(records: Iterable[EvidenceRecord]) -> list[dict[str, Any
                     "claim_node_id": _graph_node_id("claim", claim_text),
                     "polarity": polarity,
                     "entities": sorted(set(claim_entities)),
+                    "typed": typed,
                     "source_id": record.source_id,
                     "locator": record.locator,
                 }
@@ -485,10 +474,7 @@ def _detect_conflicts(records: Iterable[EvidenceRecord]) -> list[dict[str, Any]]
         shared_entities = sorted(set(left.get("entities") or []) & set(right.get("entities") or []))
         if not shared_entities:
             continue
-        if len(shared_entities) < 2 and not any(
-            METRIC_ENTITY_RE.search(entity) or MUTATION_ENTITY_RE.search(entity)
-            for entity in shared_entities
-        ):
+        if len(shared_entities) < 2 and not (set(shared_entities) & left["typed"] & right["typed"]):
             continue
         key = "|".join(sorted([left_id, right_id]) + shared_entities)
         if key in seen:
@@ -563,6 +549,16 @@ class EvidenceStore:
     def _connect(cls, workdir: Optional[str] = None) -> sqlite3.Connection:
         path = cls.evidence_path(workdir)
         from .. import desktop_scope
+        root = _query_root.get()
+        if root is not None:
+            if not path.is_relative_to(root) or not path.is_file():
+                raise LookupError("当前工作区没有可读证据")
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                desktop_scope.checked(path.with_name(path.name + suffix))
+            connection = sqlite_connect(path.as_uri() + "?mode=ro", uri=True, timeout=2.0, isolation_level=None)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            return connection
         if desktop_scope.managed():
             desktop_scope.checked(path)
             for suffix in ("-wal", "-shm", "-journal"):
@@ -1015,7 +1011,10 @@ class EvidenceStore:
         previous = connection.execute(
             "SELECT evidence_id,payload_json FROM evidence_records WHERE evidence_id=?", (record.evidence_id,)
         ).fetchone()
-        if previous:
+        if not previous:
+            if hasattr(connection, "__dict__") and not getattr(connection, "_research_changed", None):
+                connection._research_changed = "knowledge"
+        else:
             before = cls._record_from_row(previous)
             record.created_at = before.created_at or record.created_at
             if (not record.embedding and record.content_hash == before.content_hash
@@ -1029,6 +1028,8 @@ class EvidenceStore:
                     record.metadata[key] = before.metadata[key]
             old, new = before.source_version, record.source_version
             if old != new or before.status != record.status:
+                if hasattr(connection, "__dict__") and (before.content_hash != record.content_hash or before.status != record.status):
+                    connection._research_changed = "knowledge" if record.status == "active" else "invalidation"
                 prior = {"title": before.title, "locator": before.locator, "content": before.content,
                          "source_id": before.source_id, "citations": before.citations}
                 connection.execute(
@@ -1093,6 +1094,13 @@ class EvidenceStore:
             return [cls._record_from_row(row) for row in rows]
 
     @classmethod
+    def _publish_change(cls, connection, workdir):
+        kind = getattr(connection, "_research_changed", None)
+        if kind:
+            from ..research import wake
+            wake.emit(kind, workdir=workdir or os.environ.get("TCODE_WORKDIR"))
+
+    @classmethod
     def save(cls, records: list[EvidenceRecord], workdir: Optional[str] = None) -> None:
         candidates = cls._prepare_records(
             [record for record in records if record.evidence_id and record.content],
@@ -1104,10 +1112,13 @@ class EvidenceStore:
             connection.execute("CREATE TEMP TABLE retained_ids(id TEXT PRIMARY KEY)")
             connection.executemany("INSERT OR IGNORE INTO retained_ids VALUES(?)",
                                    [(item.evidence_id,) for item in candidates])
-            connection.execute("DELETE FROM evidence_records WHERE evidence_id NOT IN (SELECT id FROM retained_ids)")
+            deleted = connection.execute("DELETE FROM evidence_records WHERE evidence_id NOT IN (SELECT id FROM retained_ids)").rowcount
+            if deleted:
+                connection._research_changed = "invalidation"
             for record in candidates:
                 cls._write_record(connection, record)
             connection.execute("COMMIT")
+            cls._publish_change(connection, workdir)
         except Exception:
             connection.execute("ROLLBACK")
             raise
@@ -1130,6 +1141,7 @@ class EvidenceStore:
                 record.evidence_id = f"ev-{uuid.uuid4().hex[:12]}"
             cls._write_record(connection, record)
             connection.execute("COMMIT")
+            cls._publish_change(connection, workdir)
             return record
         except Exception:
             connection.execute("ROLLBACK")
@@ -1148,6 +1160,7 @@ class EvidenceStore:
             record.updated_at = now
             cls._write_record(connection, record)
             connection.execute("COMMIT")
+            cls._publish_change(connection, workdir)
             return record
         except Exception:
             connection.execute("ROLLBACK")
@@ -1179,6 +1192,7 @@ class EvidenceStore:
                 record.updated_at = now
                 cls._write_record(connection, record)
             connection.execute("COMMIT")
+            cls._publish_change(connection, workdir)
             return candidates
         except Exception:
             connection.execute("ROLLBACK")
@@ -1208,6 +1222,9 @@ class EvidenceStore:
             except Exception:
                 connection.execute("ROLLBACK")
                 raise
+        if count:
+            from ..research import wake
+            wake.emit("invalidation", workdir=workdir or os.environ.get("TCODE_WORKDIR"))
         return count if keep_bookmarks else len(ids)
 
     @classmethod
@@ -1369,23 +1386,33 @@ class EvidenceStore:
                 (json.dumps(ids),))]
 
     @classmethod
-    def bookmark_many(cls, sources: dict[str, str], *, workdir) -> list[str]:
-        """Pin exactly the shown versions, all or none. Never update a source."""
+    def bookmark_many(cls, sources: dict[str, str], *, workdir, snapshots=()) -> list[str]:
+        """Pin shown versions atomically; optional new excerpts never replace a source."""
         if not 1 <= len(sources) <= 50:
             raise ValueError("每次可收藏 1–50 条证据。")
+        excerpts = cls._prepare_records(snapshots, workdir, embed=False) if snapshots else []
+        versions = dict(sources)
         with cls._open(workdir) as db:
             db.execute("BEGIN IMMEDIATE")
+            for excerpt in excerpts:
+                if (excerpt.evidence_id not in sources or excerpt.status != "active"
+                        or excerpt.metadata.get("source_version") != sources[excerpt.evidence_id]):
+                    raise ValueError("来源已变化，请刷新后再收藏。")
+                if not db.execute("SELECT 1 FROM evidence_records WHERE evidence_id=?",
+                                  (excerpt.evidence_id,)).fetchone():
+                    cls._write_record(db, excerpt)
+                versions[excerpt.evidence_id] = excerpt.source_version
             rows = db.execute("SELECT evidence_id,payload_json FROM evidence_records WHERE evidence_id IN "
                               "(SELECT value FROM json_each(?))", (json.dumps(list(sources)),)).fetchall()
             for row in rows:
                 record = cls._record_from_row(row)
-                if record.status != "active" or sources.get(record.evidence_id) != record.source_version:
+                if record.status != "active" or versions.get(record.evidence_id) != record.source_version:
                     raise ValueError("来源已变化，请刷新后再收藏。")
             if len(rows) != len(sources):
                 raise ValueError("来源已缺失，请刷新后再收藏。")
             now = _utc_now()
             db.executemany("INSERT OR IGNORE INTO evidence_bookmarks(evidence_id,saved_at,source_version) VALUES(?,?,?)",
-                           [(eid, now, version) for eid, version in sources.items()])
+                           [(eid, now, version) for eid, version in versions.items()])
             db.commit()
         return list(sources)
 
@@ -1499,6 +1526,7 @@ class EvidenceStore:
                 record.updated_at = _utc_now()
                 cls._write_record(connection, record, actor=actor, reason=reason, lifecycle=True)
             connection.commit()
+            cls._publish_change(connection, workdir)
             return record
 
     @staticmethod
@@ -1727,8 +1755,9 @@ class EvidenceStore:
                 )
 
             entity_nodes: list[str] = []
+            _, matchers = evidence_profile(record) if include_semantic_hints else (None, ())
             for entity in record.entities if include_semantic_hints else []:
-                entity_type = _classify_entity(entity)
+                entity_type = entity_label(_clean_string(entity), matchers)
                 entity_node_id = _graph_node_id(entity_type, entity)
                 entity_nodes.append(entity_node_id)
                 cls._add_graph_node(
@@ -2390,6 +2419,9 @@ class EvidenceStore:
                 [*parameters, candidate_limit],
             )
             filtered = [cls._record_from_row(row) for row in rows]
+            if _query_root.get() is not None:
+                # No index repair, personalization, vector query or fallback embeddings.
+                return filtered[:safe_limit]
             selective = bool(required_tags or required_entities or kind or source_type or stage_id or workflow_run_id or allowed_ids is not None)
             eligible = None
             if selective and query_text and vector_path and os.getenv('TCODE_EVIDENCE_SEMANTIC_SEARCH', '1') != '0':

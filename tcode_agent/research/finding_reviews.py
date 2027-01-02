@@ -18,6 +18,41 @@ from .models import canonical_json, sha256_text, utc_now_iso
 from .store import ResearchEventStore
 
 
+def add_review_advisories(findings, *, tenant_id, user_id, workspace_id, workdir, settings=None):
+    """Annotate displayed copies. Acknowledging comments never revises the finding."""
+    selected = {(item["research_id"], item["finding_id"], item["current_revision"]): item
+                for item in findings if item.get("status") in {"active", "context_limited"}}
+    if not selected:
+        return
+    db = ResearchEventStore.read_connection(workdir, settings=settings)
+    if db is None:
+        return
+    with closing(db):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_finding_reviews'").fetchone():
+            return  # Older read-only journals have no review log.
+        # A new decision supersedes only the same source. Never export a review
+        # ID, source excerpt, comment, reviewer or acknowledgement.
+        ids = [key[1] for key in selected]
+        for offset in range(0, len(ids), 500):
+            chunk = ids[offset:offset + 500]
+            rows = db.execute(
+                "SELECT research_id, finding_id, finding_revision, decision FROM research_finding_reviews "
+                "WHERE sequence IN (SELECT MAX(sequence) FROM research_finding_reviews "
+                "WHERE tenant_id=? AND user_id=? AND workspace_id=? "
+                f"AND finding_id IN ({','.join('?' for _ in chunk)}) GROUP BY research_id, finding_id, source_key) "
+                "AND decision IN ('revise','defer')",
+                (tenant_id, user_id, workspace_id, *chunk),
+            )
+            for project, finding, revision, decision in rows:
+                item = selected.get((project, finding, revision))
+                if item is not None and item.get("review_advisory") != "revise":
+                    item["review_advisory"] = decision
+
+
+def review_advisory_count(findings):
+    return sum(1 for item in findings if isinstance(item, dict) and item.get("review_advisory") in ("revise", "defer"))
+
+
 class ReviewConflict(ValueError):
     """One of the records displayed to the reviewer is no longer current."""
 
@@ -148,9 +183,17 @@ class FindingReviews:
             sources = list(self._batches(db).values())
             rows = db.execute(
                 f"SELECT review_id, finding_id, finding_revision, statement_excerpt, source_key, source_title, "
-                f"source_version, source_locator, relation, decision, reason, created_at "
+                f"source_version, source_locator, relation, decision, reason, created_at, follow_up_json "
                 f"FROM research_finding_reviews WHERE {_SCOPE} ORDER BY sequence DESC", self.scope)
             reviews = [dict(row) for row in rows]
+            for review in reviews:
+                state = json.loads(review.pop("follow_up_json"))
+                if state:
+                    review["follow_up"] = {k: state[k] for k in ("session_id", "total", "done", "closed")}
+            from .decision_store import DecisionStore
+            from .provenance import finding_impacts
+            impacts = finding_impacts(db, DecisionStore(tenant_id=self.scope[0], user_id=self.scope[1],
+                                      workspace_id=self.scope[2], research_id=self.research_id, workdir=self.workdir))
         # Do not read every PDF when opening a conclusion. Use the ledger's
         # file metadata cache only for previously reviewed sources. The dialog
         # resolves the selected source again before accepting any judgement.
@@ -172,7 +215,7 @@ class FindingReviews:
                     "locator": record.locator, "version": record.source_version, "status": status, "notice": notice,
                 })
         return {
-            "sources": sources, "reviews": reviews,
+            "sources": sources, "reviews": reviews, **({"impacts": impacts} if impacts else {}),
             "read_only": self.project.status == "archived" or not self.manager.settings.knowledge_links_active,
         }
 
@@ -185,7 +228,9 @@ class FindingReviews:
             identifier = key.removeprefix("evidence:")
             if identifier in self._evidence_ids(db):
                 reader = HypothesisMap(**self.manager.owner, workdir=self.workdir, settings=self.manager.settings)
-                item = reader.source("evidence", identifier)
+                # The list may use cached metadata. Re-read the original only
+                # for the selected source, before exposing or acting on a row.
+                item = reader.source("evidence", identifier, verify_assets=True)
                 return {
                     "key": key, "kind": "evidence", "status": item["status"], "title": item["title"],
                     "version": item.get("source_version", ""), "locator": item["locator"],
@@ -198,8 +243,21 @@ class FindingReviews:
         with closing(self._connect()) as db:
             return self._source(db, key)
 
+    def require_current_source(self, db, source):
+        """Recheck the scoped identity while holding the journal write lock."""
+        source_key = source["key"]
+        if source["kind"] == "batch":
+            current = self._batches(db, source_key).get(source_key)
+            version = current["version"] if current and current["status"] == "active" else None
+        else:
+            key = source_key.removeprefix("evidence:")
+            current = EvidenceStore.get(key, workdir=self.workdir) if key in self._evidence_ids(db) else None
+            version = current.source_version if current and current.status == "active" else None
+        if not version or version != source["version"]:
+            raise ReviewConflict("来源已更正或失效，请重新核对")
+
     def record(self, finding_id, *, finding_revision, statement_excerpt, source_key, source_version,
-               relation, decision, reason, expected_review_id=""):
+               relation, decision, reason, expected_review_id="", request_session_id="", source_line=0):
         if self.project.status == "archived" or not self.manager.settings.knowledge_links_active:
             raise ReviewConflict("课题已归档或未启用知识关联")
         excerpt = statement_excerpt.strip()
@@ -212,6 +270,12 @@ class FindingReviews:
             raise ReviewConflict("来源已更正或失效，请重新核对")
         if not source["content"].strip():
             raise ValueError("来源没有可核对的正文")
+        follow_up = {}
+        if request_session_id:
+            from .finding_feedback import start_follow_up
+            if decision not in {"revise", "defer"}:
+                raise ValueError("仅建议修订或待补充材料可发起退修")
+            follow_up = start_follow_up(self, request_session_id, source, source_line)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             project = db.execute(f"SELECT status FROM research_projects WHERE {_SCOPE}", self.scope).fetchone()
@@ -224,15 +288,7 @@ class FindingReviews:
                 raise LookupError("结论不属于当前课题")
             if finding["current_revision"] != finding_revision or excerpt not in finding["statement"]:
                 raise ReviewConflict("结论版本或原句已变化，请重新核对")
-            if source["kind"] == "batch":
-                current = self._batches(db, source_key).get(source_key)
-                valid = current and current["version"] == source_version and current["status"] == "active"
-            else:
-                key = source_key.removeprefix("evidence:")
-                current = EvidenceStore.get(key, workdir=self.workdir) if key in self._evidence_ids(db) else None
-                valid = current and current.source_version == source_version and current.status == "active"
-            if not valid:
-                raise ReviewConflict("来源已更正或失效，请重新核对")
+            self.require_current_source(db, source)
             last = db.execute(
                 f"SELECT review_id FROM research_finding_reviews WHERE {_SCOPE} AND finding_id=? AND source_key=? "
                 "ORDER BY sequence DESC LIMIT 1", (*self.scope, finding_id, source_key)).fetchone()
@@ -242,8 +298,9 @@ class FindingReviews:
             db.execute(
                 "INSERT INTO research_finding_reviews (review_id, tenant_id, user_id, workspace_id, research_id, "
                 "finding_id, finding_revision, statement_excerpt, source_key, source_title, source_version, "
-                "source_locator, relation, decision, reason, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "source_locator, relation, decision, reason, created_at, follow_up_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (review_id, *self.scope, finding_id, finding_revision, excerpt, source_key, source["title"],
-                 source_version, source["locator"], relation, decision, reason.strip(), utc_now_iso()),
+                 source_version, source["locator"], relation, decision, reason.strip(), utc_now_iso(), canonical_json(follow_up)),
             )
         return {"review_id": review_id}

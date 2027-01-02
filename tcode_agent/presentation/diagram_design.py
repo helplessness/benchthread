@@ -10,6 +10,8 @@ import re
 import unicodedata
 from xml.etree import ElementTree as ET
 
+from .visual_intent import suggested_visual
+
 
 TYPES = {
     "structure": ("组成示意图", "canvas", "保持对象比例；部件用短名称标注，长说明放入可点击部件。"),
@@ -20,11 +22,16 @@ TYPES = {
     "comparison": ("对比表", "intelligent_page", "用卡片中的对应属性或 HTML 表格比较；只有关系结构改变时才画前后地图。"),
     "bar": ("柱状图", "intelligent_page", "比较类别数量；标明单位，提供数据表，只使用已知值或明确标注的示例值。"),
     "line": ("折线图", "intelligent_page", "展示连续时间趋势；标明时间、单位和缺失值，不把无序类别连成趋势。"),
+    "model": ("参数试算", "intelligent_page", "用一个 model 板块。参数范围、单位和计算关系来自题目，给出有意义的默认值。"),
+    "scatter": ("散点图", "intelligent_page", "用数值横轴和纵轴展示成对观测值。每点传入 label、x、value，标明 x_label 和纵轴 unit。"),
+    "custom_chart": ("自定义图表", "intelligent_page", "遵循指定图形，用独立的 visualize 板块组合内联 SVG、可读数值和本地控件。"),
+    "custom_model": ("联动试算", "intelligent_page", "用一个 visualize 板块联动选择、参数和数值。类别切换用 select，数值调节用 range，按题意计算。"),
     "page": ("组合交互页面", "intelligent_page", "用少量图表、卡片、步骤和真实按钮组合；复用页面主题变量与本地交互。"),
 }
 
 # Layout only: colors, materials and corner treatment still belong to the user's style.
 LAYOUTS = {
+    "model": "让滑块和变化的结果紧邻。盈亏、阈值等状态可用 threshold 标明，单位与结果一起展示。",
     "structure": "主体占绘图区约三分之二，保持真实比例；注释放在两侧对齐的短标签列，指引线避开主体关键细节；说明留给点击详情。",
     "tree": "根节点居中；每层共用基线，同层节点按标签宽度加内边距定宽；先计算叶节点总宽，再定位父节点；空间不足改纵向或拆分详情。",
     "flowchart": "默认从上到下；步骤同宽、同层对齐，判断用菱形、起止用圆角形；分支逐条标明条件，回流走外侧独立通道，不穿过无关节点。",
@@ -33,6 +40,9 @@ LAYOUTS = {
     "comparison": "共用属性行与单位，名称列固定；长内容换行、表头清晰；窄窗口使用对应属性卡片或可横滚表格，不把文字缩小。",
     "bar": "共享零基线与刻度；类别标签长时优先横向条形；单位写在轴或值旁，保留数值表；不要用装饰性三维或颜色改变数值含义。",
     "line": "共享坐标轴和单位；缺失数据断开；优先在线尾标记系列，拥挤时改图外图例；给极值标签留边距。",
+    "scatter": "按两个变量的实际数值定位，使用短标签区分观测对象。相关性本身不能说明因果。",
+    "custom_chart": "保留刻度、单位和可读的数值。点击区域提供标签和键盘操作，配色之外也要能区分类别；占比注明分母。",
+    "custom_model": "为每个控件提供标签和当前值，结果紧邻控件。交代公式、单位和适用条件。使用宿主主题和响应式布局。",
     "page": "先主图后解释与操作；参数靠近受影响的图，局部操作就近放置；使用响应式网格，窄窗口单列；说明默认简短，长内容可展开。",
 }
 
@@ -59,16 +69,24 @@ def recommend_diagram(request: str) -> dict:
         ("timeline", ("时间线", "时间轴", "timeline")),
         ("relationship", ("关系图", "证据地图", "假说地图", "relationship graph")),
         ("bar", ("柱状图", "条形图", "bar chart")),
-        ("line", ("折线图", "line chart")),
+        ("line", ("折线图", "趋势图", "line chart")),
+        ("scatter", ("散点图", "scatter plot", "scatterplot")),
+        ("custom_chart", ("饼图", "环形图", "热力图", "雷达图", "箱线图", "直方图", "面积图",
+                          "pie chart", "donut chart", "doughnut chart", "heatmap", "radar chart",
+                          "box plot", "histogram", "area chart")),
         ("comparison", ("对比表", "比较表", "表格", "comparison table")),
     )
     kind = next((kind for kind, words in explicit if any(w in text for w in words)), "")
     reason = "优先采用用户明确指定的图形类型。"
     if not kind:
+        kind = suggested_visual(text)
+        reason = "按问题中需要比较、调整或追踪的内容推荐，用户指定的表达方式优先。"
+    if not kind:
         rules = (
-            ("page", ("按钮", "卡片", "交互页面", "dashboard", "参数联动", "滑块", "试算")),
+            ("page", ("按钮", "卡片", "交互页面", "仪表盘", "看板", "dashboard", "参数联动", "滑块", "试算",
+                      "交互式模拟", "交互动画", "交互式动画", "interactive animation", "interactive simulation")),
             ("timeline", ("发展历程", "按时间", "时间顺序", "里程碑")),
-            ("line", ("趋势", "随时间", "逐月", "逐年", "trend")),
+            ("line", ("趋势", "走势", "拐点", "反超", "波动", "随时间", "逐月", "逐年", "trend")),
             ("tree", ("层级", "父子", "分类体系", "hierarchy")),
             ("flowchart", ("步骤", "流程", "如何处理", "操作顺序", "workflow")),
             ("relationship", ("关系", "支持证据", "反证", "依赖", "关联")),

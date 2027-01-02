@@ -46,7 +46,7 @@ class HypothesisMap:
         except (ValueError, OSError):
             return record, digest, False
 
-    def source(self, kind, object_id):
+    def source(self, kind, object_id, *, verify_assets=False):
         """Resolve current source; unavailable originals are never reconstructed."""
         data = {"object_type": kind, "object_id": object_id, "title": "来源（名称暂不可用）", "status": "missing", "content": "", "locator": "", "content_hash": ""}
         if kind == "evidence" and not object_id.startswith("event:"):
@@ -56,9 +56,10 @@ class HypothesisMap:
                 from .. import desktop_scope
                 if desktop_scope.managed() and item.metadata.get("desktop_owner") != desktop_scope.scope(self.workdir):
                     raise LookupError("来源不可用")
-                assets = check_assets(item, workdir=self.workdir, verify=desktop_scope.managed())
+                assets = check_assets(item, workdir=self.workdir, verify=verify_assets or desktop_scope.managed())
                 codes = {issue['code'] for issue in assets['issues']}
-                original_missing = bool(codes & {'asset_missing', 'asset_unreadable', 'asset_outside_workspace', 'asset_hash_mismatch'})
+                original_missing = bool(codes & {'asset_missing', 'asset_unreadable', 'asset_outside_workspace',
+                                                 'asset_hash_mismatch', 'asset_changed_during_check'})
                 data.update(title=item.title or "未命名证据", source_version=item.source_version, content=item.content[:20000], locator=item.locator, status=item.status, content_hash=item.content_hash, source_type=item.source_type,
                             source_status=item.status, content_truncated=len(item.content) > 20000,
                             original_available=False if original_missing else True if assets['checked_file_count'] else None,

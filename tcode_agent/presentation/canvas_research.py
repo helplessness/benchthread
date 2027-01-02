@@ -38,7 +38,7 @@ class PageSnapshot(BaseModel):
 
 
 def store_for(session, kind="canvas"):
-    return (PageStore if kind == "page" else CanvasStore)(session.workdir, **decision_owner(session))
+    return (PageStore if kind == "page" else CanvasStore)(session.workdir, session_id=session.id, **decision_owner(session))
 
 
 def read_value(session, identifier, revision="", kind="canvas"):

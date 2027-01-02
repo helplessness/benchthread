@@ -52,6 +52,8 @@ def main() -> int:
 
     workdir = Path(args.workdir).expanduser().resolve()
     dataset = _resolve(args.dataset, workdir=workdir)
+    if not dataset.is_file():
+        parser.error(f"dataset unavailable: {dataset}. Specify a JSONL file with --dataset.")
     run_dataset = (
         _filtered_dataset(dataset, approach=args.approach, subject=args.subject)
         if args.approach != "all" or args.subject != "all"

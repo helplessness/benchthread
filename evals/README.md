@@ -125,13 +125,14 @@ python3 evals/run_proteingym_ranking_eval.py \
 Use `--regenerate` if you want to recreate the ranking dataset from the parquet
 with different values such as `--num-tasks`, `--candidate-count`, or `--top-k`.
 
-Generic team orchestration evals use:
+Team orchestration requires a local JSONL dataset. The public checkout includes an offline smoke test in [Running existing fixtures](#running-existing-fixtures).
 
 ```bash
 cd /path/to/tcode
 
-# Smoke test for subagent routing metrics; no real model call.
+# Test routing metrics with a local fixture.
 python3 evals/run_team_orchestration_eval.py \
+  --dataset evals/datasets/team_orchestration_smoke.jsonl \
   --adapter fixture \
   --agent fixture \
   --max-tasks 2
@@ -157,7 +158,7 @@ Team tasks may define `expected_subagents`, `forbidden_subagents`,
 `subagent_f1`, `forbidden_subagent_pass`, and `verifier_used` in addition to
 normal output/domain metrics.
 
-General capability evals use:
+General capability evals also require a local dataset. Pass its path with `--dataset`.
 
 ```bash
 cd /path/to/tcode

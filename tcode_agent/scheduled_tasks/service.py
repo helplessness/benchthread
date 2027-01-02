@@ -41,7 +41,14 @@ class ScheduledTaskService:
         self._loop_task: asyncio.Task | None = None
         self._inflight: set[asyncio.Task] = set()
         self._semaphore = asyncio.Semaphore(self.max_concurrency)
+        self._research_tick = None
+        self._research_task = None
+        self._research_schedule = None
         self._stopping = False
+
+    def set_research_tick(self, callback, schedule=None) -> None:
+        self._research_tick = callback
+        self._research_schedule = schedule
 
     def set_executor(self, executor: TaskExecutor) -> None:
         self._executor = executor
@@ -68,6 +75,13 @@ class ScheduledTaskService:
         self._loop_task = asyncio.create_task(
             self._run_loop(), name="tcode-scheduled-task-loop"
         )
+        if self._research_tick:
+            self._research_task = asyncio.create_task(self._research_tick(), name="tcode-research-startup")
+            self._track(self._research_task)
+            if self._research_schedule:
+                self._track(asyncio.create_task(
+                    self._research_schedule(self._research_task), name="tcode-research-schedule"
+                ))
 
     async def stop(self) -> None:
         self._stopping = True
@@ -86,7 +100,19 @@ class ScheduledTaskService:
         self._inflight.clear()
 
     async def _run_loop(self) -> None:
+        # Some hosts suspend the monotonic clock during sleep. A long asyncio
+        # timer can then remain asleep well past a wall-clock deadline. Reuse
+        # the ordinary tick solely to signal a jump, without polling research.
+        loop = asyncio.get_running_loop()
+        offset = None
         while not self._stopping:
+            if self._research_schedule:
+                current = time.time() - loop.time()
+                if offset is not None and abs(current - offset) > 5:
+                    from ..research import wake
+
+                    wake.emit("clock_change")
+                offset = current
             try:
                 await self.run_due_once()
             except sqlite3.OperationalError:

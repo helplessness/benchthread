@@ -89,11 +89,11 @@ def revoke_binding(manager, data: dict) -> None:
 def notification_text(row: dict) -> str:
     # Do not send raw errors, tool traces, instructions or local file paths to IM.
     body = {
-        "task_failed": "执行失败，请在 TCode 的执行记录中查看原因。",
-        "task_uncertain": "本次结果尚未确认，请在 TCode 的执行记录中核对。",
-        "task_blocked": "任务受阻，请在 TCode 的执行记录中查看原因。",
-        "task_partial": "任务仅部分完成，请在 TCode 的执行记录中核对。",
-        "task_interrupted": "执行中断，未自动重跑。请先在 TCode 核对本次执行记录。",
+        "task_failed": "执行失败，请在 BenchThread 的执行记录中查看原因。",
+        "task_uncertain": "本次结果尚未确认，请在 BenchThread 的执行记录中核对。",
+        "task_blocked": "任务受阻，请在 BenchThread 的执行记录中查看原因。",
+        "task_partial": "任务仅部分完成，请在 BenchThread 的执行记录中核对。",
+        "task_interrupted": "执行中断，未自动重跑。请先在 BenchThread 核对本次执行记录。",
     }.get(row["kind"], row["content"])
     reason = {"first": "首次检查", "changed": "检查结果有变化",
               "no_comparison": "无法可靠比较"}.get(row["notification_reason"])
@@ -105,7 +105,7 @@ def notification_text(row: dict) -> str:
                   r"""\s*[:=]\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)""", "[已隐藏]", text)
     text = re.sub(r'(?i)(?:[a-z]:[\\/]|/(?:Users|home|private|tmp|var)/)[^\s，。；]+', "[本地路径]", text)
     text = re.sub(r'(?i)(?:/bind\s+|sk-)[a-z0-9_-]{8,}', "[已隐藏]", text)
-    return text if len(text) <= 1800 else text[:1760].rstrip() + "\n…请在 TCode 查看完整结果。"
+    return text if len(text) <= 1800 else text[:1760].rstrip() + "\n…请在 BenchThread 查看完整结果。"
 
 
 class ScheduledDelivery:

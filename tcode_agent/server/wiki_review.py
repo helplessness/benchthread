@@ -703,7 +703,7 @@ async def _measurement_review(store, batch):
 
 async def _review_json(store, instruction, batch, max_tokens):
     from ..providers import ChatMessage, create_provider
-    from ..providers.openai import OpenAIProvider
+    from ..providers.request_options import short_json_options
     from ..runtime.model_calls import append_model_call, background_call_scope, finish_model_call, new_model_call
 
     provider = create_provider(workdir=str(store.workdir), single_attempt=True)
@@ -722,18 +722,7 @@ async def _review_json(store, instruction, batch, max_tokens):
     try:
         if call:
             await record(call)
-        options = {"allow_protocol_fallback": False} if isinstance(provider, OpenAIProvider) else {}
-        # Short, tool-free JSON decisions have a bounded answer budget. Avoid
-        # spending the entire allowance on reasoning without returning JSON.
-        model = str(getattr(provider, "_model", "")).lower().rsplit("/", 1)[-1]
-        if isinstance(provider, OpenAIProvider) and model.startswith("deepseek-v4-"):
-            if provider._configured_api_mode() == "responses":
-                options["reasoning_effort"] = "low"
-            else:
-                # Like the outcome validator, keep this bounded call on Chat.
-                # An auto-selected Responses endpoint may drop thinking controls.
-                options.update(api_mode="chat", response_format={"type": "json_object"},
-                               extra_body={"thinking": {"type": "disabled"}})
+        options = short_json_options(provider)
         result = await provider.chat(
             [ChatMessage("system", instruction),
              ChatMessage("user", json.dumps(batch, ensure_ascii=False, separators=(",", ":")))],

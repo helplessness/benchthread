@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +13,6 @@ from .human_confirmation import ensure_workflow_confirmation_review
 from .markers import strip_workflow_markers
 from .models import STAGE_RESULT_SUMMARY_MAX_CHARS, WorkflowCandidate, WorkflowRun, WorkflowStageTemplate, WorkflowTemplate
 from .validation import (
-    declared_review_decisions,
     WorkflowValidationReport,
     normalize_stage_output_response,
     validate_stage_output,
@@ -110,12 +108,10 @@ def _finish_stage_validation(
     )
     validation_payload = validation.to_dict()
     if stage.review_gate:
-        # 明确的业务审核结论用于诊断；缺少审核字段仍属于输出合同问题。
-        choices = declared_review_decisions(stage)
-        pattern = "|".join(re.escape(value) for value in sorted(choices, key=len, reverse=True))
-        match = re.search(r'(?im)^\s*(?:review_decision\s*[:：]\s*|["\']review_decision["\']\s*:\s*["\'])?(' + pattern + r')\b', response)
-        decision = match.group(1).upper() if match else ""
-        if decision in choices:
+        # The validator is authoritative, including a template-defined decision enum.
+        decision = next((item.evidence["decision"] for item in validation.checks
+                         if item.validator == "review_decision" and item.ok and item.evidence.get("decision")), "")
+        if decision:
             metadata["review_decision"] = decision
             if not validation.ok:
                 from .diagnostics import workflow_diagnostic

@@ -118,7 +118,7 @@ def _regions(chars: list[dict], quote: str, column: int | None = None) -> list[t
     return boxes
 
 
-def highlighted_pdf(path: Path, page_number: int, quote: str, column: int | None = None) -> bytes | None:
+def highlighted_pdf(path: Path | bytes, page_number: int, quote: str, column: int | None = None) -> bytes | None:
     """Return a highlighted copy, or let the caller open the untouched original."""
     if not _slots.acquire(blocking=False):
         return None
@@ -128,9 +128,11 @@ def highlighted_pdf(path: Path, page_number: int, quote: str, column: int | None
         from pypdf.annotations import Highlight
         from pypdf.generic import ArrayObject, FloatObject
 
-        if path.stat().st_size > _MAX_FILE:
+        # A scoped research citation has already been read and verified. Never reopen
+        # a path that may have been replaced while positioning its highlight.
+        if (len(path) if isinstance(path, bytes) else path.stat().st_size) > _MAX_FILE:
             return None
-        with pdfplumber.open(path, pages=[page_number]) as document:
+        with pdfplumber.open(BytesIO(path) if isinstance(path, bytes) else path, pages=[page_number]) as document:
             if not document.pages:
                 return None
             page = document.pages[0]
@@ -139,7 +141,7 @@ def highlighted_pdf(path: Path, page_number: int, quote: str, column: int | None
             boxes = _regions(page.chars, quote, column)
         if not boxes:
             return None
-        writer = PdfWriter(str(path), incremental=True)
+        writer = PdfWriter(BytesIO(path) if isinstance(path, bytes) else str(path), incremental=True)
         points = ArrayObject()
         for left, bottom, right, top in boxes:
             points.extend(FloatObject(n) for n in (left, top, right, top, left, bottom, right, bottom))

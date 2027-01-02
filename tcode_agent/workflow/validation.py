@@ -14,11 +14,61 @@ from .models import WorkflowRun, WorkflowStageTemplate, WorkflowTemplate
 
 def declared_review_decisions(stage, validator=None):
     """审核状态由阶段契约声明；未声明的工作流沿用原有三种状态。"""
+    if validator is None:
+        validator = next((item for item in (getattr(stage, "validators", None) or [])
+                          if item.get("type") == "review_decision" and _validator_enabled(item)), {})
     configured = (validator or {}).get("allowed_decisions") or (
         (stage.output_contract or {}).get("properties", {}).get("review_decision", {}).get("enum"))
     if isinstance(configured, list) and configured and all(isinstance(item, str) and item.strip() for item in configured):
         return tuple(str(item).upper() for item in configured)
     return ("PASS", "REVISE", "ESCALATE")
+
+
+def review_decision(stage, text: str, validator=None) -> str:
+    """Read exactly one declared review field or a standalone decision header."""
+    from .markers import strip_workflow_markers
+
+    text = strip_workflow_markers(text)
+    choices = declared_review_decisions(stage, validator)
+    if not text:
+        return ""
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines[0].strip().lower() not in {"```json", "```"} or lines[-1].strip() != "```":
+            return ""
+        text = "\n".join(lines[1:-1]).strip()
+        if not text.startswith("{"):
+            return ""
+    if text.startswith("{"):
+        def unique(pairs):
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError("Ambiguous review")
+            return result
+        try:
+            obj = json.loads(text, object_pairs_hook=unique)
+        except (ValueError, RecursionError):
+            return ""
+        value = obj.get("review_decision") if isinstance(obj, dict) else None
+        decision = value.strip().upper() if isinstance(value, str) else ""
+        return decision if decision in choices else ""
+
+    # Legacy Markdown review gates use the first line as the protocol header.
+    # Neither free text, examples nor subsequent contradictory headers pass.
+    decisions = []
+    for index, line in enumerate(text.splitlines()):
+        key, separator, value = line.strip().replace("：", ":", 1).partition(":")
+        if separator and key.strip().lower() == "review_decision":
+            token = value.strip().upper()
+            if token not in choices:
+                return ""
+        else:
+            token = line.strip().upper()
+        if token in choices:
+            decisions.append(token)
+        elif index == 0:
+            return ""
+    return decisions[0] if len(decisions) == 1 else ""
 
 
 SUPPORTED_STAGE_VALIDATORS = {
@@ -419,6 +469,10 @@ def normalize_stage_output_response(
         }
 
     canonical = json.dumps(selected, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    for rule in _normalized_validators(stage):
+        if (rule.get("type") == "review_decision"
+                and review_decision(stage, text, rule) != review_decision(stage, canonical, rule)):
+            return text, {"applied": False, "reason": "ambiguous_review_decision"}
     return canonical, {
         "applied": canonical != text,
         "reason": "schema_valid_json_canonicalized",
@@ -839,16 +893,15 @@ def validate_stage_output(
             )
         elif validator_type == "review_decision":
             choices = declared_review_decisions(stage, config)
-            pattern = "|".join(re.escape(value) for value in sorted(choices, key=len, reverse=True))
-            decision_match = re.search(r"\b(" + pattern + r")\b", text, re.IGNORECASE)
-            ok = decision_match is not None
+            decision = review_decision(stage, text, config)
+            ok = bool(decision)
             checks.append(
                 WorkflowValidationCheck(
                     validator=validator_type,
                     ok=ok,
                     code="missing_review_decision" if not ok else "",
                     message="Review decision found." if ok else "Review gate must return one of: " + ", ".join(choices),
-                    evidence={"decision": decision_match.group(1).upper() if decision_match else ""},
+                    evidence={"decision": decision},
                     retryable=True,
                 )
             )

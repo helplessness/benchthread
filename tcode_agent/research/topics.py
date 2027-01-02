@@ -506,6 +506,15 @@ class ResearchTopicEngine:
         self.workdir = workdir
         self.settings = settings or load_research_settings()
 
+    def _explicit_goal(self, event: ResearchEvent) -> bool:
+        if _GOAL_PATTERN.search(_event_text(event)):
+            return True
+        # A user already chose Goal mode. Do not require a particular phrase.
+        # The usual relevance, scope and candidate-confirmation checks still apply.
+        return bool(event.actor_type == "user" and event.source_kind == "session_message"
+                    and event.payload.get("explicit_goal") is True
+                    and self.settings.mode_for(self.owner["tenant_id"], self.owner["user_id"]) == "suggest")
+
     def _write_link(
         self,
         item: _TopicEvent,
@@ -589,7 +598,7 @@ class ResearchTopicEngine:
             _TopicEvent(
                 event=event,
                 tokens=_tokens(event),
-                explicit_goal=bool(_GOAL_PATTERN.search(_event_text(event))),
+                explicit_goal=self._explicit_goal(event),
                 open_action=bool(_OPEN_ACTION_PATTERN.search(_event_text(event))),
                 artifact=_is_artifact(event),
                 tool=_is_tool(event),
@@ -773,7 +782,7 @@ class ResearchTopicEngine:
                 item = _TopicEvent(
                     event=event,
                     tokens=_tokens(event),
-                    explicit_goal=bool(_GOAL_PATTERN.search(_event_text(event))),
+                    explicit_goal=self._explicit_goal(event),
                     open_action=bool(_OPEN_ACTION_PATTERN.search(_event_text(event))),
                     artifact=_is_artifact(event),
                     tool=_is_tool(event),

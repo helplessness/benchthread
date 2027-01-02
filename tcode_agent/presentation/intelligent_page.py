@@ -26,6 +26,7 @@ class Item(StrictModel):
 
 class Point(Item):
     value: float = Field(allow_inf_nan=False, ge=-1e12, le=1e12)
+    x: float | None = Field(default=None, allow_inf_nan=False, ge=-1e12, le=1e12)
 
 
 class Section(StrictModel):
@@ -42,10 +43,17 @@ class Card(Section):
 
 class Chart(Section):
     type: Literal["chart"]
-    chart_type: Literal["bar", "line"] = "bar"
+    chart_type: Literal["bar", "line", "scatter"] = "bar"
+    x_label: str = Field(default="", max_length=80)
     unit: str = Field(default="", max_length=40)
     description: str = Field(default="", max_length=2000)
     points: list[Point] = Field(min_length=1, max_length=50)
+
+    @model_validator(mode="after")
+    def coordinates(self):
+        if any((p.x is not None) != (self.chart_type == "scatter") for p in self.points):
+            raise ValueError("numeric_x_required_only_for_scatter")
+        return self
 
 
 class Steps(Section):
@@ -247,8 +255,7 @@ class Button(Section):
     prompt: str = Field(default="", max_length=2000)
 
 
-class Html(Section):
-    type: Literal["html"]
+class Markup(Section):
     html: str = Field(min_length=1, max_length=60000)
     css: str = Field(default="", max_length=16000)
 
@@ -263,7 +270,18 @@ class Html(Section):
         return validate_css(value)
 
 
-PageSection = Annotated[Card | Chart | Steps | Button | Html | Model, Field(discriminator="type")]
+class Html(Markup):
+    type: Literal["html"]
+
+
+class Visualize(Markup):
+    """Only this explicit section can supply a program to the isolated evaluator."""
+    type: Literal["visualize"]
+    script: str = Field(min_length=1, max_length=32000)
+
+
+PageSection = Annotated[Card | Chart | Steps | Button | Html | Model | Visualize, Field(discriminator="type")]
+InlineVisualization = Literal["chart", "model", "visualize"]
 
 
 class PageDocument(StrictModel):
@@ -271,8 +289,27 @@ class PageDocument(StrictModel):
     description: str = Field(default="", max_length=2000)
     sections: list[PageSection] = Field(min_length=1, max_length=30)
 
+    def inline_visualization(self) -> InlineVisualization | None:
+        """Select a specialized renderer. Other native pages use the full inline reader."""
+        first = self.sections[0]
+        if isinstance(first, Visualize):
+            return "visualize"
+        if isinstance(first, Model) and len(self.sections) == 1:
+            return "model"
+        if not isinstance(first, Chart) or len(self.sections) > 4:
+            return None
+        labels = [(point.label, point.x) for point in first.points]
+        if all(isinstance(s, Chart) and not s.hidden and s.chart_type == first.chart_type
+               and s.unit == first.unit and s.x_label == first.x_label
+               and [(p.label, p.x) for p in s.points] == labels
+               for s in self.sections):
+            return "chart"
+        return None
+
     @model_validator(mode="after")
     def bindings(self):
+        if any(isinstance(s, Visualize) for s in self.sections) and len(self.sections) != 1:
+            raise ValueError("visualize_requires_a_dedicated_page")
         indexed = {s.id: s for s in self.sections}
         if len(indexed) != len(self.sections):
             raise ValueError("duplicate_section_id")
@@ -300,10 +337,13 @@ class PageContentBlock(StrictModel):
     session_id: str = Field(min_length=1, max_length=200)
     title: str = Field(min_length=1, max_length=256)
     fallback: str = Field(max_length=512)
+    inline_visualization: InlineVisualization | None = None
 
 
 def page_block(value: dict) -> dict:
+    inline = value.get("inline_visualization")
     return {"type": "intelligent_page", "schema": "tcode.intelligent-page.v1",
+            **({"inline_visualization": inline} if inline else {}),
             **{k: value[k] for k in ("page_id", "revision_id", "session_id", "title")},
             "fallback": "交互页面：" + value["title"]}
 
@@ -342,12 +382,14 @@ class PageStore(CanvasStore):
     def _page(self, db, page_id):
         row = db.execute("SELECT * FROM intelligent_pages WHERE id=? AND tenant=? AND user=? AND workspace=?",
                          (page_id, *self.owner)).fetchone()
-        if row is None:
+        if row is None or (self.session_id is not None and row["session"] != self.session_id):
             raise CanvasError("page_not_found", 404)
         return row
 
     def save(self, *, session_id: str, document: PageDocument, request_id: str,
              style: str, page_id: str = "", base_revision_id: str = "") -> dict:
+        if self.session_id is not None and session_id != self.session_id:
+            raise CanvasError("page_session_mismatch", 403)
         if style not in {"clay", "manual"} or not session_id or len(session_id) > 200:
             raise CanvasError("invalid_page_metadata")
         source = document.model_dump_json()
@@ -379,11 +421,15 @@ class PageStore(CanvasStore):
             else:
                 db.execute("INSERT INTO intelligent_pages VALUES(?,?,?,?,?,?,?)", (page_id, *self.owner, session_id, revision_id, style))
             result = {"page_id": page_id, "revision_id": revision_id, "title": document.title, "session_id": session_id}
+            if inline := document.inline_visualization():
+                result["inline_visualization"] = inline
             self._record(db, scope, request_id, payload, result)
             return result
 
     def list_pages(self, session_id: str, title: str = "") -> dict:
         """Return a bounded title directory, never other sessions or full definitions."""
+        if self.session_id is not None and session_id != self.session_id:
+            raise CanvasError("page_session_mismatch", 403)
         with closing(self._connect()) as db:
             rows = db.execute("""SELECT p.id, p.current, r.document, r.created
                 FROM intelligent_pages p JOIN intelligent_page_revisions r ON r.id=p.current
@@ -403,6 +449,7 @@ class PageStore(CanvasStore):
                 raise CanvasError("revision_not_found", 404)
             document = parse_document(row["document"])
             return {"page_id": page_id, "session_id": page["session"], "revision_id": row["id"],
+                    **({"inline_visualization": kind} if (kind := document.inline_visualization()) else {}),
                     "current_revision_id": page["current"], "parent_revision_id": self._visible_parent(db, 'page', page_id, row['parent']),
                     "is_deleted": self._is_deleted(db, 'page', page_id, row['id']),
                     "title": document.title, "document": document.model_dump(), "style": page["style"],

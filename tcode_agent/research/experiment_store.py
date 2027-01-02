@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from . import wake
 from .config import ResearchSettings, load_research_settings
 from .models import canonical_json, utc_now_iso
 from .store import ResearchEventStore
@@ -100,14 +101,11 @@ class ResearchExperiment:
     @classmethod
     def from_row(cls, row: Any) -> "ResearchExperiment":
         values = dict(row)
-        try:
-            values["run_snapshot"] = json.loads(values.pop("run_snapshot_json", "{}") or "{}")
-        except (TypeError, ValueError):
-            values["run_snapshot"] = {}
-        for field, default in (("execution_manifest", {}), ("input_artifacts", []), ("output_artifacts", []), ("metrics", {}),
-                               ("goal_records", [])):
+        for field, default in (("run_snapshot", {}), ("execution_manifest", {}), ("input_artifacts", []),
+                               ("output_artifacts", []), ("metrics", {}), ("goal_records", [])):
             try:
-                values[field] = json.loads(values.pop(f"{field}_json", "") or canonical_json(default))
+                parsed = json.loads(values.pop(f"{field}_json", "") or canonical_json(default))
+                values[field] = parsed if isinstance(parsed, type(default)) else default
             except (TypeError, ValueError):
                 values[field] = default
         return cls(**values)
@@ -122,7 +120,7 @@ class ResearchExperimentStore:
                          visible=None, archive=None) -> dict[str, Any]:
         record = {"name": name, "producer_stage_id": stage_id}
         if isinstance(value, dict):
-            record.update({k: v for k, v in value.items() if k != "archived"})
+            record.update({k: v for k, v in value.items() if k not in {"archived", "prediction_format"}})
             value = value.get("relative_path") or value.get("path")
             if not value:
                 return record
@@ -175,10 +173,22 @@ class ResearchExperimentStore:
         metadata = dict(run.metadata or {})
         execution_workdir = str(metadata.get("execution_workdir") or workdir or "")
         git_state = ResearchExperimentStore.workspace_git_state(execution_workdir)
-        template = WorkflowTemplateRegistry.get(run.template_key, include_disabled=True)
-        template_digest = hashlib.sha256(
-            canonical_json(template.to_dict() if template else {}).encode("utf-8")
-        ).hexdigest() if template else ""
+        # A reproduction must retain the template the user checked, even if a
+        # plugin is upgraded mid-run. Ad hoc experiments keep registry semantics.
+        template = metadata.get("template_snapshot") if metadata.get("created_from") == "research_pack_reproduction" else None
+        if not isinstance(template, dict) or not template:
+            template = WorkflowTemplateRegistry.get(run.template_key, include_disabled=True)
+        return ResearchExperimentStore.snapshot_for_run(run, template, git_state, execution_workdir)
+
+    @staticmethod
+    def template_digest(template) -> str:
+        value = template if isinstance(template, dict) else template.to_dict()
+        return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def snapshot_for_run(run, template, git_state, execution_workdir):
+        metadata = dict(run.metadata or {})
+        template_digest = ResearchExperimentStore.template_digest(template) if template else ""
         return {
             "workflow_run_id": run.run_id,
             "template_key": run.template_key,
@@ -232,32 +242,65 @@ class ResearchExperimentStore:
 
     @classmethod
     def create_hypothesis(cls, *, tenant_id: str, user_id: str, workspace_id: str, research_id: str, statement: str, rationale: str = "", test_plan: str = "", falsification_condition: str = "", evidence_refs: list[str] | None = None, counter_evidence_refs: list[str] | None = None, created_by: str = "", workdir: str | None = None) -> ResearchHypothesis:
-        now = utc_now_iso()
-        hypothesis_id = f"hyp-{uuid.uuid4().hex}"
-        values = (hypothesis_id, tenant_id, user_id, workspace_id, research_id, statement.strip(), rationale.strip(), canonical_json(evidence_refs or []), canonical_json(counter_evidence_refs or []), test_plan.strip(), falsification_condition.strip(), "proposed", 1, created_by, now, now)
         conn = cls._connect(workdir)
         try:
-            cls._ensure_active_project(conn, research_id, (tenant_id, user_id, workspace_id))
-            conn.execute("INSERT INTO research_hypotheses VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values)
-            conn.execute("INSERT INTO research_hypothesis_versions VALUES(?,?,?,?,?,?,?)", (hypothesis_id, 1, statement.strip(), rationale.strip(), test_plan.strip(), falsification_condition.strip(), now))
+            conn.execute("BEGIN IMMEDIATE")
+            scope = (tenant_id, user_id, workspace_id, research_id)
+            cls._ensure_active_project(conn, research_id, scope[:3])
+            hypothesis = cls.insert_hypothesis(
+                conn, scope=scope, statement=statement, rationale=rationale, test_plan=test_plan,
+                falsification_condition=falsification_condition, evidence_refs=evidence_refs,
+                counter_evidence_refs=counter_evidence_refs, created_by=created_by,
+            )
             conn.commit()
-            row = conn.execute("SELECT * FROM research_hypotheses WHERE hypothesis_id=?", (hypothesis_id,)).fetchone()
+            return hypothesis
         finally:
             conn.close()
+
+    @staticmethod
+    def insert_hypothesis(conn, *, scope, statement, rationale, test_plan, falsification_condition,
+                          created_by, evidence_refs=None, counter_evidence_refs=None, status="proposed"):
+        """Insert the first revision in the caller's active project transaction."""
+        now = utc_now_iso()
+        hypothesis_id = f"hyp-{uuid.uuid4().hex}"
+        values = (hypothesis_id, *scope, statement.strip(), rationale.strip(), canonical_json(evidence_refs or []), canonical_json(counter_evidence_refs or []), test_plan.strip(), falsification_condition.strip(), status, 1, created_by, now, now)
+        conn.execute("INSERT INTO research_hypotheses(hypothesis_id,tenant_id,user_id,workspace_id,research_id,"
+                     "statement,rationale,evidence_refs_json,counter_evidence_refs_json,test_plan,"
+                     "falsification_condition,status,revision,created_by,created_at,updated_at) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values)
+        conn.execute("INSERT INTO research_hypothesis_versions(hypothesis_id,revision,statement,rationale,test_plan,falsification_condition,created_at) VALUES(?,?,?,?,?,?,?)", (hypothesis_id, 1, statement.strip(), rationale.strip(), test_plan.strip(), falsification_condition.strip(), now))
+        row = conn.execute("SELECT * FROM research_hypotheses WHERE hypothesis_id=?", (hypothesis_id,)).fetchone()
         return ResearchHypothesis.from_row(row)
+
+    @classmethod
+    def hypothesis_version(cls, hypothesis_id, revision, *, tenant_id, user_id, workspace_id, workdir=None):
+        db = ResearchEventStore.read_connection(workdir)
+        if db is None:
+            raise LookupError("未找到该版本")
+        try:
+            row = db.execute("SELECT v.*,h.research_id FROM research_hypothesis_versions v "
+                             "JOIN research_hypotheses h USING(hypothesis_id) WHERE v.hypothesis_id=? "
+                             "AND v.revision=? AND h.tenant_id=? AND h.user_id=? AND h.workspace_id=?",
+                             (hypothesis_id, revision, tenant_id, user_id, workspace_id)).fetchone()
+            if not row:
+                raise LookupError("未找到该版本")
+            return dict(row)
+        finally:
+            db.close()
 
     @classmethod
     def revise_hypothesis(cls, hypothesis_id: str, *, tenant_id: str, user_id: str, workspace_id: str, statement: str, rationale: str, test_plan: str, falsification_condition: str, workdir: str | None = None) -> ResearchHypothesis:
         now = utc_now_iso()
         conn = cls._connect(workdir)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM research_hypotheses WHERE hypothesis_id=? AND tenant_id=? AND user_id=? AND workspace_id=?", (hypothesis_id, tenant_id, user_id, workspace_id)).fetchone()
             if row is None:
                 raise LookupError("hypothesis not found")
             cls._ensure_active_project(conn, row["research_id"], (tenant_id, user_id, workspace_id))
             revision = int(row["revision"]) + 1
-            conn.execute("UPDATE research_hypotheses SET statement=?,rationale=?,test_plan=?,falsification_condition=?,revision=?,updated_at=? WHERE hypothesis_id=?", (statement.strip(), rationale.strip(), test_plan.strip(), falsification_condition.strip(), revision, now, hypothesis_id))
-            conn.execute("INSERT INTO research_hypothesis_versions VALUES(?,?,?,?,?,?,?)", (hypothesis_id, revision, statement.strip(), rationale.strip(), test_plan.strip(), falsification_condition.strip(), now))
+            conn.execute("UPDATE research_hypotheses SET statement=?,rationale=?,test_plan=?,falsification_condition=?,revision=?,status='proposed',updated_at=? WHERE hypothesis_id=?", (statement.strip(), rationale.strip(), test_plan.strip(), falsification_condition.strip(), revision, now, hypothesis_id))
+            conn.execute("INSERT INTO research_hypothesis_versions(hypothesis_id,revision,statement,rationale,test_plan,falsification_condition,created_at) VALUES(?,?,?,?,?,?,?)", (hypothesis_id, revision, statement.strip(), rationale.strip(), test_plan.strip(), falsification_condition.strip(), now))
             conn.commit()
             updated = conn.execute("SELECT * FROM research_hypotheses WHERE hypothesis_id=?", (hypothesis_id,)).fetchone()
         finally:
@@ -265,15 +308,19 @@ class ResearchExperimentStore:
         return ResearchHypothesis.from_row(updated)
 
     @classmethod
-    def set_hypothesis_status(cls, hypothesis_id: str, status: str, *, tenant_id: str, user_id: str, workspace_id: str, workdir: str | None = None) -> ResearchHypothesis:
+    def set_hypothesis_status(cls, hypothesis_id: str, status: str, *, expected_revision: int | None = None, tenant_id: str, user_id: str, workspace_id: str, workdir: str | None = None) -> ResearchHypothesis:
         if status not in HYPOTHESIS_STATUSES:
             raise ValueError("invalid hypothesis status")
         conn = cls._connect(workdir)
         try:
-            current = conn.execute("SELECT research_id FROM research_hypotheses WHERE hypothesis_id=? AND tenant_id=? AND user_id=? AND workspace_id=?", (hypothesis_id, tenant_id, user_id, workspace_id)).fetchone()
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute("SELECT research_id,revision,status FROM research_hypotheses WHERE hypothesis_id=? AND tenant_id=? AND user_id=? AND workspace_id=?", (hypothesis_id, tenant_id, user_id, workspace_id)).fetchone()
             if current is None:
                 raise LookupError("hypothesis not found")
             cls._ensure_active_project(conn, current["research_id"], (tenant_id, user_id, workspace_id))
+            if (expected_revision is not None and expected_revision != current["revision"]) or (
+                    current["revision"] > 1 and status in {"approved", "testing"} and expected_revision is None):
+                raise ValueError("假说已修订，请核对具体版本后重新批准")
             conn.execute("UPDATE research_hypotheses SET status=?,updated_at=? WHERE hypothesis_id=?", (status, utc_now_iso(), hypothesis_id))
             conn.commit()
             row = conn.execute("SELECT * FROM research_hypotheses WHERE hypothesis_id=?", (hypothesis_id,)).fetchone()
@@ -346,6 +393,10 @@ class ResearchExperimentStore:
                     raise ValueError("parent experiment does not belong to project")
                 if not parent["frozen_at"]:
                     raise ValueError("parent experiment must be completed and frozen before branching")
+                if parent["hypothesis_id"] != hypothesis_id or parent["hypothesis_revision"] != hypothesis["revision"]:
+                    raise ValueError("跨假说或版本请先确认新设计，另建实验并明确选择输入")
+                if parent["decision"] in {"rejected", "merged"}:
+                    raise ValueError("原路线已关闭，请确认新设计并另建实验")
                 inherited_artifacts = json.loads(str(parent["output_artifacts_json"] or "[]"))
             if execution_mode not in {"shared_workspace", "isolated_directory", "git_worktree"}:
                 raise ValueError("invalid experiment execution mode")
@@ -372,16 +423,38 @@ class ResearchExperimentStore:
                         workdir=workdir, expected_version=linked_run.version,
                     )
             snapshot = cls.workflow_run_snapshot(workflow_run_id, workdir)
-            conn.execute(
-                "INSERT INTO research_experiments(experiment_id,tenant_id,user_id,workspace_id,research_id,hypothesis_id,hypothesis_revision,workflow_run_id,parent_experiment_id,source_asset_id,source_experiment_id,title,reason,status,decision,result_summary,run_snapshot_json,execution_mode,execution_workdir,execution_manifest_json,input_artifacts_json,output_artifacts_json,metrics_json,base_commit,result_commit,created_by,created_at,updated_at,frozen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (experiment_id, tenant_id, user_id, workspace_id, research_id, hypothesis_id, int(hypothesis["revision"]), workflow_run_id.strip(), parent_experiment_id, source_asset_id.strip(), source_experiment_id.strip(), title.strip(), reason.strip(), "planned", "", "", canonical_json(snapshot), execution["mode"], execution["workdir"], canonical_json(execution), canonical_json(inputs), "[]", "{}", execution.get("base_commit", ""), "", created_by, now, now, ""),
-            )
-            conn.execute("UPDATE research_hypotheses SET status='testing',updated_at=? WHERE hypothesis_id=? AND status='approved'", (now, hypothesis_id))
+            cls.insert_prepared(
+                conn, scope=(tenant_id, user_id, workspace_id, research_id), experiment_id=experiment_id,
+                hypothesis_id=hypothesis_id, hypothesis_revision=hypothesis["revision"], title=title, reason=reason,
+                parent_experiment_id=parent_experiment_id, source_asset_id=source_asset_id, created_by=created_by,
+                source_experiment_id=source_experiment_id, workflow_run_id=workflow_run_id, execution=execution,
+                snapshot=snapshot, inputs=inputs, now=now)
             conn.commit()
             row = conn.execute("SELECT * FROM research_experiments WHERE experiment_id=?", (experiment_id,)).fetchone()
         finally:
             conn.close()
         return ResearchExperiment.from_row(row)
+
+    @staticmethod
+    def insert_prepared(conn, *, scope, experiment_id, hypothesis_id, hypothesis_revision,
+                        title, reason, parent_experiment_id, source_experiment_id, created_by,
+                        workflow_run_id, execution, snapshot, inputs, now, source_asset_id="", managed=False):
+        """Insert an already validated experiment without committing or changing workflow files."""
+        from .decision_store import insert
+        insert(conn, "research_experiments", scope, experiment_id=experiment_id,
+               hypothesis_id=hypothesis_id, hypothesis_revision=int(hypothesis_revision),
+               workflow_run_id=workflow_run_id.strip(), parent_experiment_id=parent_experiment_id,
+               source_asset_id=source_asset_id.strip(), source_experiment_id=source_experiment_id.strip(),
+               title=title.strip(), reason=reason.strip(), status="planned", decision="", result_summary="",
+               run_snapshot_json=canonical_json(snapshot), execution_mode=execution["mode"],
+               execution_workdir=execution["workdir"], execution_manifest_json=canonical_json(execution),
+               input_artifacts_json=canonical_json(inputs), output_artifacts_json="[]", metrics_json="{}",
+               base_commit=execution.get("base_commit", ""), result_commit="", created_by=created_by,
+               created_at=now, updated_at=now, frozen_at="")
+        # A managed reservation is still revocable. It is not an experiment in progress.
+        if not managed:
+            conn.execute("UPDATE research_hypotheses SET status='testing',updated_at=? "
+                         "WHERE hypothesis_id=? AND status='approved'", (now, hypothesis_id))
 
     @classmethod
     def save_goal_record(cls, experiment_id, *, tenant_id, user_id, workspace_id, research_id, record, workdir):
@@ -408,6 +481,7 @@ class ResearchExperimentStore:
             conn.execute("UPDATE research_experiments SET goal_records_json=?, updated_at=? WHERE experiment_id=?",
                          (canonical_json(records), now, experiment_id))
             conn.commit()
+            wake.emit("experiment", (*scope, research_id), record["id"], workdir=workdir)
         finally:
             conn.close()
 
@@ -422,15 +496,19 @@ class ResearchExperimentStore:
             row = conn.execute("SELECT * FROM research_experiments WHERE experiment_id=? AND tenant_id=? AND user_id=? AND workspace_id=?", (experiment_id, tenant_id, user_id, workspace_id)).fetchone()
             if row is None:
                 raise LookupError("experiment not found")
+            if row["created_by"] == "research_dispatch":
+                raise ValueError("由研究计划管理的运行只能按原号收取结果")
             if row["frozen_at"]:
                 raise ValueError("completed experiment is frozen; create a child experiment")
             resolved_run_id = workflow_run_id.strip() or str(row["workflow_run_id"] or "")
             if resolved_run_id:
                 from ..workflow.manager import WorkflowRunManager
                 run = WorkflowRunManager.get(resolved_run_id, workdir=workdir)
-                if run is not None and row["execution_workdir"]:
+                binding = {"execution_workdir": row["execution_workdir"], "experiment_id": experiment_id}
+                if (run is not None and row["execution_workdir"]
+                        and (not row["source_asset_id"] or any((run.metadata or {}).get(k) != v for k, v in binding.items()))):
                     WorkflowRunManager.merge_input_payload(
-                        resolved_run_id, metadata={"execution_workdir": row["execution_workdir"], "experiment_id": experiment_id}, workdir=workdir, expected_version=run.version,
+                        resolved_run_id, metadata=binding, workdir=workdir, expected_version=run.version,
                     )
             outputs = []
             metrics = {}
@@ -462,4 +540,7 @@ class ResearchExperimentStore:
             updated = conn.execute("SELECT * FROM research_experiments WHERE experiment_id=?", (experiment_id,)).fetchone()
         finally:
             conn.close()
+        if frozen_at:
+            wake.emit("experiment", (tenant_id, user_id, workspace_id, row["research_id"]),
+                      experiment_id + ":" + now, workdir=workdir)
         return ResearchExperiment.from_row(updated)

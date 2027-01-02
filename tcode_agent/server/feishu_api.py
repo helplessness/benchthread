@@ -312,7 +312,7 @@ async def configure(payload: Setup, request: Request):
         collision = m.db.execute("SELECT owner FROM integrations WHERE app_id=? AND owner!=?",
                                  (payload.app_id, owner)).fetchone()
         if collision:
-            raise HTTPException(409, "此应用已被其他 TCode 账号配置，请使用独立应用")
+            raise HTTPException(409, "此应用已被其他 BenchThread 账号配置，请使用独立应用")
         secret = payload.app_secret.get_secret_value() if payload.app_secret else ""
         if payload.registration_id:
             item = m.registrations.require(owner, payload.registration_id)

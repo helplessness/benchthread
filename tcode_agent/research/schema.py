@@ -4,7 +4,20 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 27
+from . import decision_schema
+
+SCHEMA_VERSION = 35
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_schema_meta'").fetchone():
+        return 0
+    item = conn.execute("SELECT value FROM research_schema_meta WHERE key='schema_version'").fetchone()
+    version = int(item[0]) if item else 0
+    if not 0 <= version <= SCHEMA_VERSION:
+        raise ValueError(f"不支持的研究库版本 {version}，请升级服务或在副本上恢复。")
+    return version
+
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS research_schema_meta (
@@ -465,6 +478,7 @@ CREATE TABLE IF NOT EXISTS research_finding_reviews (
     source_title TEXT NOT NULL,
     source_version TEXT NOT NULL,
     source_locator TEXT NOT NULL,
+    follow_up_json TEXT NOT NULL DEFAULT '{}',
     relation TEXT NOT NULL,
     decision TEXT NOT NULL,
     reason TEXT NOT NULL,
@@ -1227,6 +1241,13 @@ ON research_snapshots(tenant_id,user_id,workspace_id,research_id,captured_at);
 
 def initialize_schema(conn: sqlite3.Connection) -> None:
     """Create missing tables and upgrade existing workspaces without dropping data."""
+    before = schema_version(conn)
+    if before == SCHEMA_VERSION:
+        return
+    if before in (28, 29, 30, 31, 32, 33, 34):
+        # v28 is already a complete decision journal. Do not replay legacy DDL.
+        decision_schema.upgrade(conn, SCHEMA_VERSION)
+        return
     conn.executescript(_SCHEMA_SQL)
     experiment_columns = {
         str(row["name"])
@@ -1489,8 +1510,4 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
             """
         )
         conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute(
-        "INSERT INTO research_schema_meta(key, value) VALUES('schema_version', ?) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (str(SCHEMA_VERSION),),
-    )
+    decision_schema.upgrade(conn, SCHEMA_VERSION)

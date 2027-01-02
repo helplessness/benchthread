@@ -12,7 +12,7 @@ from .models import _truthy
 from .registry import WorkflowTemplateRegistry
 from .input_bindings import bind_workflow_request
 # Compatibility exports; only used for explicitly selected legacy agents.
-from .legacy_protein_routing import guard_protein_design_brainstorming_route, is_protein_design_brainstorm_mode
+from .approval import guard_approval_route, agent_requires_approval
 
 def _metadata_float(value: Any, *, default: float) -> float:
     try:
@@ -177,11 +177,6 @@ class WorkflowRouteDecision:
         return payload
 
 
-def _build_input_payload(text: str, resource_candidates=None, path_payload=None) -> dict[str, Any]:
-    """Legacy call signature; no domain fields are parsed by the core."""
-    return {"target_description": text.strip()[:2000]} if text.strip() else {}
-
-
 def detect_workflow_route(message: str, *, resource_context=None, requested_agent_name: str = "",
                           workdir: Optional[str] = None) -> WorkflowRouteDecision:
     text = str(message or "").strip()
@@ -189,7 +184,7 @@ def detect_workflow_route(message: str, *, resource_context=None, requested_agen
     matches = [c for c in cards if c["explicit_alias_match"]]
     selected = matches[0] if len(matches) == 1 and _explicit_start_request(text, matches[0]) else None
     template = WorkflowTemplateRegistry.get(selected["template_key"]) if selected else None
-    payload = _build_input_payload(text)
+    payload = {}
     if template:
         payload = bind_workflow_request(payload, template.input_contract, text)
     decision = WorkflowRouteDecision(
@@ -202,6 +197,7 @@ def detect_workflow_route(message: str, *, resource_context=None, requested_agen
         recommended_agent=requested_agent_name or "build",
         signals={"requested_workflow_template_key": template.template_key if template else "",
                  "explicit_workflow_candidates": [c["template_key"] for c in matches],
+                 "workflow_trigger_match": any(c["trigger_matches"] for c in cards),
                  "workflow_catalog_size": len(cards), "route_analysis_source": "registry",
                  "force_new_run": bool(re.search(
                      r"(?:新建|创建|启动)(?:一个|新的)?(?:独立)?运行|新建独立运行|new\s+(?:independent\s+)?run",
@@ -210,7 +206,7 @@ def detect_workflow_route(message: str, *, resource_context=None, requested_agen
                  )),
                  "requested_agent_name": requested_agent_name},
     )
-    return guard_protein_design_brainstorming_route(decision, requested_agent_name, workdir=workdir, message=message)
+    return guard_approval_route(decision, requested_agent_name, workdir=workdir, message=message)
 
 
 def looks_like_workflow_follow_up(message: str, *, allow_negative_short_answer: bool = True) -> bool:

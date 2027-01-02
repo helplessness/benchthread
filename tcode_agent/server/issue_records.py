@@ -25,56 +25,58 @@ def _is_terminal_issue_state(state: Any) -> bool:
     }
 
 
-def _extract_issue_session_candidates(issue: dict[str, Any]) -> list[str]:
-    candidates: list[str] = []
-    seen: set[str] = set()
-
-    def _append(value: Any) -> None:
-        text = str(value or "").strip()
-        if not text or text in seen:
-            return
-        seen.add(text)
-        candidates.append(text)
-
-    workspace = issue.get("workspace")
-    if isinstance(workspace, dict):
-        _append(workspace.get("session_id"))
-        _append(workspace.get("parent_session_id"))
-
-    resume_data = issue.get("resume_data")
-    if isinstance(resume_data, dict):
-        _append(resume_data.get("session_id"))
-        _append(resume_data.get("parent_session_id"))
-
-    description = str(issue.get("description", "") or "")
-    for pattern in (
-        r"^session_id:\s*(.+)$",
-        r"^parent_session_id:\s*(.+)$",
-    ):
-        for match in re.finditer(pattern, description, re.MULTILINE):
-            _append(match.group(1))
-
-    return candidates
+def _session_links(issue: dict[str, Any], field: str) -> set[str]:
+    # SharedTracker persists these columns alongside older workspace/resume snapshots.
+    return {
+        value.strip()
+        for record in (issue, issue.get("workspace"), issue.get("resume_data"))
+        if isinstance(record, dict) and isinstance(value := record.get(field), str) and value.strip()
+    }
 
 
-def _issue_matches_session(issue: dict[str, Any], session_id: str) -> bool:
+def _issue_has_session_binding(issue: dict[str, Any], session_id: str) -> bool:
+    """For mutations only. A conflicting, empty or inferred identity never grants access."""
+    sessions = _session_links(issue, "session_id")
+    parents = _session_links(issue, "parent_session_id")
+    return len(sessions) <= 1 and len(parents) <= 1 and session_id in (sessions | parents)
+
+
+def _issue_matches_session(
+    issue: dict[str, Any], session_id: str, *, worker_prefixes: tuple[str, ...] | None = None,
+) -> bool:
+    """Read-only filtering. Explicit links always outrank old display conventions."""
     normalized = str(session_id or "").strip()
     if not normalized:
         return True
-    candidates = _extract_issue_session_candidates(issue)
-    if normalized in candidates:
+    sessions = _session_links(issue, "session_id")
+    parents = _session_links(issue, "parent_session_id")
+    if not sessions or not parents:
+        description = str(issue.get("description") or "")
+        links = re.findall(r"^(session_id|parent_session_id):[ \t]*([^\r\n]+)", description, re.M)
+        if not sessions:
+            sessions = {value.strip() for field, value in links if field == "session_id" and value.strip()}
+        if not parents:
+            parents = {value.strip() for field, value in links if field == "parent_session_id" and value.strip()}
+    if normalized in sessions:
         return True
-
-    # 兼容 worker 会话命名（例如 protein-ec8c066a-0af-design）：
-    # 当前端传父会话 UUID 时，允许按短 token 关联其 protein worker 子会话。
-    short_token = normalized[:12].lower()
-    if len(short_token) < 8:
+    if parents:
+        return parents == {normalized}
+    if not sessions or len(normalized) < 8:
         return False
-    worker_prefix = f"protein-{short_token}-"
-    for candidate in candidates:
-        text = candidate.lower()
-        if text.startswith(worker_prefix):
-            return True
+
+    from ..team.team_config import WORKER_PARENT_LENGTH
+    if worker_prefixes is None:
+        from ..team.catalog import TeamCatalog
+        worker_prefixes = tuple(TeamCatalog.worker_prefixes(historical=True))
+    token = normalized[:WORKER_PARENT_LENGTH].lower()
+    for candidate in sessions:
+        name = candidate.lower()
+        for prefix in worker_prefixes:
+            if name.startswith(prefix):
+                stem = f"{prefix}{token}-"
+                if name.startswith(stem) and len(name) > len(stem):
+                    return True
+                break
     return False
 
 

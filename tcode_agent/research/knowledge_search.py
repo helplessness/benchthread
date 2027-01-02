@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import base64
 import json
+from functools import wraps
 
 from .. import desktop_scope
-from ..evidence.store import EvidenceStore
+from ..evidence.store import EvidenceStore, local_evidence_reads
 from ..runtime.platform_knowledge.contracts import KnowledgeOwner, PlatformKnowledgeValidationError
 from ..runtime.platform_knowledge.wiki_service import WikiService
 from .experience_store import ResearchExperienceStore
@@ -15,14 +16,30 @@ from .read_service import ResearchReadService, _terms
 from .topic_store import ResearchTopicStore
 
 
+def rank_weight(rank, weight=1.0):
+    """Shared reciprocal-rank score. No read, scope expansion or projection pinning."""
+    return weight / (60 + rank)
+
+
+def _read_scope(f):
+    @wraps(f)
+    def guarded(self, *args, **kwargs):
+        if not self.local_search_only:
+            return f(self, *args, **kwargs)
+        with local_evidence_reads(self.owner["workdir"]):
+            return f(self, *args, **kwargs)
+    return guarded
+
+
 class KnowledgeSearch:
     _inactive = {'archived', 'retracted', 'withdrawn', 'superseded', 'removed', 'missing', 'stale', 'disabled', 'invalid', 'deleted'}
 
-    def __init__(self, *, wiki_allowed=True, personal_notes=False, **owner):
-        self.personal_notes = personal_notes
+    def __init__(self, *, wiki_allowed=True, personal_notes=False, local_search_only=False, **owner):
+        self.local_search_only = local_search_only
+        self.personal_notes = personal_notes and not local_search_only
         self.owner = {k: str(owner.get(k) or '') for k in ('tenant_id', 'user_id', 'workspace_id', 'workdir')}
         identity = KnowledgeOwner(**self.owner)
-        self.wiki = WikiService(identity) if wiki_allowed else None
+        self.wiki = WikiService(identity, local_search_only=local_search_only) if wiki_allowed else None
         self.reader = ResearchReadService(**self.owner)
         self.map = HypothesisMap(**self.owner)
         self.scope = sha256_text(canonical_json(desktop_scope.logical_owner(self.owner)))
@@ -47,7 +64,7 @@ class KnowledgeSearch:
     def _reference(self, kind, identifier, project, digest, *, pin=None):
         data = [self.scope, kind, identifier, project, digest]
         ref = base64.urlsafe_b64encode(canonical_json(data).encode()).decode().rstrip('=')
-        if desktop_scope.managed() and pin is not None:
+        if not self.local_search_only and desktop_scope.managed() and pin is not None:
             self._verify_scope()
             self._history(ref, pin)
         return ref
@@ -76,6 +93,12 @@ class KnowledgeSearch:
             if data['status'] == 'missing' and not data.get('content'):
                 raise LookupError('来源缺失或原文校验未通过')
             data = {**data, 'kind': data.get('source_label') or '来源证据', 'evidence_ids': []}
+        elif kind == 'retry' and not self.local_search_only:
+            from .review_recall import citation
+            data = citation(self.owner, project, identifier)
+        elif kind == 'handoff':
+            from .handoff import citation
+            data = citation(self.owner, project, identifier)
         elif kind in {'finding', 'episode', 'experience'}:
             if kind == 'experience' and not project:
                 if not self.personal_notes or not identifier:
@@ -128,6 +151,7 @@ class KnowledgeSearch:
         cache[key] = result
         return result
 
+    @_read_scope
     def read(self, reference):
         self._verify_scope()
         if not isinstance(reference, str) or len(reference) > 2400:
@@ -140,9 +164,13 @@ class KnowledgeSearch:
             raise ValueError('来源引用与当前工作区不匹配') from None
         data = self._source(kind, identifier, project)
         changed = data['content_hash'] != expected
+        if changed and self.local_search_only:
+            raise LookupError("来源已变化，请重新核对")
         if desktop_scope.managed():
             if data.get("status") in self._inactive:
                 raise LookupError("原件不可用")
+            if changed and kind in {'handoff', 'retry'}:
+                raise LookupError("历史来源已变化，请重新核对")
             if changed:
                 pinned = self._history(reference)
                 desktop_scope.require(pinned["content_hash"] == expected)
@@ -155,7 +183,7 @@ class KnowledgeSearch:
                        if s['content_hash'] else ''} for s in data['supporting_sources']]
         checked_ok = all(s['usable'] for s in supporting)
         support_complete = not data['supporting_sources_truncated'] and checked_ok
-        usable = data.get('status') not in self._inactive and support_complete and not (desktop_scope.managed() and changed)
+        usable = kind not in {'handoff', 'retry'} and data.get('status') not in self._inactive and support_complete and not (desktop_scope.managed() and changed)
         state = ('withdrawn' if data.get('status') in {'retracted', 'withdrawn', 'removed', 'deleted'}
                  else 'missing' if data.get('status') == 'missing'
                  else 'historical' if not usable or changed else 'available')
@@ -179,11 +207,12 @@ class KnowledgeSearch:
         notice += data.get('source_notice', '')
         return {'source_checked': True, 'changed': changed, 'usable': usable, 'state': state,
                 'support_check_limited': limited,
-                'citation': '[knowledge:' + self._reference(kind, identifier, project, data['content_hash'], pin=data) + ']',
+                'citation': '[knowledge:' + self._reference(kind, identifier, project, data['content_hash'], pin=None if kind in {'handoff', 'retry'} else data) + ']',
                 **data, 'supporting_sources': supporting,
                 'notice': notice}
 
-    def search(self, question, alternatives=(), *, limit=8, project_offset=0):
+    @_read_scope
+    def search(self, question, alternatives=(), *, limit=8, project_offset=0, kinds=None, project_id=None):
         self._verify_scope()
         queries = list(dict.fromkeys(str(q).strip()[:500] for q in [question, *alternatives] if str(q).strip()))[:5]
         if not queries:
@@ -193,11 +222,11 @@ class KnowledgeSearch:
 
         def add(kind, identifier, project, title, snippet, rank):
             key = (kind, identifier, project)
-            weight = {'evidence': 1.5, 'wiki': 1.3, 'finding': 1.2, 'experience': 0.9, 'episode': 0.7}[kind]
+            weight = {'evidence': 1.5, 'wiki': 1.3, 'finding': 1.2, 'experience': 0.9, 'episode': 0.7, 'handoff': 0.65, 'retry': 0.8}[kind]
             if not identifier:
                 return
             if key in hits:
-                hits[key]['score'] += weight / (60 + rank)
+                hits[key]['score'] += rank_weight(rank, weight)
                 return
             try:
                 data = self._source(kind, identifier, project, cache=source_cache)
@@ -207,17 +236,31 @@ class KnowledgeSearch:
                 return
             hits[key] = {'title': data['title'], 'kind': data['kind'],
                          'snippet': data['content'][:800], 'status': data.get('status'),
-                         'reference': self._reference(kind, identifier, project, data['content_hash'], pin=data),
-                         'source_checked': False, 'score': weight / (60 + rank)}
+                         'reference': self._reference(kind, identifier, project, data['content_hash'], pin=None if kind in {'handoff', 'retry'} else data),
+                         'source_checked': False, 'score': rank_weight(rank, weight)}
 
         try:
-            projects = ResearchTopicStore.list_projects(**self.owner, include_archived=True, limit=51, offset=project_offset)
+            if kinds is not None and not set(kinds).difference({"evidence", "wiki"}):
+                projects = []
+            elif project_id:
+                project = ResearchTopicStore.get_project(project_id, **self.owner)
+                projects = [project] if project and project.status == "active" else []
+            else:
+                projects = ResearchTopicStore.list_projects(**self.owner, include_archived=not self.local_search_only, limit=51, offset=project_offset)
         except Exception:
             projects = []
             warnings.append('研究历史暂不可用，不能据此判断没有相关资料。')
+        if not self.local_search_only and projects and (kinds is None or "retry" in kinds):
+            from .review_recall import matches
+            try:
+                allowed = [p.research_id for p in projects[:50]]
+                for rank, (project, note_id) in enumerate(matches(self.owner, allowed, queries, limit), 1):
+                    add("retry", note_id, project, "", "", rank)
+            except Exception:
+                warnings.append("部分重试条件暂不可用，当前检索未覆盖这些记录。")
         for query in queries:
             try:
-                wiki_results = [self.wiki.search(query, limit=limit)] if self.wiki is not None else []
+                wiki_results = [self.wiki.search(query, limit=limit)] if self.wiki is not None and (kinds is None or "wiki" in kinds) else []
                 # Chinese FTS may keep a complete phrase as one token. Existing
                 # LIKE fallback needs each rewritten term, not the whole term list.
                 if wiki_results and not wiki_results[0].get('hits') and len(query.split()) > 1:
@@ -231,11 +274,13 @@ class KnowledgeSearch:
             except Exception:
                 warnings.append('Wiki 检索暂不可用，不能据此判断没有相关资料。')
             try:
-                for rank, item in enumerate(EvidenceStore.search(query=query, workdir=self.owner['workdir'], limit=limit), 1):
+                available = not self.local_search_only or EvidenceStore.evidence_path(self.owner["workdir"]).is_file()
+                records = EvidenceStore.search(query=query, workdir=self.owner['workdir'], limit=limit) if available and (kinds is None or "evidence" in kinds) else []
+                for rank, item in enumerate(records, 1):
                     add('evidence', item.evidence_id, '', item.title, item.content, rank)
             except Exception:
                 warnings.append('证据检索暂不可用，不能据此判断没有相关资料。')
-            if self.personal_notes and not project_offset:
+            if self.personal_notes and not project_offset and kinds is None and not project_id:
                 try:
                     terms = tuple(sorted(_terms(query), key=lambda t: (-len(t), t))) or (query,)
                     notes = ResearchExperienceStore.list_items(**self.owner, unassigned_only=True,
@@ -245,9 +290,18 @@ class KnowledgeSearch:
                 except Exception:
                     warnings.append('个人研究经验暂不可用，检索覆盖不完整。')
             for project in projects[:50]:
+                from .handoff import search_copies
+                try:
+                    copies = search_copies(self.owner, project.research_id, query, limit) if kinds is None or "handoff" in kinds else ()
+                    for rank, entry in enumerate(copies, 1):
+                        add("handoff", entry["handoff_id"], project.research_id, entry["title"], "", rank)
+                except (ValueError, LookupError, OSError):
+                    warnings.append("有只读交接不可访问，当前结果未包含这部分记录。")
                 for kind, method, id_key in (('finding', self.reader.list_findings, 'finding_id'),
                         ('episode', self.reader.list_episodes, 'episode_id'),
                         ('experience', self.reader.list_experience, 'experience_id')):
+                    if kinds is not None and kind not in kinds:
+                        continue
                     try:
                         result = method(project.research_id, query=query, limit=limit)
                     except Exception:

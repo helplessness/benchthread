@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "legacy_entity_fields": ["mutations"],
+  "sdk_v1_read_sources": ["enzyme-entity-discovery-demo"],
+  "legacy_directory_owner": "enzyme-entity-discovery-demo",
+  "protected_schemas": {
+    "ontology_source_validation_v1": {
+      "types": ["Protein", "ProteinGroup", "EnzymeVariant", "Pathway", "MechanisticIntermediate", "Reaction", "CatalyticCapability", "TransitionState", "ResearchObservation"],
+      "predicates": ["has_observation", "has_transition_state", "catalyzes_reported", "may_catalyze", "supports_capability", "uses_cofactor", "requires_cofactor", "participates_in_pathway"]
+    }
+  }
+}

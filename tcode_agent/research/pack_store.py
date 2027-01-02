@@ -44,7 +44,8 @@ class ResearchPackStore:
             row = connection.execute(
                 "SELECT * FROM research_pack_exports WHERE research_id=? "
                 "AND tenant_id=? AND user_id=? AND workspace_id=? "
-                "AND status='completed' ORDER BY completed_at DESC, pack_id DESC LIMIT 1",
+                "AND status='completed' AND json_extract(manifest_json,'$.study_report') IS NULL "
+                "ORDER BY completed_at DESC, pack_id DESC LIMIT 1",
                 (research_id, tenant_id, user_id, workspace_id),
             ).fetchone()
         finally:
@@ -69,7 +70,8 @@ class ResearchPackStore:
             row = connection.execute(
                 "SELECT * FROM research_pack_exports WHERE scope_json=? "
                 "AND tenant_id=? AND user_id=? AND workspace_id=? "
-                "AND status='completed' ORDER BY completed_at DESC,pack_id DESC LIMIT 1",
+                "AND status='completed' AND json_extract(manifest_json,'$.study_report') IS NULL "
+                "ORDER BY completed_at DESC,pack_id DESC LIMIT 1",
                 (normalized_scope, tenant_id, user_id, workspace_id),
             ).fetchone()
         finally:
@@ -359,4 +361,10 @@ class ResearchPackStore:
                 path.relative_to(root)
             except ValueError:
                 return None
-        return path if path.is_file() else None
+        if not path.is_file():
+            return None
+        if "study_report" in export.manifest:
+            from .study_pack import allowed
+            if not allowed(export, workdir, path):
+                return None
+        return path

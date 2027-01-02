@@ -46,6 +46,11 @@ _CLOSE_ENVELOPE = re.compile(
     rf"</{RESEARCH_ROUTE_ENVELOPE_TAG}>",
     flags=re.IGNORECASE,
 )
+_ROUTE_TRAILER = re.compile(
+    rf"(?:^|\n)[ \t]*(?:<{RESEARCH_ROUTE_ENVELOPE_TAG}>|```{RESEARCH_ROUTE_ENVELOPE_TAG})\s*"
+    r"(\{.{0,8192}?\})\s*" rf"(?:</{RESEARCH_ROUTE_ENVELOPE_TAG}>|```)\s*\Z",
+    re.IGNORECASE | re.DOTALL,
+)
 _ROUTE_PAYLOAD_FIELDS = {
     "schema",
     "research_ids",
@@ -128,6 +133,16 @@ def _estimate_tokens(value: Any) -> int:
 class ResearchRouteEnvelopeParser:
     """Remove internal route metadata even when its JSON is malformed."""
 
+    @staticmethod
+    def visible_reply(content: str) -> str:
+        """Hide a repeated internal trailer without accepting a second routing decision."""
+        if RESEARCH_ROUTE_ENVELOPE_TAG not in content.lower():
+            return content
+        match = _ROUTE_TRAILER.search(content)
+        if match and ('"routing_state"' in match[1] or RESEARCH_ROUTE_ENVELOPE_SCHEMA in match[1]):
+            return content[:match.start()].rstrip()
+        return content
+
     @classmethod
     def extract(cls, content: str) -> ResearchRouteExtraction:
         text = str(content or "")
@@ -174,7 +189,7 @@ class ResearchRouteEnvelopeParser:
                 except Exception:
                     error = "invalid_route_envelope_json"
         return ResearchRouteExtraction(
-            visible_content=visible.rstrip(),
+            visible_content=cls.visible_reply(visible.rstrip()),
             payload=payload if not error else None,
             found=found,
             error=error,

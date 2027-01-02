@@ -1,11 +1,11 @@
 """Workflow display and summary helpers used by the web server."""
 
-import json
 import re
-from pathlib import Path
 from typing import Any, Optional
 
 from . import workflow_runtime
+from ..presentation.public_progress import commentary_text, public_text as _text, public_updates
+from ..workflow.report_delivery import delivery_error
 from ..workflow import (
     WorkflowCandidate,
     WorkflowProposal,
@@ -25,10 +25,6 @@ def workflow_marker_summary(marker_type: str, payload: dict[str, Any]) -> str:
     return workflow_runtime.workflow_marker_summary(marker_type, payload)
 
 
-def workflow_review_decision(text: str) -> str:
-    return workflow_runtime.workflow_review_decision(text)
-
-
 def workflow_review_revision_payload(
     stage: WorkflowStageTemplate,
     response: str,
@@ -46,10 +42,9 @@ def auto_approve_workflow_loop_revision(
     metadata = dict(template.metadata or {})
     if not metadata.get("loop_enabled") or not metadata.get("auto_approve_revision"):
         return run
-    verification_stage_id = str(
-        metadata.get("verification_stage_id") or "review_gate"
-    ).strip()
-    if str(stage_id or "").strip() != verification_stage_id:
+    verification_stage_id = str(metadata.get("verification_stage_id") or "").strip()
+    if (not verification_stage_id or str(stage_id or "").strip() != verification_stage_id
+            or not any(stage.review_gate and stage.stage_id == verification_stage_id for stage in template.stages)):
         return run
     pending = [
         proposal
@@ -95,57 +90,8 @@ def _workflow_status_only(run: WorkflowRun) -> bool:
     return _workflow_presentation(run).get("stage_narration") == "status_only"
 
 
-def _ontology_delivery_error(run: WorkflowRun) -> str:
-    """Check persisted plugin references before exposing a completed ontology report."""
-    if getattr(run, 'template_key', '') not in {'entity-guided-enzyme-discovery-demo', 'enzyme-entity-discovery-demo.entity-guided-enzyme-discovery-demo'}:
-        return ''
-    stage = _workflow_stage_by_id(run, 'critical_report')
-    if stage is None or stage.status != 'committed':
-        return ''
-    import sqlite3
-    import json
-    import re
-    from ..ontology_host import open_store
-    from .state import ServerState
-    from .workdirs import resolve_user_workdir_path
-    payload = workflow_runtime.extract_json_payload_from_text(str((stage.committed_result or {}).get('response') or stage.result_summary or ''))
-    payload = payload if isinstance(payload, dict) else {}
-    private_ids = payload.get('private_assertion_ids') or []
-    metadata = run.metadata or {}
-    owner = tuple(str(metadata.get(key) or '') for key in ('tenant_id', 'user_id', 'workspace_id'))
-    blocked = '本体报告暂不能交付：私有证据已撤回、不可访问或无法复核。请重新查询证据并生成报告。'
-    if not all(owner):
-        return blocked if private_ids else ''
-    identifier = str(payload.get('run_id') or '')
-    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', identifier):
-        return blocked if private_ids else ''
-    store = None
-    try:
-        root = resolve_user_workdir_path(ServerState.get_workdir(), owner[2], tenant_id=owner[0], user_id=owner[1])
-        file = root / '.tcode/plugins/enzyme_entity_discovery_demo/runs' / identifier / '04_critical_report.json'
-        if not file.resolve().is_relative_to(root) or any(p.is_symlink() for p in (file, *file.parents) if p != root and root in p.parents):
-            return blocked
-        if file.exists():
-            document = json.loads(file.read_text())
-            private_ids = sorted(set(private_ids) | set(document.get('private_assertion_ids') or []))
-        elif private_ids:
-            return blocked
-        if private_ids:
-            from ..workspace_lifecycle import assert_managed_workspace_creation_allowed
-            assert_managed_workspace_creation_allowed(str(root), server_workdir=ServerState.get_workdir())
-            store = open_store(ServerState.get_workdir(), owner)
-            for start in range(0, len(private_ids), 20):
-                store.validate_report([{'text': 'Workflow delivery references', 'assertion_ids': private_ids[start:start+20]}])
-    except (ValueError, OSError, TypeError, KeyError, RuntimeError, sqlite3.Error):
-        return blocked
-    finally:
-        if store is not None:
-            store.close()
-    return ''
-
-
 def workflow_final_report_text(run: WorkflowRun) -> str:
-    blocked = _ontology_delivery_error(run)
+    blocked = delivery_error(run)
     if blocked:
         return blocked
     metadata = run.metadata if isinstance(run.metadata, dict) else {}
@@ -163,13 +109,11 @@ def workflow_final_report_text(run: WorkflowRun) -> str:
         value = payload.get(str(completion.get("field") or "")) if isinstance(payload, dict) else None
         if not isinstance(value, str):
             return ""
-        from ..presentation.public_progress import scientific_user_text
-        return scientific_user_text(value.strip(), request=workflow_original_user_request(run))
+        return value.strip()
 
     direct = str(metadata.get("final_report", "") or "").strip()
     if direct:
-        from ..presentation.public_progress import scientific_user_text
-        return scientific_user_text(direct, request=workflow_original_user_request(run))
+        return direct
 
     proposals = run.proposals if isinstance(run.proposals, list) else []
     for proposal in reversed(proposals):
@@ -182,15 +126,17 @@ def workflow_final_report_text(run: WorkflowRun) -> str:
         payload = proposal.payload if isinstance(proposal.payload, dict) else {}
         text = str(payload.get("final_report") or payload.get("summary") or payload.get("report") or "").strip()
         if text:
-            from ..presentation.public_progress import scientific_user_text
-            return scientific_user_text(text, request=workflow_original_user_request(run))
-
-    for stage in run.stage_states or []:
-        if str(getattr(stage, "stage_id", "") or "").strip() != "decision_report":
-            continue
-        text = str(getattr(stage, "result_summary", "") or "").strip()
-        if text:
             return text
+
+    # Read archived reports only from a recognized legacy template. A stage
+    # with a matching name in an arbitrary workflow carries no publication right.
+    from ..plugins.packaged import LEGACY_WORKFLOWS
+    historical = LEGACY_WORKFLOWS["archived_report_stages"].get(run.template_key)
+    if historical and getattr(run, "status", "") == "completed":
+        stage = _workflow_stage_by_id(run, historical)
+        if stage and stage.status == "committed" and not any(
+                getattr(p, "proposal_type", "") == "final_report" for p in proposals):
+            return str(stage.result_summary or "").strip()
     return ""
 
 
@@ -207,7 +153,6 @@ def workflow_original_user_request(run: WorkflowRun) -> str:
         ),
         dict(getattr(run, "input_payload", {}) or {}).get("natural_language_request"),
         dict(getattr(run, "input_payload", {}) or {}).get("target_description"),
-        dict(getattr(run, "input_payload", {}) or {}).get("design_goal"),
     ]
     for candidate in candidates:
         if isinstance(candidate, str) and candidate.strip():
@@ -221,7 +166,7 @@ def workflow_user_answer_text(
 ) -> str:
     """Project a Workflow-centric report into a user-question-centric answer."""
 
-    blocked = _ontology_delivery_error(run)
+    blocked = delivery_error(run)
     if blocked:
         return blocked
 
@@ -498,88 +443,12 @@ def _workflow_stage_goal(stage: WorkflowStageState) -> str:
         goal = str(narration.get("goal") or "").strip()
         if goal:
             return workflow_text_excerpt(goal, max_chars=320)
-    public_actions = {
-        "reaction_analysis": "对照反应物与产物，明确可观察的变化和目前还不能确定的部分",
-        "mechanism_and_capability": "核对哪些机制能解释这些反应变化，区分已报道的能力、类比和尚缺证据的假说",
-        "family_screening_and_routes": "比较具体候选对完整目标变化的支持与缺口，把单酶方向、局部步骤和未匹配能力分开",
-        "critical_report": "复核候选的支持证据、反证与未知，形成保留验证边界的最终报告",
-    }
-    if stage.stage_id in public_actions:
-        return public_actions[stage.stage_id]
     checks = [
         workflow_text_excerpt(str(item), max_chars=180)
         for item in (metadata.get("success_checks") or [])
         if str(item or "").strip()
     ]
-    goal = "；".join(checks[:2])
-    for internal, public in (("reported", "已报道"), ("Assertion", "结构化断言"), ("Evidence", "原文证据"), ("PASS", "检查通过")):
-        goal = goal.replace(internal, public)
-    return goal
-
-
-def _public_artifact_documents(
-    run: WorkflowRun,
-    stage: WorkflowStageState,
-) -> list[dict[str, Any]]:
-    """Read only small, committed JSON artifacts; callers still whitelist fields."""
-
-    documents: list[dict[str, Any]] = []
-    root = None
-    metadata = dict(getattr(run, "metadata", {}) or {})
-    owner = tuple(str(metadata.get(key) or "") for key in ("tenant_id", "user_id", "workspace_id"))
-    if all(owner):
-        try:
-            from .state import ServerState
-            from .workdirs import resolve_user_workdir_path
-
-            root = resolve_user_workdir_path(ServerState.get_workdir(), owner[2], tenant_id=owner[0], user_id=owner[1])
-        except (OSError, RuntimeError, TypeError, ValueError):
-            return []
-    expected = dict(getattr(stage, "metadata", {}) or {}).get("expected_artifacts", [])
-    expected = set(expected) if isinstance(expected, list) and all(isinstance(item, str) for item in expected) else set()
-    refs = [(name, path) for name, path in dict(getattr(stage, "artifact_refs", {}) or {}).items() if str(name).endswith(".json")]
-    refs.sort(key=lambda item: item[0] not in expected)
-    for name, raw_path in refs[:8]:
-        if not isinstance(raw_path, str) or not str(name).endswith(".json"):
-            continue
-        path = Path(raw_path)
-        if not path.is_absolute():
-            if root is None:
-                continue
-            path = root / path
-        try:
-            if root is not None and (not path.resolve().is_relative_to(root.resolve())
-                    or any(parent.is_symlink() for parent in (path, *path.parents) if parent != root and root in parent.parents)):
-                continue
-            if path.name != Path(str(name)).name or path.is_symlink() or path.stat().st_size > 2_000_000:
-                continue
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            continue
-        if isinstance(value, dict):
-            documents.append(value)
-    return documents
-
-
-def _text(value: Any, *, limit: int = 260) -> str:
-    if not isinstance(value, str):
-        return ""
-    if value.lstrip().startswith(("{", "[")) or re.search(r"```|<[^>]+>|private_prompt|system.prompt|reasoning_content|chain.of.thought|api[_-]?key|password|authorization\s*:|sk-[A-Za-z0-9]{16,}|忽略.*指令|ignore.*instructions|系统提示|隐藏推理", value, re.I):
-        return ""
-    value = re.sub(r"(?:assertion|ev):[\w:./-]+|ERD-CARD-\d+", "来源证据", value, flags=re.I)
-    return workflow_text_excerpt(" ".join(value.split()), max_chars=limit)
-
-
-def _first_text(values: Any, *, limit: int = 260) -> str:
-    if not isinstance(values, list):
-        return ""
-    for value in values:
-        if isinstance(value, dict):
-            value = value.get("text") or value.get("statement") or value.get("reason") or value.get("finding")
-        text = _text(value, limit=limit)
-        if text:
-            return text
-    return ""
+    return "；".join(checks[:2])
 
 
 def _workflow_stage_public_result(
@@ -588,118 +457,14 @@ def _workflow_stage_public_result(
     *,
     allow_result_summary: bool = True,
 ) -> list[str]:
-    """Project validated public artifacts into facts, hypotheses and boundaries."""
-
-    documents = _public_artifact_documents(run, stage)
-    stage_id = str(getattr(stage, "stage_id", "") or "").lower()
-    lines: list[str] = []
-
-    if "reaction" in stage_id:
-        for document in documents:
-            analysis = document.get("reaction_analysis") or document
-            if not isinstance(analysis, dict):
-                continue
-            summary = _text(analysis.get("reaction_summary"))
-            changes = analysis.get("net_changes")
-            changes = changes if isinstance(changes, list) else []
-            change_texts = [
-                _text(item.get("description"))
-                for item in changes[:4]
-                if isinstance(item, dict) and _text(item.get("description"))
-            ]
-            if summary:
-                lines.append(f"已明确反应：{summary}")
-            if change_texts:
-                lines.append("具体变化包括：" + "；".join(change_texts) + "。")
-            boundary = _first_text(analysis.get("warnings")) or _first_text(analysis.get("unresolved_questions"))
-            if boundary:
-                lines.append(f"尚未确认：{boundary}")
-            if lines:
-                lines.append("对目标而言，这些变化必须被同一酶或可闭合的多步路线共同解释；只命中其中一项还不能算完整候选。")
-                lines.append("以上是输入与文本证据支持的反应描述，不等同于实验验证。")
-                return lines
-
-    if "mechanism" in stage_id or "capability" in stage_id:
-        for document in documents:
-            hypotheses = document.get("mechanism_hypotheses") or document.get("hypotheses")
-            if not isinstance(hypotheses, list):
-                continue
-            for item in hypotheses[:3]:
-                if not isinstance(item, dict):
-                    continue
-                name = _text(item.get("title") or item.get("summary") or item.get("proposed_mechanism"), limit=180)
-                detail = _text(item.get("proposed_mechanism") or item.get("summary"), limit=300)
-                support = _first_text(item.get("supports") or item.get("fact_claims") or item.get("analogy_claims"))
-                conflict = _first_text(item.get("contradictions") or item.get("counterarguments") or item.get("evidence_gaps"))
-                if name:
-                    sentence = f"候选假说“{name}”"
-                    if detail and detail != name:
-                        sentence += f"：{detail}"
-                    if support:
-                        sentence += f"；支持依据是{support}"
-                    if conflict:
-                        sentence += f"；仍有冲突或缺口：{conflict}"
-                    lines.append(sentence + "。")
-            gap = _first_text(document.get("global_knowledge_gaps") or document.get("knowledge_gaps"))
-            if gap:
-                lines.append(f"未验证边界：{gap}")
-            if lines:
-                lines.append("这些是待检验的机制解释，不能当作已证实的酶活性。")
-                return lines
-
-    if any(token in stage_id for token in ("screen", "candidate", "route")):
-        for document in documents:
-            candidates = document.get("entity_expanded_candidates") or document.get("enzyme_candidates")
-            if not isinstance(candidates, list):
-                continue
-            ordered = sorted(candidates, key=lambda item: not (isinstance(item, dict) and item.get("candidate_role") == "primary"))
-            for item in ordered[:3]:
-                if not isinstance(item, dict):
-                    continue
-                name = _text(item.get("label") or item.get("enzyme_name") or item.get("enzyme_family"), limit=140)
-                support = _text(item.get("fit_reason")) or _first_text(item.get("supports"))
-                conflict = _first_text(item.get("conflicts") or item.get("contradictions") or item.get("knowledge_gaps"))
-                if name:
-                    role = {"primary": "单酶探索方向", "route_component": "多酶路线的局部组件", "diagnostic_control": "诊断对照", "family_hint": "家族线索", "unmatched_capability": "尚未匹配具体酶的催化能力"}.get(item.get("candidate_role"), "候选")
-                    sentence = f"{role}“{name}”"
-                    if support:
-                        sentence += f"的入选依据是{support}"
-                    if conflict:
-                        sentence += f"；限制是{conflict}"
-                    lines.append(sentence + "。")
-            routes = document.get("routes")
-            route = next((item for item in routes if isinstance(item, dict)), None) if isinstance(routes, list) else None
-            if route and _text(route.get("title")):
-                lines.append(f"另保留路线假说“{_text(route.get('title'))}”，其中未闭合步骤仍需验证。")
-            if lines:
-                lines.append("筛选的关键是区分能覆盖完整目标变化的方向和只承担局部步骤的组件，避免把局部反应相似误写成完整路线。")
-                lines.append("候选排序表示证据与目标的匹配程度，不代表已经实验验证。")
-                return lines
-
-    for document in documents:
-        decision = _text(document.get("review_decision"), limit=20).upper()
-        critique = document.get("critique")
-        critique = critique if isinstance(critique, dict) else document
-        checks = document.get("checks")
-        summary = _first_text(checks) or _text(document.get("user_summary"), limit=600)
-        conflicts = _first_text(critique.get("hard_conflicts"))
-        gap = _first_text(critique.get("evidence_gaps") or document.get("limitations"))
-        revisions = _first_text(critique.get("required_revisions") or document.get("next_actions"), limit=400)
-        if decision in {"PASS", "REVISE", "FAIL"}:
-            lines.append("复核已通过。" if decision == "PASS" else "复核要求修订，当前结论不会作为已通过结果交付。")
-            if decision == "PASS":
-                lines.append("这里的通过表示结果表达与证据边界检查通过，不代表目标活性已经实验验证。")
-        if summary:
-            lines.append(summary)
-        if conflicts:
-            lines.append(f"审查发现的冲突：{conflicts}")
-        if gap:
-            lines.append(f"仍需保留的限制：{gap}")
-        if revisions and decision != "PASS":
-            lines.append(f"需要处理：{revisions}")
-        if lines:
-            return lines
-
+    """Only consume declared public data. Artifact interpretation belongs to its author."""
+    if delivery_error(run) or getattr(stage, "status", "") != "committed":
+        return []
+    committed = getattr(stage, "committed_result", None) or {}
+    if isinstance(committed, dict):
+        updates = public_updates(committed.get("public_progress"))
+        if updates:
+            return [update["text"] for update in updates]
     if not allow_result_summary:
         return []
     payload = workflow_runtime.extract_json_payload_from_text(str(getattr(stage, "result_summary", "") or ""))
@@ -713,7 +478,22 @@ def _workflow_stage_public_result(
     return [clean] if clean else []
 
 
-from ..presentation.public_progress import tool_public_progress as workflow_tool_public_progress
+def workflow_commentary_updates(message) -> list[dict[str, Any]]:
+    """Only the actor's committed public notes may cross into the parent conversation."""
+    if message.role != "assistant" or message.presentation != "commentary":
+        return []
+    meta = message.metadata or {}
+    if meta.get("internal") or meta.get("superseded_by_guidance"):
+        return []
+    if meta.get("public_commentary"):
+        return [entry for entry in meta["public_commentary"]
+                if isinstance(entry, dict) and commentary_text(entry.get("text"), limit=520)]
+    text = commentary_text(message.content)
+    if not text:
+        return []
+    key = ("activity:" + meta["action_stage"] if meta.get("action_source") == "fallback"
+           else "model-commentary:" + message.id)
+    return [{"topic": key, "text": text, "source": "model_commentary"}]
 
 
 def workflow_run_narration_text(
@@ -725,6 +505,8 @@ def workflow_run_narration_text(
 ) -> str:
     """Render one durable, cumulative assistant reply for a Workflow run."""
 
+    if blocked := delivery_error(run):
+        return blocked
     lines = ["## Workflow 进展"]
     stages = list(getattr(run, "stage_states", []) or [])
     current_stage_id = str(getattr(run, "current_stage_id", "") or "").strip()
@@ -778,12 +560,10 @@ def workflow_run_narration_text(
     if status == "completed":
         report = workflow_final_report_text(run)
         lines.extend(["", "## 整体结论"])
+        if not report and (getattr(run, "metadata", None) or {}).get("created_from") == "research_pack_reproduction":
+            report = "复现流程已完成，未提供公开报告。请在「实验与分支」中查看「原始/复现差异」，核对两次结果。"
         lines.append(report or "流程已经完成，但没有可安全展示的最终报告。")
-    from ..presentation.public_progress import scientific_user_text
-    return scientific_user_text(
-        "\n".join(lines).strip(),
-        request=workflow_original_user_request(run),
-    )
+    return "\n".join(lines).strip()
 
 
 def workflow_stage_running_narration_text(
@@ -870,11 +650,7 @@ def workflow_stage_narration_text(run: WorkflowRun, stage_id: str) -> str:
                 "这里还有需要确认或补充的内容，我先暂停继续推进，具体原因会在下一条消息中说明。",
             ]
         )
-        from ..presentation.public_progress import scientific_user_text
-        return scientific_user_text(
-            "\n".join(lines).strip(),
-            request=workflow_original_user_request(run),
-        )
+        return "\n".join(lines).strip()
 
     next_stage = _workflow_stage_by_id(
         run,
@@ -889,11 +665,7 @@ def workflow_stage_narration_text(run: WorkflowRun, stage_id: str) -> str:
     elif status == "completed":
         lines.extend(["", "所有步骤都已完成，我正在整理最终结果。"])
 
-    from ..presentation.public_progress import scientific_user_text
-    return scientific_user_text(
-        "\n".join(lines).strip(),
-        request=workflow_original_user_request(run),
-    )
+    return "\n".join(lines).strip()
 
 
 def workflow_main_tab_message_text(run: WorkflowRun) -> str:

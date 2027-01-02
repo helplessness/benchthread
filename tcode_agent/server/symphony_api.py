@@ -200,6 +200,7 @@ async def list_symphony_local_issues(
 def _enrich_issue_timelines(selected: list[TrackerIssue]) -> list[dict[str, Any]]:
     enriched: list[dict[str, Any]] = []
     timeline_jobs: list[tuple[TrackerIssue, str, bool]] = []
+    queued: list[dict[str, Any]] = []
     for item in selected:
         issue_obj = item.issue
         workspace = issue_obj.get("workspace")
@@ -218,8 +219,14 @@ def _enrich_issue_timelines(selected: list[TrackerIssue]) -> list[dict[str, Any]
             timeline_jobs.append((item, job_id, built_in))
         else:
             issue_obj["timeline"] = []
+            if not candidate_id and _waiting_for_bridge(issue_obj, workspace, job_ref):
+                # Diagnostics are a live projection, not persisted task state.
+                issue_obj = dict(issue_obj)
+                queued.append(issue_obj)
         enriched.append(issue_obj)
 
+    if queued:
+        _annotate_bridge_queue(queued)
     events_by_issue = _load_tracker_events(item for item, _, _ in timeline_jobs)
     for item, job_id, built_in in timeline_jobs:
         issue = item.issue
@@ -233,6 +240,38 @@ def _enrich_issue_timelines(selected: list[TrackerIssue]) -> list[dict[str, Any]
             workspace["timeline"] = issue["timeline"]
 
     return enriched
+
+
+def _waiting_for_bridge(issue: dict, workspace: dict, job_ref: dict) -> bool:
+    """A remote queue, recovery or outstanding claim must keep its own status."""
+    return (issue.get("tracker_status") == "queued" and issue.get("execution_channel") == "bridge"
+            and not issue.get("claim_owner") and not workspace.get("claim_owner")
+            and not job_ref.get("id") and not job_ref.get("process_id") and not workspace.get("process_id")
+            and workspace.get("local_submission") is None and not workspace.get("cancellation")
+            and not workspace.get("recovery") and not workspace.get("handoff")
+            and job_ref.get("broker") != "tcode-site")
+
+
+def _annotate_bridge_queue(issues: list[dict[str, Any]]) -> None:
+    from .desktop_config import external_bridge_servers
+    from .managed_job_protocol import web_bridge_status
+
+    allowed = external_bridge_servers()
+    unavailable = web_bridge_status() == "unavailable"
+    for issue in issues:
+        workspace = issue["workspace"]
+        reference = workspace.get("job_ref")
+        if (workspace.get("job_protocol_backend") == "tcode-local"
+                or isinstance(reference, dict) and reference.get("broker") == "tcode-local"):
+            if unavailable:
+                issue["queue_warning"] = "web_bridge_unavailable"
+            continue
+        resume = issue.get("resume_data")
+        target = workspace.get("tool") or (resume.get("target_server") if isinstance(resume, dict) else "")
+        target = str(target or "").strip().lower()
+        if (allowed is not None and target and not target.startswith(("$", "plugin-"))
+                and target not in allowed):
+            issue["queue_warning"] = "local_executor_not_configured"
 
 
 def _board_owner(request):

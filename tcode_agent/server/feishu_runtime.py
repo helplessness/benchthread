@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 async def require_desktop_interaction(*args, **kwargs):
-    raise PermissionError("飞书任务需要人工交互，请在 TCode 打开会话处理后继续；未自动授权或选择默认答案。")
+    raise PermissionError("飞书任务需要人工交互，请在 BenchThread 打开会话处理后继续；未自动授权或选择默认答案。")
 
 
 class Binding(BaseModel):
@@ -75,7 +75,7 @@ class Store:
             self.lock.execute("BEGIN EXCLUSIVE")
         except Exception:
             self.lock.close()
-            raise RuntimeError("Another TCode process is already using this Feishu bot") from None
+            raise RuntimeError("Another BenchThread process is already using this Feishu bot") from None
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
@@ -365,7 +365,7 @@ class TCodeBackend:
         elif (binding.tenant_id, binding.user_id) != (
             workdirs.default_tenant_id(), workdirs.default_user_id()
         ):
-            raise ValueError("Local mode only permits the configured default TCode owner")
+            raise ValueError("Local mode only permits the configured default BenchThread owner")
         return request
 
     async def ensure_session(self, conversation: dict, text: str = "新会话"):
@@ -565,11 +565,11 @@ class FeishuService:
         if current and (current['sender'] != sender or current['binding'] != binding):
             notice = '此话题由其他身份管理。请回到群主窗口 @机器人 /new 任务描述，新建自己的话题。'
         elif current and not self.allowed(current):
-            notice = '此话题对应的 TCode 会话已删除或不可用。请回到群主窗口 @机器人 /sessions 查看其他会话，或 /new 新建任务。'
+            notice = '此话题对应的 BenchThread 会话已删除或不可用。请回到群主窗口 @机器人 /sessions 查看其他会话，或 /new 新建任务。'
         elif root != mid and command == '/new':
             notice = '一个话题固定对应一个会话。请回到群主窗口 @机器人 /new 任务描述，新开话题。'
         elif not current and root != mid:
-            notice = '此话题尚未绑定 TCode 会话。请回到群主窗口 @机器人 /new 任务描述。'
+            notice = '此话题尚未绑定 BenchThread 会话。请回到群主窗口 @机器人 /new 任务描述。'
         if notice:
             control = self.group_control(base)
             self.store.execute("INSERT OR IGNORE INTO inbox(id,conversation,text,status) VALUES (?,?,?,'command')", (mid, control['key'], text))
@@ -677,7 +677,7 @@ class FeishuService:
                                       (message_id, control["key"], text))
                 self.store.db.execute("""INSERT INTO outbox(id,conversation,target,text,request_id)
                     VALUES (?,?,?,?,?)""", (stable_id("ack:" + message_id + ":0"), control["key"], message_id,
-                                           "连接正常，TCode 已收到你的私聊。", message_id))
+                                           "连接正常，BenchThread 已收到你的私聊。", message_id))
             return receipt()
         if message_type == "text" and text.split()[0] in {"/new", "/sessions", "/use", "/delete", "/status",
                                                           "/approve", "/reject", "/stop", "停止"}:
@@ -878,7 +878,7 @@ class FeishuService:
         if not token:
             token = uuid.uuid4().hex[:12]
             self.store.set_cursor(confirmation_key, json.dumps(dict(key=target['key'], token=token, expires=time.time() + 300)))
-            return f"确认删除 {self.label(target, info['title'])}？\n这会删除 TCode 会话及其子会话记录，无法撤销；不会删除飞书聊天消息或共享工作区文件。\n5 分钟内发送 /delete {number} {token} 确认；不发送则不会删除。"
+            return f"确认删除 {self.label(target, info['title'])}？\n这会删除 BenchThread 会话及其子会话记录，无法撤销；不会删除飞书聊天消息或共享工作区文件。\n5 分钟内发送 /delete {number} {token} 确认；不发送则不会删除。"
         await self.backend.delete(target)
         # Keep inbox deduplication and a tombstone so old events cannot resurrect it.
         with self.store.db:
@@ -909,7 +909,7 @@ class FeishuService:
 
     def remote_status_text(self, snapshot: dict) -> str:
         labels = {'queued': '排队中', 'running': '运行中', 'waiting_external': '等待远程执行',
-                  'waiting_review': '等待审批（可在飞书审批卡或 TCode 确认）', 'waiting_user': '等待用户处理',
+                  'waiting_review': '等待审批（可在飞书审批卡或 BenchThread 确认）', 'waiting_user': '等待用户处理',
                   'collecting': '收集结果中', 'completed': '已完成', 'failed': '失败',
                   'cancelled': '已取消', 'blocked': '已阻塞'}
         tasks = self.active_remote_tasks(snapshot)
@@ -920,12 +920,12 @@ class FeishuService:
             kind = '审批' if task.get('runtime_kind') == 'human_review' else '任务'
             lines.append(f"{kind}：{str(task.get('title') or task.get('tool_name') or '远程任务')[:160]}"
                          f"\n编号：{task.get('external_id') or task.get('runtime_id')}"
-                         f"\n状态：{labels.get(task.get('status'), '未知，请在 TCode 核查')}")
+                         f"\n状态：{labels.get(task.get('status'), '未知，请在 BenchThread 核查')}")
             remote_id = str((task.get('metadata') or {}).get('job_id') or '')
             if remote_id and not remote_id.startswith('LOCAL-'):
                 lines.append('远程任务编号：' + remote_id[:200])
             if task.get('status') in {'failed', 'blocked'}:
-                lines.append('请在 TCode 打开该任务查看失败详情和恢复操作；不会自动重提。')
+                lines.append('请在 BenchThread 打开该任务查看失败详情和恢复操作；不会自动重提。')
         lines.append('LOCAL 编号仅为本地跟踪标识，不代表远程已接收。状态变化自动更新；/status 查询。/stop 不保证取消远程计算。')
         return '\n\n'.join(lines)
 
@@ -987,7 +987,7 @@ class FeishuService:
             try:
                 if item["status"] == "stopping":
                     # A crash may have happened after cancellation; never cancel a newer UI turn on replay.
-                    raise ValueError("停止请求在重启时状态不确定，请在 TCode 检查后重新发送 /stop")
+                    raise ValueError("停止请求在重启时状态不确定，请在 BenchThread 检查后重新发送 /stop")
                 if item['message_type'] != 'text':
                     if item['attachments_json']:
                         prepared = json.loads(item['attachments_json'])
@@ -1021,7 +1021,7 @@ class FeishuService:
                         if self.store.rows('SELECT id FROM outbox WHERE id=?', ('task-status:' + pending['id'],)):
                             self.store.progress(conversation, pending['id'], '⏹ 已停止', True, stage="cancelled")
                     self.store.notify(conversation, "ack:" + item["id"],
-                                      self.label(conversation, info["title"]) + "\n已停止当前 TCode 会话并清空待处理追问。已提交的远程计算不保证取消。", item["id"])
+                                      self.label(conversation, info["title"]) + "\n已停止当前 BenchThread 会话并清空待处理追问。已提交的远程计算不保证取消。", item["id"])
                     status, guidance_id = "stopped", ""
                 else:
                     if not conversation['direct']:
@@ -1044,7 +1044,7 @@ class FeishuService:
                         self.store.progress(conversation, item['id'], '⏳ 提交暂未确认，正在重试…', stage="submit_retry")
                     logger.warning("Feishu submission will retry (%s)", type(exc).__name__)
                     break
-                error_text = ("话题附件未能读取：请检查群消息读取权限 im:message.group_msg 已开通并发布，以及附件格式和 10 MB 限制，再 @机器人重试。" if str(exc) == '话题附件读取失败' else "附件未能读取，请检查格式、10 MB 大小限制及飞书资源读取权限后重新发送。" if item['message_type'] != 'text' else "请求未能完成，请在 TCode 检查会话、账号权限与工作区后重试。")
+                error_text = ("话题附件未能读取：请检查群消息读取权限 im:message.group_msg 已开通并发布，以及附件格式和 10 MB 限制，再 @机器人重试。" if str(exc) == '话题附件读取失败' else "附件未能读取，请检查格式、10 MB 大小限制及飞书资源读取权限后重新发送。" if item['message_type'] != 'text' else "请求未能完成，请在 BenchThread 检查会话、账号权限与工作区后重试。")
                 error_text += (" 停止状态不确定，请检查后重新发送 /stop。" if item["status"] == "stopping" else "")
                 if is_task:
                     self.store.progress(conversation, item['id'], '❌ ' + error_text, True,
@@ -1071,12 +1071,12 @@ class FeishuService:
             guidance = items.get(request['guidance_id'], {})
             if guidance.get('status') in {'failed', 'cancelled'} or turn.get('state') in {'failed', 'cancelled', 'interrupted'}:
                 cancelled = guidance.get('status') == 'cancelled' or turn.get('state') in {'cancelled', 'interrupted'}
-                text = '⏹ 已停止' if cancelled else '❌ 本次处理失败，请到 TCode 查看详情。'
+                text = '⏹ 已停止' if cancelled else '❌ 本次处理失败，请到 BenchThread 查看详情。'
                 self.store.progress(conversation, request['id'], text, True, stage="cancelled" if cancelled else "execution_failed")
                 continue
             if turn:
                 waiting = snapshot.get('permissions') or snapshot.get('question_requests')
-                text = '⚠️ 需要你确认，请到 TCode 处理。' if waiting else '⏳ 正在处理…'
+                text = '⚠️ 需要你确认，请到 BenchThread 处理。' if waiting else '⏳ 正在处理…'
                 stage = "waiting" if waiting else "running"
             elif guidance.get('status') in {'pending', 'claimed'}:
                 text = '⏳ 已排队，等待执行…'
@@ -1109,15 +1109,15 @@ class FeishuService:
                                    (status_text, status_id, status_text))
             for request_id in ([] if tracked else snapshot.get("permissions", [])):
                 self.store.notify(conversation, f"permission:{sid}:{request_id}",
-                                  "此任务需要操作授权，请在 TCode 打开会话处理；飞书不会自动批准。\n" + sid)
+                                  "此任务需要操作授权，请在 BenchThread 打开会话处理；飞书不会自动批准。\n" + sid)
             for question in ([] if tracked else snapshot.get("question_requests", [])):
                 request_id = str(question.get("request_id") or question.get("id") or stable_id(json.dumps(question, sort_keys=True)))
                 self.store.notify(conversation, f"question:{sid}:{request_id}",
-                                  "此任务需要你回答问题，请在 TCode 打开会话处理。\n" + sid)
+                                  "此任务需要你回答问题，请在 BenchThread 打开会话处理。\n" + sid)
             for item in snapshot.get("items", []):
                 if item.get("status") == "failed" and not self.store.rows("SELECT id FROM inbox WHERE guidance_id=? AND conversation=?", (item["id"], conversation["key"])):
                     self.store.notify(conversation, f"guidance-failed:{sid}:{item['id']}",
-                                      "一条请求执行失败，请在 TCode 查看详情。\n" + sid)
+                                      "一条请求执行失败，请在 BenchThread 查看详情。\n" + sid)
             if snapshot.get("chat_running") or snapshot.get("pending_guidance_count") or snapshot.get("guidance_worker_active"):
                 continue
             # Only durable terminal turns select answers; the public transcript also
@@ -1136,7 +1136,7 @@ class FeishuService:
             for message in snapshot.get("messages", []):
                 if not tracked and message.get("role") == "system" and str(message.get("content", "")).startswith("[Guidance Error]"):
                     self.store.notify(conversation, f"error:{sid}:{message['id']}",
-                                      "本轮执行遇到错误或需要人工交互，请在 TCode 打开会话查看并继续。\n" + sid)
+                                      "本轮执行遇到错误或需要人工交互，请在 BenchThread 打开会话查看并继续。\n" + sid)
                 if (message.get("id") in final_ids and message.get("role") == "assistant" and not message.get("tool_calls")
                         and (message.get('content') or message.get('content_blocks'))):
                     text = message.get("content") or ''
@@ -1158,7 +1158,7 @@ class FeishuService:
                             self.store.attach(conversation, key, name, data, kind, request_id=owned.get(source, ""))
                         except Exception:
                             self.store.notify(conversation, 'asset-error:' + key,
-                                              '一个结果附件无法发送（不存在、超出工作区或超过 10 MB）。请在 TCode 查看该会话。')
+                                              '一个结果附件无法发送（不存在、超出工作区或超过 10 MB）。请在 BenchThread 查看该会话。')
                             self.store.set_cursor('asset-error:' + key, '1')
 
     async def deliver(self) -> None:
@@ -1227,7 +1227,7 @@ class FeishuService:
                 if item['asset'] and item['attempts'] >= 4:
                     self.store.execute("UPDATE outbox SET status='failed' WHERE id=?", (item['id'],))
                     self.store.notify(conversation, 'asset-send-failed:' + item['id'],
-                                      '结果附件多次发送失败。请核对飞书文件/图片上传权限与网络，修复后重新请求发送；文件仍保留在 TCode。')
+                                      '结果附件多次发送失败。请核对飞书文件/图片上传权限与网络，修复后重新请求发送；文件仍保留在 BenchThread。')
                     continue
                 self._retry_delivery(item, exc)
             else:
@@ -1397,7 +1397,7 @@ async def stop_feishu() -> None:
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="检查飞书机器人身份、TCode 用户和工作区；不发送消息或运行任务")
+    parser = argparse.ArgumentParser(description="检查飞书机器人身份、BenchThread 用户和工作区；不发送消息或运行任务")
     parser.add_argument("--check", required=True, metavar="CONFIG_JSON")
     args = parser.parse_args()
     asyncio.run(check_config(args.check))

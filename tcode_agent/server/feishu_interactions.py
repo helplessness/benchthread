@@ -69,7 +69,7 @@ class Interactions:
                 or (conversation_key and conversation_key != conversation['key'])):
             return '仅本任务发起人可在原会话处理审批。'
         if card['state'] != 'pending' or time.time() >= card['expires']:
-            return '审批按钮已处理或已过期，请到 TCode 查看。'
+            return '审批按钮已处理或已过期，请到 BenchThread 查看。'
         # Persist before executing. An interrupted decision is never replayed.
         self.store.execute("UPDATE review_cards SET state='processing' WHERE token=?", (token,))
         try:
@@ -116,13 +116,13 @@ class Interactions:
                 pending = (review.get('status') == 'pending_review' and card['state'] == 'pending'
                            and card['expires'] > time.time() and card['fingerprint'] == fingerprint(review))
                 status = '等待确认（30 分钟有效）' if pending else {
-                    'approved': '已批准', 'rejected': '已拒绝'}.get(review.get('status'), '操作已失效，请在 TCode 处理')
+                    'approved': '已批准', 'rejected': '已拒绝'}.get(review.get('status'), '操作已失效，请在 BenchThread 处理')
                 details = json.dumps(review.get('tool_args') or {}, ensure_ascii=False, indent=2)
                 content = f"{self.service.label(conversation)}\n{review.get('tool_server', '')}.{review.get('tool_name', '')}\n{review.get('reason', '')}\n参数：\n{details}"
                 # Never approve arguments that were truncated from the displayed card.
                 if len(content) > 6000:
                     pending = False
-                    content = content[:6000] + '\n参数过长，请在 TCode 查看完整审批单并处理。'
+                    content = content[:6000] + '\n参数过长，请在 BenchThread 查看完整审批单并处理。'
                 elements = [{'tag': 'div', 'text': {'tag': 'plain_text', 'content': content}}]
                 if pending:
                     elements += [{'tag': 'action', 'actions': [
@@ -131,7 +131,7 @@ class Interactions:
                         for label, style, decision in [('批准本次', 'primary', 'approve'), ('拒绝', 'danger', 'reject')]]},
                         {'tag': 'div', 'text': {'tag': 'plain_text', 'content':
                             f"仅发起人可操作。按钮无响应时，在原会话发送：\n/approve {card['token']}\n或 /reject {card['token']}"}}]
-                body = {'config': {'update_multi': True}, 'header': {'title': {'tag': 'plain_text', 'content': 'TCode 审批 · ' + status}}, 'elements': elements}
+                body = {'config': {'update_multi': True}, 'header': {'title': {'tag': 'plain_text', 'content': 'BenchThread 审批 · ' + status}}, 'elements': elements}
                 rendered = json.dumps(body, ensure_ascii=False)
                 if rendered != card['rendered']:
                     mid = await self.service.transport.card_message(conversation, rendered, card['token'], card['message_id'])
@@ -188,4 +188,4 @@ class Interactions:
                 if result.get('status') == 'completed' and result.get('message_id'):
                     self.store.set_cursor('async-final:' + session.id + ':' + result['message_id'], '1')
                 elif result.get('status') == 'failed':
-                    self.store.notify(conversation, key, '任务结果已收集，但自动解读未完成，请在 TCode 查看并继续；未重复提交计算。')
+                    self.store.notify(conversation, key, '任务结果已收集，但自动解读未完成，请在 BenchThread 查看并继续；未重复提交计算。')

@@ -1222,8 +1222,14 @@ class ResearchReadService:
             settings=self.settings,
         )
         if parent is not None:
+            appendix = {}
+            if kind == "study_report":
+                from .study_transfer import Appendix, markdown
+                payload = {k:v for k,v in parent.payload.items() if k not in {"report_id","source_research_ids"}}
+                appendix = {"study_text":markdown(Appendix.model_validate(payload))}
             return {
                 "schema": "tcode.research-read.pack-object.v1",
+                **appendix,
                 "asset_id": asset_id,
                 "layer": "parent",
                 "immutable": True,

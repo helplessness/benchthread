@@ -234,6 +234,11 @@ async def confirm_outcome_result(
         persisted = await SessionManager.get(session_id, **request_owner)
         if persisted is None:
             raise HTTPException(404, "Session not found")
+        if payload.parent_session_id or (persisted.metadata or {}).get("side_question"):
+            from .side_chat_relay import direct_side_parent
+            parent = await direct_side_parent(persisted)
+            if not parent or parent.id != payload.parent_session_id:
+                raise HTTPException(404, "侧聊不属于当前主会话")
         session_owner = _session_owner_kwargs_from_session(persisted)
         messages = list(getattr(persisted, "messages", []) or [])
         target_index = next(

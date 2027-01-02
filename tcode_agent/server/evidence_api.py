@@ -67,6 +67,7 @@ class CitationResolveBody(BaseModel):
     id: str = Field(min_length=1, max_length=2400)
     workspace_id: str = Field(min_length=1, max_length=300)
     session_id: str = Field(default="", max_length=300)
+    side_session_id: str = Field(default="", max_length=256)
 
     @field_validator('id')
     @classmethod
@@ -199,20 +200,30 @@ async def resolve_evidence(body: CitationResolveBody, request: Request):
         workdir = await _resolve_evidence_workdir(
             request, workdir_name=body.workspace_id, session_id=body.session_id
         )
+    side = ""
+    if body.side_session_id and body.kind in ("knowledge", "evidence"):
+        from .side_chat_context import side_chat_directory
+        directory = await side_chat_directory(context, body.side_session_id, parent_id=body.session_id)
+        if str(directory) != workdir:
+            side = str(directory)
     if body.kind == 'knowledge':
         from ..research.knowledge_search import KnowledgeSearch
-        try:
-            # A click reads one owner-scoped reference. It never widens the
-            # agent's default search to include unassigned personal notes.
-            result = await asyncio.to_thread(KnowledgeSearch(
-                tenant_id=context.tenant_id, user_id=context.user_id, workspace_id=context.workspace_id,
-                workdir=workdir, personal_notes=True,
-                wiki_allowed=not configured() or os.getenv("TCODE_SITE_WIKI") == "1",
-            ).read, normalized_id)
-        except ValueError:
-            return {'state': 'forbidden'}
-        except LookupError:
-            return {'state': 'missing'}
+        # Knowledge references are bound to one logical owner. A side answer
+        # may cite a project reference from the initial conversation snapshot.
+        for candidate in ([side, workdir] if side else [workdir]):
+            try:
+                result = await asyncio.to_thread(KnowledgeSearch(
+                    tenant_id=context.tenant_id, user_id=context.user_id, workspace_id=context.workspace_id,
+                    workdir=candidate, personal_notes=True,
+                    wiki_allowed=not configured() or os.getenv("TCODE_SITE_WIKI") == "1",
+                ).read, normalized_id)
+                workdir = candidate
+                break
+            except ValueError:
+                if candidate == workdir:
+                    return {'state': 'forbidden'}
+            except LookupError:
+                return {'state': 'missing'}
         assets = {}
         if (result.get('object_type') == 'evidence' and result.get('object_id')
                 and result['state'] == 'available'):
@@ -224,6 +235,8 @@ async def resolve_evidence(body: CitationResolveBody, request: Request):
                 return {'state': 'historical', 'content': '打开过程中来源已变更，请重新核对。'}
             details = await asyncio.to_thread(_evidence_details, record, workdir)
             assets = _citation_assets(record, result, details)
+        if workdir == side:
+            assets["side_session_id"] = body.side_session_id
         coverage = {}
         if result.get('support_check_limited'):
             coverage['support_check'] = {'checked': len(result['supporting_sources']),
@@ -241,7 +254,13 @@ async def resolve_evidence(body: CitationResolveBody, request: Request):
     if body.kind == "evidence":
         from ..evidence import EvidenceStore
 
-        record = await asyncio.to_thread(EvidenceStore.get, normalized_id, workdir=workdir)
+        record = None
+        if side and EvidenceStore.evidence_path(side).is_file():
+            record = await asyncio.to_thread(EvidenceStore.get, normalized_id, workdir=side)
+        if record is not None:
+            workdir = side
+        else:
+            record = await asyncio.to_thread(EvidenceStore.get, normalized_id, workdir=workdir)
         if record is None:
             return {"state": "missing"}
         details = await asyncio.to_thread(_evidence_details, record, workdir)
@@ -261,6 +280,8 @@ async def resolve_evidence(body: CitationResolveBody, request: Request):
         payload["technical"] = {"evidence_id": record.evidence_id, 'original_available': source.get('original_available')}
         if payload["state"] == "available":
             payload.update(_citation_assets(record, source, details))
+        if workdir == side:
+            payload["side_session_id"] = body.side_session_id
         return payload
 
     from ..ontology_host import open_store, ontology_source_policy
@@ -354,6 +375,7 @@ async def get_evidence_image(
     session_id: str = Query(default=""),
     workdir_name: str = Query(default=""),
     workdir_path: str = Query(default=""),
+    side_session_id: str = "",
 ):
     from ..evidence import EvidenceStore
     from ..evidence.presentation import resolve_evidence_image
@@ -367,6 +389,10 @@ async def get_evidence_image(
         workdir_name=workdir_name,
         workdir_path=workdir_path,
     )
+    if side_session_id:
+        from .side_chat_context import side_chat_directory
+        context = _workspace_context_from_request(request, workspace_id=workdir_name)
+        workdir = str(await side_chat_directory(context, side_session_id))
     record = await asyncio.to_thread(EvidenceStore.get, normalized_id, workdir=workdir)
     if record is None:
         raise HTTPException(404, "Evidence not found")

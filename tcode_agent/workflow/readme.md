@@ -10,12 +10,12 @@ Workflow 的源码由“模板、运行时、服务端编排、前端展示”�
 
 模板注册器会同时发现包内 `tcode_agent/workflow/templates/*.json` 和 `tcode_agent/workflow/templates/<template_key>/workflow.json`。
 
-当前内建模板有两个；插件声明的模板随安装／重载加入同一注册目录：
+核心内建一个最小测试模板。安装包声明的模板和启用的插件模板通过同一注册目录查询。
 
 | 模板 | 状态 | 用途 |
 | --- | --- | --- |
 | [workflow_smoke_test.json](templates/workflow_smoke_test.json) | 启用、禁止自动启动 | 两步最小测试，验证步骤衔接、主界面旁白和最终报告 |
-| [protein_design_loop/workflow.json](templates/protein_design_loop/workflow.json) | 禁用、禁止路由、禁止创建 run | 保留完整的 8 步目录式模板与独立 prompt 文件，供开发参考 |
+| [可选插件的历史模板](../../plugins/protein_research/templates/protein_design_loop/workflow.json) | 禁用、禁止路由、禁止创建 run | 保留完整的 8 步目录式模板与独立 prompt 文件，供开发参考 |
 
 禁用模板仍可通过 `WorkflowTemplateRegistry.list_templates(include_disabled=True)` 查看，但普通模板列表不会展示它，`WorkflowRunManager.create_run(...)` 也不能用它创建 run。
 
@@ -89,6 +89,12 @@ tcode_agent/workflow/templates/my_workflow/
 ```
 
 在 stage 中设置 `"prompt_file": "prepare.md"`，注册器会从 `metadata.prompt_dir`（默认 `prompts`）加载内容。
+
+## 阶段权限与报告
+
+阶段的 `allowed_tools` 可写工具完整 ID 或 `服务名.方法名`。裸名 `read` 仅匹配同名工具。请核对旧模板中仅写服务别名的条目，按实际需要列出工具。权限仍受角色、工作区和运行时准入策略共同限制。
+
+使用 `review_decision` 校验器时，在顶层 JSON 字段 `review_decision` 返回模板声明的决策。旧版文本协议只接受独立的首行决策。正文、示例或冲突的决策不能替代审批。阶段提示由 `metadata.output_instructions` 提供。仅对允许交付原文的阶段显式声明 `metadata.publish_response`，并继续执行报告验证、提案审批与证据检查。
 
 ## 运行链路
 

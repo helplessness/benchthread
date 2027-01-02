@@ -308,7 +308,8 @@ def validate_explosions(root: ET.Element, parts: list[Part]):
 
 class CanvasStore:
     """Source and metadata in ONE SQLite transaction, no orphan-file recovery."""
-    def __init__(self, workdir: str, *, tenant_id: str, user_id: str, workspace_id: str):
+    def __init__(self, workdir: str, *, tenant_id: str, user_id: str, workspace_id: str,
+                 session_id: str | None = None):
         if not workdir or not all((tenant_id, user_id, workspace_id)):
             raise CanvasError("owner_context_required", 403)
         from ..workspace_lifecycle import assert_managed_workspace_creation_allowed
@@ -324,6 +325,9 @@ class CanvasStore:
         directory.mkdir(parents=True, exist_ok=True)
         self.path = directory / "canvases.sqlite"
         self.owner = (tenant_id, user_id, workspace_id)
+        # Bind all interactive reads, exports and edits at the same ownership check.
+        # Offline workspace maintenance may operate across its sessions.
+        self.session_id = session_id
         with closing(self._connect()) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS canvases (
@@ -367,7 +371,7 @@ class CanvasStore:
     def _owned(self, db, canvas_id):
         row = db.execute("SELECT * FROM canvases WHERE id=? AND tenant=? AND user=? AND workspace=?",
                          (canvas_id, *self.owner)).fetchone()
-        if row is None:
+        if row is None or (self.session_id is not None and row["session"] != self.session_id):
             raise CanvasError("canvas_not_found", 404)
         return row
 
@@ -388,6 +392,8 @@ class CanvasStore:
 
     def create(self, *, session_id: str, title: str, source: str, parts: list[Part], request_id: str,
                style: Literal["clay", "manual"] | None = None) -> dict:
+        if self.session_id is not None and session_id != self.session_id:
+            raise CanvasError("canvas_session_mismatch", 403)
         style = style or canvas_style()
         source, root = validate_svg(source)
         if not title.strip() or len(title) > 256 or not session_id or len(parts) > 100:
@@ -520,6 +526,8 @@ class CanvasStore:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             canvas = self._owned(db, canvas_id)
+            if canvas["session"] != session_id:
+                raise CanvasError("canvas_session_mismatch", 403)
             if canvas["current"] != base_revision_id:
                 raise CanvasError("revision_conflict", 409)
             source = self._revision(db, canvas_id, base_revision_id)["source"]
@@ -554,6 +562,8 @@ class CanvasStore:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             canvas = self._owned(db, canvas_id)
+            if session_id and canvas["session"] != session_id:
+                raise CanvasError("canvas_session_mismatch", 403)
             previous = self._replay(db, canvas_id, edit.request_id, payload)
             if previous:
                 return previous

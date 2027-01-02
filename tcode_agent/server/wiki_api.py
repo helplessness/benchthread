@@ -1361,10 +1361,13 @@ async def paper_wiki_evidence_center(action: str, payload: dict[str, Any], reque
         store, actor = _paper_wiki_store_for_request(
             request, str(payload.get("workspace_id") or ""),
             allow_disabled=action in {"list", "detail", "bookmark", "saved", "capture", "answer-sources", "save-sources"})
-        if action == "answer-sources":
-            return await asyncio.to_thread(wiki_evidence.answer_sources, store, payload)
-        if action == "save-sources":
-            return await asyncio.to_thread(wiki_evidence.save_answer_sources, store, payload)
+        if action in {"answer-sources", "save-sources"}:
+            side = None
+            if payload.get("side_session_id"):
+                from .side_chat_context import side_chat_directory
+                side = await side_chat_directory(actor, str(payload["side_session_id"]))
+            fn = wiki_evidence.answer_sources if action == "answer-sources" else wiki_evidence.save_answer_sources
+            return await asyncio.to_thread(fn, store, payload, side=side)
         if action == "answer-pages":
             return await asyncio.to_thread(wiki_evidence.answer_pages, store, payload)
         if action == "propose-answer":

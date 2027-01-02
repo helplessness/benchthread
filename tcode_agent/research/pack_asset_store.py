@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from contextlib import closing, nullcontext
 from typing import Any
 
 from .config import ResearchSettings, load_research_settings
@@ -213,20 +214,20 @@ class ResearchPackAssetStore:
         include_archived: bool = False,
         workdir: str | None = None,
         settings: ResearchSettings | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> ResearchPackAsset | None:
         owner = _owner(tenant_id, user_id, workspace_id)
         value = str(asset_or_pack_id or "").strip()
-        resolved = settings or load_research_settings()
-        connection = cls._connect(workdir, resolved)
-        try:
-            row = connection.execute(
+        context = nullcontext(connection) if connection is not None else closing(
+            cls._connect(workdir, settings or load_research_settings())
+        )
+        with context as db:
+            row = db.execute(
                 "SELECT * FROM research_pack_assets WHERE (asset_id=? OR pack_id=?) AND tenant_id=? "
                 "AND user_id=? AND workspace_id=? AND (status!='archived' OR ?) "
                 "ORDER BY CASE WHEN asset_id=? THEN 0 ELSE 1 END, imported_at DESC LIMIT 1",
                 (value, value, *owner, int(include_archived), value),
             ).fetchone()
-        finally:
-            connection.close()
         return ResearchPackAsset.from_row(row) if row is not None else None
 
     @classmethod
@@ -635,7 +636,7 @@ class ResearchPackAssetStore:
                 normalized_asset,
                 *owner,
                 canonical_json(parents),
-                "active",
+                "sealed" if "study_report" in manifest else "active",
                 overlay_digest,
                 now,
                 now,
@@ -668,6 +669,7 @@ class ResearchPackAssetStore:
         object_type: str = "",
         workdir: str | None = None,
         settings: ResearchSettings | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> ResearchPackObjectSnapshot | None:
         owner = _owner(tenant_id, user_id, workspace_id)
         clauses = [
@@ -681,17 +683,17 @@ class ResearchPackAssetStore:
         if object_type:
             clauses.append("object_type=?")
             params.append(str(object_type).strip().lower())
-        resolved = settings or load_research_settings()
-        connection = cls._connect(workdir, resolved)
-        try:
-            row = connection.execute(
+        # A caller checking a pack and its project can share one read-only snapshot.
+        context = nullcontext(connection) if connection is not None else closing(
+            cls._connect(workdir, settings or load_research_settings())
+        )
+        with context as db:
+            row = db.execute(
                 "SELECT * FROM research_pack_objects WHERE "
                 + " AND ".join(clauses)
                 + " LIMIT 1",
                 params,
             ).fetchone()
-        finally:
-            connection.close()
         return ResearchPackObjectSnapshot.from_row(row) if row is not None else None
 
     @classmethod
@@ -776,15 +778,17 @@ class ResearchPackAssetStore:
                 if str(value or "").strip()
             )
         )[:20]
-        pinned_clause = ""
-        pinned_order = ""
+        # An explicit selection bounds both the model's candidates and the
+        # deterministic projection. A same-title copy must not inherit this turn.
         if pinned:
-            pinned_clause = " OR a.asset_id IN (" + ",".join("?" for _ in pinned) + ")"
-            pinned_order = (
-                "CASE WHEN a.asset_id IN ("
-                + ",".join("?" for _ in pinned)
-                + ") THEN 0 ELSE 1 END,"
+            candidates = ",".join("?" for _ in pinned)
+            params = tuple(pinned)
+        else:
+            candidates = (
+                "SELECT asset_id FROM research_pack_assets WHERE tenant_id=? "
+                "AND user_id=? AND workspace_id=? AND status='active' ORDER BY imported_at DESC LIMIT ?"
             )
+            params = (*owner, max(1, min(int(asset_limit or 12), 100)))
         connection = cls._connect(workdir, resolved)
         try:
             rows = connection.execute(
@@ -795,13 +799,9 @@ class ResearchPackAssetStore:
                 "JOIN research_pack_scopes s ON s.asset_id=a.asset_id AND s.state='active' "
                 "LEFT JOIN research_pack_overlays o ON o.asset_id=a.asset_id AND o.status='active' "
                 "WHERE a.tenant_id=? AND a.user_id=? AND a.workspace_id=? AND a.status='active' "
-                "AND (a.asset_id IN (SELECT asset_id FROM research_pack_assets WHERE tenant_id=? "
-                "AND user_id=? AND workspace_id=? AND status='active' ORDER BY imported_at DESC LIMIT ?) "
-                + pinned_clause
-                + ") "
-                "ORDER BY " + pinned_order + "a.imported_at DESC,s.scope_type,s.title,s.scope_id LIMIT ?",
-                (*owner, *owner, max(1, min(int(asset_limit or 12), 100)), *pinned, *pinned,
-                 max(1, min(int(scope_limit or 48), 500))),
+                f"AND a.asset_id IN ({candidates}) "
+                "ORDER BY a.imported_at DESC,s.scope_type,s.title,s.scope_id LIMIT ?",
+                (*owner, *params, max(1, min(int(scope_limit or 48), 500))),
             ).fetchall()
         finally:
             connection.close()
@@ -1181,12 +1181,14 @@ class ResearchPackAssetStore:
         try:
             connection.execute("BEGIN IMMEDIATE")
             asset = connection.execute(
-                "SELECT pack_id FROM research_pack_assets WHERE asset_id=? AND tenant_id=? AND user_id=? "
+                "SELECT pack_id,manifest_json FROM research_pack_assets WHERE asset_id=? AND tenant_id=? AND user_id=? "
                 "AND workspace_id=?",
                 (asset_id, *owner),
             ).fetchone()
             if asset is None:
                 raise ValueError("ResearchPack asset does not belong to owner")
+            if "study_report" in json.loads(asset["manifest_json"]):
+                raise ValueError("专题报告是只读副本，无法在此继续研究")
             effective_parents = parents or [str(asset["pack_id"])]
             digest = str(source_digest or "").strip() or sha256_text(
                 canonical_json(

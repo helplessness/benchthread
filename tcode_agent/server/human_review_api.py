@@ -55,6 +55,7 @@ async def get_human_review_config():
     return {
         "enabled": config.get("enabled", False),
         "mode": config.get("mode", "disabled"),
+        "review_routed_submissions": config.get("review_routed_submissions", False) is not False,
         "required_tools": list(config.get("required_review_tools", {}).keys()),
         "auto_review_rules": config.get("auto_review_rules", {}),
     }
@@ -98,10 +99,26 @@ def _human_review_visible_for_request(
         return False
     workspace_context = _workspace_context_from_request(request)
     try:
-        Path(workdir_text).resolve().relative_to(_user_workdirs_root(workspace_context).resolve())
+        relative = Path(workdir_text).resolve().relative_to(_user_workdirs_root(workspace_context).resolve())
+        data = review.get("review_data") or {}
+        if any(data.get(key) and data[key] != value for key, value in (
+            ("tenant_id", workspace_context.tenant_id), ("user_id", workspace_context.user_id),
+            ("workspace_id", relative.parts[0] if relative.parts else ""),
+        )):
+            return False
     except Exception:
         return False
     return True
+
+
+def _require_pending_version(review, expected_updated_at):
+    status = str(review.get("status", "")).lower()
+    if expected_updated_at is not None and (
+        review.get("updated_at") != expected_updated_at or status != "pending_review"
+    ):
+        raise HTTPException(409, "审核已处理或内容已变化，请刷新后重新核对。")
+    if status != "pending_review":
+        raise HTTPException(400, f"review is not pending (current: {status})")
 
 
 def _find_review_for_request(
@@ -175,7 +192,7 @@ async def list_human_review_queue(
             # The same short, user-facing reason as the review queue. Do not
             # serialize arbitrary metadata or a multiline report into the bell.
             "reason": r["reason"].strip().partition("\n")[0].strip()[:96] if isinstance(r.get("reason"), str) else "",
-            "review_data": {key: (r.get("review_data") or {}).get(key) for key in ("session_id", "parent_session_id")},
+            "review_data": {key: (r.get("review_data") or {}).get(key) for key in ("session_id", "parent_session_id", "workspace_id")},
         } for r in ordered]
     else:
         selected = ordered[:safe_limit]
@@ -194,9 +211,11 @@ async def submit_human_review(request: HumanReviewSubmitRequest, http_request: R
     return await _submit_scoped_review(request, _workspace_context_from_request(http_request))
 
 
-async def _submit_scoped_review(request: HumanReviewSubmitRequest, context):
+async def _submit_scoped_review(request: HumanReviewSubmitRequest, context, *, internal_goal: bool = False):
+    # Tool-specific opt-in filters do not control the mandatory in-process
+    # goal queue. This flag cannot be supplied in the public request body.
     config = _load_human_review_config()
-    if not config.get("enabled", False):
+    if not internal_goal and not config.get("enabled", False):
         raise HTTPException(400, "Human review is not enabled")
 
     issue_id = request.issue_id or f"review-{uuid.uuid4().hex[:10]}"
@@ -215,6 +234,19 @@ async def _submit_scoped_review(request: HumanReviewSubmitRequest, context):
     session = await SessionManager.get(session_id, **_session_owner_kwargs(context))
     if not session:
         raise HTTPException(404, "审核会话不存在或不属于当前账号")
+    if internal_goal:
+        from .goal_mode import public_goal
+        goal = public_goal(session)
+        native = review_data.get("proxy_source") == "goal_tool_execution"
+        grant = review_data.get("goal_tool_execution" if native else "goal_computation")
+        trigger = "goal_tool_execution" if native else "goal_computation_request"
+        limit = grant.get("max_executions" if native else "max_submissions") if isinstance(grant, dict) else None
+        if (not goal or goal["status"] != "running" or review_data.get("trigger") != trigger
+                or type(limit) is not int or limit != 1 or grant.get("goal_id") != goal["id"]
+                or review_data.get("origin_request_id") not in goal.get("run_ids", [])
+                or (native != (request.tool_server == "tcode-native"))
+                or (not native and review_data.get("proxy_source") != "job_protocol_submit")):
+            raise HTTPException(409, "目标或审批范围已变化，操作未执行")
     workdir = _resolve_workdir_from_name_or_path(workdir_name=session.workspace_id, context=context)
     if not session.workdir or not same_resolved_path(session.workdir, workdir):
         raise HTTPException(409, "无法确认会话的工作区目录")
@@ -279,6 +311,9 @@ async def _submit_scoped_review(request: HumanReviewSubmitRequest, context):
     _, created = SharedTracker.create_review(review_record, workdir)
     if not created:
         raise HTTPException(409, "审核标识已存在，请使用唯一标识")
+
+    from .goal_decision import sync_review
+    await sync_review(review_record, workdir)
 
     task_id = str(review_record.get("task_id", "") or "").strip()
     if task_id:
@@ -431,6 +466,9 @@ async def _apply_review_decision(
         saved, status="completed" if decision == "approved" else "cancelled", phase=decision, workdir=workdir,
     )
 
+    from .goal_decision import sync_review
+    await sync_review(saved, workdir)
+
     def record_resume(result: dict[str, Any]) -> dict[str, Any] | None:
         updated = SharedTracker.patch_review(
             saved["id"], {"resume_status": str(result.get("status", "unknown")), "resume_result": result},
@@ -469,9 +507,7 @@ async def approve_human_review(
 
     review_store_workdir, target_review = _find_review_for_request(issue_id, issue_identifier, request)
 
-    current_status = str(target_review.get("status", "")).lower()
-    if current_status != "pending_review":
-        raise HTTPException(400, f"review is not pending (current: {current_status})")
+    _require_pending_version(target_review, payload.expected_updated_at)
 
     now = datetime.utcnow().isoformat() + "Z"
     approved_override = (
@@ -490,6 +526,13 @@ async def approve_human_review(
         has_revision_guidance = bool(
             payload.apply_feedback_before_execution and has_feedback
         )
+    from ..research.experiment_rounds import is_round_review
+    review_data = target_review.get("review_data") or {}
+    if is_round_review(review_data) and ("boltz_research" in review_data
+                                         or not isinstance(review_data.get("experiment_run"), dict)):
+        raise HTTPException(409, "实验审批缺少工具或输入版本，请核对原回执后重新申请。")
+    if "experiment_run" in review_data and approved_override and approved_override != target_review.get("tool_args"):
+        raise HTTPException(409, "实验参数已变化，请重新生成预览并审批。")
     if approved_override:
         execution_disposition = "execute_override"
     elif has_revision_guidance:
@@ -584,9 +627,7 @@ async def reject_human_review(
 
     review_store_workdir, target_review = _find_review_for_request(issue_id, issue_identifier, request)
 
-    current_status = str(target_review.get("status", "")).lower()
-    if current_status != "pending_review":
-        raise HTTPException(400, f"review is not pending (current: {current_status})")
+    _require_pending_version(target_review, payload.expected_updated_at)
 
     now = datetime.utcnow().isoformat() + "Z"
     resume_requested = payload.resume_after_rejection is not False
@@ -686,6 +727,8 @@ async def delete_human_review(
         workdir=review_store_workdir,
     )
 
+    from .goal_decision import sync_review
+    await sync_review(removed, review_store_workdir, deleted=True)
     return {
         "status": "deleted",
         "message": "Review deleted",
@@ -827,6 +870,13 @@ def _evaluate_human_review(payload, config, *, allowed_workdir_root):
                         "trigger": trigger,
                         "check_type": "output_result",
                     }
+
+    # The host sets this scope when admitting a routed MCP computation.
+    # Native operations with their own approval still use the explicit rules below.
+    if (payload.get("async_admission") is True and payload.get("routed_submission") is True
+            and config.get("review_routed_submissions", False) is not False):
+        return {"requires_review": True, "reason": "请核对本次异步任务的目标、输入和参数。",
+                "trigger": "routed_submission", "check_type": "submission"}
 
     # Check 3: User request keywords
     if auto_rules.get("user_request_keywords", {}).get("enabled", False):

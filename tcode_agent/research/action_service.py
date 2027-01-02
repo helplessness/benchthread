@@ -576,14 +576,20 @@ class ResearchActionCommitService:
         workspace = ResearchWorkspaceService(**self.owner, session_id=self.session_id,
                     proposal_message_id=decision_message_id, workdir=self.workdir, settings=self.settings)
         try:
-            _, digest = workspace.research_step_preview(operation)
+            details, digest = workspace.research_step_preview(operation)
             if digest != record.target_digest:
                 return self._blocked(record, decision_message_id=decision_message_id,
                     message="假说、实验或计算运行在预览后发生了变化，请重新生成预览并确认。", status="stale")
             owner = {**self.owner, "workdir": self.workdir}
             project = workspace._resolve_project(str(operation.get("research_id") or ""))
             step = operation["step"]
-            if step == "create_hypothesis":
+            if step == "track_question":
+                from .decision_models import TrackQuestion
+                from .decision_service import DecisionService
+                from .decision_store import digest as fingerprint
+                app = DecisionService(research_id=project.research_id, **owner)
+                item = app.track(TrackQuestion(**operation["question"], operation_id="card:" + fingerprint(record.action_id)))
+            elif step == "create_hypothesis":
                 item = ResearchExperimentStore.create_hypothesis(research_id=project.research_id,
                     statement=operation["statement"], rationale=operation.get("rationale", ""),
                     test_plan=operation.get("test_plan", ""), falsification_condition=operation.get("falsification_condition", ""),
@@ -598,7 +604,8 @@ class ResearchActionCommitService:
                     metadata={"reason": operation["reason"].strip(), "scope": operation.get("scope", "").strip(), "review_status": "pending",
                         "hypothesis_revision": hypothesis.revision, "source_title": source["title"], "proposed_source_hash": source["content_hash"]}, **owner)
             elif step == "approve_hypothesis":
-                item = ResearchExperimentStore.set_hypothesis_status(operation["hypothesis_id"], "approved", **owner)
+                item = ResearchExperimentStore.set_hypothesis_status(operation["hypothesis_id"], "approved",
+                                                                       expected_revision=details["假说版本"], **owner)
             elif step == "create_experiment":
                 item = ResearchExperimentStore.create_experiment(research_id=project.research_id,
                     hypothesis_id=operation["hypothesis_id"], title=operation["title"], reason=operation.get("reason", ""),
@@ -611,11 +618,12 @@ class ResearchActionCommitService:
                     decision=operation.get("decision", old.decision) if step == "complete_experiment" else old.decision,
                     result_summary=operation.get("result_summary", old.result_summary) if step == "complete_experiment" else old.result_summary,
                     workflow_run_id=operation.get("workflow_run_id", old.workflow_run_id) if step == "attach_workflow" else old.workflow_run_id, **owner)
-        except (ValueError, LookupError) as exc:
+        except (ValueError, LookupError, PermissionError) as exc:
             return self._blocked(record, decision_message_id=decision_message_id, message=str(exc))
         action = self._presentation(record)
         action.update(action_id=record.action_id, status="completed", research_id=project.research_id,
-                      message="研究操作已完成；本次没有提交、启动或重启计算。", result=item.to_dict())
+                      message="研究操作已完成，本次没有提交、启动或重启计算。",
+                      result=item if isinstance(item, dict) else item.to_dict())
         result = {"schema": RESEARCH_WORKSPACE_SCHEMA, "action": "commit", "status": "completed", "research_action": action}
         self._update(record, status="completed", decision_message_id=decision_message_id, result=result)
         return result

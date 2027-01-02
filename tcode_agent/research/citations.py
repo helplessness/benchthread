@@ -118,17 +118,20 @@ def repair_knowledge_delimiters(text, messages, *, require_read=False, handles_o
 
 
 def project_knowledge_citations(messages):
-    """Recover previously saved short markers without rewriting the transcript."""
+    """Project public research replies without rewriting the saved transcript."""
+    from .routing import ResearchRouteEnvelopeParser
     receipts = []
     for message in messages:
         if is_real_user_message(message):
             receipts.clear()
         elif getattr(message, "role", None) == "tool":
             receipts.append(message)
-        elif getattr(message, "role", None) == "assistant" and "[knowledge:K" in (message.content or ""):
-            content, _ = repair_knowledge_delimiters(
-                message.content, receipts, require_read=True, handles_only=True,
-            )
+        elif getattr(message, "role", None) == "assistant" and isinstance(message.content, str):
+            content = ResearchRouteEnvelopeParser.visible_reply(message.content)
+            if "[knowledge:K" in content:
+                content, _ = repair_knowledge_delimiters(
+                    content, receipts, require_read=True, handles_only=True,
+                )
             if content != message.content:
                 message = copy(message)
                 message.content = content

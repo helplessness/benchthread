@@ -19,7 +19,7 @@ def version_root(workdir, owner, project, *, settings=None):
     return ResearchEventStore.db_path(workdir, settings=settings).parent / "versions" / key
 
 
-def _publish(root: Path, folder: Path, source, *, extension=""):
+def _publish(root: Path, folder: Path, source, *, extension="", manifest=None):
     """Stream once into a private file. Publish the completed inode under its SHA-256."""
     from ..server import managed_files
     digest = hashlib.sha256()
@@ -30,6 +30,12 @@ def _publish(root: Path, folder: Path, source, *, extension=""):
         try:
             with os.fdopen(fd, "wb") as output:
                 while chunk := source.read(1024 * 1024):
+                    if not size and manifest is not None:
+                        # Record only an allow-listed schema while the owner is already
+                        # archiving the file. Discovery must never reopen its rows.
+                        from .question_inputs import prediction_format
+
+                        manifest["prediction_format"] = prediction_format(chunk[:1024])
                     size += len(chunk)
                     digest.update(chunk)
                     output.write(chunk)
@@ -70,17 +76,20 @@ def record_file(execution_root, path, *, archive=None):
     relative = candidate.relative_to(root)
     if not relative.parts or ".." in relative.parts:
         raise ValueError("产物路径超出实验目录")
+    metadata = {}
     try:
         with managed_files.opened(root, candidate) as stream:
             if archive is not None:
-                digest, size = _publish(archive.parent.parent, archive, stream)
+                tabular = relative.suffix.lower() in {".csv", ".tsv"}
+                digest, size = _publish(archive.parent.parent, archive, stream,
+                                        manifest=metadata if tabular else None)
             else:
                 size = os.fstat(stream.fileno()).st_size
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
     except (OSError, HTTPException) as exc:
         raise ValueError(f"无法核对文件 {relative}，请检查文件是否存在且未被替换为链接") from exc
     return {"relative_path": relative.as_posix(), "sha256": digest, "size": size,
-            **({"archived": True} if archive is not None else {})}
+            **({"archived": True} if archive is not None else {}), **metadata}
 
 
 def check_input_versions(items, workdir, *, selected=False):

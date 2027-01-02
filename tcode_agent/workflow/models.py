@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Optional
@@ -559,6 +560,10 @@ class WorkflowRun:
                 "domain": template.domain,
                 **dict(template.metadata or {}),
                 **dict(metadata or {}),
+                # Template-owned delivery policies cannot be replaced by caller metadata.
+                **{key: deepcopy(template.metadata[key]) for key in
+                   ("presentation", "plugin_source", "plugin_instance_id")
+                   if key in (template.metadata or {})},
             },
         )
 

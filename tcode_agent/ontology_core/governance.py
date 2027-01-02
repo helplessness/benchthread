@@ -1,6 +1,6 @@
 """Private review/publication. Only authenticated host handlers may call mutations."""
 from __future__ import annotations
-from .scientific import ENTITY_FIELDS
+from .profiles import ENTITY_FIELDS, validation_profile
 import json
 import math
 import hashlib
@@ -433,6 +433,7 @@ class PrivateKnowledge(ConflictGovernance):
             prior = self.db.execute('SELECT result FROM publication_batch WHERE item_id=? AND review_revision=?', (item_id, expected_revision)).fetchone()
             if prior:
                 return json.loads(prior['result'])
+            validation_profile(self.public)
             item = self.intake.db.execute('SELECT job_id FROM item WHERE id=?', (item_id,)).fetchone()
             progress = next((row for row in self.intake.inspect(item[0])['items'] if row['id'] == item_id), None) if item else None
             if not progress or not progress['progress']['reviewable']:

@@ -1,4 +1,4 @@
-"""Workflow primitives for protein-oriented execution flows."""
+"""Workflow primitives for declared execution flows."""
 
 from .models import (
     WorkflowCandidate,
@@ -34,8 +34,8 @@ from .validation import (
 from .router import (
     WorkflowRouteDecision,
     detect_workflow_route,
-    guard_protein_design_brainstorming_route,
-    is_protein_design_brainstorm_mode,
+    guard_approval_route,
+    agent_requires_approval,
     looks_like_workflow_follow_up,
     should_auto_route_workflow_follow_up,
     workflow_routing_cards,
@@ -77,8 +77,8 @@ __all__ = [
     "SUPPORTED_STAGE_VALIDATORS",
     "detect_workflow_route",
     "build_workflow_proposal",
-    "guard_protein_design_brainstorming_route",
-    "is_protein_design_brainstorm_mode",
+    "guard_approval_route",
+    "agent_requires_approval",
     "looks_like_workflow_follow_up",
     "parse_workflow_markers",
     "should_auto_route_workflow_follow_up",

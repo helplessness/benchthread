@@ -10,7 +10,7 @@ from .state import ServerState
 from .goal_mode import (ACTIVE, public_goal, change_goal, goal_service, flush_goal_guidance, settle_data_wait,
                         record_goal_guidance, goal_budget_clock, goal_completion_verified, goal_display_status,
                         goal_for_client, goal_message_verifications, goal_reply_completion)
-from .goal_jobs import received_goal_results, remember_goal_messages
+from .goal_jobs import received_goal_results, remember_goal_messages, unresolved_claims
 from . import goal_research
 from ..research.batches import BatchInput, review_batches
 from ..research.models import canonical_json, sha256_text
@@ -96,16 +96,21 @@ async def scoped_session(request, session_id, workspace, *, native=False):
     metadata = session.metadata or {}
     if native:
         from .desktop_inference import require_local_model
-        require_local_model(session)
+        await require_local_model(session)
     if native and (metadata.get('harness') or {}).get('runtime_id', 'tcode-native') != 'tcode-native':
-        raise HTTPException(409, '目标模式目前仅支持 TCode 原生 Agent，请先切换到原生模式')
+        raise HTTPException(409, '目标模式目前仅支持 BenchThread 原生 Agent，请先切换到原生模式')
     return session, scope
 
 
 def goal_response(session, goal, *, known_batches=''):
     # Observation belongs to every response, never to persisted goal metadata.
     if goal:
-        goal = goal_for_client(goal)
+        from .goal_jobs import job_snapshot
+        runtime = job_snapshot(session, goal)
+        source = goal
+        goal = goal_for_client(source)
+        if goal['status'] == 'paused':
+            goal['received_result_identifier'] = next(reversed(tuple(received_goal_results(session, source))), None)
         if goal['status'] == 'completed':
             goal['completion_verified'] = goal_completion_verified(goal)
         validation = goal.get('validation')
@@ -117,11 +122,8 @@ def goal_response(session, goal, *, known_batches=''):
                 goal['verification_gaps'] = list(dict.fromkeys(
                     item['reason'] for item in verification_findings(validation)
                 ))
-        if goal.get('status') == 'paused':
-            goal['received_result_identifier'] = next(reversed(tuple(received_goal_results(session, goal))), None)
-        from .goal_jobs import job_snapshot
-        goal['external_runtime'] = job_snapshot(session, goal)
-        goal['display_status'] = goal_display_status(goal)
+        goal['external_runtime'] = runtime
+        goal['display_status'] = goal_display_status(source)
         goal['message_count'] = len(getattr(session, 'messages', None) or [])
         goal['session_title'] = getattr(session, 'title', '') or ''
         if goal.get('batches'):
@@ -212,7 +214,7 @@ async def _create_goal(session_id, body, request):
                 max_rounds=body.max_rounds, steps_per_round=body.steps_per_round, rounds_used=0,
                 reasoning_effort=body.reasoning_effort,
                 deadline=now + body.max_minutes * 60, created_at=now, updated_at=now,
-                status='ready', progress='', next_step='', reason='', run_ids=[],
+                status='ready', progress='', next_step='', reason='', run_ids=[], auto_approved_review_ids=[],
                 auto_approve_reviews=body.auto_approve_reviews, max_auto_computations=body.max_auto_computations)
     from .goal_improvement import initial_mode, optional
     requested = body.improvement_mode if 'improvement_mode' in body.model_fields_set else None
@@ -307,6 +309,9 @@ async def _add_batch(session, scope, goal, body):
         if existing:
             if any(existing.get(k) != v for k, v in item.items()):
                 raise ValueError('本批已保存，不能覆盖，请另建批次')
+            if item.get("supersedes_id"):
+                from ..research.decision_materials import goal_corrected
+                await asyncio.to_thread(goal_corrected, session, goal["id"], item)
             return goal_response(session, goal)
         if goal['status'] in {'completed', 'stopped'}:
             raise HTTPException(409, '目标已经结束，请创建新目标')
@@ -324,8 +329,15 @@ async def _add_batch(session, scope, goal, body):
         latest = public_goal(current)
         if not latest or latest['id'] != goal['id'] or latest['status'] in {'completed', 'stopped'}:
             raise HTTPException(409, '目标已结束或被替换，未保存此批数据')
-        if any(b['id'] == item['id'] for b in latest.get('batches', [])):
+        saved = next((b for b in latest.get('batches', []) if b['id'] == item['id']), None)
+        if saved:
+            if any(saved.get(k) != v for k, v in item.items()):
+                raise HTTPException(409, '同一批次号已保存其他内容，请核对后更正')
             return latest
+        if len(latest.get('batches', [])) >= 200:
+            raise HTTPException(409, '当前目标批次已满')
+        if latest.get('batches', []) != goal.get('batches', []):
+            raise HTTPException(409, '批次或基线已变化，请刷新后核对')
         running = latest['status'] == 'running'
         if not running and (ServerState.is_running(current.id) or _is_chat_session_busy(current.id)):
             raise HTTPException(409, '请等待当前对话结束，再保存本批记录')
@@ -348,6 +360,9 @@ async def _add_batch(session, scope, goal, body):
         return latest
 
     result = await SessionManager.mutate(session.id, add, **scope)
+    if item.get("supersedes_id"):
+        from ..research.decision_materials import goal_corrected
+        await asyncio.to_thread(goal_corrected, session, goal["id"], item)
     if result['status'] in ACTIVE:
         await goal_service.start()
         goal_service.wake(session.id, goal['id'], 'batch:' + item['id'])
@@ -368,6 +383,8 @@ async def _apply_goal_action(session_id, body, request):
     goal = public_goal(session)
     if not goal or goal['id'] != body.goal_id:
         raise HTTPException(409, '目标状态已变化，请刷新后重试')
+    if (body.action == 'resume' or body.continue_after_save) and unresolved_claims(goal):
+        raise HTTPException(409, '提交结果待核对，请先查看原作业。系统不会重复提交。')
     if body.action == 'save_experiment':
         try:
             await asyncio.to_thread(goal_research.save_goal_snapshot, session, goal, body.note.strip())
@@ -508,7 +525,8 @@ async def _apply_goal_action(session_id, body, request):
             if selected.get('experiment') and latest.get('experiment') and selected['experiment']['experiment_id'] != latest['experiment']['experiment_id']:
                 raise HTTPException(409, '所选运行不属于当前目标关联的实验')
             goal_research.attach_selection(current, latest, selected)
-            if latest['status'] in {'needs_input', 'blocked'} and latest.get('review_wait_started_at') is None:
+            if (latest['status'] in {'needs_input', 'blocked'} and latest.get('review_wait_started_at') is None
+                    and not unresolved_claims(latest)):
                 latest.update(status='ready', reason='')
             latest['updated_at'] = time.time()
             record_goal_guidance(current, latest, body.note.strip(), acknowledge_questions=latest['status'] != 'waiting_data')

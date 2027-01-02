@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from dataclasses import replace
 
 from ..runtime.shared_tracker import SharedTracker
 from ..session.manager import SessionManager
@@ -104,6 +105,8 @@ async def resume_review(review, *, decision='approved'):
                           reason='按审核意见调整，变更后的操作须重新审核' if revision else '操作已批准，继续目标并按原参数执行一次',
                           guidance_note=str(saved.get('resume_instruction') or saved.get('comments') or '') if revision else '',
                           guidance_acknowledges_questions=False, **changes)
+        if revision:
+            return {'status': 'skipped', 'reason': 'revision_requested', 'started': False}
         return {'status': 'queued', 'reason': 'goal_mode_managed', 'started': False}
 
 
@@ -152,6 +155,35 @@ async def finish_review(call, result, context):
 
 async def review_tool_call(call, context, policy, *, native_sandbox_tools):
     """Called only for native tools after schema and all hard policy checks."""
+    extra = context.extra or {}
+    if (policy.allowed and call.tool_name in {'artifact_browse', 'artifact_import'}
+            and os.environ.get('TCODE_DESKTOP_MANAGED') == '1'
+            and callable(extra.get('__goal_checkpoint__')) and callable(extra.get('__permission_resolve__'))):
+        # These tools resolve the authorized service and workspace destination
+        # inside execute(). Defer nested permission checks until both are known.
+        async def review_files(access):
+            actions = [extra['__permission_resolve__'](op, [path]) for op, path in access.items()]
+            if any(action not in {'ask', 'allow'} for action in actions):
+                return False
+            if 'ask' not in actions:
+                return None  # Use the ordinary tool's permission callback.
+            result = await _review_action(call, context, replace(policy, action='ask'),
+                                          native_sandbox_tools=native_sandbox_tools, file_access=access)
+            if isinstance(result, ToolResult):
+                return result
+            key = result.metadata.get('goal_review_id')
+            if not result.allowed or not key or context.abort.is_set():
+                return False
+            call.metadata.setdefault('policy', {}).update(source=result.source, goal_review_id=key)
+            mark_review_started(key, context)
+            return True
+
+        extra['__goal_file_review__'] = review_files
+        return policy
+    return await _review_action(call, context, policy, native_sandbox_tools=native_sandbox_tools)
+
+
+async def _review_action(call, context, policy, *, native_sandbox_tools, file_access=None):
     from ._shared import _delegated_session_lock
     from ..mcp._review import enqueue_human_review_issue
     from ..harness.policy import ToolPolicyDecision
@@ -169,6 +201,10 @@ async def review_tool_call(call, context, policy, *, native_sandbox_tools):
                 or not extra.get('request_id') or extra['request_id'] != (goal.get('run_ids') or [None])[-1]
                 or time.time() >= goal['deadline'] or goal['rounds_used'] > goal['max_rounds']):
             return policy  # Fail closed; never resurrect a stopped/expired goal.
+        if call.tool_name == 'skill_run':
+            from ..tools.builtin.skill_run import SkillRunTool
+            if error := SkillRunTool.check_review_arguments(call.arguments, context):
+                return error
         resolved = _workspace_read(call.arguments, context) if call.tool_name == 'read' else None
         if resolved and not resolved.metadata.get('desktop_root_id'):
             try:
@@ -181,6 +217,8 @@ async def review_tool_call(call, context, policy, *, native_sandbox_tools):
                 pass  # Unknown or inaccessible is not the same as absent.
         for row in approved_actions(session, goal):
             if row.get('tool_name') != call.tool_name:
+                continue
+            if (row.get('review_data') or {}).get('file_access') != file_access:
                 continue
             expected_args = _arguments(row)
             if _json(expected_args) != _json(call.arguments):
@@ -204,6 +242,7 @@ async def review_tool_call(call, context, policy, *, native_sandbox_tools):
         # Reuse pending requests by target; never use an alias to spend a grant.
         pending = next((row for row in SharedTracker.load_review_store(session.workdir, status='pending_review')['reviews']
                         if _owned(row, session, goal) and row.get('tool_name') == call.tool_name
+                        and (row.get('review_data') or {}).get('file_access') == file_access
                         and (_json(row.get('tool_args') or {}) == _json(call.arguments)
                              or _same_read(call.arguments, row.get('tool_args') or {}, resolved, context))), None)
         if resolved and not pending:
@@ -219,11 +258,16 @@ async def review_tool_call(call, context, policy, *, native_sandbox_tools):
     if pending:
         issue = {key: pending[key] for key in ('id', 'identifier', 'status')}
     else:
+        reason = '目标模式操作申请：仅批准所列工具及参数的一次执行，变更或重试须重新审核。'
+        if file_access:
+            reason = f"仅读取一次 {file_access['read']}" + (
+                f" 并保存到 {file_access['write']}，不覆盖现有文件。" if 'write' in file_access else " 的目录清单。")
         issue = await enqueue_human_review_issue(
             server_name='tcode-native', tool_name=call.tool_name, args=call.arguments, context=context,
-            review_check={'requires_review': True, 'reason': '目标模式操作申请：仅批准所列工具及参数的一次执行，变更或重试须重新审核。',
+            review_check={'requires_review': True, 'reason': reason,
                           'trigger': 'goal_tool_execution'},
             review_data_extra={'proxy_source': 'goal_tool_execution', **owner(session),
+                               **({'file_access': file_access} if file_access else {}),
                                'session_id': session.id, 'origin_request_id': extra['request_id'],
                                'goal_tool_execution': {'goal_id': goal['id'], 'max_executions': 1}})
     return ToolResult(title='等待操作审核', output='操作尚未执行，已加入 Human Review；请在结果审查中批准或拒绝，无需切回普通模式。',

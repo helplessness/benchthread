@@ -18,9 +18,9 @@ from pathlib import Path
 
 from .bundle import canonical, digest, file_digest, jsonl, safe_file, sync_dir, write_json, writer_lock
 from .document_parser import PARSER_VERSION
-from .scientific import ENTITY_FIELDS
+from .profiles import ENTITY_FIELDS, validation_profile, prompt_version
 from .provenance import adjacent_window
-from .extraction import LocalKnowledge, PROMPT_VERSION, ModelRequestError, model_candidates, normalize_candidates
+from .extraction import LocalKnowledge, ModelRequestError, model_candidates, normalize_candidates
 
 
 # ponytail: one server process; serialize schema/WAL bootstrap only, not queries.
@@ -138,10 +138,13 @@ class DraftIntake:
         if max_file_bytes <= 0 or not files or (source_id and len(files) != 1) or mode not in ('mentions', 'model') or (mode == 'model' and not model):
             raise ValueError('invalid intake configuration')
         knowledge = LocalKnowledge(knowledge_root)
+        try:
+            version = prompt_version(knowledge)
+        finally:
+            knowledge.close()
         config = {'knowledge_root': str(knowledge_root), 'bundle_digest': knowledge.manifest['bundle_digest'],
                   'logical_digest': knowledge.manifest.get('logical_digest'),
-                  'mode': mode, 'model': model, 'model_ref': model_ref, 'base_url': base_url, 'allowed_model_endpoints': list(allowed_model_endpoints or []), 'model_timeout_seconds': model_timeout_seconds, 'model_reasoning_effort': model_reasoning_effort, 'parser_version': PARSER_VERSION, 'evidence_window_version': 1, 'prompt_version': PROMPT_VERSION}
-        knowledge.close()
+                  'mode': mode, 'model': model, 'model_ref': model_ref, 'base_url': base_url, 'allowed_model_endpoints': list(allowed_model_endpoints or []), 'model_timeout_seconds': model_timeout_seconds, 'model_reasoning_effort': model_reasoning_effort, 'parser_version': PARSER_VERSION, 'evidence_window_version': 1, 'prompt_version': version}
         with writer_lock(self.root), self.db:
             prepared = []
             for file in files:
@@ -274,6 +277,8 @@ class DraftIntake:
         try:
             if knowledge.manifest['bundle_digest'] != config['bundle_digest']:
                 raise ValueError('public_bundle_changed')
+            if config.get('prompt_version') != prompt_version(knowledge):
+                raise ValueError('extractor_version_changed: submit a new job')
             for item in self.db.execute("SELECT * FROM item WHERE job_id=? AND state='succeeded'", (job_id,)).fetchall():
                 source = safe_file(self.root, 'sources/objects/' + item['sha256'][:2] + '/' + item['sha256'])
                 if file_digest(source) != item['sha256']:
@@ -452,12 +457,15 @@ class DraftIntake:
     @staticmethod
     def _resolve_deferred_references(saved, span, knowledge, namespace):
         """Late declarations may resolve a rejected pronoun, never a named owner."""
+        profile = validation_profile(knowledge)
+        if not profile:
+            return saved
         declared = DraftIntake._declared_entities(saved)
         known = {e['key'] for e in declared}
         conflicting = {q['entity_key'] for q in saved['questions'] if q['code'] == 'duplicate_entity_key_conflict'}
         pending = {}
         for q in saved['questions']:
-            if q.get('reason') != 'referential_route_antecedent_required' or 'raw_entity' not in q:
+            if q.get('reason') != profile.DEFERRED_REASON or 'raw_entity' not in q:
                 continue
             e = {k: v for k, v in q['raw_entity'].items() if k in ENTITY_FIELDS}
             if e['key'] not in known:
@@ -465,7 +473,7 @@ class DraftIntake:
         pending = {key: next(iter(rows.values())) for key, rows in pending.items() if len(rows) == 1}
         claims = [a for a in saved['rejected_assertions']
                   if a['subject_key'] in pending and a['object_key'] in known and a['object_key'] not in conflicting
-                  and a['predicate'] == 'has_observation']
+                  and a['predicate'] == profile.DEFERRED_PREDICATE]
         if not claims:
             return saved
         checked = normalize_candidates({'entities': [*declared, *pending.values()], 'assertions': claims, 'schema_gaps': []},
@@ -485,6 +493,7 @@ class DraftIntake:
         return not references and not bibliography
 
     def _extract(self, item, knowledge, config, extractor, attempt):
+        profile = validation_profile(knowledge)
         rows = list(self.db.execute('SELECT ordinal,payload,candidates FROM span WHERE item_id=? ORDER BY ordinal', (item['id'],)))
         glean_budget = sum(self._gleanable(json.loads(row['payload'])) for row in rows)
         request_budget = 2 * len(rows) + glean_budget
@@ -515,7 +524,7 @@ class DraftIntake:
                 if not current or not current[0]:
                     continue
                 for entity in json.loads(current[0])['entities']:
-                    if entity['type'] == 'EnzymeVariant':
+                    if profile and entity['type'] in profile.HINT_TYPES:
                         hints[entity['label']] = {'label': entity['label'], 'type': entity['type'],
                                                   'aliases': entity.get('aliases', [])[:10]}
             span['entity_context'] = list(hints.values())[-24:]
@@ -556,7 +565,7 @@ class DraftIntake:
                     reserve(span_row['ordinal'], 2)
                     raw = model_candidates(span, knowledge, config, correction={'previous_output': getattr(exc, 'model_output', raw), 'validation_error': str(exc),
                         'validation_issues': retained['questions'] if retained is not None else [],
-                        'instruction': 'Return one compact complete corrected object. Check ALL validation_issues, not only the first validation_error. validated_reference_candidates are source-checked antecedents; correct the endpoint only with that evidence, otherwise leave unresolved. validated_strategy_candidates are source-proven strategy names: declare a NEW Pathway key for those outcomes, never keep the contradicted named endpoint or redefine it. Keep independently valid facts. Copy textual values and detail fields literally from source lines, including typographic spelling; do not paraphrase them. Use a directly source-named subject or the explicit reference protocol for observations. Check all line ranges and constraints. Omit unsupported candidates; use schema_gaps only for important facts the schema cannot express.'})
+                        'instruction': profile.CORRECTION if profile else "Correct the listed validation errors. Keep only claims supported by the supplied source lines."})
                     candidate = normalize_candidates(raw, span, knowledge, namespace, quarantine_invalid_relations=True)
                     if retained is not None:
                         candidate = self._merge_candidates(retained, candidate)
@@ -576,7 +585,7 @@ class DraftIntake:
                         'rejected_candidates': [q for q in candidate['questions'] if q.get('code') in {'invalid_relation_quarantined', 'invalid_entity_quarantined'}],
                         'declared_entities': self._declared_entities(candidate),
                         'uncovered_source_quotes': list(dict.fromkeys(q['quote'] for q in candidate['questions'] if q.get('code') == 'schema_gap')),
-                        'instruction': 'Audit source coverage before returning additions: explicit negative/detection findings for every named tested subject; cofactor dependence and engineered-construct naming; full-route outcomes with source-named inputs/products and alternate units; current-versus-historical route comparisons with separate comparator fields. has_observation can represent negative, procedural and quantitative findings; do not claim missing schema for these. uncovered_source_quotes are source passages with unresolved coverage, not covered facts. Recheck them against the actual schema: an explicit total product count needs no individual product names or per-product yields. For aggregate counts and route comparisons, include procedure_strategy copied from the exact source noun phrase naming the whole strategy; do not invent a combined display name. Keep any genuinely unresolved gap. previous_output contains only validated drafts. Rejected candidates are not covered facts; correct them only with source evidence. validated_reference_candidates provide a unique source-checked antecedent when available; do not retain a contradicted endpoint. validated_strategy_candidates name a source-proven whole strategy: declare a NEW Pathway key, never redefine a different validated route. You may add a fully qualified observation for an incomplete finding. Where stated, retain method/structure_id, role/reference_state, operation/participants/after_phase/timing, and background separately from structure_template; copy literal source wording. For observation binding, a paraphrased entity label needs an exact-source alias naming the SAME entity, never another module or a family. An explicitly selected anonymous individual needs its own unresolved Protein/EnzymeVariant with the exact source selector as label; its unknown sequence is not a schema gap. Attach separate measurements to that key, not the family, a later mutant or an observation. For an explicit single-construct engineering/naming narrative, check whether the named construct member_of the stated EnzymeFamily annotation is missing; use unspecified evidence and the complete naming passage, never lineage inheritance. Preserve scientific uncertainty. For a direct qualitative activity statement, check supports_capability with a CatalyticCapability named by the exact source activity phrase. Select the sentence naming the actual construct; never transfer an evolved capability to the parent or bypass an ambiguous observation reference. Reuse declared endpoint keys without re-declaring or changing aliases. Return only additional supported facts or genuine unresolved gaps. Zero additions is valid. Do not repeat validated complete items, redefine existing entities or infer measurements from context.'})
+                        'instruction': profile.SUPPLEMENT if profile else "Add only missing supported facts. Do not redefine entities or repeat existing assertions."})
                     extra = self._normalize_gleaning(extra_raw, candidate, span, knowledge, namespace, quarantine_invalid_relations=True)
                     candidate = self._merge_candidates(candidate, extra)
                     with self.db:
@@ -656,7 +665,7 @@ class DraftIntake:
                 config.update(runtime_config)
             knowledge = LocalKnowledge(Path(config['knowledge_root']))
             try:
-                if config['parser_version'] != PARSER_VERSION or config['prompt_version'] != PROMPT_VERSION:
+                if config['parser_version'] != PARSER_VERSION or config['prompt_version'] != prompt_version(knowledge):
                     raise ValueError('extractor_version_changed: submit a new job')
                 if knowledge.manifest['bundle_digest'] != config['bundle_digest']:
                     raise ValueError('knowledge_version_changed: submit a new job')

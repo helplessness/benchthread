@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any, Iterable
 
+from ..message_context import SESSION_ACTIVITY_READERS
 from .journal import ResearchEventSink
 from .models import ResearchEventInput, sha256_text
 from .trace import trace_id_for_turn
@@ -144,6 +145,11 @@ class ResearchJournalReconciler:
             workdir=workdir,
         )
 
+        metadata = dict(getattr(session, "metadata", {}) or {})
+        current_goal = metadata.get("goal_mode") or {}
+        known_goals = set(metadata.get("goal_notebooks") or {})
+        if isinstance(current_goal, dict) and current_goal.get("id"):
+            known_goals.add(current_goal["id"])
         current_turn_id = ""
         current_trace_id = ""
         for message in list(getattr(session, "messages", []) or []):
@@ -157,6 +163,12 @@ class ResearchJournalReconciler:
                 current_turn_id = f"turn-recovered-{message_id or 'unknown'}"
                 current_trace_id = trace_id_for_turn(session_id, current_turn_id)
 
+            meta = getattr(message, "metadata", None) or {}
+            # Preserve an explicit UI selection as a boolean, never the hidden
+            # goal prompt, criteria, receipt or a client-supplied goal id.
+            explicit_goal = (role == "user" and not getattr(message, "_internal", False)
+                             and isinstance(meta, dict) and meta.get("purpose") == "goal_request"
+                             and isinstance(meta.get("goal_id"), str) and meta["goal_id"] in known_goals)
             actor_type = "agent" if role == "assistant" else role
             if actor_type not in {"user", "agent", "tool", "system"}:
                 actor_type = "system"
@@ -178,6 +190,7 @@ class ResearchJournalReconciler:
                     source_ref=f"session:{session_id}/message:{message_id}",
                     payload={
                         "role": role,
+                        **({"explicit_goal": True} if explicit_goal else {}),
                         "content_preview": str(getattr(message, "content", "") or ""),
                         "parent_id": str(getattr(message, "parent_id", "") or ""),
                         "reconciled": True,
@@ -210,6 +223,8 @@ class ResearchJournalReconciler:
                 self.report.tool_calls_scanned += 1
                 call_id = str(getattr(tool_call, "call_id", "") or "")
                 tool_name = str(getattr(tool_call, "tool_name", "") or "")
+                if tool_name in SESSION_ACTIVITY_READERS:
+                    continue
                 state_obj = getattr(tool_call, "state", None)
                 state = str(getattr(state_obj, "value", state_obj) or "").lower()
                 server, mcp_tool = self._mcp_identity(tool_call)

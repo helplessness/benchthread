@@ -1,7 +1,6 @@
-"""Personal-session API for the first research comparison adapter."""
+"""Personal-session API for data-only comparisons."""
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
-from typing import Literal
 from starlette.concurrency import run_in_threadpool
 
 from ..agui.auth import APIKeyPrincipal
@@ -25,7 +24,7 @@ class Selection(BaseModel):
 class CandidateDecision(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     candidate_id: str = Field(min_length=1, max_length=256)
-    state: Literal["adopt", "defer", "exclude"]
+    state: str = Field(min_length=1, max_length=64)
     reason: str = Field(min_length=1, max_length=500)
 
 
@@ -66,10 +65,12 @@ async def _call(fn, *args):
 async def read_comparison(run_id: str, request: Request, session_id: str = Query(min_length=1, max_length=200),
                           result_digest: str = Query(pattern=r"^[a-f0-9]{64}$")):
     session = await _session(request, session_id)
-    value = await _call(checked_result, session.workdir, run_id, result_digest)
+    value = await _call(checked_result, session.workdir, run_id, result_digest, session)
     value["selection"] = selection_for(session, run_id)
     value["display_style"] = await _effective_style(request)
-    value["decision_state"] = await _call(decision_state, session, result_digest, run_id)
+    value["decision_state"] = (await _call(decision_state, session, result_digest, run_id)
+                               if value["actions"] else {"enabled": False, "record": None, "projects": []})
+    value.pop("evidence", None)
     if value["selection"] and value["selection"].get("result_digest") != result_digest:
         value["selection_status"] = "stale"
     else:
@@ -112,4 +113,4 @@ async def evidence(run_id: str, request: Request, session_id: str = Query(min_le
                    result_digest: str = Query(pattern=r"^[a-f0-9]{64}$"),
                    candidate_id: str = Query(min_length=1, max_length=256), reference: str = Query(min_length=1, max_length=500)):
     session = await _session(request, session_id)
-    return await _call(read_evidence, session.workdir, run_id, result_digest, candidate_id, reference)
+    return await _call(read_evidence, session.workdir, run_id, result_digest, candidate_id, reference, session)

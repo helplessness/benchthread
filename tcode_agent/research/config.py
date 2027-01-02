@@ -12,6 +12,16 @@ from pathlib import Path
 from typing import Any
 
 
+def manual_desktop_available() -> bool:
+    """A fresh personal desktop can opt in without enabling the legacy recorder or workflow engine."""
+    if ("TCODE_RESEARCH_ENABLED" in os.environ or "TCODE_RESEARCH_DECISION_MODE" in os.environ
+            or os.environ.get("TCODE_DESKTOP_MANAGED") != "1"
+            or os.environ.get("TCODE_DESKTOP_SINGLE_USER") != "1"):
+        return False
+    from ..maintenance.runtime import foreground_allowed
+    return foreground_allowed()
+
+
 def _truthy(value: Any, *, default: bool) -> bool:
     if value in (None, ""):
         return default
@@ -179,11 +189,69 @@ class ResearchSettings:
         return self.enabled and self.research_pack_import_recovery_enabled and background_allowed()
 
     @property
-    def continuation_active(self) -> bool:
+    def decision_mode(self) -> str:
+        """Advice capability, independent of the per-action execution gate."""
+        mode = os.environ.get("TCODE_RESEARCH_DECISION_MODE", "off").strip().lower()
+        if not self.enabled or mode not in {"shadow", "suggest", "controlled"}:
+            return "off"
+        return "suggest" if mode == "controlled" else mode
+
+    @property
+    def suggestions_permitted(self) -> bool:
+        return manual_desktop_available() or (
+            self.enabled and ("TCODE_RESEARCH_DECISION_MODE" not in os.environ or self.decision_mode == "suggest")
+        )
+
+    def mode_for(self, tenant_id, user_id, root=None) -> str:
+        """Explicit off/shadow always win. An unset deployment flag needs an individual opt-in."""
+        if not self.suggestions_permitted:
+            return self.decision_mode
+        from .autonomy import ControlStore
+        if root is None:
+            from ..server.state import ServerState
+            root = ServerState.get_workdir()
+        try:
+            if not self.enabled:
+                from ..server.auth import desktop_local_identity
+                if not desktop_local_identity(tenant_id, user_id):
+                    return "off"
+            setting, revision, _, _ = ControlStore(root, tenant_id, user_id).preferences("suggestions")
+        except Exception:
+            return "off"
+        if not revision:
+            return self.decision_mode
+        return "suggest" if setting.enabled else "off"
+
+    @property
+    def analysis_available(self) -> bool:
         from ..maintenance.runtime import background_allowed
 
-        return (self.enabled and background_allowed()
+        return ((self.enabled or manual_desktop_available()) and background_allowed()
                 and _truthy(os.environ.get("TCODE_RESEARCH_CONTINUATION_ENABLED"), default=True))
+
+    @property
+    def dynamic_scheduling(self) -> bool:
+        """Deployment rollback only. Does not enable any user capability."""
+        return _truthy(os.environ.get("TCODE_RESEARCH_DYNAMIC_SCHEDULING"),default=True)
+
+    @property
+    def history_available(self) -> bool:
+        return self.analysis_available and _truthy(os.environ.get("TCODE_RESEARCH_HISTORY_ENABLED"), default=True)
+
+    @property
+    def discovery_available(self) -> bool:
+        return self.analysis_available and _truthy(os.environ.get("TCODE_RESEARCH_DISCOVERY_ENABLED"), default=True)
+
+    @property
+    def controlled_available(self) -> bool:
+        """An explicit narrower deployment ceiling always wins over individual opt-in."""
+        level = os.environ.get("TCODE_RESEARCH_DECISION_MODE", "controlled").strip().lower()
+        return (self.analysis_available and level == "controlled" and
+                _truthy(os.environ.get("TCODE_RESEARCH_EXECUTION_ENABLED"), default=True))
+
+    @property
+    def continuation_active(self) -> bool:
+        return self.enabled and self.analysis_available
 
     @staticmethod
     def _base(workdir: str | None) -> Path:

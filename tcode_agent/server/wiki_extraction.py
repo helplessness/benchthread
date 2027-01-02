@@ -15,7 +15,9 @@ import re
 from pathlib import Path
 from typing import Any
 
+from ..evidence.entity_profiles import KIND as SAFE_KIND, EntityTypes
 from ..evidence.store import EvidenceStore, build_evidence_record
+from ..plugins.packaged import contributions, lookup
 from .paper_library_loader import paper_library_module
 
 ORIGIN = "paper_extraction"
@@ -27,16 +29,6 @@ MAX_ENTITIES = 100
 MAX_RECORDS = 800
 MAX_MEASUREMENTS = 400
 SAFE_ID = re.compile(r"^[A-Za-z0-9_.:@-]{1,120}$")
-SAFE_KIND = re.compile(r"^[A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{0,63}$")
-KIND_LABELS = {
-    "paper": "论文", "protein": "蛋白", "mutation": "突变", "variant": "突变", "gene": "基因", "reading": "读物",
-    "substrate": "底物", "compound": "化合物", "concept": "概念", "method": "方法",
-}
-KIND_ALIASES = {"variant": "mutation", "enzyme": "protein"}
-
-
-def _kind_label(kind: str) -> str:
-    return KIND_LABELS.get(kind, kind or "条目")
 
 
 def _text(value: Any) -> str:
@@ -123,7 +115,7 @@ def _metrics(row: dict, label: str) -> list[dict]:
     return values
 
 
-def _canonical_key(value: Any, kind: str, name: str, doc_id: str, *, identifier: str = "") -> str:
+def _canonical_key(value: Any, kind: str, name: str, doc_id: str) -> str:
     explicit = _text(value)
     if explicit:
         if not re.fullmatch(r"[a-z][a-z0-9:_-]{2,160}", explicit):
@@ -131,7 +123,7 @@ def _canonical_key(value: Any, kind: str, name: str, doc_id: str, *, identifier:
         return explicit
     from .paper_wiki_loader import paper_wiki_module
 
-    return paper_wiki_module().identity.entity_key(kind, name, doc_id=doc_id, identifier=identifier)
+    return paper_wiki_module().identity.entity_key(kind, name, doc_id=doc_id)
 
 
 def _statement(row: dict, fallback: str) -> str:
@@ -184,15 +176,13 @@ def prepare_extraction(wiki, pdf_path: Path, payload: dict, *, actor: str) -> di
         raise ValueError("抽取结果至少需要一条 entity")
 
     entity_by_id = _index([{"id": item.get("id"), **item} for item in entities], "id", "entities")
-    enabled_kinds = {
-        str(item.get("type_id") or "") for item in wiki.list_entity_types().get("types", [])
-    }
+    types = EntityTypes(wiki.list_entity_types().get("types", []))
     for row in entity_by_id.values():
         kind = _text(row.get("kind"))
-        kind = KIND_ALIASES.get(kind, kind)
+        kind = types.resolve(kind)
         if not SAFE_KIND.fullmatch(kind):
             raise ValueError(f"实体 {row['id']} 的 kind 不合法")
-        if kind not in enabled_kinds:
+        if kind not in types.rules:
             raise ValueError(
                 f"实体 {row['id']} 的类型 {kind} 未启用；请在实体类型管理中启用该类型，"
                 "或改用工作区已启用的类型"
@@ -330,21 +320,13 @@ def prepare_extraction(wiki, pdf_path: Path, payload: dict, *, actor: str) -> di
             raise ValueError(f"实体 {entity_id} 缺少 name")
         parent_id = _text(row.get("parent"))
         parent_page = pages.get(parent_id)
-        mutation = kind in {"mutation", "variant"}
-        standalone = row.get("standalone")
-        if standalone is None:
-            standalone = not mutation or (name.casefold() != "wt" and bool(_text(row.get("reference"))))
-        if mutation and parent_page and not standalone:
+        scoped = types.scoped(kind) and parent_page is not None
+        if scoped and not types.standalone(kind, name, row):
             pages[entity_id] = parent_page
             continue
-        identifier = ""
         identifiers = _mapping(row.get("identifiers"), f"entities[{entity_id}].identifiers")
-        for namespace, value in identifiers.items():
-            candidate = f"{_text(namespace).casefold()}:{_text(value)}"
-            if re.fullmatch(r"(?:chebi|pubchem|uniprot|genbank|pdb):[a-z0-9._-]{1,32}", candidate):
-                identifier = candidate
-                break
-        if mutation and parent_page:
+        identifier = types.identifier(kind, identifiers)
+        if scoped:
             reference = _text(row.get("reference"))
             identity_name = f"{parent_page['canonical_key']} {name} {reference}"
             legacy_name = f"{entity_by_id.get(parent_id, {}).get('name', '')} {name} {reference}"
@@ -353,25 +335,28 @@ def prepare_extraction(wiki, pdf_path: Path, payload: dict, *, actor: str) -> di
         else:
             identity_name = legacy_name = name
             title = name
-        key = _canonical_key(row.get("canonical_key"), kind, identity_name, doc_id, identifier=identifier)
-        if not _text(row.get("canonical_key")):
+        if _text(row.get("canonical_key")):
+            key = _canonical_key(row["canonical_key"], kind, identity_name, doc_id)
+        else:
             legacy = f"{kind}:entity:{_digest(kind, doc_id, legacy_name.casefold())[:32]}"
             legacy_keys = [legacy]
-            # Generic compilation can only identify a paper-local mutation name.
-            # Reuse it only when the incoming paper has one matching mutation.
-            if mutation and parent_page and sum(
-                _text(other.get("kind")).casefold() in {"mutation", "variant"}
+            # Reuse an older document-local key only for a unique child with this name.
+            if scoped and sum(
+                types.resolve(_text(other.get("kind"))) == kind
                 and _text(other.get("name")).casefold() == name.casefold()
                 for other in entities
             ) == 1:
                 legacy_keys.append(_canonical_key("", kind, name, doc_id))
-            key = wiki.document_entity_key(kind, identity_name, doc_id, identifier=identifier, legacy_keys=legacy_keys)
+            key = wiki.document_entity_key(
+                kind, identity_name, doc_id, identifier=identifier, legacy_keys=legacy_keys,
+                namespaces=types.rules[kind].get("namespaces"),
+            )
         summary = _text(row.get("summary")) or (
-            f"{title} 是 {parent_page['title']} 的变体。" if mutation and parent_page else f"{title} 的实体条目。"
+            f"{title} 是 {parent_page['title']} 的关联条目。" if scoped else f"{title} 的实体条目。"
         )
         content_parts = []
         if parent_page:
-            content_parts.append(f"## 相关条目\n\n对应{_kind_label(parent_page['page_type'])}：{parent_page['title']}。")
+            content_parts.append(f"## 相关条目\n\n对应{types.labels[parent_page['page_type']]}：{parent_page['title']}。")
         content_parts.append(f"## 来源\n\n首篇收录文献：{publication or title}。")
         owner = page(kind, key, title, summary, "\n\n".join(content_parts), row.get("aliases") or [])
         pages[entity_id] = owner
@@ -410,10 +395,7 @@ def prepare_extraction(wiki, pdf_path: Path, payload: dict, *, actor: str) -> di
         elif kind == "assay":
             assay_rows[record_id] = row
             continue
-        section = _text(row.get("section")) or {
-            "construct": "构建与表达", "assay": "实验测定", "inhibition": "抑制、稳定性与工艺",
-            "mechanism": "结构、机制与不确定性", "observation": "观察记录", "quality": "数据质量",
-        }.get(kind, kind)
+        section = _text(row.get("section")) or lookup("record_sections", kind, kind)
         statement = _statement(row, f"{record_id}：{section}")
         add_claim(owner, f"{kind}:{record_id}", statement, row, {
             "entity_section": section, "profile_fields": _fields(row),
@@ -436,12 +418,15 @@ def prepare_extraction(wiki, pdf_path: Path, payload: dict, *, actor: str) -> di
         values = _metrics(row, record_id)
         assay_fields = _fields(assay)
         measurement_fields = _fields(row)
-        conditions = " · ".join(filter(None, [
-            _text(assay_fields.get("reaction")), _text(assay_fields.get("direction")),
-            _text(measurement_fields.get("participant")),
-            f"pH {assay_fields['ph']}" if assay_fields.get("ph") is not None else "",
-            f"{assay_fields['temperature']} °C" if assay_fields.get("temperature") is not None else "",
-        ]))
+        context = {"assay": assay_fields, "measurement": measurement_fields, "construct": _fields(construct)}
+        conditions = " · ".join(
+            f"{field.get('prefix', '')}{value}{field.get('suffix', '')}"
+            for _, fields in contributions("measurement_context") for field in fields
+            if (value := context.get(field["row"], {}).get(field["field"])) not in (None, "")
+            and type(value) in {int, float, str}
+        )
+        root_key = root_keys.get(_text(row.get("entity"))) or root_keys.get(_text(assay.get("entity")))
+        legacy_key = lookup("legacy_measurement_keys", "root_entity")
         rendered = "；".join(
             f"{item['metric']} {item['value']} {item['unit']}".rstrip() for item in values
         )
@@ -453,7 +438,8 @@ def prepare_extraction(wiki, pdf_path: Path, payload: dict, *, actor: str) -> di
             "measurement": {"id": record_id, **measurement_fields},
             "assay": {"id": _text(assay.get("id")), **assay_fields},
             "construct": {"id": _text(construct.get("id")), **_fields(construct)},
-            "protein_key": root_keys.get(_text(row.get("entity"))) or root_keys.get(_text(assay.get("entity"))),
+            "root_entity_key": root_key,
+            **({legacy_key: root_key} if legacy_key else {}),
             "entity": {"canonical_key": owner["canonical_key"], "title": owner["title"], "kind": owner["page_type"]},
         }, extra_evidence=assay or construct)
         if not added:

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from ..evidence import EvidenceStore
+from ..evidence import EvidenceStore, build_evidence_record
 from ..evidence.presentation import abbreviate_storage_paths, present_evidence_record
 from .wiki_extraction import ORIGIN, extraction_evidence_id, extraction_evidence_record
 from .wiki_review import create_owned_job, track
@@ -304,7 +304,18 @@ def _can_cite(record):
                 and record.locator and record.content.strip())
 
 
-def answer_sources(store, body):
+def _side_sources(side, ids):
+    if not side or not ids or not EvidenceStore.evidence_path(str(side)).is_file():
+        return {}
+    return EvidenceStore.get_many(ids, workdir=str(side))
+
+
+def _snapshot_id(record):
+    value = record.evidence_id + ":" + record.source_version
+    return "ev-side-" + hashlib.sha256(value.encode()).hexdigest()[:32]
+
+
+def answer_sources(store, body, *, side=None):
     """Explicit answer references or a page of the owner's saved sources. No sync or inference."""
     work = str(store.workdir)
     ids = body.get("ids")
@@ -325,24 +336,61 @@ def answer_sources(store, body):
         raise HTTPException(400, "每次仅展开一条引用。")
     limit = 32000 if expanded else 600
     records = EvidenceStore.get_many(ids, workdir=work)
-    saved = set(EvidenceStore.saved_ids(ids, workdir=work))
+    private = _side_sources(side, body.get("ids"))
+    snapshots = {eid: _snapshot_id(r) for eid, r in private.items()
+                 if eid not in records or records[eid].source_version != r.source_version}
+    copies = EvidenceStore.get_many(snapshots.values(), workdir=work) if snapshots else {}
+    saved = set(EvidenceStore.saved_ids([*ids, *snapshots.values()], workdir=work))
     items = []
     for eid in ids:
+        target = snapshots.get(eid, eid)
+        original = private.get(eid)
+        if original and original.status != "active":
+            continue
+        pending = False
         r = records.get(eid)
+        if eid in snapshots:
+            r = copies.get(target)
+            if r is None:
+                pending, r = True, original
+            elif (r.kind != "side_excerpt" or r.source_id != eid or r.content_hash != original.content_hash
+                  or r.locator != original.locator or r.source_type != original.source_type
+                  or r.metadata.get("source_version") != original.source_version):
+                # Never substitute an unrelated project record under a colliding ID.
+                continue
         if not r or r.status != "active":
             continue
         chunk = r.metadata.get("paper_chunk")
         caption = (chunk.get("title") if isinstance(chunk, dict) else "") or r.title
         text = r.content.strip()
-        items.append(abbreviate_storage_paths({"id": eid, "title": str(caption)[:180], "locator": r.locator[:160],
-                      "excerpt": text[:limit], "truncated": len(text) > limit, "kind": r.source_type, "saved": eid in saved,
-                      "version": r.source_version, "can_cite": _can_cite(r)}))
+        items.append(abbreviate_storage_paths({"id": target, "title": str(caption)[:180], "locator": r.locator[:160],
+                      "excerpt": text[:limit], "truncated": len(text) > limit, "kind": r.source_type, "saved": target in saved,
+                      **({"side_source_id": eid} if pending else {}),
+                      "version": r.source_version, "can_cite": not pending and _can_cite(r)}))
     return {"items": items, "unavailable": len(ids)-len(items), "total": total}
 
 
-def save_answer_sources(store, body):
+def save_answer_sources(store, body, *, side=None):
+    versions = _citation_versions(body, 50)
+    requested = {row["id"]: row["side_source_id"] for row in body["sources"] if row.get("side_source_id")}
+    if not all(isinstance(eid, str) and len(eid) <= 512 for eid in requested.values()):
+        raise HTTPException(400, "无效的侧聊来源。")
+    private = _side_sources(side, list(requested.values()))
+    snapshots = []
+    for target, original in requested.items():
+        r = private.get(original)
+        if not r or r.status != "active" or r.source_version != versions[target] or target != _snapshot_id(r):
+            raise HTTPException(409, "侧聊来源已变化，请刷新后再收藏。")
+        # Only the selected text and locator are portable. Do not copy local
+        # paths, unrelated metadata, files, embeddings or a model's answer.
+        snapshots.append(build_evidence_record(
+            evidence_id=target, title=r.title[:180], content=r.content, kind="side_excerpt",
+            source_type=r.source_type, locator=r.locator, source_id=original,
+            metadata={"source_version": r.source_version, "origin": "side_excerpt"},
+            defer_embedding=True,
+        ))
     try:
-        return EvidenceStore.bookmark_many(_citation_versions(body, 50), workdir=str(store.workdir))
+        return EvidenceStore.bookmark_many(versions, workdir=str(store.workdir), snapshots=snapshots)
     except ValueError as e:
         raise HTTPException(409, str(e)) from e
 

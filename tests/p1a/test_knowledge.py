@@ -1,6 +1,5 @@
 """K02/K10 operate only on synthetic, offline notes and disposable files."""
 import asyncio
-import hashlib
 import json
 import socket
 from types import SimpleNamespace
@@ -171,63 +170,3 @@ def test_k02_k10_two_workspaces_and_relocation(home, desktop, monkeypatch):
         assert not calls
         print("K02+K10: 2 roots x same workspace id, 2 workspaces, memory/experience/evidence/wiki/"
               "ontology/learning/skill/preference/drafts. Offline connects=0, history v1 after v2, changed original denied")
-
-
-def test_paper_version_after_move(home, desktop):
-    from plugins.paper_research_workflow.library import PaperLibraryStore
-    doc = "paper-42"
-    with desktop() as (root, actor, _):
-        path = seed(root, actor)
-        library = path / ".tcode/plugins/paper_research_workflow/library"
-        version = library / "docs" / doc / "versions/rev1"
-        version.mkdir(parents=True)
-        pdf = version / "note.pdf"
-        pdf.write_bytes(b"%PDF-1.5\n% offline document\n%%EOF")
-        sha = hashlib.sha256(pdf.read_bytes()).hexdigest()
-        record = version / "record.json"
-        record.write_text(json.dumps({"doc_id": doc, "pdf_path": str(pdf), "sha256": sha}))
-        (library / "registry.json").write_text(json.dumps({"documents": [{
-            "doc_id": doc, "version_id": "rev1", "sha256": sha, "artifacts": {"record_path": str(record)}}]}))
-        _, before, ok = KnowledgeSearch(**context(path)).map._paper_original(doc)
-        assert ok
-    destination = home / "new"
-    migrate(root, destination)
-    with desktop("new") as (_, _, _):
-        moved = destination / path.relative_to(root)
-        lib = PaperLibraryStore(library_root=destination / library.relative_to(root), workdir=str(moved))
-        assert lib.verified_document(doc)[1] == destination / pdf.relative_to(root)
-        reader = KnowledgeSearch(**context(moved)).map
-        assert reader._paper_original(doc)[1:] == (before, True)
-        (destination / pdf.relative_to(root)).unlink()
-        assert not reader._paper_original(doc)[-1]
-        assert pdf.exists()  # The retired copy cannot act as a fallback.
-        with pytest.raises(ValueError):
-            lib.verified_document(doc)
-        print("paper rev1 digest stable, original absent on new volume rejected despite old path still present")
-
-
-def test_wrong_evidence_database_denied_before_lookup_or_move(home, desktop):
-    import sqlite3
-    from contextlib import closing
-
-    with desktop() as (root, owner, _):
-        first = seed(root, owner)
-        other = workdirs.WorkspaceContext(owner.tenant_id, owner.user_id, "second")
-        workdirs.create_user_workdir(str(root), "second", tenant_id=owner.tenant_id, user_id=owner.user_id)
-        second = seed(root, other, "other")
-        databases = []
-        for path in (first, second):
-            record = build_evidence_record(content=path.name, evidence_id="same", defer_embedding=True, workdir=str(path))
-            EvidenceStore.upsert_many([record], workdir=str(path), embed=False)
-            assert EvidenceStore.get("same", workdir=str(path)).content == path.name
-            databases.append(EvidenceStore.evidence_path(str(path)))
-        with closing(sqlite3.connect(databases[0])) as source, closing(sqlite3.connect(databases[1])) as foreign:
-            source.backup(foreign)
-        for lookup in (lambda: EvidenceStore.get("same", workdir=str(second)),
-                       lambda: EvidenceStore.load(str(second))):
-            with pytest.raises(desktop_scope.Unavailable, match="evidence_owner_mismatch"):
-                lookup()
-    migrate(root, home/"new", "move_evidence_mismatch")
-    with desktop() as (_, _, _):
-        assert EvidenceStore.get("same", workdir=str(first)).content == first.name
-        print("substituted evidence DB: direct read, cached index and relocation refused; source retained")

@@ -727,7 +727,7 @@ def build_workflow_stage_worker_message(
         max_chars=context_budget,
     )
     lines = [
-        "你正在执行一个持久化 protein workflow 的单个阶段。",
+        "你正在执行一个持久化 workflow 的单个阶段。",
         f"阶段 ID：{stage.stage_id}",
         f"阶段名称：{stage.label}",
         f"执行对象：{worker_name}",
@@ -782,8 +782,10 @@ def build_workflow_stage_worker_message(
             + ", ".join(stage.fallback_stage_ids)
         )
     if stage.review_gate:
+        from ..workflow.validation import declared_review_decisions
         lines.append(
-            "该阶段为评审闸门；如果证据不足，请明确给出 REVISE 决策和所需返工目标。"
+            "评审阶段请使用 JSON 顶层字段 review_decision，或在首行单独写明一个已声明的决策值。"
+            "允许的决策值为 " + " / ".join(declared_review_decisions(stage)) + "。随后说明依据与限制。"
         )
     if stage_prompt:
         source_text = f"（来源：{stage_prompt_source}）" if stage_prompt_source else ""
@@ -817,50 +819,6 @@ def build_workflow_stage_worker_message(
         lines.extend(template_instructions)
     elif stage_prompt:
         lines.append("请按阶段专属 Markdown Prompt 完成本阶段，并返回 Markdown 结果。")
-    elif normalized_stage_id == "workflow_bootstrap":
-        lines.extend(
-            [
-                "请返回 Markdown，并包含这些小节：规范化目标、输入检查、下一步说明。",
-                "如果缺少必需输入，请显式列出缺失项。",
-            ]
-        )
-    elif normalized_stage_id == "requirements_freeze":
-        lines.extend(
-            [
-                "请返回 Markdown，并包含这些小节：功能目标、约束条件、成功指标、停止准则、开放问题。",
-                "语言要明确、可直接执行。",
-            ]
-        )
-    elif normalized_stage_id == "candidate_generation":
-        lines.extend(
-            [
-                "请基于冻结后的需求生成 2 到 4 个候选设计方案。",
-                "请返回 Markdown（可含简短标题），并在 ```json 代码块中给出候选 payload，结构如下：",
-                "{\"candidates\": [{\"candidate_id\": \"...\", \"summary\": \"...\", \"status\": \"draft\", \"rank\": 1, \"score_card\": {\"confidence_score\": 0.0}, \"artifact_refs\": {\"design_notes\": \"...\"}, \"metadata\": {\"rationale\": \"...\"}}]}",
-            ]
-        )
-    elif normalized_stage_id in {"scoring", "candidate_aggregation"}:
-        lines.extend(
-            [
-                "请尽可能更新候选卡片。",
-                "若更新候选，请返回 Markdown，并包含 ```json 代码块；其中 candidates 数组需包含 candidate_id、summary、status、rank、score_card、artifact_refs、metadata。",
-                "若无法更新候选，请用 Markdown 说明证据、限制和下一步动作。",
-            ]
-        )
-    elif normalized_stage_id == "review_gate":
-        lines.extend(
-            [
-                "请作为独立评审代理，质疑关键假设，并核查候选短名单是否有阶段证据支撑。",
-                "请返回 Markdown，包含：决策（PASS 或 REVISE）、关键证据、风险、所需修订、批准短名单。",
-            ]
-        )
-    elif normalized_stage_id == "decision_report":
-        lines.extend(
-            [
-                "请产出面向用户的最终决策报告。",
-                "请返回 Markdown，包含：推荐候选、推荐理由、主要风险、建议的后续实验、开放问题。",
-            ]
-        )
     else:
         lines.append("请返回 Markdown，包含：结果、产物、风险、下一步行动。")
 
@@ -993,8 +951,6 @@ def extract_workflow_candidates_from_response(
     run: WorkflowRun,
     stage_id: str,
     response: str,
-    *,
-    allow_fallback: bool = True,
 ) -> list[WorkflowCandidate]:
     payload = extract_json_payload_from_text(response)
     items: list[dict[str, Any]] = []
@@ -1012,6 +968,8 @@ def extract_workflow_candidates_from_response(
     normalized: list[WorkflowCandidate] = []
     existing_count = len(run.candidates or [])
     for index, item in enumerate(items, start=1):
+        if not any(isinstance(item.get(k), str) and item[k].strip() for k in ("candidate_id", "summary", "description")):
+            continue
         candidate_id = (
             str(item.get("candidate_id") or "").strip()
             or f"{run.run_id}-cand-{existing_count + index}"
@@ -1051,25 +1009,7 @@ def extract_workflow_candidates_from_response(
             )
         )
 
-    if normalized:
-        return normalized
-
-    if not allow_fallback:
-        return []
-
-    fallback_summary = str(response or "").strip()
-    if not fallback_summary:
-        return []
-    return [
-        WorkflowCandidate(
-            candidate_id=f"{run.run_id}-cand-{existing_count + 1}",
-            source_stage_id=stage_id,
-            status="draft",
-            rank=1,
-            summary=fallback_summary[:800],
-            metadata={"generated_from_response": True},
-        )
-    ]
+    return normalized
 
 
 def workflow_candidate_result_summary(candidates: list[WorkflowCandidate]) -> str:
@@ -1112,53 +1052,6 @@ def workflow_marker_summary(marker_type: str, payload: dict[str, Any]) -> str:
     )[:1200]
 
 
-def workflow_review_decision(text: str) -> str:
-    """解析复核结论，并排除“无需 REVISE”这类否定表达。"""
-
-    raw = str(text or "")
-    normalized = raw.strip().lower()
-    if not normalized:
-        return ""
-    first_line = next(
-        (line.strip() for line in raw.splitlines() if line.strip()),
-        "",
-    )
-    if re.match(r"^ESCALATE\b", first_line, flags=re.IGNORECASE):
-        return "escalate"
-    if re.match(r"^REVISE\b", first_line, flags=re.IGNORECASE):
-        return "revise"
-    if re.match(r"^PASS\b", first_line, flags=re.IGNORECASE):
-        return "pass"
-    decision_text = re.sub(
-        r"(?:无需|不需要|不需|不必|不建议)\s*(?:[`*_]+\s*)?"
-        r"(?:REVISE\b|返工|修订)",
-        "",
-        raw,
-        flags=re.IGNORECASE,
-    )
-    normalized_decision = decision_text.strip().lower()
-    if (
-        re.search(r"\bESCALATE\b", decision_text, flags=re.IGNORECASE)
-        or "升级人工" in normalized_decision
-        or "需要人工" in normalized_decision
-    ):
-        return "escalate"
-    if (
-        re.search(r"\bREVISE\b", decision_text, flags=re.IGNORECASE)
-        or "需要返工" in normalized_decision
-        or "需返工" in normalized_decision
-        or "未通过" in normalized_decision
-        or "不通过" in normalized_decision
-    ):
-        return "revise"
-    if (
-        re.search(r"\bPASS\b", decision_text, flags=re.IGNORECASE)
-        or "通过" in normalized_decision
-    ):
-        return "pass"
-    return ""
-
-
 def workflow_review_revision_payload(
     stage: WorkflowStageTemplate,
     response: str,
@@ -1196,7 +1089,7 @@ def declared_tool_revision_payload(stage, response, *, allowed_stage_ids):
     for part in str(field).split("."):
         request = request.get(part) if isinstance(request, dict) else None
     if not isinstance(request, dict) or request.get("target_stage_id") is None:
-        return None  # 纯交付故障：终止探索，不循环重做化学。
+        return None  # Delivery failure without an explicit revision target.
     target = request["target_stage_id"]
     declared = (stage.metadata or {}).get("revision_target_stage_ids", [])
     if not isinstance(target, str) or target not in declared or target not in allowed_stage_ids:

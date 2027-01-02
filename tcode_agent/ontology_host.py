@@ -7,12 +7,29 @@ import os
 import sqlite3
 from pathlib import Path
 
+from .ontology_core.profiles import COMPAT
 from .atomic_storage import atomic_write_json, file_transaction
 from .workspace_lifecycle import managed_workspace_owner_from_path, managed_workspace_storage_root, assert_managed_workspace_creation_allowed
 
 
-def plugin_root():
-    return Path(os.environ.get('TCODE_ONTOLOGY_PLUGIN_ROOT') or Path(__file__).resolve().parents[1] / 'plugins/enzyme_entity_discovery_demo').resolve()
+def _installed_ontologies():
+    from .plugins.packaged import contributions, package_root
+
+    previous = os.environ.get('TCODE_ONTOLOGY_PLUGIN_ROOT')
+    origins = {}
+    for source, directory in contributions("ontology_package"):
+        base = package_root(source)
+        root = base / directory
+        if not root.is_symlink() and root.resolve().is_relative_to(base) and (root / "entity_manifest.json").is_file():
+            origins[source] = root
+    if previous:
+        # SDK v1 administrator-supplied bundle path. This is data, never code.
+        owner = COMPAT["legacy_directory_owner"]
+        origins.pop(owner, None)
+        root = Path(previous).resolve() / "knowledge"
+        if (root / "entity_manifest.json").is_file():
+            origins[owner] = root
+    return origins
 
 
 def load_core():
@@ -97,13 +114,24 @@ INSERT INTO meta VALUES('2.0','public',0);
     from .ontology_core.system_admin import contribute_package
     packages = registered_ontology_packages()
     if os.environ.get('TCODE_ONTOLOGY_DISABLE_DOMAIN_PLUGINS') != '1':
-        bundled = plugin_root() / 'knowledge'
-        if (bundled / 'entity_manifest.json').is_file():
-            packages.setdefault('enzyme-entity-discovery-demo', bundled)
-    for provider_id, package_root in sorted(packages.items()):
-        contribute_package(root, provider_id, package_root, publish=True)
-    from .ontology_core.scientific import extend_schema
-    extend_schema(root)
+        for provider_id, directory in _installed_ontologies().items():
+            packages.setdefault(provider_id, directory)
+    for provider_id, package in sorted(packages.items()):
+        contribute_package(root, provider_id, package, publish=True)
+    if packages:
+        from .ontology_core.profiles import validation_profile
+        from .ontology_core.system_admin import active, schema, apply_change_set
+        from types import SimpleNamespace
+        _, published = active(root)
+        ontology = schema(root)
+        profile = validation_profile(SimpleNamespace(
+            types={row["id"] for row in ontology["classes"]},
+            predicates={row["id"] for row in ontology["predicates"]},
+        ))
+        if profile and (updated := profile.extended_schema(ontology)):
+            apply_change_set(root, {"expected_release_id": published["release_id"],
+                                    "operations": [{"op": "update_schema"}],
+                                    "ontology": updated}, publish=True)
     return root
 
 
@@ -171,7 +199,7 @@ def ontology_model_settings(server_root, requested_model=None):
     if url.scheme not in ('http', 'https') or (url.scheme == 'http' and not local) or not url.hostname or url.username or url.password or url.query or url.fragment:
         raise ValueError('模型服务地址无效，请在模型设置中检查服务地址。')
     api_key = resolve_option_value(options, 'apiKey', 'api_key')
-    if url.scheme == 'https' and not api_key:
+    if url.scheme == 'https' and not api_key and npm != 'benchthread/opencode-go':
         raise ValueError('模型凭据不可用，请在模型设置中检查 API Key。')
     timeout = float(options.get('timeoutSeconds') or options.get('timeout_seconds') or 60)
     if not 1 <= timeout <= 3600:
@@ -223,7 +251,7 @@ def ontology_model_runtime(server_root, settings):
     from .config.manager import ConfigManager
     from .providers.factory import create_provider
     from .providers.base import ChatMessage
-    from .providers.openai import OpenAIProvider
+    from .providers.request_options import short_json_options
     from .ontology_core.extraction import ModelRequestError
     config = ontology_model_config(server_root)
     with ConfigManager.bind_snapshot('ontology-job', config, workdir=str(server_root)), asyncio.Runner() as runner:
@@ -233,17 +261,7 @@ def ontology_model_runtime(server_root, settings):
             if pinned['base_url'] != settings['base_url']:
                 raise ValueError('模型配置已变更，请重新提交导入任务。')
             provider = create_provider(workdir=str(server_root), model_ref=settings['model_ref'])
-            request_options = {'reasoning_effort': 'none'}
-            if isinstance(provider, OpenAIProvider):
-                request_options.pop('reasoning_effort')
-                if settings['model'].startswith('deepseek-v4-'):
-                    request_options['extra_body'] = {'thinking': {'type': 'disabled'}}
-                    # Known Chat Completions provider: auto probing can accept a
-                    # Responses route while dropping extraction-specific options.
-                    if provider.api_mode == 'auto':
-                        request_options['api_mode'] = 'chat'
-                if request_options.get('api_mode', provider.api_mode) == 'chat':
-                    request_options['response_format'] = {'type': 'json_object'}
+            request_options = short_json_options(provider, extraction=True)
             def generate(messages):
                 async def request():
                     return await asyncio.wait_for(provider.chat(
@@ -384,7 +402,7 @@ def read_capability(workdir, source=None, server_root=None):
     # Preserve the SDK v1 compatibility contract without using plugin identity for
     # new authorization. New callers omit ``source`` after the permission runtime
     # has checked ``ontology.read``.
-    if source is not None and source != 'enzyme-entity-discovery-demo':
+    if source is not None and source not in COMPAT["sdk_v1_read_sources"]:
         return None
     explicit_server_root = server_root is not None
     server_root = str(server_root or os.environ.get('TCODE_WORKDIR') or Path.cwd())

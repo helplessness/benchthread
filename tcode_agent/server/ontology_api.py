@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..ontology_host import (open_store, load_core, platform_knowledge_root, plugin_root, ontology_model_settings,
+from ..ontology_host import (open_store, load_core, platform_knowledge_root, ontology_model_settings,
                              ontology_model_options, ontology_model_runtime, ontology_source_policy,
                              SourcePolicyConflict, update_ontology_source_policy)
 from ..ontology_core.extraction import ModelRequestError

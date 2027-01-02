@@ -12,7 +12,8 @@ from typing import Any
 from .attribution_models import AttributionCorrectionInput, ResearchEventLink
 from .config import ResearchSettings, load_research_settings
 from .models import ResearchEvent, canonical_json, sha256_text, utc_now_iso
-from .schema import SCHEMA_VERSION as _SCHEMA_VERSION, initialize_schema
+from .decision_schema import PROJECT_TABLES
+from .schema import SCHEMA_VERSION as _SCHEMA_VERSION, initialize_schema, schema_version
 from ..sqlite_runtime import SQLiteConnection, connect as sqlite_connect
 from ..workspace_lifecycle import assert_managed_workspace_creation_allowed
 
@@ -104,6 +105,25 @@ class ResearchEventStore:
         return (settings or load_research_settings()).database_path(workdir)
 
     @classmethod
+    def read_connection(cls, workdir: str | None = None, *, settings: ResearchSettings | None = None):
+        """Never create a database or run migrations during a preview or poll."""
+        resolved = settings or load_research_settings()
+        path = resolved.database_path(workdir)
+        if not path.is_file() or not path.stat().st_size:
+            return None
+        conn = sqlite_connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None,
+                              timeout=resolved.database_busy_timeout_ms / 1000)
+        conn.row_factory = sqlite3.Row
+        try:
+            if not schema_version(conn):
+                conn.close()
+                return None
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    @classmethod
     def _connect(
         cls,
         workdir: str | None = None,
@@ -126,8 +146,13 @@ class ResearchEventStore:
             check_same_thread=False,
             factory=_ResearchSQLiteConnection,
         )
-        conn._research_path = path
         conn.row_factory = sqlite3.Row
+        try:
+            schema_version(conn)  # Reject a newer writer even if its metadata is still in WAL.
+        except BaseException:
+            conn.close()
+            raise
+        conn._research_path = path
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute(f"PRAGMA busy_timeout={resolved.database_busy_timeout_ms}")
         return conn
@@ -151,6 +176,8 @@ class ResearchEventStore:
         if any(not value for value in owner):
             raise ValueError("tenant_id, user_id and workspace_id are required")
         resolved = settings or load_research_settings()
+        from .autonomy import retire_projects
+        retire_projects(*owner, workdir)
         cls.ensure_initialized(workdir, settings=resolved)
         conn = cls._connect(workdir, settings=resolved)
         deleted: dict[str, int] = {}
@@ -218,7 +245,7 @@ class ResearchEventStore:
                 deleted["research_pack_id_mappings"] = int(cursor.rowcount or 0)
 
             tables = (
-                "research_snapshots",
+                *PROJECT_TABLES,
                 "research_pending_actions",
                 "research_pack_overlay_objects",
                 "research_pack_objects",
@@ -518,6 +545,14 @@ class ResearchEventStore:
                 raise
             finally:
                 conn.close()
+        if link.decision_source == "user":
+            from . import wake
+            owner = (link.tenant_id, link.user_id, link.workspace_id)
+            if active is not None and active["research_id"] and (
+                    active["research_id"] != link.research_id or link.state != "included"):
+                wake.emit("chat_invalidated", (*owner, active["research_id"]), link.link_id, workdir=workdir)
+            if link.research_id and link.state == "included":
+                wake.emit("attribution", (*owner, link.research_id), link.link_id, workdir=workdir)
         return ResearchEventLink.from_row(row), True
 
     @classmethod

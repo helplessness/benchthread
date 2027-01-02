@@ -588,6 +588,32 @@ class ResearchTopicStore:
         settings: ResearchSettings | None = None,
     ) -> tuple[ResearchProject, bool]:
         resolved = settings or load_research_settings()
+        with _TOPIC_LOCK:
+            conn = cls._connect(workdir, resolved)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                result = cls.ensure_project_in_transaction(
+                    conn, tenant_id=tenant_id, user_id=user_id, workspace_id=workspace_id,
+                    title=title, origin_candidate_ids=origin_candidate_ids,
+                    research_id=research_id, description=description,
+                )
+                conn.commit()
+                return result
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    @staticmethod
+    def ensure_project_in_transaction(
+        conn: sqlite3.Connection, *, tenant_id: str, user_id: str, workspace_id: str,
+        title: str, origin_candidate_ids: list[str] | None = None, research_id: str = "",
+        description: str = "",
+    ) -> tuple[ResearchProject, bool]:
+        """Share the one-project limit when a first question must commit with its project."""
+        if not conn.in_transaction:
+            raise RuntimeError("project creation requires a transaction")
         normalized_origins = list(dict.fromkeys(origin_candidate_ids or []))[:100]
         normalized_id = str(research_id or "").strip()[:160] or f"research-{uuid.uuid4()}"
         now = utc_now_iso()
@@ -601,65 +627,52 @@ class ResearchTopicStore:
                 }
             )
         )
-        with _TOPIC_LOCK:
-            conn = cls._connect(workdir, resolved)
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute(
-                    "SELECT * FROM research_projects WHERE research_id = ?",
-                    (normalized_id,),
-                ).fetchone()
-                created = False
-                if row is None:
-                    project_count = int(
-                        conn.execute(
-                            "SELECT COUNT(*) FROM research_projects "
-                            "WHERE tenant_id = ? AND user_id = ? AND workspace_id = ? "
-                            "AND status != 'archived'",
-                            (tenant_id, user_id, workspace_id),
-                        ).fetchone()[0]
-                    )
-                    if project_count >= 1:
-                        raise ValueError(
-                            "当前 Workspace 已存在正式课题；请先归档当前课题，"
-                            "再确认新的研究候选"
-                        )
-                    cursor = conn.execute(
-                        """
-                        INSERT OR IGNORE INTO research_projects(
-                            research_id, schema_version, tenant_id, user_id, workspace_id,
-                            title, description, status, origin_candidate_ids_json,
-                            created_at, updated_at, idempotency_key
-                        ) VALUES(?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
-                        """,
-                        (
-                            normalized_id,
-                            TOPIC_SCHEMA_VERSION,
-                            tenant_id,
-                            user_id,
-                            workspace_id,
-                            str(title or "未命名研究课题").strip()[:160],
-                            str(description or "").strip()[:4000],
-                            canonical_json(normalized_origins),
-                            now,
-                            now,
-                            idempotency_key,
-                        ),
-                    )
-                    created = cursor.rowcount > 0
-                    row = conn.execute(
-                        "SELECT * FROM research_projects WHERE research_id = ?",
-                        (normalized_id,),
-                    ).fetchone()
-                conn.execute("COMMIT")
-            except Exception:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                raise
-            finally:
-                conn.close()
+        row = conn.execute(
+            "SELECT * FROM research_projects WHERE research_id = ?",
+            (normalized_id,),
+        ).fetchone()
+        created = False
+        if row is None:
+            project_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM research_projects "
+                    "WHERE tenant_id = ? AND user_id = ? AND workspace_id = ? "
+                    "AND status != 'archived'",
+                    (tenant_id, user_id, workspace_id),
+                ).fetchone()[0]
+            )
+            if project_count >= 1:
+                raise ValueError(
+                    "当前 Workspace 已存在正式课题；请先归档当前课题，"
+                    "再确认新的研究候选"
+                )
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO research_projects(
+                    research_id, schema_version, tenant_id, user_id, workspace_id,
+                    title, description, status, origin_candidate_ids_json,
+                    created_at, updated_at, idempotency_key
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                """,
+                (
+                    normalized_id,
+                    TOPIC_SCHEMA_VERSION,
+                    tenant_id,
+                    user_id,
+                    workspace_id,
+                    str(title or "未命名研究课题").strip()[:160],
+                    str(description or "").strip()[:4000],
+                    canonical_json(normalized_origins),
+                    now,
+                    now,
+                    idempotency_key,
+                ),
+            )
+            created = cursor.rowcount > 0
+            row = conn.execute(
+                "SELECT * FROM research_projects WHERE research_id = ?",
+                (normalized_id,),
+            ).fetchone()
         if row is None or (
             str(row["tenant_id"]) != tenant_id
             or str(row["user_id"]) != user_id
@@ -751,6 +764,7 @@ class ResearchTopicStore:
                 ).fetchone()
                 if conflict is not None:
                     raise ValueError("当前 Workspace 已有活跃的正式课题")
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.execute(
                 "UPDATE research_projects SET status = ?, updated_at = ?, archived_at = ? "
                 "WHERE research_id = ? AND tenant_id = ? AND user_id = ? "
@@ -767,12 +781,25 @@ class ResearchTopicStore:
             )
             if cursor.rowcount == 0:
                 raise ValueError("project does not belong to owner")
+            if normalized == "archived":
+                from .decision_schema import SCOPE_WHERE
+                from .decision_store import DecisionStore
+                from .execution import revoke
+                store = DecisionStore(tenant_id, user_id, workspace_id, research_id, workdir or "")
+                revoke(conn, store, "课题已归档", reset=True)
+                from .history_access import reset
+                reset(conn, store)
+                conn.execute(f"DELETE FROM research_subscriptions WHERE {SCOPE_WHERE}", store.scope)
             row = conn.execute(
                 "SELECT * FROM research_projects WHERE research_id = ?",
                 (research_id,),
             ).fetchone()
+            conn.commit()
         finally:
             conn.close()
+        if normalized == "archived":
+            from .autonomy import retire_projects
+            retire_projects(tenant_id, user_id, workspace_id, workdir, research_id)
         return ResearchProject.from_row(row)
 
     @classmethod
