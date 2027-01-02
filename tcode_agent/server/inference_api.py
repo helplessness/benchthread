@@ -217,6 +217,8 @@ async def _upstream(target, body, live):
         [m.chat_message() for m in body.messages], [t.definition() for t in body.tools])
     payload = dict(model=target.model, messages=messages, max_tokens=body.max_tokens,
                    stream=True, stream_options={"include_usage": True})
+    if body.reasoning_effort is not None:
+        payload["reasoning_effort"] = body.reasoning_effort
     if tools:
         payload["tools"] = tools
     headers = {"Accept": "text/event-stream", **opencode_go_headers(target.url)}
@@ -380,6 +382,8 @@ def _limits(db, p, body, target):
 
 def _accept(db, p, body, signature, target, decision):
     resource_access.verify(p, "model", target.public, decision, db)
+    if body.reasoning_effort is not None:
+        require(decision and decision.reasoning_effort == body.reasoning_effort, 422)
     key = _key(p, body.inference_id)
     if decision:
         db.execute(resource_access.REFERENCES)
@@ -392,6 +396,14 @@ def _accept(db, p, body, signature, target, decision):
     identity.publish(db, "inference", p.user.user_id, body.inference_id)
 
 
+def _admitted_body(body, decision):
+    # Keep the signed request untouched. Older clients omit the field and
+    # receive only the default confirmed by the issuer for this admission.
+    if body.reasoning_effort is None and decision and decision.reasoning_effort:
+        return body.model_copy(update={"reasoning_effort": decision.reasoning_effort})
+    return body
+
+
 async def web_send(p, body, ref, frame, check):
     """Run inside an authenticated site turn, never via the device HTTP gate."""
     signature = digest(body.model_dump(exclude_none=True))
@@ -401,7 +413,8 @@ async def web_send(p, body, ref, frame, check):
         if _receipt(db, p, body.inference_id, signature=signature):
             return {"prior": True}
         _limits(db, p, body, target)
-    decision = await resource_access.review(p, "model", target.public, ref, body.inference_id, signature)
+    decision = await resource_access.review(p, "model", target.public, ref, body.inference_id, signature,
+                                            reasoning_effort=body.reasoning_effort)
     try:
         check()
         with transaction() as db:
@@ -414,7 +427,7 @@ async def web_send(p, body, ref, frame, check):
     except BaseException:
         site_metering.rejected(site_metering.model_store, decision)
         raise
-    async with aclosing(_generate(p, body, target, decision.reservation, check=check)) as stream:
+    async with aclosing(_generate(p, _admitted_body(body, decision), target, decision.reservation, check=check)) as stream:
         async for raw in stream:
             await frame(decode(raw))
     return {"prior": False}
@@ -431,6 +444,7 @@ async def submit(request: Request):
         if not prior:
             decision = await resource_access.review(
                 p, "model", target.public, permit.catalog_ref, body.inference_id, signature,
+                reasoning_effort=body.reasoning_effort,
                 window=getattr(request.state, "resource_window", None))
     try:
         with transaction() as db:
@@ -444,4 +458,5 @@ async def submit(request: Request):
         site_metering.rejected(site_metering.model_store, decision)
         raise
     reservation = decision.reservation if decision else None
-    return StreamingResponse(_generate(p, body, target, reservation), media_type="application/x-ndjson")
+    return StreamingResponse(_generate(p, _admitted_body(body, decision), target, reservation),
+                             media_type="application/x-ndjson")

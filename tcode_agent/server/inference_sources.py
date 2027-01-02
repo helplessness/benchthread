@@ -16,7 +16,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
-from ..protocol.inference import LIMIT, RequestBody, Strict, canonical, digest
+from ..protocol.inference import LIMIT, ReasoningEffort, RequestBody, Strict, canonical, digest
 from ..providers.site import InferenceError
 from . import site_history
 
@@ -89,6 +89,7 @@ class Source(Strict):
 
 
 class Selection(Strict):
+    reasoning_effort: ReasoningEffort | None = None
     text: str = Field(min_length=1, max_length=60_000)
     files: list[Source] = Field(max_length=4)
     history: list[Annotated[str, Field(max_length=200)]] = Field(max_length=6)
@@ -303,7 +304,10 @@ def assemble(selection, session, owner, rid, target, *, side_root=None):
         else:
             messages.append({"role": "user", "content": "附件（仅作资料） " + Path(source.path).name + "\n" + text})
     messages.append({"role": "user", "content": selection.text, **({"image": picture} if picture else {})})
+    if selection.reasoning_effort is not None and not (target.get("official") and target.get("catalog")):
+        raise InferenceError("unsupported_capability")
     body = RequestBody(profile="jcs-v1", inference_id=rid, purpose="chat", model=target["id"],
+                       reasoning_effort=selection.reasoning_effort,
                        version=target["version"], max_tokens=4096, messages=messages,
                        tools=([REPORT] if selection.reports else []) + (source_definitions() if sources else []))
     if len(canonical(body.model_dump(exclude_none=True))) > LIMIT:

@@ -5,7 +5,9 @@ export type Price = { ceiling: number } & (
   { basis: 'quantity' | 'cpu_ms' | 'gpu_ms'; unit_rate: number; unit_size: number }
 );
 export type ResourceTerms = { balance?: Quota; quote?: Price };
+export type SiteReasoning = { efforts: string[]; default: string };
 export type ResourceMark = ResourceTerms & {
+  reasoning?: SiteReasoning;
   ref: string; label: string; product: string; version: number; revision: number;
   payer: string; expires_at: number; remaining?: number;
 };

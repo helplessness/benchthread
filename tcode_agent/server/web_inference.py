@@ -315,5 +315,6 @@ async def prepare(p, owner, session, frame, model, runtime):
                 (identity.fingerprint("web-send", a.proof), p.key, stamp(scope, a, target, body), now())).fetchone(), 409)
     endpoint = inference_catalog.resolve(p, body, web=True)
     await resource_access.review(p, "model", endpoint.public, target["catalog"]["ref"], a.rid,
-                                 digest(body.model_dump(exclude_none=True)), check=True)
+                                 digest(body.model_dump(exclude_none=True)), check=True,
+                                 reasoning_effort=body.reasoning_effort)
     return WebTurn(p, owner, scope, a, target, body, cloud=identity.cloud_session(p))

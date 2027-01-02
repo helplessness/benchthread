@@ -2680,6 +2680,7 @@ export default function MessageInput(props: { onOpenReference?:(target:NonNullab
               handleReasoningEffortChange={handleReasoningEffortChange}
               runtime={{selected:selectedRuntimeId,available:side ? () => [{runtime_id:'tcode-native',display_name:'BenchThread',enabled:true,available:true}] : runtimeOptions,error:runtimeLoadError,pending:runtimeChangePending,onChange:handleRuntimeChange}}
               model={{selected:activeModel,available:allModels,visible:visibleModelOptions,loading:modelsLoading,sites:siteModels.groups,
+                reasoning:siteModels.reasoning,
                 desktopScope:() => !!siteModels.scope(),scope:siteModels.scope,onManage:props.onOpenModelSettings,
                 onBoundPending:setModelChangePending,
                 onBoundChanged:(ref)=>{

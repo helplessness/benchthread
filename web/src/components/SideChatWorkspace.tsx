@@ -804,6 +804,7 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
       const originalKey = draftKey();
       const {selectedSkills, sendRevision} = composerDrafts.get(originalKey);
       const reasoningEffort = effort();
+      const siteEffort = sideModels.reasoning.effort();
       if (switching() || sideModels.blocked() || attachmentProblem()) return;
       const expected = expectedModel(), project = workspace();
       const local = editor();
@@ -832,7 +833,9 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
           () => !disposed && draftKey() === originalKey && editor() === local && draft() === originalDraft &&
             composerDrafts.get(originalKey).sendRevision === sendRevision && attachedFiles() === files);
         const approval = fileTurn ?? (ticket && project ? await sideApproval(
-          {workspace_id:project, session_id:subSessionId}, text, requestId, expected) : undefined);
+          {workspace_id:project, session_id:subSessionId}, text, requestId, expected, siteEffort) : undefined);
+        if (approval?.siteTurn && siteEffort !== sideModels.reasoning.effort())
+          throw Error('推理强度已变化，请核对后重新发送。');
         const siteTurn = approval?.siteTurn;
         if (!siteTurn) prediction?.beginTurn(requestId, sideChatDraftKey(parentId, subSessionId));
         if (originalKey === draftKey()) sentSideText = { requestId, text: originalDraft };

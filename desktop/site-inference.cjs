@@ -136,8 +136,19 @@ function relay({ rows, summary, check, send, signal, clock, profile, renewing = 
           n => Number.isSafeInteger(n) && n > 0));
       const { ref, product, label, version, revision, payer, expires_at } = value;
       catalog = { ref, product, label, version, revision, payer, expires_at };
+      if (value.binding_label !== undefined) {
+        expect(tag(value.binding_label));
+        catalog.binding_label = value.binding_label;
+      }
+      if (value.reasoning !== undefined) {
+        const { efforts, default: level } = value.reasoning || {};
+        const supported = ['none','minimal','low','medium','high','xhigh'];
+        expect(Array.isArray(efforts) && efforts.length <= supported.length && efforts.includes(level) &&
+          new Set(efforts).size === efforts.length && efforts.every(e => supported.includes(e)));
+        catalog.reasoning = { efforts, default: level };
+      }
       // A payer, version or entitlement change requires a fresh selection.
-      selection.push(ref, product, label, version, revision, payer, expires_at);
+      selection.push(ref, product, catalog.binding_label ?? label, version, revision, payer, expires_at);
     }
     const ref = 'site:' + sha(JSON.stringify(selection));
     return { ...identity(row), ref, id, version, name, inputs, recipient, tools, ...(catalog && { catalog }) };

@@ -99,6 +99,16 @@ test('catalog selection follows the payer and version, never forwards the direct
   const legacy = (await f.run('models'))[0].models[0];
   assert(!('remaining' in legacy.catalog) && !('tokens' in legacy.catalog));
   await f.run('check', selected);
+  const reasoning = { efforts: ['low', 'xhigh'], default: 'low' };
+  Object.assign(f.exposed.catalog, { binding_label: catalog.label, label: 'Renamed', reasoning });
+  const renamed = (await f.run('models'))[0].models[0];
+  assert.equal(renamed.catalog.label, 'Renamed');
+  assert.deepEqual(renamed.catalog.reasoning, reasoning);
+  assert.equal(renamed.ref, selected.ref);
+  await f.run('check', selected);
+  f.exposed.catalog.reasoning = { ...reasoning, default: 'high' };
+  assert.equal((await f.run('models'))[0].models.length, 0);
+  f.exposed.catalog.reasoning = reasoning;
   f.exposed.catalog.ref = digest('changed');
   await assert.rejects(f.run('check', selected), { status: 403 });
   await assert.rejects(f.auth({ ...selected, catalog: { ...catalog, payer: 'Other' } }));

@@ -20,7 +20,7 @@ type Scope = { workspace_id: string; session_id: string };
 type Choice = { selected: Target | null; epoch: string; local_model?: string };
 type Group = { balance?: Quota; official?: boolean; site: string; label: string; origin: string; models: Target[]; error?: string };
 type Catalog = Choice & { groups: Group[] };
-type Context = { text: string; files: AttachedFile[]; message: string; request_id: string; allowReports: boolean };
+type Context = { text: string; files: AttachedFile[]; message: string; request_id: string; allowReports: boolean; effort?: string };
 type TextConsent = { key: string; reports: boolean };
 type View = {
   approval: { rid: string; proof: string; full_access?: boolean }; target: Target;
@@ -105,7 +105,8 @@ function preview(scope: Scope, choice: Choice, context: Context, reports: boolea
     crop: /\.png$/i.test(file.path || '') ? crop : undefined }));
   return post<View>('preview', { ...scope, epoch: choice.epoch, ref: choice.selected!.ref,
     message: context.message, request_id: context.request_id,
-    selection: { files, text: context.text, reports, history, agent: true, conversation, sources } });
+    selection: { files, text: context.text, reports, history, agent: true, conversation, sources,
+      ...(context.effort && {reasoning_effort: context.effort}) } });
 }
 
 // Account sign-in and choosing a catalog model cover ordinary conversation
@@ -122,14 +123,14 @@ export function siteAttachmentError(inputs: string[], files: AttachedFile[]) {
 
 // Side tabs have their own epoch and one-use approval. Never borrow the
 // parent's proof, history, files, memory, report permission or provider.
-export async function sideApproval(scope: Scope, text: string, request_id: string, expected: string) {
+export async function sideApproval(scope: Scope, text: string, request_id: string, expected: string, effort?: string) {
   const choice = await post<Choice>('choices', { ...scope, local_only: true });
   if ((choice.selected?.ref || choice.local_model || '') !== expected) {
     throw Error('旁支模型已变更，请核对后重新发送。');
   }
   if (!choice.selected) return { sideEpoch: choice.epoch, siteTurn: undefined };
   if (!managedModel(choice.selected)) throw Error('该站点暂不支持独立旁支。');
-  const context = { text, message: text, files: [], request_id, allowReports: false };
+  const context = { text, message: text, files: [], request_id, allowReports: false, effort };
   const view = await preview(scope, choice, context, false, [], true, false);
   if (!directText(context, view, choice, !!view.approval.full_access)) {
     throw Error('旁支内容已变化，请核对后重新发送。');
@@ -175,6 +176,22 @@ export function createSiteModels(scope: () => Scope | undefined, fullAccess: () 
   const options = createMemo(() => groups().flatMap(g => g.models.map(option)));
   const missing = () => !!selected() && !options().some(item => item.id === selected()?.ref);
   const blocked = () => !!scope() && (!active() || missing() || !!problem());
+  // A model choice belongs to this composer and session. Never overwrite
+  // the user's local or subscription preference with a remote-only level.
+  const policy = () => !missing() && managedModel(selected()) ? selected()?.catalog?.reasoning : undefined;
+  const [overrides, setOverrides] = createSignal(new Map<string, { epoch:string; value:string }>());
+  const effort = () => {
+    const options = policy(), saved = overrides().get(key());
+    if (!options) return;
+    return saved && saved.epoch === active()?.epoch && options.efforts.includes(saved.value)
+      ? saved.value : options.default;
+  };
+  function chooseEffort(value: string) {
+    const epoch = active()?.epoch;
+    if (!epoch || !policy()?.efforts.includes(value) || blocked()) return;
+    settle();
+    setOverrides(previous => new Map(previous).set(key(), {epoch, value}));
+  }
   let serial = 0, checking = 0;
   let complete: ((decision?: View['approval']) => void) | undefined;
 
@@ -277,6 +294,7 @@ export function createSiteModels(scope: () => Scope | undefined, fullAccess: () 
   async function confirm(context: Context) {
     const args = scope(), choice = active(), grant = consent();
     if (complete || !args || !choice?.selected || blocked()) return;
+    context = { ...context, effort: effort() };
     setReceipt(undefined);
     if (direct() && !context.files.length && context.message === context.text) {
       // The editor can change during a local read. Another click, logout
@@ -285,7 +303,7 @@ export function createSiteModels(scope: () => Scope | undefined, fullAccess: () 
       const reports = grant?.reports ?? (allowReports() && context.allowReports && choice.selected.tools);
       const view = await preview(args, choice, context, reports, [], conversation(), sources()).catch(() => undefined);
       if (token !== checking || grant !== consent() || key() !== stamp || active()?.epoch !== choice.epoch ||
-          blocked() || selected()?.ref !== choice.selected.ref) return;
+          blocked() || selected()?.ref !== choice.selected.ref || context.effort !== effort()) return;
       if (direct() && view && directText(context, view, choice, fullAccess(), grant)) return view.approval;
       if (managedModel(choice.selected)) {
         setReceipt({status:'failed', reason_code:'context_stale'});
@@ -310,8 +328,9 @@ export function createSiteModels(scope: () => Scope | undefined, fullAccess: () 
   });
   // An exclusive-grant change can replace the recipient without changing the
   // session key. Block send and discard all transient permissions immediately.
-  function invalidateSource() {
+  function invalidateSource(keepPreferences = false) {
     ++serial;
+    if (!keepPreferences) setOverrides(new Map());
     resetConsent();
     setProblem('');
     setCatalogState('loading');
@@ -320,7 +339,9 @@ export function createSiteModels(scope: () => Scope | undefined, fullAccess: () 
   }
   createEffect(() => {
     key();
-    untrack(() => { invalidateSource(); void refresh(); });
+    // A tab change discards pending approvals, but preserves its intensity
+    // for the same selection epoch while this composer remains mounted.
+    untrack(() => { invalidateSource(true); void refresh(); });
   });
   onMount(() => {
     const listener = () => { resetConsent(); void refresh(); };
@@ -336,7 +357,7 @@ export function createSiteModels(scope: () => Scope | undefined, fullAccess: () 
   });
   return { selected, missing, blocked, options, groups, confirm, pending, active, refresh, invalidateSource, refreshAfterReply, select, lookup,
     receipt, scope, settle, direct, fullAccess, details, showDetails, loaded, catalogState,
-    conversation, sources, side,
+    conversation, sources, side, reasoning: { policy, effort, choose:chooseEffort },
     allowReports, setReports(value: boolean) {
       ++checking;
       setAskForText(true);

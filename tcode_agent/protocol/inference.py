@@ -51,6 +51,20 @@ class Strict(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
 
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
+
+
+class ReasoningPolicy(Strict):
+    efforts: list[ReasoningEffort] = Field(min_length=1, max_length=6)
+    default: ReasoningEffort
+
+    @model_validator(mode="after")
+    def supported(self):
+        if self.default not in self.efforts or len(set(self.efforts)) != len(self.efforts):
+            raise ValueError("invalid reasoning policy")
+        return self
+
+
 class Intent(Strict):
     profile: Literal["jcs-v1"]
     inference_id: str = Field(pattern=ID)
@@ -116,6 +130,7 @@ class Tool(Strict):
 
 
 class RequestBody(Intent):
+    reasoning_effort: ReasoningEffort | None = None
     messages: list[Text] = Field(min_length=1, max_length=64)
     tools: list[Tool] = Field(max_length=32)
     max_tokens: int = Field(ge=1, le=8192)

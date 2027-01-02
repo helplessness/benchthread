@@ -12,6 +12,7 @@ import { namedSite } from '../../siteSession';
 import BenchModelPicker, { type StationGroup } from './BenchModelPicker';
 import { benchAccount } from '../../desktop-app/benchThread';
 import type { ModelOption } from '../../api/catalog';
+import type { SiteReasoning } from '../../api/resourceCatalog';
 
 type RuntimeOption = { runtime_id: string; display_name: string; available: boolean; enabled: boolean; capabilities?: Record<string, unknown> };
 
@@ -37,6 +38,7 @@ type ExecutionSettingsProps = {
     visible: Accessor<ModelOption[]>;
     loading?: Accessor<boolean>;
     sites?: Accessor<StationGroup[]>;
+    reasoning?: { policy: Accessor<SiteReasoning | undefined>; effort: Accessor<string | undefined>; choose: (value:string) => void };
     scope?: Accessor<{session_id: string; workspace_id: string} | undefined>;
     desktopScope?: Accessor<boolean>;
     onManage?: () => void;
@@ -90,10 +92,19 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
   const desktopPicker = () => !!desktop?.modelSettings && !namedSite && !!props.model.onManage
     && props.runtime.selected() === 'tcode-native';
   const boundSource = () => desktopPicker() && isBoundModel(props.model.selected());
-  const efforts = () => boundSource()
+  const siteModel = () => props.model.selected().startsWith('site:');
+  const efforts = (): string[] => siteModel() ? props.model.reasoning?.policy()?.efforts ?? [] : boundSource()
     ? reasoningEffortOptions.filter(value => currentGrant()?.efforts?.includes(value))
     : reasoningEffortOptions;
-  const effort = () => props.side ? props.side.effort() : sessionStore.selectedReasoningEffort();
+  const effort = () => siteModel() ? props.model.reasoning?.effort() ?? ''
+    : props.side ? props.side.effort() : sessionStore.selectedReasoningEffort();
+  function chooseEffort(value:string) {
+    if (siteModel()) props.model.reasoning?.choose(value);
+    else {
+      const local = reasoningEffortOptions.find(level=>level===value);
+      if (local) props.handleReasoningEffortChange(local);
+    }
+  }
   const useBenchPicker = () => !!(props.model.desktopScope?.() && (benchAccount().configured ||
     props.model.sites?.().some(group => group.official && group.balance)));
   onMount(()=>{
@@ -233,18 +244,18 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
             </svg>
           </button>
         </Show>
-        <Show when={isNativeHarness() && efforts().length > 0 && !props.guidingGoal?.() && !props.model.selected().startsWith('site:')}>
+        <Show when={isNativeHarness() && efforts().length > 0 && !props.guidingGoal?.()}>
           <select
             aria-label="推理强度"
             class="select select-sm h-8 w-[96px] px-2 text-[11px] backdrop-blur-md"
             style={{ background: 'color-mix(in srgb, var(--tcode-surface) 72%, transparent)', color: 'var(--tcode-text)', 'border-color': 'var(--tcode-border)' }}
             value={effort()}
-            onChange={(event) => props.handleReasoningEffortChange(event.currentTarget.value as 'minimal' | 'low' | 'medium' | 'high')}
+            onChange={(event) => chooseEffort(event.currentTarget.value)}
             disabled={switching()}
           >
             <Show when={boundSource() && !efforts().includes(effort())}><option disabled value={effort()}>默认</option></Show>
             <For each={efforts()}>
-              {(effort) => <option value={effort}>{reasoningEffortLabel(effort)}</option>}
+              {(level) => <option value={level} selected={effort()===level}>{reasoningEffortLabel(level)}</option>}
             </For>
           </select>
         </Show>

@@ -12,12 +12,12 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
-from typing import Literal
+from typing import Literal, get_args
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import Field, ValidationError
 
-from ..protocol.inference import ID, SHA, Strict, decode, digest
+from ..protocol.inference import ID, SHA, ReasoningEffort, ReasoningPolicy, Strict, decode, digest
 from . import auth, site_identity as identity
 from .external_provider import Grant, provider, resolve_grant
 from .server_discovery import site
@@ -236,6 +236,8 @@ class Tokens(Strict):
 
 
 class Entry(Strict):
+    reasoning: ReasoningPolicy | None = None
+    binding_label: str | None = Field(default=None, min_length=1, max_length=64)
     quote: Quote | None = None
     tokens: Tokens | None = None
     balance: Tokens | None = None
@@ -349,7 +351,7 @@ def _reason(entry, info):
 def public_terms(entry, reason=None):
     # Model quotas belong to the payer, never to a model selection.
     if entry.kind == "model":
-        return {}
+        return dict(reasoning=entry.reasoning.model_dump()) if entry.reasoning else {}
     terms = (dict(shared_credit=True, balance=entry.balance.model_dump())
              if entry.shared_credit and entry.balance else
              dict(remaining=0 if reason == "limit_reached" else entry.remaining))
@@ -395,6 +397,7 @@ def discover(p, kind, rows, *, group=None):
                     revision=directory.catalog_version,
                     payer=directory.payer.name,
                     expires_at=entry.expires_at,
+                    **({"binding_label": entry.binding_label} if kind == "model" and entry.binding_label else {}),
                     **public_terms(entry),
                 ),
             )
@@ -484,13 +487,16 @@ class Decision:
     authorization: dict
     reference: dict
     reservation: dict | None = None
+    reasoning_effort: ReasoningEffort | None = None
 
 
-async def review(p, kind, info, ref, key, signature, *, check=False, window=None):
+async def review(p, kind, info, ref, key, signature, *, check=False, window=None, reasoning_effort=None):
     if not enabled() and ref is None:
+        require(reasoning_effort is None, 422)
         return None
     async with window() if window else nullcontext():
-        return await asyncio.to_thread(authorize, p, kind, info, ref, key, signature, check=check)
+        return await asyncio.to_thread(authorize, p, kind, info, ref, key, signature, check=check,
+                                       reasoning_effort=reasoning_effort)
 
 
 def valid_price(term, kind):
@@ -505,9 +511,10 @@ def valid_price(term, kind):
             and term.unit_size and term.unit_rate and term.unit_rate <= term.ceiling)
 
 
-def authorize(p, kind, info, ref, key, signature, *, check=False):
+def authorize(p, kind, info, ref, key, signature, *, check=False, reasoning_effort=None):
     selected = binding(kind, info)
     if not protected(kind, selected["resource"], policy()):
+        require(reasoning_effort is None, 422)
         require(ref is None, 409, CHANGED)
         return None
     require(ref, 403, DENIED)
@@ -518,6 +525,9 @@ def authorize(p, kind, info, ref, key, signature, *, check=False):
         request_key=digest([kind, key]),
         request_digest=signature,
     )
+    if reasoning_effort is not None:
+        require(kind == "model" and reasoning_effort in get_args(ReasoningEffort), 422)
+        request["reasoning_effort"] = reasoning_effort
     from . import site_metering
     mode = site_metering.enabled()
     managed = kind == "compute" and managed_compute()
@@ -554,6 +564,11 @@ def authorize(p, kind, info, ref, key, signature, *, check=False):
         payer=payer.id,
         audience=payer.kind,
     )
+    # Validate against the issuer's live grant, never a client-supplied catalog.
+    effort = data.get("reasoning_effort")
+    if effort is not None:
+        require(kind == "model" and effort in get_args(ReasoningEffort), 503, INVALID)
+        request["reasoning_effort"] = effort
     hold = None
     if mode and data.get("quote"):
         try:
@@ -570,7 +585,7 @@ def authorize(p, kind, info, ref, key, signature, *, check=False):
             hold = site_metering.reserve(grant, term, _request, selected | request, payer.id)
             reference["reservation_id"] = hold["reservation_id"]
             reference["price_version"] = term.price_version
-    return Decision(grant, dict(selected, expires_at=data["expires_at"]), reference, hold)
+    return Decision(grant, dict(selected, expires_at=data["expires_at"]), reference, hold, effort)
 
 
 def verify(p, kind, info, decision, db=None):

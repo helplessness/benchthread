@@ -78,7 +78,8 @@ async def _act(plan, session, request, agent, call, send, *, execute=None):
     unattended = plan.approval.full_access and get_mode(session) == "full"
     if not unattended:
         answer = await request_user_approval(plan.sid, "write", {
-            "site_suggestion": True, "origin": plan.target["origin"], "model": plan.target["name"],
+            "site_suggestion": True, "origin": plan.target["origin"],
+            "model": (plan.target.get("catalog") or {}).get("label") or plan.target["name"],
             "workspace": plan.owner.workspace_id, **call.arguments,
         }, send=send)
         if answer != "once":

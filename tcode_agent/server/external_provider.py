@@ -50,6 +50,8 @@ class Provider:
                 with client.stream("POST", url, headers=headers,
                                    json={"site_instance_id": site().instance, **payload}) as res:
                     if resources and res.status_code in (400, 401, 403, 404, 409, 422, 429):
+                        if res.status_code == 422 and "reasoning_effort" in payload:
+                            raise HTTPException(422, "请刷新模型配置并核对推理强度")
                         if metered and res.status_code == 429:
                             raise HTTPException(429, "模拟额度不足，请查看当前权益")
                         status = {409: 409, 429: 429}.get(res.status_code, 403)
