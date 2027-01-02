@@ -326,8 +326,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       input.dispatchEvent(new Event('input',{bubbles:true}));
       return true;
     }));
-    await button('添加');
-    await button('创建任务');
+    await button('添加并创建任务');
     await until('composer', () => run(() => !!document.querySelector('textarea[aria-label="消息输入"]')));
     const first = await until('session', async () => (await get('/api/sessions')).sessions[0]);
     sid = first.session_id;

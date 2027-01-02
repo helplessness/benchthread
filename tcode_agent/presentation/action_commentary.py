@@ -50,6 +50,10 @@ _STAGES = {
         "先确认这里能跑哪些检查，才能判断测试结果覆盖了哪些情况。",
         "I’ll check which tests can run here so we know what the results cover.",
     ),
+    "numeric": (
+        "我先核对原始数值，确认哪些记录应该计入，避免漏算或重复计算。",
+        "I’ll check the source values and which records to include so nothing gets missed or counted twice.",
+    ),
     "inspect": (
         "先看原始材料，确认哪些信息已经有依据、哪些还需要核对。",
         "I’ll check the source material to see what it supports and what still needs verification.",
@@ -123,6 +127,12 @@ def _opening(stage: str, request: str) -> str:
             return "tables"
         if stage != "inspect":
             return "sources"
+    if stage == "inspect" and re.search(
+        r"合计(?!划)|求和|总计|总和|总额|平均值|均值|中位数|"
+        r"\b(?:sum of|grand total|average of|median of|(?:calculate|compute|find|check) (?:the )?(?:total|average|median|mean|sum))\b",
+        request, re.I,
+    ):
+        return "numeric"
     if stage == "discover" and re.search(r"回归测试|运行测试|跑测试|\b(?:pytest|vitest|run tests)\b", request, re.I):
         return "validation"
     return stage

@@ -31,7 +31,7 @@ import ExecutionSettings from './composer/ExecutionSettings';
 import type { SubmitGoal } from '../api/goalMode';
 import GoalModePanel from './GoalModePanel';
 import HarnessSwitchNotice from './HarnessSwitchNotice';
-import { createComposerLayout } from './composer/createComposerLayout';
+import { bindChatClearance, createComposerLayout } from './composer/createComposerLayout';
 import { createComposerPrediction, latestAssistantReply, useComposerPredictionsEnabled } from './composer/createComposerPrediction';
 import { ComposerAttachmentButton, ComposerInputCard, ComposerSendButton, ComposerTextArea } from './composer/ComposerInput';
 import InteractionPanel from './composer/InteractionPanel';
@@ -2066,19 +2066,7 @@ export default function MessageInput(props: { onOpenReference?:(target:NonNullab
 
   return (
     <div data-composer data-side-composer={side ? '' : undefined} inert={switchingSession()} aria-busy={switchingSession() || undefined} data-site-model={siteModels.selected() ? "true" : undefined} ref={element => {
-      onMount(() => {
-        if (side) return;
-        const body = element.closest<HTMLElement>('.studio-chat-body');
-        if (!body) return;
-        const observer = new ResizeObserver(() => {
-          body.style.setProperty('--chat-composer-height', `${element.offsetHeight}px`);
-        });
-        observer.observe(element);
-        onCleanup(() => {
-          observer.disconnect();
-          body.style.removeProperty('--chat-composer-height');
-        });
-      });
+      if (!side) onMount(() => bindChatClearance(element, '--chat-composer-height'));
     }} data-running={running()} class="shrink-0 border-t px-3 pb-2 pt-0 backdrop-blur-xl md:px-4" style={{ background: 'var(--composer-background, color-mix(in srgb, var(--tcode-bg) 72%, transparent))', 'border-color': 'var(--tcode-border)' }}>
       <Show when={!side && !namedSite}><GoalModePanel onStatus={setGoalStatus} desktopPermissionMode={desktopPermissionMode()} permissionPending={permissionPending()} controlMount={goalControlMount()} sessionId={sessionIdForInput() || undefined} workspaceId={currentWorkspaceId()} identityKey={composerIdentity()} native={currentHarnessState().runtime_id === 'tcode-native'} onMode={(enabled, guiding) => { setGoalMode(enabled); setGuidingExistingGoal(guiding); }} onSubmitReady={handler => {submitGoalMessage = handler;}} /></Show>
       <div class="composer-resize-row mx-auto flex max-w-6xl items-center gap-2">

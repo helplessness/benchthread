@@ -78,8 +78,7 @@ async function exercise(step) {
   if (step === 'start') {
     await click('新建任务');
     fill(await get('#new-task-workdir'), 'chat-pictures');
-    await click('添加');
-    await click('创建任务');
+    await click('添加并创建任务');
     await wait(() => el('.studio-breadcrumb')?.textContent.trim() === 'chat-pictures');
     fill(await get(input), '比较一下这两张图。');
     (await get('button[aria-label="添加附件"]')).click();
@@ -128,6 +127,13 @@ async function exercise(step) {
   }
   await wait(() => el('[data-chat-timeline]')?.textContent.includes('已经收到这两张图。')
     && !el('.chat-running-dock'),'finished assistant answer');
+  await wait(() => {
+    const composer = el('.studio-chat-body [data-composer]');
+    const timeline = el('[data-chat-timeline]');
+    return composer && timeline && composer.offsetHeight > 0
+      && parseFloat(getComputedStyle(timeline).paddingBottom) >= composer.offsetHeight
+      && !composer.closest('.studio-chat-body').style.getPropertyValue('--chat-running-dock-height');
+  }, 'timeline clearance follows the composer after sending and restoring images');
   const root = await get('.main-chat-row--user .user-message-item');
   const images = await wait(() => {
     const items = [...root.querySelectorAll('.sent-images img')];
@@ -148,7 +154,9 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
   if (started || !contents.getURL().endsWith('/desktop.html')) return;
   started = true;
   const run = step => contents.executeJavaScript(`(${exercise})('${step}')`);
+  let layoutLoops = 0;
   contents.on('console-message', details => {
+    if (details.message.includes('ResizeObserver loop')) layoutLoops++;
     if (details.level === 'error') console.error(details.message.slice(0,300));
   });
   const capturePage = async name => {
@@ -188,7 +196,8 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
     await ready;
     assert.deepEqual(await run('restored'), [640,1440]);
     await capturePage('desktop-restored');
-    console.log('PASS: both images still visible after reload');
+    assert.equal(layoutLoops, 0, 'changing the composer or running dock caused a resize loop');
+    console.log('PASS: both images still visible after reload, timeline clearance settled without resize loops');
   } catch (error) {
     await capturePage('desktop-error').catch(()=>{});
     console.error(error);

@@ -88,6 +88,12 @@ describe('human review presentation', () => {
     expect(reviewPhase(review({status:'approved', resume_status:'running', resume_result:{started:true, native_tool_status:'running'}}))).toBe('已批准，操作已实际开始');
     expect(reviewPhase(review({status:'approved', resume_status:'skipped', resume_result:{reason:'goal_budget_exhausted'}}))).toContain('未执行');
     expect(reviewPhase(review({status:'approved',resume_status:'failed'}))).toContain('失败');
+    expect(reviewPhase(review({status:'approved',resume_status:'skipped',
+      resume_result:{reason:'review_model_unavailable'}}))).toContain('未提交');
+    for (const resume_status of ['failed', 'skipped'] as const) {
+      expect(reviewPhase(review({status:'approved',resume_status,
+        resume_result:{reason:'review_resume_outcome_unknown'}}))).toContain('请勿重复提交');
+    }
     expect(reviewPhase(review({status:'approved',resume_status:'completed',resume_result:{started:true,approved_action:{status:'queued'}}}))).toBe('审核已通过，任务已受理');
     expect(reviewPhase(review({status:'rejected'}))).toBe('已拒绝');
   });

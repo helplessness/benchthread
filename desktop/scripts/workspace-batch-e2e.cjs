@@ -14,7 +14,7 @@ instances.createTestInstance = (temp, env) => {
   return fixture;
 };
 
-async function exercise(action) {
+async function exercise(action, changed = false) {
   const wait = async fn => {
     for (let i = 0; i < 200; i++) {
       const value = fn();
@@ -57,7 +57,10 @@ async function exercise(action) {
   if (submit.disabled) throw Error('Cannot submit: ' + dialog.innerText);
   submit.click();
   await wait(() => button('完成', dialog));
-  if (!dialog.innerText.includes('已完成 2 个')) throw Error(dialog.innerText);
+  if (changed) {
+    if (!dialog.innerText.includes('已完成 0 个') || !dialog.innerText.includes('未确认完成 2 个') ||
+        !dialog.innerText.includes('工作区目录已变化')) throw Error(dialog.innerText);
+  } else if (!dialog.innerText.includes('已完成 2 个')) throw Error(dialog.innerText);
   button('完成', dialog).click();
   button('关闭', panel).click();
 }
@@ -75,10 +78,12 @@ app.once('browser-window-created', (_, win) => {
         return (await response.json()).workdir.path;
       }))`);
       for (const dir of dirs) assert(fs.realpathSync(dir).startsWith(fs.realpathSync(path.join(fixture.root, 'runtime')) + path.sep));
+      // A residue must belong to the exact generation reviewed for deletion.
+      const targets = dirs.slice(0, 2);
+      const saved = targets.map((_, index) => path.join(fixture.root, 'retired-' + index));
       for (const action of ['trash', 'restore', 'trash', 'purge', 'cleanup']) {
-        if (action === 'cleanup') {
-          for (const dir of dirs.slice(0, 2)) fs.mkdirSync(dir);
-        }
+        if (action === 'purge') targets.forEach((dir, i) => fs.cpSync(dir, saved[i], {recursive: true}));
+        if (action === 'cleanup') saved.forEach((dir, i) => fs.renameSync(dir, targets[i]));
         await run('(' + exercise.toString() + ')(' + JSON.stringify(action) + ')');
         assert(fs.existsSync(dirs[2]));
         for (const dir of dirs.slice(0, 2)) assert.equal(fs.existsSync(dir), action === 'trash' || action === 'restore');
@@ -86,6 +91,15 @@ app.once('browser-window-created', (_, win) => {
         assert.equal(count, action === 'trash' ? 2 : 0);
         console.log('PASS:', action);
       }
+      // A new directory with the same name must survive the same confirmation.
+      for (const dir of targets) {
+        fs.mkdirSync(dir);
+        fs.writeFileSync(path.join(dir, 'keep.txt'), 'unrelated', {flag: 'wx'});
+      }
+      await run('(' + exercise.toString() + ')("cleanup", true)');
+      for (const dir of targets) assert.equal(fs.readFileSync(path.join(dir, 'keep.txt'), 'utf8'), 'unrelated');
+      assert(fs.existsSync(dirs[2]));
+      console.log('PASS: replacement directories protected');
     } catch (error) {
       console.error(error, await run('document.body.innerText.slice(-900)'));
       process.exitCode = 1;

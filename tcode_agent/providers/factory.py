@@ -10,6 +10,10 @@ from ..config.options import TEMPLATE_MODEL_REFS, TEMPLATE_MODEL_SETUP_HINT, res
 from .base import LLMProvider
 
 
+class ModelSelectionError(ValueError):
+    """No usable model was selected. No provider request has started."""
+
+
 def _provider_options(provider_cfg: dict) -> dict:
     if not isinstance(provider_cfg, dict):
         return {}
@@ -60,14 +64,14 @@ def _resolve_provider_selection(
 
     parsed = ConfigManager.parse_model_ref(normalized_model_ref)
     if not parsed:
-        raise ValueError(
+        raise ModelSelectionError(
             f"无效模型引用: {normalized_model_ref}，应使用 provider/model 格式"
         )
 
     provider_id, model_id = parsed
     provider_cfg = ConfigManager.get_provider(provider_id)
     if not isinstance(provider_cfg, dict):
-        raise ValueError(f"未找到 provider: {provider_id}")
+        raise ModelSelectionError(f"未找到 provider: {provider_id}")
 
     return {
         "provider_id": provider_id,
@@ -118,9 +122,9 @@ def create_provider(
     provider_id = str(selection.get("provider_id") or "").strip()
     model_id = str(selection.get("model_id") or "").strip()
     if not provider_id or not model_id:
-        raise ValueError("尚未配置模型，请在设置中添加模型或在 tcode.json 中指定 provider/model。")
+        raise ModelSelectionError("尚未配置模型，请在设置中添加模型或在 tcode.json 中指定 provider/model。")
     if f"{provider_id}/{model_id}" in TEMPLATE_MODEL_REFS:
-        raise ValueError(TEMPLATE_MODEL_SETUP_HINT)
+        raise ModelSelectionError(TEMPLATE_MODEL_SETUP_HINT)
     provider_cfg = selection.get("provider") if isinstance(selection.get("provider"), dict) else {}
 
     npm = str(provider_cfg.get("npm") or "").lower()

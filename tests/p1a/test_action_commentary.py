@@ -86,6 +86,23 @@ def test_public_notes_cannot_present_private_data_or_execution_receipts():
         assert metadata == {"action_stage": "retry", "action_source": "fallback"}
 
 
+def test_numeric_read_note_uses_only_public_intent_and_keeps_native_notes():
+    def note(request, *, tool="read", prose=""):
+        user = Row(role="user", content=request, metadata={})
+        return action_update([user], [Row(tool_name=tool)], prose=prose, structured="")
+
+    for request, phrase in (("请合计各地数字", "数值"), ("核对平均值", "数值"),
+                            ("Compute the median of the entries", "values")):
+        text, meta = note(request + " /Users/person/private-9.csv")
+        assert phrase in text and "private" not in text and "9" not in text
+        assert meta == {"action_stage": "inspect", "action_source": "fallback"}
+    assert note("合计原始数据", prose="先确认统计范围。")[0] == "先确认统计范围。"
+    assert note("合计原始数据", tool="write") == note("整理文件", tool="write")
+    assert note("提取论文表格中的平均值") == note("提取论文表格中的数据")
+    assert note("查看整合计划") == note("查看材料")
+    assert note("Sum up this article") == note("Read this article")
+
+
 def test_repeated_go_file_checks_produce_one_action_and_receipt_per_observation(work):
     from pathlib import Path
     from tcode_agent.providers.go import GoProvider

@@ -45,6 +45,7 @@ export function reviewPhase(review: HumanReviewItem): string {
   if (nativeStatus === 'completed') return '已批准，操作已完成';
   if (nativeStatus === 'failed') return '已批准，但操作执行失败';
   if (['cancelled', 'canceled', 'terminated'].includes(nativeStatus)) return '已批准，操作已取消';
+  if (review.resume_result?.reason === 'review_resume_outcome_unknown') return '已批准，执行状态待核对，请勿重复提交';
   if (review.resume_status === 'failed') return '已批准，但提交或恢复失败';
   if (revisionOnly(review)) return '已要求修改，原操作未执行';
   const result = review.resume_result || {};
@@ -55,7 +56,7 @@ export function reviewPhase(review: HumanReviewItem): string {
     if (result.reason === 'goal_budget_exhausted') return '已批准，目标预算已耗尽，未执行';
     if (result.reason === 'goal_not_active') return '已批准，目标已暂停或结束，未执行';
     if (result.reason === 'revision_requested') return '已要求修改，原操作未执行';
-    if (result.reason === 'review_resume_outcome_unknown') return '已批准，执行状态待核对，请勿重复提交';
+    if (result.reason === 'review_model_unavailable') return '已批准，模型不可用，任务未提交。请先选择已授权的模型';
     return '已批准，本次未自动恢复';
   }
   if (review.status === 'approved') return '已批准，执行状态待确认';
@@ -179,7 +180,7 @@ export default function HumanReviewCard(props: { reference: ReviewReference; ses
       <details class="mt-1 text-xs"><summary class="cursor-pointer text-[var(--tcode-text-muted)]">参数与操作范围</summary>
       <div class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs"><For each={reviewSummary(item())}>{row => <span>{row.label}：{row.value}</span>}</For></div>
       <p class="mt-2 text-xs">{item().review_data?.goal_computation || item().review_data?.experiment_run || item().review_data?.trigger === 'routed_submission' ? '请打开审核详情核对目标和完整参数。批准仅适用于本次计算。重跑或后续计算需要再次确认，资源成本与时长未确认。' : '请查看本次操作的输入和影响范围。'}</p>
-      <Show when={item().resume_status === 'failed'}><p role="alert" class="mt-2 text-xs">执行未成功，不会自动重提；请查看审核详情中的恢复状态。</p></Show>
+      <Show when={item().resume_status === 'failed'}><p role="alert" class="mt-2 text-xs">系统不会自动重提。请查看审核详情中的恢复状态。</p></Show>
       </details>
       </Show>
     </>}</Show>

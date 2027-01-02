@@ -89,8 +89,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
   try {
     await click('新建任务');
     await fill('#new-task-workdir','compaction-test');
-    await click('添加');
-    await click('创建任务');
+    await click('添加并创建任务');
     await wait('workspace', () => document.querySelector('.studio-breadcrumb')?.textContent.trim() === 'compaction-test'
       && !document.querySelector('#new-task-workdir'));
     await fill(input, goal);

@@ -5,6 +5,37 @@ export const resizedTextareaHeight = (height: number, startY: number, nextY: num
 export const composerTextareaHeight=(content:number,min:number,max:number,manual:number|null=null)=>
   Math.min(max,Math.max(min,content,manual??min));
 
+// The timeline also observes its content box. Change its padding outside
+// ResizeObserver delivery so a dock or composer resize cannot resize an ancestor
+// in the same pass. Call from onMount, once for each overlay.
+export function bindChatClearance(
+  element: HTMLElement,
+  variable: '--chat-composer-height' | '--chat-running-dock-height',
+  changed?: () => void,
+) {
+  const body = element.closest<HTMLElement>('.studio-chat-body');
+  if (!body) return;
+  let frame: number | undefined;
+  const update = () => {
+    frame = undefined;
+    const height = `${element.offsetHeight}px`;
+    if (body.style.getPropertyValue(variable) === height) return;
+    body.style.setProperty(variable, height);
+    changed?.();
+  };
+  update();
+  const observer = new ResizeObserver(() => {
+    if (frame === undefined) frame = window.requestAnimationFrame(update);
+  });
+  observer.observe(element, { box: 'border-box' });
+  onCleanup(() => {
+    observer.disconnect();
+    if (frame !== undefined) window.cancelAnimationFrame(frame);
+    body.style.removeProperty(variable);
+    changed?.();
+  });
+}
+
 /** Owns resize listeners, height persistence and responsive composer layout. */
 export function createComposerLayout(options: {
   textarea: () => HTMLTextAreaElement | undefined;

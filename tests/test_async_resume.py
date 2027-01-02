@@ -40,6 +40,35 @@ def test_registry_keeps_local_worker_traffic_off_system_proxies(monkeypatch):
     assert seen == [False, False, False, True, True]
 
 
+def test_review_without_a_model_stops_before_dispatch(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from tcode_agent.providers import factory, subscriptions
+    from tcode_agent.server import _shared as shared
+
+    review = {"review_data": {"workdir": str(tmp_path), "session_id": "reviewed"}}
+    submit = AsyncMock()
+    monkeypatch.setattr(shared, "_enqueue_approved_proxy_review", submit)
+    monkeypatch.setattr(shared.SessionManager, "get", AsyncMock(return_value=None))
+    monkeypatch.setattr(shared.ServerState, "get_workdir", lambda: str(tmp_path))
+    monkeypatch.setattr(shared.ServerState, "get_or_create_session", lambda *a, **kw: {})
+    monkeypatch.setattr(factory, "_resolve_provider_selection", lambda **kw: {})
+    monkeypatch.setattr(shared.ServerState, "get_or_create_agent", lambda sid: factory.create_provider())
+
+    def resume():
+        return asyncio.run(shared._resume_session_after_human_review(review))
+
+    assert resume()["reason"] == "review_model_unavailable"
+
+    def blocked(sid):
+        raise subscriptions.SubscriptionBlocked("private account details")
+
+    monkeypatch.setattr(shared.ServerState, "get_or_create_agent", blocked)
+    assert resume() == {"started": False, "status": "skipped", "reason": "review_model_unavailable",
+                        "session_id": "reviewed"}
+    submit.assert_not_awaited()
+
+
 @pytest.fixture
 def completed_session(tmp_path, monkeypatch):
     monkeypatch.setenv("TCODE_WORKDIR", str(tmp_path))

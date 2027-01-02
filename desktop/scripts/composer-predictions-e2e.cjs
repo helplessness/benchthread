@@ -156,8 +156,7 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
       const workdir = await wait('workspace name', () => document.querySelector('#new-task-workdir'));
       workdir.value = 'composer-prediction';
       workdir.dispatchEvent(new Event('input', { bubbles: true }));
-      await click('添加');
-      await click('创建任务');
+      await click('添加并创建任务');
       await wait('active workspace', () => document.querySelector('.studio-breadcrumb')?.textContent?.trim() === 'composer-prediction' && !workdir.isConnected);
       const input = await wait('composer', () => document.querySelector('[data-composer] textarea[aria-label="消息输入"]'));
       const type = text => {
@@ -273,12 +272,14 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
         return field && !field.disabled && field;
       });
       const card = input.closest('.composer-input-card');
-      if (!card || !card.querySelector('.composer-upload-toggle') || card.querySelector('.composer-config-row, .composer-goal-slot')) {
-        throw Error('side chat does not use the simplified shared composer');
+      if (!card || !card.querySelector('.composer-upload-toggle') ||
+          !card.querySelector('.composer-config-row .composer-model-slot') || card.querySelector('.composer-goal-slot')) {
+        throw Error('side chat must share attachment and model controls without goal mode');
       }
       input.value = prompt;
       input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.form.requestSubmit();
+      const send = await wait(() => card.querySelector('button[type="submit"][aria-label="发送消息"]:enabled'));
+      send.click();
     }, sidePrompt);
     await run(async (expectedReply, expectedSuggestion, mainSuggestion) => {
       const panel = document.querySelector('[data-testid="side-chat-panel"]');
@@ -292,9 +293,18 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
           || !panel.querySelector('.main-chat-row--agent [data-message-result-body]')?.textContent.includes(expectedReply)) {
         throw Error('side chat did not render the shared user and assistant bubbles');
       }
-      if (panel.querySelector('[aria-label="编辑消息"], [aria-label="从此回答分支到新聊天"]')) {
-        throw Error('a side chat bubble exposed actions against the main chat');
+      const edit = panel.querySelector('[aria-label="编辑消息"]');
+      const branch = panel.querySelector('[aria-label="从此回答分支到新聊天"]');
+      if (!edit || !branch?.parentElement.textContent.includes('不复制临时文件')) {
+        throw Error('side chat must expose its own edit and branch actions');
       }
+      edit.click();
+      const editor = panel.querySelector('.user-message-editor');
+      if (!editor?.textContent.includes('从这里重新运行侧聊') || document.querySelectorAll('.user-message-editor').length !== 1) {
+        throw Error('side edit not confined to side chat');
+      }
+      editor.querySelector('textarea').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      if (document.querySelector('.user-message-editor')) throw Error('side edit was not dismissed');
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
       if (input.value !== expectedSuggestion || panel.textContent.includes('正在回复…')) {
         throw Error('side chat Tab did not fill the draft without sending it');

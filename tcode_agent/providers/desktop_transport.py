@@ -37,6 +37,19 @@ def _direct_client(**kwargs) -> httpx.AsyncClient:
     return httpx.AsyncClient(**kwargs)
 
 
+def model_proxy_exclusion(url: str, env: dict[str, str]) -> dict[str, str]:
+    """Mirror the desktop client policy for a dedicated model subprocess."""
+    if not _direct(url):
+        return {}
+    host = urlsplit(url).hostname
+    current = env.get("no_proxy", env.get("NO_PROXY", ""))
+    entries = [part.strip() for part in current.split(",") if part.strip()]
+    if host and host not in entries and "*" not in entries:
+        entries.append(host)
+    value = ",".join(entries)
+    return {"NO_PROXY": value, "no_proxy": value}
+
+
 def model_client(url: str | None, sdk=None):
     if not _direct(url):
         return None

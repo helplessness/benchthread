@@ -4,6 +4,7 @@ import { isPhoneWeb } from '../mobile/browserLayout';
 import { cloudWorkspace, namedSite } from '../siteSession';
 import { composerDrafts, composerKey } from '../stores/composer';
 import { createChatTurnRows } from '../utils/chatTurnRows';
+import { bindChatClearance } from './composer/createComposerLayout';
 import type { SideChatActions } from '../utils/sideChat';
 import { ContextProgress, ContextReceipts } from './ContextCompaction';
 import { contextReceipts, receiptAnchors, type ContextReceipt } from '../utils/contextCompaction';
@@ -980,20 +981,7 @@ export default function ChatView(props: ChatViewProps) {
       </Show>
       <Show when={(sessionStore.isRunning() || contextPhase()) && !sessionStore.questionRequest() && !sessionStore.permissionRequest()}>
         <div class="chat-running-dock sticky bottom-0 z-10 pb-3 pt-4" ref={element => {
-          onMount(() => {
-            const body = element.closest<HTMLElement>('.studio-chat-body');
-            if (!body) return;
-            const observer = new ResizeObserver(() => {
-              body.style.setProperty('--chat-running-dock-height', `${element.offsetHeight}px`);
-              scheduleScrollAfterContentResize();
-            });
-            observer.observe(element);
-            onCleanup(() => {
-              observer.disconnect();
-              body.style.removeProperty('--chat-running-dock-height');
-              scheduleScrollAfterContentResize();
-            });
-          });
+          onMount(() => bindChatClearance(element, '--chat-running-dock-height', scheduleScrollAfterContentResize));
         }}>
           <div class="chat-running-card mx-auto flex max-w-6xl gap-3 rounded-2xl border border-[#38b46a]/28 bg-[#102017]/92 px-4 py-3 shadow-[0_18px_40px_rgba(0,0,0,0.26)] backdrop-blur">
             <Show when={contextPhase()} fallback={<>

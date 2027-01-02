@@ -77,7 +77,19 @@ def test_file_and_bundle_roundtrip_and_new_client_reuses_references(store, tmp_p
     assert sum(r.url.path.endswith('/complete') for r in store.calls) == 1
 
 
-def test_real_loopback_http_roundtrip(store, tmp_path):
+def test_proxy_bypass_is_limited_to_explicit_loopback():
+    from tcode_artifacts import is_loopback_url
+    for host in ('localhost', '127.0.0.2', '[::1]'):
+        assert is_loopback_url(f'https://{host}:8101/files')
+    for host in ('localhost.example', '127.0.0.1.example', 'localhost@outside.invalid', '192.168.0.1', '[::]'):
+        assert not is_loopback_url(f'https://{host}:8101/files')
+
+
+def test_real_loopback_http_roundtrip(store, tmp_path, monkeypatch):
+    # Reproduce a child process that inherited a proxy but no loopback bypass.
+    for name in ('NO_PROXY', 'no_proxy'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('http_proxy', 'http://127.0.0.1:1')
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass

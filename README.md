@@ -77,7 +77,7 @@ cd benchthread
 ./scripts/start_desktop.sh
 ```
 
-打开「设置 → 订阅与模型」。可以[授权本机 OpenCode Go、Codex 或已加载的本地模型](desktop/SUBSCRIPTIONS.md)，也可以在「我的模型」配置自己的模型服务。检测不会自动登录或绑定。新建任务后，点击输入框旁的模型名或输入 `/model` 可查看订阅余量、直接切换模型或选择已有授权。Claude Code、Gemini、Cursor 等的核对方式与能力范围见[客户端接入说明](desktop/CLIENTS.md)。
+打开「设置 → 订阅与模型」。可以[授权本机 OpenCode Go、Codex 或已加载的本地模型](desktop/SUBSCRIPTIONS.md)，也可以在「我的模型」配置自己的模型服务。检测不会自动登录或绑定。新建任务后，点击输入框旁的模型名或输入 `/model` 可切换模型或选择已有授权。点「草稿箱」右侧的订阅图标可查看额度，每页最多显示 3 个订阅。Claude Code、Gemini、Cursor 等的核对方式与能力范围见[客户端接入说明](desktop/CLIENTS.md)。
 
 [仅使用 Go 订阅](docs/CONFIGURATION.md#仅使用-opencode-go-订阅)前，请确认对应工作区已关闭 **Use balance**。管理本机账号、开启浏览器接管或电脑控制，请看[桌面使用指南](desktop/README.md#打开方式)。
 

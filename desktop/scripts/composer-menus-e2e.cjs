@@ -32,14 +32,18 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
   }, label));
   const text = (selector,value) => run((s,v) => {const el=document.querySelector(s);el.focus();el.value=v;el.dispatchEvent(new Event('input',{bubbles:true}));},selector,value);
   const input = '[data-composer] textarea[placeholder]', card = '.composer-input-card';
-  const model = '.composer-model-slot', summary = model + '>summary', config = 'button[aria-label="高级配置"]';
+  const model = '.composer-model-slot .bt-model-toggle', config = 'button[aria-label="高级配置"]';
   const panel = '.composer-execution-popover', result = '[data-file-mention-index="0"]';
-  const isOpen = () => run(s => document.querySelector(s).open, model);
+  const isOpen = () => run(() => !!document.querySelector('dialog[aria-label="切换模型"][open]'));
+  const dismissModel = async () => {
+    for (const type of ['keyDown', 'keyUp']) wc.sendInputEvent({ type, keyCode: 'Escape' });
+    await wait('model picker closed', async () => !await isOpen());
+  };
   const exists = s => run(s => !!document.querySelector(s), s);
   try {
     await wait('desktop', () => exists(input));
     await button('新建任务'); await wait('create task', () => exists('#new-task-workdir'));
-    await text('#new-task-workdir','menu-test'); await button('添加'); await button('创建任务');
+    await text('#new-task-workdir','menu-test'); await button('添加并创建任务');
     await wait('fixture workspace', () => run(() => document.querySelector('.studio-breadcrumb')?.textContent?.trim() === 'menu-test' && !document.querySelector('#new-task-workdir')));
     const profile = app.getPath('userData');
     assert(JSON.parse(fs.readFileSync(path.join(profile,'test-instance.json'))).isolated);
@@ -53,17 +57,21 @@ app.on('browser-window-created', (_, win) => win.webContents.on('did-finish-load
     assert(await run(() => document.querySelector('[data-composer]').innerText.includes('menu-note.txt')));
 
     const width = size => run((s,n) => {document.querySelector(s).style.width=n+'px';},card,size);
-    await width(360); await wait('compact model slot', async () => !await isOpen());
-    await click(summary); assert(await isOpen());
-    await click('.composer-model-fields'); assert(await isOpen());
+    await width(360); await wait('compact model button', () => exists(model));
+    await click(model); assert(await isOpen());
+    await click('dialog[open] .bt-model-switch button[aria-pressed="true"]'); assert(await isOpen());
+    await dismissModel();
     await click(config); assert(!await isOpen() && await exists(panel));
     await click(panel+' label span'); assert(await exists(panel));
-    await click(summary); assert(await isOpen() && !await exists(panel));
+    await click(model); assert(await isOpen() && !await exists(panel));
+    await dismissModel();
     await click('.run-directory-trigger'); assert(!await isOpen());
     assert(await run(() => !!document.querySelector('dialog[open] .run-directory-close')));
     await click('.run-directory-close');
-    await width(680); await wait('wide model slot', isOpen);
-    await click(config); await click('.studio-chat-header h1'); assert(!await exists(panel) && await isOpen());
+    await width(680); await click(model); assert(await isOpen());
+    await dismissModel();
+    await click(config); await click('.studio-chat-header h1'); assert(!await exists(panel) && !await isOpen());
+    assert(await run(s => !!document.querySelector(s)?.getClientRects().length,model));
     console.log('PASS: file selection and draft, compact model, advanced settings, first-click navigation, persistent wide controls');
   } catch (error) {console.error(error);process.exitCode=1;}
   finally {clearTimeout(timeout);app.quit();}

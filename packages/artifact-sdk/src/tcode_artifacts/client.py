@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -14,6 +15,22 @@ from urllib.parse import urlsplit
 import httpx
 
 _WINDOWS = os.name == 'nt'
+
+
+def is_loopback_url(url: str) -> bool:
+    """Match only explicit loopback endpoints. Do not resolve remote hostnames."""
+    endpoint = urlsplit(url)
+    if endpoint.scheme not in ('http', 'https') or endpoint.username is not None:
+        return False
+    host = endpoint.hostname
+    if host == 'localhost':
+        return True
+    if not host or '%' in host:
+        return False
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def direct_tls(url: str) -> dict:
@@ -205,7 +222,8 @@ class ArtifactIO:
 
     def _client(self, service_id):
         url, headers = self._endpoint(service_id)
-        direct = self._personal or str(self.token).startswith(('job.', 'work.'))
+        # A clean macOS child can still inherit the system proxy without NO_PROXY.
+        direct = self._personal or str(self.token).startswith(('job.', 'work.')) or is_loopback_url(url)
         return httpx.Client(base_url=url + '/', headers=headers, timeout=self.timeout,
                             follow_redirects=False, transport=self.transport,
                             trust_env=not direct,

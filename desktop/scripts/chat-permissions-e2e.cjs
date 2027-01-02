@@ -239,7 +239,7 @@ app.on('browser-window-created', (_event, win) => win.webContents.on('did-finish
   },modeSelector,full));
   const done = label => until('done '+label, () => run(value => document.body.innerText.includes('DONE_'+value) &&
     !document.querySelector('button[title="中止当前回合及其执行中的工作"]'),label));
-  const approve = (file, child=false, scope='body', choice='仅一次') => until('manual approval '+file, () => run((target, isChild, root, decision) => {
+  const approve = (file, child=false, scope='body', choice='允许一次') => until('manual approval '+file, () => run((target, isChild, root, decision) => {
     const panel = document.querySelector(root)?.querySelector('.permission-request');
     if (!panel) return false;
     const args = JSON.parse(panel.querySelector('pre').textContent);
@@ -249,7 +249,9 @@ app.on('browser-window-created', (_event, win) => win.webContents.on('did-finish
     if (isChild && !args.source_session_id) throw Error('Missing child approval source');
     const buttons = [...panel.querySelectorAll('button')];
     if (buttons.some(item => item.textContent.trim() === '始终允许')) throw Error('Escalation can only be approved once');
-    buttons.find(item => item.textContent.trim() === decision).click();
+    const action = buttons.find(item => item.textContent.trim() === decision);
+    if (!action || action.disabled) return false;
+    action.click();
     return true;
   },file,child,scope,choice));
   const marker = (label, name) => assert.match(toolResults.get(label) || '', new RegExp('STORED_MARKER_'+name));
@@ -262,8 +264,7 @@ app.on('browser-window-created', (_event, win) => win.webContents.on('did-finish
       input.dispatchEvent(new Event('input',{bubbles:true}));
       return true;
     }));
-    await button('添加');
-    await button('创建任务');
+    await button('添加并创建任务');
     await until('permission read failure disables send', () => run(() => {
       const select = document.querySelector('select[aria-label="权限模式"]');
       return select?.selectedOptions[0]?.textContent === '权限未确认' &&
@@ -421,9 +422,9 @@ app.on('browser-window-created', (_event, win) => win.webContents.on('did-finish
       if (!input || input.disabled) return false;
       input.value='SIDE_PATH 请读取测试文件';
       input.dispatchEvent(new Event('input',{bubbles:true}));
-      input.form.requestSubmit();
       return true;
     }));
+    await click('[data-testid="side-chat-panel"] button[type="submit"][aria-label="发送消息"]');
     await approve('side',false,'.side-chat-messages');
     await done('SIDE_PATH');
     marker('SIDE_PATH','side');

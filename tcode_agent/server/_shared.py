@@ -4261,7 +4261,16 @@ async def _resume_session_after_human_review(
         workdir=resume_workdir,
     )
     runtime_session.update(owner_payload)
-    agent = ServerState.get_or_create_agent(session_id)
+    from ..providers.factory import ModelSelectionError
+    from ..providers.subscriptions import SubscriptionBlocked
+
+    try:
+        agent = ServerState.get_or_create_agent(session_id)
+    except (ModelSelectionError, SubscriptionBlocked):
+        # Only this pre-dispatch failure proves that approval did not submit work.
+        # Never apply it to a missing receipt after the broker was called.
+        return {"started": False, "status": "skipped", "reason": "review_model_unavailable",
+                "session_id": session_id}
     if persisted_root is None:
         persisted_root = await SessionManager.get_or_create(
             session_id,

@@ -336,6 +336,7 @@ async def run_builder(prompt: str, model: str, provider, *, abort=None, timeout:
         raise asyncio.CancelledError
     # The isolated builder cannot see the provider's SDK client. Route the
     # designer and every generated member through the same Go session.
+    from ..providers.desktop_transport import model_proxy_exclusion
     from ..providers.opencode_go import opencode_go_headers
 
     payload = {"model": model, "base_url": base, "api_key": key, "prompt": prompt}
@@ -350,6 +351,7 @@ async def run_builder(prompt: str, model: str, provider, *, abort=None, timeout:
             "PATH", "SYSTEMROOT", "WINDIR", "TMP", "TEMP", "TMPDIR", "LANG", "LC_ALL", "SSL_CERT_FILE",
             "REQUESTS_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "PYINSTALLER_RESET_ENVIRONMENT",
         } or k.startswith("_PYI_")}
+        env.update(model_proxy_exclusion(base, env))
         env.update(HOME=root, USERPROFILE=root, SWARMS_TELEMETRY_ON="false", LITELLM_LOCAL_MODEL_COST_MAP="True")
         process = await asyncio.create_subprocess_exec(
             *_command(), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,

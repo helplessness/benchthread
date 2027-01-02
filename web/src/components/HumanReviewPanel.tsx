@@ -459,10 +459,10 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
       if (resumeStatus === 'completed') {
         await syncSessionMessages(reviewSessionId);
         sessionStore.setStatus('审核后的自动恢复已完成，已同步最新结果');
-      } else if (resumeStatus === 'failed') {
+      } else if (resumeStatus === 'failed' && latest.resume_result?.reason !== 'review_resume_outcome_unknown') {
         const errorText = String((latest.resume_result || {}).error || '').trim();
         sessionStore.setStatus(errorText ? `审核后恢复失败: ${errorText}` : '审核后恢复失败');
-      } else if (resumeStatus === 'skipped') {
+      } else if (resumeStatus === 'skipped' || resumeStatus === 'failed') {
         sessionStore.setStatus(phase);
       } else {
         sessionStore.setStatus(`审核恢复状态: ${resumeStatusLabel(resumeStatus)}`);
@@ -900,7 +900,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
                 <p role="status" class="text-sm">{selectedReview() ? reviewPhase(selectedReview()!) : ''}</p>
                 <p class="text-sm">本次批准仅适用于一次计算。时长与资源成本未确认。请先核对目标和参数，无法核实时请拒绝并要求重新申请。</p>
                 <dl class="grid grid-cols-2 gap-2 text-sm"><For each={selectedReview() ? reviewSummary(selectedReview()!) : []}>{row => <><dt>{row.label}</dt><dd>{row.value}</dd></>}</For></dl>
-                <Show when={selectedReview()?.resume_status === 'failed'}><p role="alert" class="text-sm text-[#ffb6b0]">已批准，但提交或恢复失败；不代表计算成功，也不会自动重提。请保留本记录核查后再决定是否重新申请。</p></Show>
+                <Show when={selectedReview()?.resume_status === 'failed'}><p role="alert" class="text-sm text-[#ffb6b0]">系统不会自动重提。请保留本记录，核查任务状态后再决定是否重新申请。</p></Show>
               </Show>
               <Show when={!selectedFile()}><div>
                 <div class="mb-2 text-xs text-[#8b949e]">触发原因</div>

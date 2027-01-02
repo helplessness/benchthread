@@ -17,6 +17,40 @@ from tcode_agent.tools.registry import ToolRegistry
 from tcode_agent.types import AgentInfo
 
 
+def test_builder_proxy_policy_is_scoped_to_its_desktop_model(monkeypatch):
+    from tcode_agent.swarm import builder
+
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid")
+    monkeypatch.setenv("NO_PROXY", "prior.example")
+    monkeypatch.delenv("no_proxy", raising=False)
+    children = []
+
+    async def capture_child(*args, env, **kwargs):
+        children.append(env)
+        raise builder.BuilderUnavailable("captured")
+
+    monkeypatch.setattr(builder.asyncio, "create_subprocess_exec", capture_child)
+    for base, desktop, site, excluded in (
+        ("http://127.0.0.1:8888/v1", True, False, "127.0.0.1"),
+        ("http://[::1]/v1", True, False, "::1"),
+        ("http://localhost/v1", True, False, "localhost"),
+        ("http://localhost.example.com/v1", True, False, ""),
+        ("http://127.0.0.1/v1", False, False, ""),
+        ("http://127.0.0.1/v1", True, True, ""),
+    ):
+        monkeypatch.setenv("TCODE_DESKTOP_MANAGED", "1" if desktop else "0")
+        monkeypatch.setenv("TCODE_SITE_ORIGIN", "https://site.example" if site else "")
+        provider = SimpleNamespace(_base_url=base, _api_key="test")
+        with pytest.raises(builder.BuilderUnavailable, match="captured"):
+            asyncio.run(builder.run_builder("local review", "openai/fixture", provider))
+        child = children.pop()
+        assert child["HTTP_PROXY"] == "http://proxy.invalid"
+        assert child["NO_PROXY"].split(",") == ["prior.example"] + ([excluded] if excluded else []), base
+        if excluded:
+            assert child["no_proxy"] == child["NO_PROXY"]
+        assert builder.os.getenv("NO_PROXY") == "prior.example" and "no_proxy" not in builder.os.environ
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)

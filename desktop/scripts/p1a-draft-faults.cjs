@@ -65,7 +65,9 @@ function controls() {
     const ws = Reflect.construct(target, args), send = ws.send.bind(ws);
     ws.send = payload => {
       probe.sends++;
-      if (mode === 'reject') return send(JSON.stringify({ ...JSON.parse(payload), desktop_draft:'wrong' }));
+      const message = JSON.parse(payload);
+      probe.lastPrediction = message.composer_prediction ?? null;
+      if (mode === 'reject') return send(JSON.stringify({ ...message, desktop_draft:'wrong' }));
       return send(payload);
     };
     if (mode === 'drop') ws.addEventListener('message', event => {
@@ -145,7 +147,12 @@ app.on('browser-window-created', (_, win) => {
         const edit = value => js('faults.edit('+JSON.stringify(value)+')');
         async function send(mode) {
           await until('faults.canSend()');
+          const sent = await js('faults.sends');
           await js('faults.send('+JSON.stringify(mode)+')');
+          if (mode !== 'save' && mode !== 'connect') {
+            await until('faults.sends > ' + sent);
+            assert.equal(await js('faults.lastPrediction'), prediction ? 'inline' : null);
+          }
         }
         async function checkManually() {
           await until('faults.pending()');
@@ -218,8 +225,8 @@ app.on('browser-window-created', (_, win) => {
         assert.equal(counts.chat,expected+4);
         assert.equal(counts.upload,0);
         counts.messages += (await history()).length;
-        if (!prediction) assert.equal(counts.prediction,prior);
-        else assert.ok(counts.prediction>prior);
+        // Hints travel with the original turn. Recovery must not call the old prediction endpoint.
+        assert.equal(counts.prediction, prior);
         console.log('PASS pre-clear failure + post-commit response loss; manual lookup, no replay on reload', JSON.stringify(counts));
       }
       console.log('EVIDENCE ' + instance.root);
