@@ -91,7 +91,7 @@ export default function FeishuSettings(props: { workspaceId?: string }) {
   });
   return <div class="settings-page feishu-settings">
     <header class="feishu-page-header">
-      <div class="feishu-page-title"><span class="feishu-connection-icon" aria-hidden="true"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="m9 15 6-6M7 14l-2 2a3 3 0 0 0 4 4l3-3M17 10l2-2a3 3 0 0 0-4-4l-3 3"/></svg></span><div><h2>飞书接入</h2><p>让任务与结果，在飞书和 TCode 之间流转。</p></div></div>
+      <div class="feishu-page-title"><span class="feishu-connection-icon" aria-hidden="true"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="m9 15 6-6M7 14l-2 2a3 3 0 0 0 4 4l3-3M17 10l2-2a3 3 0 0 0-4-4l-3 3"/></svg></span><div><h2>飞书接入</h2><p>让任务与结果，在飞书和 BenchThread 之间流转。</p></div></div>
       <a class="feishu-console-link" href={consoleUrl()} target="_blank" rel="noopener noreferrer">开发者后台 <span aria-hidden="true">↗</span></a>
     </header>
     <div class="feishu-overview" aria-label="飞书接入状态" aria-busy={!state()}>
@@ -110,7 +110,7 @@ export default function FeishuSettings(props: { workspaceId?: string }) {
       <form class="settings-form" onSubmit={event => { event.preventDefault(); void action(async () => {
         if (scan.loading() || (scan.item() && !scan.authorized())) return;
         if (state()?.configured && chosenApp() !== state()?.app_id &&
-          !await confirmAction('保存后会停止当前连接并解除飞书身份绑定。已有 TCode 会话保留，新机器人需重新绑定。',
+          !await confirmAction('保存后会停止当前连接并解除飞书身份绑定。已有 BenchThread 会话保留，新机器人需重新绑定。',
             { title: '更换飞书应用？', confirmLabel: '更换并保存' })) return;
         const data = await request('', 'PUT', { app_id: chosenApp(),
           ...(scan.authorized() ? {registration_id: scan.item()!.id} : {app_secret: secret() || null}),
@@ -127,7 +127,7 @@ export default function FeishuSettings(props: { workspaceId?: string }) {
           <label>App Secret<input type="password" required={!state()?.secret_configured || appId() !== state()?.app_id}
             value={secret()} onInput={e => setSecret(e.currentTarget.value)} autocomplete="new-password"
             placeholder={state()?.secret_configured ? '已配置，留空保留' : '填写飞书应用密钥'} /></label></div>
-          <p class="settings-muted">密钥只提交给 TCode 后端，保存后不回显。</p>
+          <p class="settings-muted">密钥只提交给 BenchThread 后端，保存后不回显。</p>
           </Show>
           <label>任务工作区<select required onChange={e => setWorkspace(e.currentTarget.value)}>
             <option value="" selected={!workspace()}>选择工作区</option>
@@ -159,7 +159,7 @@ export default function FeishuSettings(props: { workspaceId?: string }) {
       <p class="settings-muted">权限状态需在飞书后台核对。鉴权通过不代表这些权限已开通；收发能力将在绑定和测试任务时验证。</p>
     </section>
     <section class="settings-section" aria-labelledby="feishu-events">
-      <div class="feishu-section-heading"><span class="feishu-step" aria-hidden="true">03</span><div><h3 id="feishu-events">启动连接</h3><p>连接 TCode 后，在飞书后台完成事件订阅与发布。</p></div></div>
+      <div class="feishu-section-heading"><span class="feishu-step" aria-hidden="true">03</span><div><h3 id="feishu-events">启动连接</h3><p>连接 BenchThread 后，在飞书后台完成事件订阅与发布。</p></div></div>
       <div class="feishu-connection-status" data-enabled={listening()}><p role="status"><span class="feishu-status-dot" aria-hidden="true"/>{statuses[state()?.status || 'stopped']}<Show when={state()?.last_event_at}><span class="feishu-last-event">最近事件 {new Date(state()!.last_event_at * 1000).toLocaleTimeString()}</span></Show></p></div>
       <Show when={state()?.error}><p role="alert" class="feishu-error">{state()!.error}</p></Show>
       <div class="feishu-actions">
@@ -173,21 +173,21 @@ export default function FeishuSettings(props: { workspaceId?: string }) {
       </div>
       <Show when={dirty()}><p class="settings-muted">有未保存的修改，请先保存并验证。</p></Show>
       <details class="feishu-event-guide"><summary>飞书后台配置步骤</summary><ol>
-        <li>点击「启动／重新连接」，保持 TCode 服务在线。</li>
+        <li>点击「启动／重新连接」，保持 BenchThread 服务在线。</li>
         <li>飞书后台「事件与回调」→「事件配置」，选择「使用长连接接收事件」并保存。</li>
         <li>添加「接收消息」事件 <code>im.message.receive_v1</code>。在「回调配置」订阅「卡片回传交互」<code>card.action.trigger</code>，使用长连接，以接收审批按钮操作。</li>
         <li>「版本管理与发布」→ 创建版本，可用范围先选择自己或测试成员，提交发布；若需要审核，请等待管理员通过。</li>
       </ol></details>
-      <p class="settings-muted">本地版需要电脑和 TCode 持续运行；云端部署由服务器保持连接。无需配置 OAuth 重定向地址。</p>
+      <p class="settings-muted">本地版需要电脑和 BenchThread 持续运行；云端部署由服务器保持连接。无需配置 OAuth 重定向地址。</p>
     </section>
     <section class="settings-section" aria-labelledby="feishu-binding">
       <div class="feishu-section-heading"><span class="feishu-step" aria-hidden="true">04</span><div><h3 id="feishu-binding">绑定身份并测试</h3><p>只允许已绑定身份发起任务，连接范围由你掌控。</p></div></div>
       <Show when={state()?.bound} fallback={<>
         <ol class="feishu-binding-guide" aria-label="飞书身份绑定步骤">
           <li><strong>切换飞书组织。</strong>打开飞书客户端，在头像或组织切换入口中，选择创建此应用的企业／组织。可在上方「开发者后台」查看应用所属组织；有多个账号或组织时，请先确认当前身份。</li>
-          <li><strong>搜索机器人。</strong>在飞书搜索中输入应用的名称（例如你将应用命名为 tcode，就搜索 tcode），打开带有「机器人」标识的私聊会话。</li>
+          <li><strong>搜索机器人。</strong>在飞书搜索中输入应用的名称（例如取名为 BenchThread，就搜索 BenchThread），打开带有「机器人」标识的私聊会话。</li>
           <li><strong>发送绑定码。</strong>点击下方「生成／刷新绑定码」，复制完整的 <code>/bind …</code> 命令，粘贴到机器人私聊中并发送，不要发到群里。</li>
-          <li><strong>确认绑定成功。</strong>保持 TCode 在线，发送后回到本页，等待状态自动变为「身份已绑定」，再发送测试任务。</li>
+          <li><strong>确认绑定成功。</strong>保持 BenchThread 在线，发送后回到本页，等待状态自动变为「身份已绑定」，再发送测试任务。</li>
         </ol>
         <details class="feishu-binding-help"><summary>找不到机器人，或发送后没有绑定成功？</summary>
           <p class="settings-muted">找不到机器人：确认飞书当前组织与应用所属组织一致、应用已启用机器人能力并发布，且「版本管理与发布」中的可用范围包含你。请搜索应用名称，而不是 App ID。</p>
@@ -211,19 +211,19 @@ export default function FeishuSettings(props: { workspaceId?: string }) {
         })}>解除绑定并停止连接</button>
         <p>点击页面上方的「开始自检」，再私聊发送 <code>/ping</code> 验证收发。测试模型时，发送「只回复连接成功」，收到结果后再发送「把刚才的回复翻译成英文」。</p>
         <p>私聊发送 <code>/new</code> 新建、<code>/sessions</code> 查看、<code>/use 编号</code> 切换。群主窗口 @机器人 <code>/new 任务描述</code> 新开话题；<code>/sessions</code> 查看自己的话题入口，<code>/use 编号</code> 只返回入口，不改变话题绑定。进入原话题并 @机器人 即可追问。</p>
-        <p>发送 <code>/delete 编号</code> 删除会话，机器人会返回有效期 5 分钟的确认命令。运行或排队中的会话需先切换并 <code>/stop</code>。私聊删除当前会话后自动切换，无剩余会话时新建。群话题内可直接 <code>/delete</code>；确认删除后原话题关闭，不自动切换或新建。删除 TCode 会话记录不可撤销，不删除飞书聊天消息及共享工作区文件。</p>
+        <p>发送 <code>/delete 编号</code> 删除会话，机器人会返回有效期 5 分钟的确认命令。运行或排队中的会话需先切换并 <code>/stop</code>。私聊删除当前会话后自动切换，无剩余会话时新建。群话题内可直接 <code>/delete</code>；确认删除后原话题关闭，不自动切换或新建。删除 BenchThread 会话记录不可撤销，不删除飞书聊天消息及共享工作区文件。</p>
         <p>支持发送图片、PDF、UTF-8 文本和常用代码文件，单文件不超过 10 MB，单条消息最多 8 个附件。附件保存到当前会话工作区；可继续发文字说明处理要求。看图需要模型支持视觉。</p>
         <p class="settings-muted">新任务的异步结果收集后，会自动在原会话解读并通知，无需点击桌面端「确认继续」。会话忙时等待，已续接的结果不重复处理，不自动批准新的计算。/stop 暂停本会话的自动续接；下一次发送任务时恢复。旧任务不会因升级自动重新解读。</p>
         <p class="settings-muted">最终答案中展示的图片或链接的工作区文件会作为附件发回飞书；需要开通文件/图片上传权限并发布应用。群话题中可先发送图片或文件，再 @机器人说明要求；自动关联同话题、本人最近 10 分钟内尚未处理的附件（最近 50 条消息，最多 8 个）。需开通群消息读取权限 im:message.group_msg 并发布应用。</p>
-        <p class="settings-muted">每条任务用同一条消息显示提交、排队和执行状态，完成后替换成最终答案；失败或停止也更新这条消息。私聊显示在主窗口，命令保留操作确认。切换不会停止旧任务，旧会话结果会简短注明来源。<code>/stop</code> 只停止发送命令时选中的会话。远程任务使用真实任务记录，在原话题更新同一条状态消息；@机器人 /status 查询，等待审批时点击卡片「批准本次／拒绝」，仅任务发起人可操作，30 分钟有效；按钮不可用时可发送卡片内的完整确认命令。审批状态与 TCode 同步，参数过长或审批失效时回到 TCode 处理。群聊的答案和附件回复在原话题中；话题内 <code>/stop</code> 只停止该话题的任务。新任务请回到群主窗口发起。</p>
-        <p class="settings-muted">需要操作授权或回答问题时，请回到 TCode 会话处理。已提交的远程计算不保证随 /stop 取消。</p>
+        <p class="settings-muted">每条任务用同一条消息显示提交、排队和执行状态，完成后替换成最终答案；失败或停止也更新这条消息。私聊显示在主窗口，命令保留操作确认。切换不会停止旧任务，旧会话结果会简短注明来源。<code>/stop</code> 只停止发送命令时选中的会话。远程任务使用真实任务记录，在原话题更新同一条状态消息；@机器人 /status 查询，等待审批时点击卡片「批准本次／拒绝」，仅任务发起人可操作，30 分钟有效；按钮不可用时可发送卡片内的完整确认命令。审批状态与 BenchThread 同步，参数过长或审批失效时回到 BenchThread 处理。群聊的答案和附件回复在原话题中；话题内 <code>/stop</code> 只停止该话题的任务。新任务请回到群主窗口发起。</p>
+        <p class="settings-muted">需要操作授权或回答问题时，请回到 BenchThread 会话处理。已提交的远程计算不保证随 /stop 取消。</p>
       </Show>
     </section>
     <Show when={state()?.configured}><section class="settings-section feishu-danger-zone" aria-labelledby="feishu-delete">
       <h3 id="feishu-delete">删除接入配置</h3>
-      <p>停止连接、删除凭据并解除绑定，同时关闭定时任务的飞书通知并取消待发消息。TCode 会话和定时任务保留。</p>
+      <p>停止连接、删除凭据并解除绑定，同时关闭定时任务的飞书通知并取消待发消息。BenchThread 会话和定时任务保留。</p>
       <button class="btn feishu-danger" disabled={busy()} onClick={() => void action(async () => {
-        if (!await confirmAction('删除后将停止飞书消息接收与结果通知，并清除本接入的凭据和身份绑定。已有 TCode 会话和飞书应用会保留。',
+        if (!await confirmAction('删除后将停止飞书消息接收与结果通知，并清除本接入的凭据和身份绑定。已有 BenchThread 会话和飞书应用会保留。',
           { title: '删除飞书接入配置？', confirmLabel: '删除配置' })) return;
         setState(await request('', 'DELETE')); scan.reset(); setAppId(''); setSecret(''); setChats(''); setBinding(undefined);
         setNotice('飞书接入配置已删除。');

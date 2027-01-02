@@ -1,0 +1,38 @@
+.guidance-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  color: var(--tcode-text-muted);
+}
+.guidance-label[data-mode=steer] { color: var(--bench-accent, var(--tcode-primary-strong)) }
+.guidance-label[data-mode=queue] { color: var(--bench-warn, var(--tcode-warning-text)) }
+.guidance-receipt {
+  margin-left: 3px;
+  font-weight: 400;
+  color: var(--tcode-text-muted);
+}
+.guidance-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 4px;
+  min-width: 0;
+  min-height: 28px;
+  font-size: 12px;
+  color: var(--tcode-text-muted);
+}
+.guidance-strip button {
+  flex: none;
+  padding: 4px 6px;
+  color: inherit;
+}
+.guidance-strip button:hover:not(:disabled) { color: var(--tcode-danger) }
+.guidance-strip .guidance-label { min-width: calc(5em + 20px) }
+@media (any-pointer: coarse) {
+  .guidance-strip button { min-height: 40px; min-width: 44px }
+}

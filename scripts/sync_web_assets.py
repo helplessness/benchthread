@@ -11,7 +11,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUTS = ("web/dist", "tcode_agent/server/static")
-ENTRIES = ("index.html", "desktop.html", "molstar.html")
+ENTRIES = ("index.html", "desktop.html", "molstar.html", "phone.html")
+# Keep the seal outside both trees so an independent Vite build still compares
+# byte-for-byte with packaged assets and no source metadata is served.
+SOURCE_STAMP = "web/static.sha256"
 
 
 def manifest(folder: Path, *, generated: Path | None = None) -> dict[str, bytes]:
@@ -43,17 +46,47 @@ def build_inputs(root: Path) -> dict[str, bytes]:
     return files
 
 
+def _source_stamp(inputs: dict[str, bytes], output: dict[str, bytes]) -> bytes:
+    digest = hashlib.sha256()
+    for files in (inputs, output):
+        for name, value in sorted(files.items()):
+            digest.update(name.encode("utf-8") + b"\0" + value)
+        digest.update(b"\0")
+    return digest.hexdigest().encode("ascii") + b"\n"
+
+
+def _read_stamp(root: Path) -> bytes | None:
+    stamp = root / SOURCE_STAMP
+    if stamp.is_symlink():
+        raise ValueError("Linked Web UI stamp")
+    return stamp.read_bytes() if stamp.exists() else None
+
+
+def check_sources(root: Path, packaged: dict[str, bytes] | None = None) -> None:
+    # Both generated trees can agree while the source checkout has moved on.
+    if (root / "web/src").is_dir():
+        if packaged is None:
+            packaged = manifest(root / OUTPUTS[1])
+        if _read_stamp(root) != _source_stamp(build_inputs(root), packaged):
+            raise ValueError("Outdated Web UI. Run npm --prefix web run build:sync.")
+
+
 def check(root: Path) -> int:
     dist, packaged = (root / p for p in OUTPUTS)
+    if not dist.is_dir():
+        raise ValueError("Missing web/dist. Run npm --prefix web run build first.")
+    if not packaged.is_dir():
+        raise ValueError("Missing tcode_agent/server/static. Restore the packaged assets from Git.")
     files, other = manifest(dist), manifest(packaged)
     different = sorted(p for p in files.keys() | other.keys() if files.get(p) != other.get(p))
     if different:
         raise ValueError(f"{len(different)} differing static files: {', '.join(different[:5])}")
+    check_sources(root, other)
     for name in ENTRIES:
         if name not in files:
             raise ValueError(f"Missing entry: {name}")
         html = (dist / name).read_text(encoding="utf-8")
-        refs = re.findall(r'(?:src|href)="/((?:assets|vendor)/[^"?#]+)', html)
+        refs = re.findall(r'(?:src|href)="/((?:assets|vendor)/[^"?#]+|favicon\.ico(?=["?#]))', html)
         if not any(r.endswith(".js") for r in refs) or set(refs) - files.keys():
             raise ValueError(f"Incomplete UI entry: {name}")
     return len(files)
@@ -61,6 +94,8 @@ def check(root: Path) -> int:
 
 def sync(root: Path) -> int:
     old = {name: manifest(root / name) for name in OUTPUTS}
+    stamp = _read_stamp(root)
+    outputs = (*OUTPUTS, SOURCE_STAMP) if (root / "web/src").is_dir() else OUTPUTS
     inputs = build_inputs(root)
     stage = Path(tempfile.mkdtemp(prefix=".web-build-", dir=root))
     try:
@@ -72,16 +107,18 @@ def sync(root: Path) -> int:
             [npm, "run", "build", "--", "--outDir", str(dist)],
             cwd=root / "web", check=True,
         )
-        manifest(dist)  # Reject links before copying, including links in public/.
+        produced = manifest(dist)  # Reject links before copying, including links in public/.
+        if SOURCE_STAMP in outputs:
+            (stage / SOURCE_STAMP).write_bytes(_source_stamp(inputs, produced))
         shutil.copytree(dist, packaged)
         check(stage)
         if inputs != build_inputs(root):
             raise RuntimeError("UI sources changed during the build. Run build:sync again.")
-        if any(manifest(root / name) != old[name] for name in OUTPUTS):
+        if _read_stamp(root) != stamp or any(manifest(root / name) != old[name] for name in OUTPUTS):
             raise RuntimeError("UI output changed during build. Retry after the other build finishes.")
         replaced = []
         try:
-            for name in OUTPUTS:
+            for name in outputs:
                 target, backup = root / name, stage / "previous" / name
                 if target.exists():
                     backup.parent.mkdir(parents=True, exist_ok=True)
@@ -101,7 +138,7 @@ def sync(root: Path) -> int:
             raise
     except BaseException:
         # Keep the only surviving copy if the filesystem also prevented rollback.
-        if not any((stage / "previous" / name).exists() for name in OUTPUTS):
+        if not any((stage / "previous" / name).exists() for name in outputs):
             shutil.rmtree(stage)
         raise
     shutil.rmtree(stage)

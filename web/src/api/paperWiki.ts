@@ -1087,6 +1087,7 @@ export type EvidenceReport = {
 };
 export type EvidenceBatch = {items: {claim_id: string; state: string; reason?: string}[]; complete: number};
 export type AnswerSource = {
+  side_source_id?:string;
   truncated?:boolean;
   id:string; title:string; locator:string; excerpt:string; kind:string; saved:boolean; version:string; can_cite:boolean;
 };

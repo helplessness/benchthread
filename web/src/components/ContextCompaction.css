@@ -1,0 +1,71 @@
+.context-meter {
+  display:inline-flex; align-items:center; justify-content:center; flex:none;
+  height:36px; min-width:36px; gap:5px; padding:0 7px; font-size:12px;
+  font-variant-numeric:tabular-nums; color:var(--tcode-text-muted); cursor:pointer;
+}
+.context-meter svg { color:var(--tcode-primary); }
+.context-meter[data-pressure=true], .context-meter[data-pressure=true] svg { color:var(--tcode-accent); }
+.context-meter:hover, .context-meter[aria-expanded=true], .context-heading button:hover {
+  background:var(--tcode-surface-muted); color:var(--tcode-text);
+}
+.context-popover {
+  position:fixed; z-index:210; width:min(320px,calc(100vw - 24px)); overflow:auto;
+  padding:14px 16px; background:var(--tcode-surface); border:1px solid var(--tcode-border);
+  box-shadow:0 10px 30px #0002; border-radius:16px; line-height:1.55;
+  font-size:13px; color:var(--tcode-text); overscroll-behavior:contain;
+}
+.context-popover:focus { outline:none; }
+.context-heading { display:flex; align-items:center; justify-content:space-between; font-size:15px; }
+.context-heading button { width:32px; height:32px; font-size:20px; line-height:1; border-radius:8px; color:var(--tcode-text-muted); }
+.context-figures { margin:5px 0 7px; font-variant-numeric:tabular-nums; }
+.context-figures b { font-size:19px; }
+.context-figures span { color:var(--tcode-text-muted); font-size:12px; margin-left:4px; }
+.context-bar { height:5px; background:var(--tcode-surface-muted); border-radius:4px; overflow:hidden; }
+.context-bar span { display:block; height:100%; background:var(--tcode-primary); }
+.context-popover p, .context-popover small { display:block; margin-top:10px; color:var(--tcode-text-muted); }
+.context-popover small { font-size:12px; text-align:center; }
+.context-action {
+  width:100%; min-height:38px; margin-top:13px; border-radius:10px;
+  background:var(--tcode-primary-strong); color:var(--tcode-surface); font-weight:600;
+}
+.context-action:not(:disabled):hover { filter:brightness(1.1); }
+.context-action:disabled { color:var(--tcode-text-muted); background:var(--tcode-surface-muted); cursor:default; }
+.context-receipt, .chat-fork-point { margin:0 auto; width:100%; max-width:var(--chat-composer-width,100%); font-size:12px; color:var(--tcode-text-muted); }
+.chat-fork-point { display:flex; align-items:center; gap:6px; line-height:1.6; }
+.context-receipt summary {
+  list-style:none; display:flex; align-items:center; justify-content:center; gap:6px;
+  cursor:pointer; min-height:34px; line-height:1.6; user-select:none;
+}
+.context-receipt summary::-webkit-details-marker { display:none; }
+.context-receipt summary:focus:not(:focus-visible) { outline:none; }
+.context-receipt summary::before,.context-receipt summary::after,
+.chat-fork-point::before,.chat-fork-point::after {
+  content:""; height:1px; flex:1; background:var(--tcode-border); margin:0 5px;
+}
+.context-receipt summary:hover, .context-receipt[open] summary { color:var(--tcode-text); }
+.context-receipt[open] svg { transform:rotate(90deg); }
+.context-receipt > div { width:fit-content; max-width:100%; margin:4px auto; padding:6px 12px; line-height:1.8; }
+.context-receipt-entry + .context-receipt-entry { margin-top:8px; }
+.context-receipt-entry > p:first-child { color:var(--tcode-text); font-weight:500; }
+.context-progress, .context-notice {
+  display:flex; align-items:center; gap:10px; color:var(--tcode-text);
+  font-size:13px; line-height:1.5; min-width:0; overflow-wrap:anywhere;
+}
+.context-progress p { font-size:12px; color:var(--tcode-text-muted); margin-top:2px; }
+.context-spinner {
+  flex:none; border:2px solid var(--tcode-border); width:17px; height:17px;
+  border-top-color:var(--tcode-primary); border-radius:50%;
+}
+@media (prefers-reduced-motion:no-preference) {
+  html:not([data-reduce-motion=true]) .context-spinner { animation:context-spin .85s linear infinite; }
+}
+@keyframes context-spin { to { transform:rotate(360deg); } }
+.context-notice { padding:6px 4px 10px; flex-wrap:wrap; }
+.context-notice > span { flex:1 1 180px; }
+.context-notice button { color:var(--tcode-primary); min-height:32px; font-weight:600; padding-inline:4px; }
+.context-notice button:disabled { color:var(--tcode-text-muted); }
+.context-notice button:hover { text-decoration:underline; }
+@container composer (max-width:440px) {
+  .context-meter span { display:none; }
+  .composer-toolbar:has(.context-meter) { flex-wrap:wrap; column-gap:6px; }
+}

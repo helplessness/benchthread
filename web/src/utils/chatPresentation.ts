@@ -99,7 +99,23 @@ export function chatRunStatus(turn: PresentedChatTurn): keyof typeof runDirector
 export function chatRunDirectory(turns: PresentedChatTurn[], query: string, filter: string) {
   const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   let index = 0;
-  return turns.flatMap(turn => {
+  // A relay splits the visible timeline, but doesn't start a second run.
+  const runs = new Map<string, PresentedChatTurn>();
+  for (const turn of turns) {
+    const user = turn.user;
+    if (!user) continue;
+    if (user.metadata?.side_chat_source) {
+      const target = user.metadata.guidance?.target_turn_id;
+      const original = target && runs.get(target);
+      if (target && original) runs.set(target, {
+        ...original, running: turn.running, result: turn.result,
+        processMessages: [...original.processMessages, user, ...turn.processMessages],
+      });
+      continue;
+    }
+    runs.set(`turn-${user.metadata?.model_call_user_id || user.id}`, turn);
+  }
+  return [...runs.values()].flatMap(turn => {
     const user = turn.user;
     if (!user?.id || user.presentation === 'async_hidden_prompt') return [];
     index += 1;
@@ -256,11 +272,21 @@ export function presentChatTurns(
   }
   flush();
 
+  const earlierCalls = new Set<string>();
   return turns.map((turn, turnIndex) => {
+    const relay = turn.user?.metadata?.side_chat_source && turn.user.metadata.guidance;
+    if (turn.user && !relay) earlierCalls.clear();
     // Background workflow narration is a real timeline message, not an
     // unfinished model answer that should be folded into the process panel.
     const running = currentTurnRunning && turnIndex === liveTurn;
     let resultIndex = -1;
+    const latest = turn.events[turn.events.length - 1];
+    // message.finished can add tool receipts before run.finished commits.
+    // Keep the same answer visible while those receipts move into the process panel.
+    if (running && latest?.role === 'assistant' && latest.presentation === 'image_answer'
+      && latest.content?.trim()) {
+      resultIndex = turn.events.length - 1;
+    }
     if (!running) {
       // 异步完成通知和自动续答可能乱序到达。后端标记的详细续答始终优先，
       // 避免后到的通知卡片把真正结果挤进折叠过程。
@@ -296,16 +322,21 @@ export function presentChatTurns(
     );
     const rawResult = resultIndex >= 0 ? turn.events[resultIndex] : undefined;
 
-    if (
-      rawResult?.tool_calls && rawResult.tool_calls.length > 0
-    ) {
+    // A live final frame includes the entire run's receipts, including
+    // calls already displayed above a side-chat correction.
+    const receipts = rawResult?.tool_calls?.filter(tool => !relay || !tool.call_id || !earlierCalls.has(tool.call_id));
+    if (rawResult && receipts?.length) {
       processMessages.push({
         ...rawResult,
+        tool_calls: receipts,
         id: `${rawResult.id || turn.key}-process-tools`,
         role: 'tool',
         content: '',
         usage: undefined,
       });
+    }
+    for (const message of turn.events) {
+      for (const tool of message.tool_calls || []) if (tool.call_id) earlierCalls.add(tool.call_id);
     }
 
     const result = rawResult

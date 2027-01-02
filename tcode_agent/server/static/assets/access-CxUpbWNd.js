@@ -1,0 +1,1 @@
+const s={view:"仅查看",chat:"可以对话",continue:"对话和继续任务",agent:"使用智能体"},o=e=>s[e||"view"],a={session:"当前会话",workspace:"当前工作区",all:"全部本机工作区"},n={scope:"session",approvals:!1,computer:!1,screen:!1};function c(e=n){return[a[e.scope],e.approvals&&"审批",e.delete_sessions&&"删除会话",e.computer&&"电脑操作",e.screen&&"窗口画面"].filter(Boolean).join(" · ")}export{o as a,n as b,c as g,s as p,a as s};

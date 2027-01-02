@@ -91,7 +91,9 @@ export default function ResearchMap(props: { project: ResearchProject; workspace
     target.document.documentElement.lang = 'zh-CN';
     target.document.documentElement.className = document.documentElement.className;
     for(const name of ['data-desktop','data-reduce-motion']) { const value=document.documentElement.getAttribute(name);if(value!==null)target.document.documentElement.setAttribute(name,value); }
-    for (const style of document.querySelectorAll('link[rel="stylesheet"], style')) target.document.head.appendChild(style.cloneNode(true));
+    for (const node of document.querySelectorAll('link[rel="stylesheet"], link[rel~="icon"], style')) {
+      target.document.head.appendChild(node.cloneNode(true));
+    }
     const mount = target.document.createElement('main');
     mount.className = 'research-map-window'; target.document.body.appendChild(mount);
     disposePopup = render(() => <><button type="button" onClick={() => target.close()}>关闭独立窗口</button><ResearchMap project={props.project} workspaceId={props.workspaceId} standalone initialView={view()} initialSelected={selected()} snapshotObjects={props.snapshotObjects} comparison={props.comparison} /></>, mount);

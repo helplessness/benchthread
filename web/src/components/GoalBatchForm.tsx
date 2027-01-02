@@ -2,8 +2,11 @@ import { For, Show, createMemo, createSignal, onCleanup } from 'solid-js';
 import { createStore } from 'solid-js/store';
 import { previewGoalBatch, type GoalState, type GoalBatch, type BatchInput } from '../api/goalMode';
 import { goalBudgetExhausted } from '../utils/runBudget';
-import { affectedBaselines, newBatchId, readValues, sourceLabels, tableContent } from '../utils/goalResearch';
+import { affectedBaselines, newBatchId, sourceLabels, tableContent } from '../utils/goalResearch';
 import GoalBatchTable from './GoalBatchTable';
+import {ResearchTable, TableColumn} from './ResearchTable';
+import {createReadingFields, PreviousReadings} from './ResearchReadings';
+import {amendedReadings,smallReadings,columnValues,guessHeader,type Table} from '../utils/researchTable';
 
 export default function GoalBatchForm(props: {
   sessionId: string; workspaceId: string; goal: GoalState; busy: boolean;
@@ -17,10 +20,16 @@ export default function GoalBatchForm(props: {
   if (props.correction) {
     const {id,label,kind,metric,unit,conditions,method,reference,min_repeats,direction,threshold,job_id} = props.correction;
     setDraft({label:label.slice(0,95)+'（更正）',kind,metric,unit,conditions,method,reference,min_repeats,direction,threshold,
-      job_id,supersedes_id:id,correction_reason:''});
+      job_id,supersedes_id:id,correction_reason:'',
+      baseline_id:props.goal.batches?.find(b=>b.id===props.correction?.baseline_id && !b.review_note)?.id || ''});
   }
-  const [readings,setReadings] = createSignal('');
+  const prior=props.correction?.values || [];
+  const ReadingFields=createReadingFields(prior);
+  const [reuse,setReuse] = createSignal(prior.length>6);
   const [csv,setCsv] = createSignal(false);
+  const [table,setTable] = createSignal<Table>();
+  const [keepTable,keep] = createSignal(false);
+  const [reason,chooseReason] = createSignal('');
   const [file,setFile] = createSignal<File>();
   const [column,setColumn] = createSignal('');
   const [working,setWorking] = createSignal(false);
@@ -30,6 +39,13 @@ export default function GoalBatchForm(props: {
   onCleanup(() => controller.abort());
   let form!: HTMLFormElement;
   const pending = () => working() || props.busy;
+  const label = () => (csv() && file()?.name.replace(/\.(csv|tsv)$/i,'').trim().slice(0,100))
+    || '第 '+((props.goal.batches?.length || 0)+1)+' 批';
+  function loadTable(data?:Table, _name?:string, original?:File) {
+    setTable(data);setFile(original);keep(false);setError('');
+    const headers=data?.headers || [];
+    setColumn(headers.length===1 ? headers[0] : guessHeader(headers,['读数','value',draft.metric].filter(Boolean)));
+  }
   const batches = () => props.goal.batches || [];
   const affected = createMemo(() => affectedBaselines(batches(), draft.supersedes_id));
   const predictions = () => props.goal.external_runtime?.jobs?.filter(job => job.validated) || [];
@@ -43,21 +59,26 @@ export default function GoalBatchForm(props: {
 
   const check = async () => {
     if (pending() || preview()) return;
+    const fields=new FormData(form);
     setWorking(true); setError('');
     try {
-      const request: BatchInput = {...draft, request_id:newBatchId()};
+      const request: BatchInput = {...draft,label:draft.label.trim() || label(),request_id:newBatchId()};
       if (request.kind !== 'prediction') delete request.job_id;
-      if (csv()) {
-        const table = file();
-        if (!table) throw new Error('请选择原始表格');
-        request.filename = table.name;
-        request.column = column().trim();
-        request.csv_base64 = await tableContent(table);
+      if (reuse()) request.values=amendedReadings(prior,fields);
+      else if (csv()) {
+        const original = file(), data=table();
+        if (!original || !data) throw new Error('请选择有效的表格');
+        const values=columnValues(data,column());
+        if (keepTable() || data.headers.length===1) {
+          request.filename = original.name;
+          request.column = column().trim();
+          request.csv_base64 = await tableContent(original);
+        } else request.values=values;
       } else {
-        request.values = readValues(readings());
+        request.values = smallReadings(fields);
       }
       if (!request.label.trim() || !request.metric.trim() || !request.unit.trim() || !request.conditions.trim()) {
-        throw new Error('请填写批次名称、指标、单位和条件');
+        throw new Error('请填写指标、单位和条件');
       }
       if (controller.signal.aborted) return;
       const batch = await previewGoalBatch(props.sessionId, props.workspaceId, props.goal.id, request, controller.signal);
@@ -80,10 +101,16 @@ export default function GoalBatchForm(props: {
       <legend>{props.correction ? '更正「' + props.correction.label + '」' : '新批次'}</legend>
       <div class="goal-form-grid">
         <Show when={props.correction}>
-          <label class="goal-full">更正原因<input required maxLength={400} value={draft.correction_reason}
-            placeholder="说明改动，旧记录会保留，相关比较需复核" onInput={e => setDraft('correction_reason',e.currentTarget.value)} /></label>
+          <label class="goal-full">更正原因<select required value={reason()} onChange={e=>{
+            const value=e.currentTarget.value;chooseReason(value);setDraft('correction_reason',value==='其他'?'':value);
+          }}>
+            <option value="">请选择</option>
+            <For each={['补全读数','修正录入错误','修正实验条件','其他']}>{r=><option value={r}>{r}</option>}</For>
+          </select></label>
+          <Show when={reason()==='其他'}><label class="goal-full">简述改动<input required maxLength={400}
+            onInput={e=>setDraft('correction_reason',e.currentTarget.value)} /></label></Show>
         </Show>
-        <label>批次名称<input required maxLength={100} placeholder="如 第二批复测" value={draft.label} onInput={e => setDraft('label',e.currentTarget.value)} /></label>
+        <label>批次名称<input maxLength={100} placeholder={label()} value={draft.label} onInput={e => setDraft('label',e.currentTarget.value)} /></label>
         <label>数据来源<select disabled={Boolean(props.correction)} value={draft.kind} onChange={e => setDraft('kind',e.currentTarget.value as BatchInput['kind'])}>
           <For each={Object.entries(sourceLabels)}>{([value,label]) => <option value={value}>{label}</option>}</For>
         </select></label>
@@ -108,19 +135,29 @@ export default function GoalBatchForm(props: {
         </Show>
         <label>指标<input required maxLength={80} placeholder="如 误差" value={draft.metric} onInput={e => setDraft('metric',e.currentTarget.value)} /></label>
         <label>单位<input required maxLength={40} placeholder="如 %、无量纲" value={draft.unit} onInput={e => setDraft('unit',e.currentTarget.value)} /></label>
-        <label class="goal-full">实验条件<input required maxLength={400} placeholder="使用同样的条件描述来核对可比性" value={draft.conditions} onInput={e => setDraft('conditions',e.currentTarget.value)} /></label>
+        <label class="goal-full">实验条件<input required maxLength={400} placeholder="如 25°C、仪器03" value={draft.conditions} onInput={e => setDraft('conditions',e.currentTarget.value)} /></label>
         <label>方法（可选）<input maxLength={160} value={draft.method} onInput={e => setDraft('method',e.currentTarget.value)} /></label>
         <label>出处{draft.kind !== 'literature' ? '（可选）' : ''}<input required={draft.kind === 'literature'} maxLength={400} value={draft.reference} onInput={e => setDraft('reference',e.currentTarget.value)} /></label>
         <div class="goal-full goal-heading"><strong>原始读数</strong>
-          <button type="button" class="goal-text-action" onClick={() => {setCsv(!csv()); setFile(undefined); setError('');}}>{csv() ? '切换为手动填写' : '导入 CSV / TSV'}</button>
+          <button type="button" class="goal-text-action" onClick={() => {
+            setReuse(prior.length>6 && csv()); setCsv(!csv()); loadTable();
+          }}>{csv() ? (prior.length>6?'沿用原读数':'切换为手动填写') : '导入 CSV / TSV'}</button>
         </div>
-        <Show when={csv()} fallback={<label class="goal-full">
-          <textarea aria-label="原始读数" rows={2} required maxLength={32000} placeholder="每个重复填一个数，用逗号、空格或换行分隔" value={readings()} onInput={e => setReadings(e.currentTarget.value)} />
-          <small>每批最多 1000 个读数，超过 20 个时会在工作区同步保存一份 CSV。</small>
-        </label>}>
-          <label>UTF-8 表格，最多 1 MiB<input type="file" required accept=".csv,.tsv" onChange={e => setFile(e.currentTarget.files?.[0])} /></label>
-          <label>读数列名<input required maxLength={100} placeholder="表头中的唯一列名" value={column()} onInput={e => setColumn(e.currentTarget.value)} /></label>
-          <small class="goal-full">将整列作为一批重复读数，最多 1000 个。保存时保留原表，请先核对每行条件一致。</small>
+        <Show when={!reuse()} fallback={<PreviousReadings values={prior} unit={props.correction?.unit}/>}>
+        <Show when={csv()} fallback={<ReadingFields/>}>
+          <div class="goal-full">
+            <ResearchTable label="选择 CSV 或 TSV 表格" onTable={loadTable}
+              hint="UTF-8，最多 1 MiB、1000 个读数。请确认每行条件一致。"/>
+          </div>
+          <Show when={table()}>{data=><>
+            <TableColumn headers={data().headers} value={column()} update={setColumn} label="读数列名"/>
+            <small>{data().rows.length} 行 · {data().headers.length===1 || keepTable()?'预览时上传整张表，保存时保留原表。':'仅上传所选列的数值。'}</small>
+            <Show when={data().headers.length>1}>
+              <label class="goal-full goal-table-consent"><input type="checkbox" checked={keepTable()}
+                onChange={e=>keep(e.currentTarget.checked)}/>一并上传并保留原表中的其他列</label>
+            </Show>
+          </>}</Show>
+        </Show>
         </Show>
         <label>最少重复次数<input type="number" required step="1" min="1" max="1000" value={draft.min_repeats} onInput={e => setDraft('min_repeats',e.currentTarget.valueAsNumber)} /></label>
         <div>均值阈值（可选）
@@ -145,7 +182,7 @@ export default function GoalBatchForm(props: {
       </Show>
       <div class="goal-actions">
         <button type="button" class="btn-primary" disabled={pending()} onClick={() => submit(false)}>仅保存记录</button>
-        <Show when={props.goal.status === 'waiting_data' && !confirmed().batch.issues.length && !goalBudgetExhausted(props.goal)}>
+        <Show when={props.goal.status === 'waiting_data' && !props.goal.external_runtime?.unconfirmed && !confirmed().batch.issues.length && !goalBudgetExhausted(props.goal)}>
           <button type="button" disabled={pending()} onClick={() => submit(true)}>保存并继续分析</button>
         </Show>
         <button type="button" disabled={pending()} onClick={() => setPreview(undefined)}>返回修改</button>

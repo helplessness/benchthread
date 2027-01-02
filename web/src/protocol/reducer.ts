@@ -3,6 +3,7 @@ import type {
   RuntimeMessage,
   RuntimeToolCall,
 } from './generated';
+import { legacyPayload } from './invariants';
 
 export type RunProjection = {
   runId: string;
@@ -237,11 +238,23 @@ export function reduceRuntimeEvent(
     case 'message.delta': {
       const message = next.messages[event.message_id];
       if (!message) return diagnostic(next, `message.delta without start: ${event.message_id}`);
+      // Native completions and full-message updates share the delta envelope.
+      // Match the live chat's replacement semantics, even if replay ends here.
+      const payload = legacyPayload(event);
+      const native = payload?.message_id === event.message_id && (
+        payload.type === 'message' || (payload.type === 'agent_event' && payload.kind === 'model_output')
+      ) ? payload : null;
+      const fullText = native?.type === 'message' || native?.status === 'completed' ? native.content : undefined;
+      const content = typeof fullText === 'string' ? fullText : (message.content || '') + event.delta;
+      // A progress item often has no message.finished of its own. Preserve
+      // the classification at the same boundary as its replacement text.
+      const presentation = typeof native?.presentation === 'string' && native.presentation
+        ? { presentation: native.presentation } : {};
       next = {
         ...next,
         messages: {
           ...next.messages,
-          [event.message_id]: { ...message, content: `${message.content || ''}${event.delta}` },
+          [event.message_id]: { ...message, ...presentation, content },
         },
       };
       break;

@@ -2,6 +2,17 @@ import { workspaceStorage } from '../siteSession';
 import type { Message } from '../stores/session';
 import { composerIdentity } from '../stores/composer';
 
+/** A child owns its transcript and sends. It is never the global active chat. */
+export interface SideChatActions {
+  readonly sessionId: string;
+  readonly parentId: string;
+  readonly messages: Message[];
+  readonly running: boolean;
+  isCurrent: () => boolean;
+  submit: (text: string, editMessageId?: string) => Promise<void>;
+  refresh: () => Promise<void>;
+}
+
 export const sideChatSelectionKey = (parentId: string) => `tcode-side-chat-v1:${JSON.stringify([composerIdentity(), parentId])}`;
 export { sideDraftKey as sideChatDraftKey } from '../stores/composer';
 

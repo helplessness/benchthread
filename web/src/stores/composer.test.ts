@@ -12,6 +12,27 @@ beforeEach(() => {
 });
 
 describe('composer draft persistence', () => {
+  it('keeps pending research additions and removals scoped until the same assets are acknowledged', () => {
+    const key = composerKey('pack-chat');
+    const a = { asset_id: 'old', title: '同名研究' }, b = { asset_id: 'new', title: a.title };
+    const selected = () => composerDrafts.selectedResearch(key, 'lab', [a]);
+    composerDrafts.update(key, { researchSelection: { workspace: 'lab', assets: [b] } });
+    composerDrafts.syncResearch(key, 'lab', [a]);
+    composerDrafts.update(key, { text: '只读这份' });
+    expect(selected()).toEqual([b]);
+    expect(composerDrafts.selectedResearch(key, 'other', [])).toEqual([]);
+    expect(composerDrafts.selectedResearch(composerKey('other-chat'), 'lab', [])).toEqual([]);
+    composerDrafts.syncResearch(key, 'lab', [b]);
+    expect(composerDrafts.get(key).researchSelection).toBeUndefined();
+    composerDrafts.update(key, { researchSelection: { workspace: 'lab', assets: [] } });
+    composerDrafts.syncResearch(key, 'lab', undefined);
+    composerDrafts.syncResearch(key, 'lab', [b]);
+    expect(selected()).toEqual([]);
+    composerDrafts.syncResearch(key, 'lab', []);
+    expect(selected()).toEqual([a]);
+    composerDrafts.forgetSessions(['pack-chat']);
+  });
+
   it('retires only confirmed workspace drafts, including side chats, and ignores late writes', () => {
     localStorage.setItem('tcode_agent_identity_scope', 'account-1');
     const first = composerKey('first'), next = composerKey('next'), other = composerKey('other');

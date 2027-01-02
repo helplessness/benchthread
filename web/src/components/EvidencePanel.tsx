@@ -85,7 +85,7 @@ export default function EvidencePanel(props: {
     const abort = new AbortController(); controller = abort; setLoading(true);
     void resolveCitation(request.ref, workspaceId, sessionId, abort.signal).then(payload => {
       if (current !== sequence) return;
-      setRecord(payload); setMaintenance(payload.maintenance); props.onLoaded?.();
+      setRecord(payload); setMaintenance(payload.side_session_id ? undefined : payload.maintenance); props.onLoaded?.();
       const saved = props.reading?.source;
       const restore = saved && saved.id === JSON.stringify(request.ref) && saved.version === sourceVersion(payload);
       if (restore && tabs.includes(saved.tab as Tab)) setTab(saved.tab as Tab);
@@ -146,7 +146,7 @@ export default function EvidencePanel(props: {
   const positions = createMemo(() => new Map(graphNodes().map((node, i) => [node.node_id, { x: i % 2 ? 255 : 85, y: 32 + Math.floor(i / 2) * 76 }])));
   const graphEdges = createMemo(() => (record()?.graph?.edges || []).filter(edge => positions().has(edge.source) && positions().has(edge.target)));
   const openNode = (node?: EvidenceNode) => {
-    if (node?.type === 'evidence') openCitation({ kind: 'evidence', id: node.node_id.replace(/^evidence:/, '') });
+    if (node?.type === 'evidence') openCitation({ kind: 'evidence', id: node.node_id.replace(/^evidence:/, '') }, null, record()?.side_session_id);
   };
   const count = (value: Tab) => value === '图片' ? record()?.images?.length : value === '关联' ? record()?.graph?.nodes?.length : value === '检查' ? record()?.doctor?.issue_count : undefined;
   const selectTab = (event: KeyboardEvent, index: number) => {
@@ -171,8 +171,13 @@ export default function EvidencePanel(props: {
                 <h3 class="evidence-title">{sourceTitle(item(), evidenceKindLabel(item().kind) || '证据原文')}</h3>
                 <Show when={item().evidence_id}>
                   <div class="evidence-paper-actions">
-                    <EvidenceBookmark id={item().evidence_id!} workspace={props.workspaceId} origin="chat"/>
-                    <Show when={item().state === 'available' && item().paper_preview}>{preview =>
+                    <Show when={item().side_session_id} fallback={<EvidenceBookmark id={item().evidence_id!} workspace={props.workspaceId} origin="chat"/>}>
+                      <button type="button" disabled={item().state !== 'available'} onClick={() =>
+                        window.dispatchEvent(new CustomEvent('tcode-open-paper-wiki', {detail: {
+                          workspace: props.workspaceId, sideSessionId: item().side_session_id, answerIds: [item().evidence_id], saveText: '',
+                        }}))}>收藏侧聊原文</button>
+                    </Show>
+                    <Show when={!item().side_session_id && item().state === 'available' && item().paper_preview}>{preview =>
                       <button type="button" onClick={() => {
                         const { doc_id, page, page_span: pages } = preview();
                         const pageRange = pages && pages.length > 1 ? [pages[0], pages[pages.length - 1]] as const : undefined;
@@ -193,7 +198,7 @@ export default function EvidencePanel(props: {
                         <summary>关联依据 · {item().supporting?.length}</summary>
                         <For each={item().supporting}>{source =>
                           <button type="button" class="evidence-related-source" title={source.label}
-                            onClick={event => openCitation({kind: 'knowledge', id: source.reference}, event.currentTarget)}>
+                            onClick={event => openCitation({kind: 'knowledge', id: source.reference}, event.currentTarget, item().side_session_id)}>
                             {wikiLocator(source.locator || '') || readableSourceLabel(source.label, '查看来源')} ↗
                           </button>
                         }</For>
@@ -206,7 +211,7 @@ export default function EvidencePanel(props: {
                     <Show when={item().images?.length} fallback={<p class="evidence-empty">该证据没有关联的来源图片。</p>}>
                       <div class="evidence-images"><For each={(item().images || []).slice(0, imageLimit())}>{image => {
                         const label = readableSourceLabel(image.label, '来源图片');
-                        const source = () => ({ src: evidenceImageUrl(item().evidence_id || props.request?.ref.id || '', image.index, props.workspaceId), alt: label, downloadName: image.name });
+                        const source = () => ({ src: evidenceImageUrl(item().evidence_id || props.request?.ref.id || '', image.index, props.workspaceId, item().side_session_id), alt: label, downloadName: image.name });
                         return <figure><Show when={!failedImages().includes(image.index)} fallback={<div class="evidence-image-error" role="status">来源图片不存在或不可访问</div>}><button type="button" class="evidence-image-button" title={`查看大图：${label}`} aria-label={`查看大图：${label}`} onClick={() => setLightbox(source())}><img src={source().src} alt={label} loading="lazy" onError={() => setFailedImages(previous => [...previous, image.index])} /></button></Show><figcaption>{label}</figcaption></figure>;
                       }}</For></div>
                       <Show when={(item().images?.length || 0) > imageLimit()}><button type="button" class="evidence-more" onClick={() => setImageLimit(value => value + 12)}>显示更多图片</button></Show>

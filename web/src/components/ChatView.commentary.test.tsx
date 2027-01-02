@@ -22,6 +22,58 @@ vi.mock('./BrowserLivePanel', () => ({ default: () => null }));
 vi.mock('./composer/InteractionPanel', () => ({ default: () => null }));
 
 import { MainChatTurn, MainProcessGroup } from './ChatView';
+import { createDirectoryViews } from './ArtifactDirectoryCard';
+
+it.each(['model_output', 'final'])('keeps %s visible without flashing answers inside action notes', presentation => {
+  const render = (withTools: boolean) => renderToString(() => <MainChatTurn latestAssistantMessageId="answer" turn={{
+    key: 'stream', running: true,
+    processMessages: [
+      ...withTools ? [{ id:'step',role:'assistant' as const,presentation:'commentary',content:'我先核对明细。' }] : [],
+      { id:'answer',role:'assistant',presentation,content:'合计多记 6 张。',
+        tool_calls: withTools ? [{ tool_name:'read',arguments:{},call_id:'1',state:'completed' }] : [] },
+    ],
+  }}/>);
+  const bare = render(false);
+  expect(bare).not.toMatch(/旁白内容|实时行动说明|最终结果/);
+  expect(bare).toContain('合计多记 6 张。');
+  const live = render(true);
+  expect(live).toContain('运行工具');
+  expect(live).toContain('我先核对明细。');
+  expect(live.match(/合计多记/g)).toHaveLength(1);
+  expect(live.indexOf('aria-label="正在回复"')).toBeGreaterThan(live.indexOf('旁白内容'));
+  expect(live.indexOf('合计多记')).toBeGreaterThan(live.indexOf('aria-label="正在回复"'));
+});
+
+it('keeps the first response to a side correction readable after tool details collapse', () => {
+  preferences.collapsed = true;
+  const html = renderToString(() => <MainChatTurn latestAssistantMessageId="answer" turn={{
+    key:'note', running:false, user:{id:'note',role:'user',content:'换模板',
+      metadata:{side_chat_source:{session_id:'side',title:'模板'},guidance:{id:'steering'}}},
+    processMessages:[
+      {id:'first',role:'assistant',presentation:'commentary',content:'我会改读新模板。',
+        tool_calls:[{tool_name:'read',call_id:'one',arguments:{},state:'completed'}]},
+      {id:'next',role:'assistant',presentation:'commentary',content:'已核对。'},
+    ], result:{id:'answer',role:'assistant',content:'新结果'},
+  }}/>);
+  expect(html.match(/我会改读新模板/g)).toHaveLength(1);
+  expect(html.indexOf('我会改读新模板')).toBeLessThan(html.indexOf('运行工具'));
+  expect(html).not.toContain('已核对。');
+  expect(html).toContain('新结果');
+});
+
+it.each(['test', 'other'])('only links an existing side chat belonging to the selected parent (%s)', parent => {
+  const html = renderToString(() => <MainChatTurn latestAssistantMessageId="" sideChats={[{
+    session_id:'side',parent_session_id:parent,title:'侧边聊天 · 改进验收方法，私密信息'
+  }]} turn={{
+    key:'note',running:true,processMessages:[],user:{id:'note', role:'user',content:'更新验收标准',
+      metadata:{side_chat_source:{session_id:'side', title:'讨论验收标准'}}},
+  }}/>);
+  expect(html).toContain(parent === 'test' ? '改进验收方法' : '讨论验收标准');
+  expect(html).not.toContain('私密信息');
+  expect(html).toContain('更新验收标准');
+  expect(html).not.toContain('模型调用');
+  expect(html.includes('<button')).toBe(parent === 'test');
+});
 
 it.each([
   ['partial', 'attention'], ['awaiting_input', 'attention'], ['failed', 'error'],
@@ -60,6 +112,38 @@ it.each(['找到以下文件：', ''])('renders the Artifact directory inside th
   if(summary) expect(final).toContain(summary);
   expect(html.match(/aria-label="远端文件目录"/g)).toHaveLength(1);
   expect(html).not.toMatch(/internal-service|internal-file/);
+});
+
+it('keeps the selected page as the same tool moves from live work to the final answer', () => {
+  const restore = createDirectoryViews();
+  const cards: ReturnType<typeof restore>[] = [];
+  const views: typeof restore = receipt => {
+    const card = restore(receipt);
+    cards.push(card);
+    return card;
+  };
+  const original = {service_id:'papers',directory:'',entries:[],next_offset:null};
+  const render = (running: boolean, callId: string) => renderToString(() =>
+    <MainChatTurn latestAssistantMessageId="result" directoryViews={views} turn={{
+      key:'first', running,
+      processMessages:[{id:'tool',role:'tool',content:'',tool_calls:[{
+        tool_name:'artifact_browse',call_id:callId,arguments:{},output:JSON.stringify(original),
+      }]}],
+      result:running ? undefined : {id:'result',role:'assistant',content:'完成'},
+    }}/>);
+  expect(render(true, 'a')).toContain('展开');
+  const active = cards[0];
+  active.remember();
+  active.open[1](true);
+  active.current[1]({...original, offset:10, name_prefix:'PM', entries:[
+    {kind:'file',path:'PM-report.pdf',artifact_id:'version-two'},
+  ]});
+  active.query[1]('PM');
+  const final = render(false, 'a');
+  expect(final).toContain('第 11 项');
+  expect(final).toContain('清除筛选');
+  expect(final).toContain('下载 PM-report.pdf 到工作区');
+  expect(render(false, 'b')).not.toContain('PM-report.pdf');
 });
 
 it('humanizes streamed and persisted commentary without rewriting source messages', () => {
@@ -182,7 +266,7 @@ it('aligns user messages right and Agent replies/process left without replacing 
     processMessages: [{ id: 'narration', role: 'assistant', content: '检查输入', presentation: 'commentary' }],
     result: { id: 'answer', role: 'assistant', content: 'Agent 回答' },
   }}/>);
-  expect(html).toMatch(/main-chat-row--user[^>]*><p[^>]*>用户问题/);
+  expect(html.replace(/<!--.*?-->/g, '')).toMatch(/main-chat-row--user[^>]*><p[^>]*>用户问题/);
   expect(html.match(/main-chat-row--agent/g)).toHaveLength(2);
   expect(html).toContain('检查输入');
   expect(html).toContain('Agent 回答');

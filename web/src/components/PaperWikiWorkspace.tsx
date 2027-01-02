@@ -2505,7 +2505,7 @@ export default function PaperWikiWorkspace(props: Props) {
       </Show>
       <Show when={!stats().enabled}>
         <div class="m-6 rounded-2xl border border-[#f1a02b]/30 bg-[#f1a02b]/8 p-6 text-sm leading-6 text-[#ffc176]">
-          当前配置未启用 Paper Wiki。请在 paper-research-workflow 配置中设置 <code>library_wiki_enabled=true</code>，然后重启 TCode Server。
+          当前配置未启用 Paper Wiki。请在 paper-research-workflow 配置中设置 <code>library_wiki_enabled=true</code>，然后重启 BenchThread Server。
         </div>
       </Show>
       <Show when={viewMode()==='review' && !isReadOnly()}>

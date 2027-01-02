@@ -3,16 +3,19 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Tcode Desktop</title>
+    <link rel="icon" type="image/x-icon" sizes="16x16 32x32 48x48" href="/favicon.ico" />
+    <link rel="icon" type="image/svg+xml" sizes="any" href="/src/brand.svg" />
+    <title>BenchThread</title>
     <style>
       #root:not(:empty) + .desktop-startup { display: none; }
-      .desktop-startup { padding: 40px; max-width: 640px; margin: auto; color: #20352a; font: 16px -apple-system, BlinkMacSystemFont, sans-serif; }
+      .desktop-startup { position: fixed; inset: 0; overflow: auto; text-align: center; padding: 20vh 24px 24px; background: #f7f8f7; color: #262533; font: 16px -apple-system, BlinkMacSystemFont, sans-serif; }
     </style>
   </head>
   <body class="bg-[#0d1117] text-white">
     <div id="root"></div>
     <main class="desktop-startup" role="status">
-      <h1>正在加载 TCode 界面</h1>
+      <img src="/src/brand.svg" width="80" height="80" alt="" />
+      <h1>正在加载 BenchThread</h1>
       <p>若加载没有完成，请重新加载。已保存的会话与交互界面仍保留在本地。</p>
       <form action="/desktop.html" method="get"><button type="submit">重新加载界面</button></form>
     </main>

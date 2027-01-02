@@ -1,0 +1,17 @@
+.bt-packages {
+  flex:0 0 auto; max-height:38vh; overflow:auto; overscroll-behavior:contain;
+  padding:6px 16px; background:var(--tcode-surface,#fff); border-bottom:1px solid var(--tcode-border,#d9dfd8);
+  color:var(--tcode-text,#171c1a); font-size:13px; line-height:1.6; overflow-wrap:anywhere;
+}
+.bt-packages>div { display:flex;align-items:center;justify-content:space-between;gap:10px }
+.bt-packages article { padding:12px 0; border-top:1px solid var(--tcode-border,#d9dfd8) }
+.bt-packages nav {color:inherit;justify-content:flex-end;padding:0}
+.bt-packages nav button {min-width:36px;font-size:18px}
+.bt-packages nav button:disabled {cursor:default}
+.bt-packages p,.bt-packages small {display:block;margin:4px 0;color:var(--tcode-text-secondary,#4b554e);font-size:13px}
+.bt-packages button {padding:5px 0;min-height:34px;background:none;border:none;font-weight:600;
+  color:var(--tcode-primary-strong,#48613c);cursor:pointer}
+.bt-packages article button {margin-top:6px;padding:6px 12px;border:1px solid currentColor;border-radius:8px}
+.bt-packages button:hover:not(:disabled) {text-decoration:underline}
+.bt-packages button:disabled {opacity:.6;cursor:wait}
+.bt-packages button:focus-visible {outline:2px solid currentColor;outline-offset:2px}

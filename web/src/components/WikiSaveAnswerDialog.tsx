@@ -8,13 +8,14 @@ import WikiFileSourceDialog from './WikiFileSourceDialog';
 import {confirmAction} from './FeedbackDialog';
 import './WikiSaveAnswerDialog.css';
 
-type Props = {workspaceId:string; statement:string; ids:string[]; onClose:()=>void};
+type Props = {workspaceId:string; statement:string; ids:string[]; sideSessionId?:string; onClose:()=>void};
 type Selected = AnswerSource & {relation?:'supports'|'context_only'};
 const reason = (e:unknown) => e instanceof Error ? e.message : '操作失败，请稍后重试。';
 
 export default function WikiSaveAnswerDialog(props:Props) {
   const ids = [...new Set(props.ids)];
   const workspace = props.workspaceId;
+  const side = props.sideSessionId ? {side_session_id: props.sideSessionId} : {};
   let dialog!:HTMLDialogElement;
   let body!:HTMLDivElement;
   const [mode, setMode] = createSignal<'save'|'wiki'>(ids.length?'save':'wiki');
@@ -40,7 +41,7 @@ export default function WikiSaveAnswerDialog(props:Props) {
   const rows = () => sources()?.items || [];
   const available = () => rows().filter(s=>saving()?!s.saved:s.can_cite);
   const marked = (s:AnswerSource) => picks().find(p=>p.id===s.id);
-  const intended = createMemo(()=>picks().map(({id,version,relation})=>({id,version,relation})));
+  const intended = createMemo(()=>picks().map(({id,version,relation,side_source_id})=>({id,version,relation,side_source_id})));
   const size = () => Array.from(statement().trim()).length;
   const limit = () => savedList()?12:50;
   const total = () => savedList()?sources()?.total||0:ids.length;
@@ -86,10 +87,10 @@ export default function WikiSaveAnswerDialog(props:Props) {
     const fetch = async()=>{
       try {
         const data=await evidenceCenter(workspace,'answer-sources',
-          saved?{query:search,offset:pos}:{ids:ids.slice(pos,pos+50)},controller.signal);
+          saved?{query:search,offset:pos}:{ids:ids.slice(pos,pos+50),...side},controller.signal);
         if(controller.signal.aborted) return;
         setSources(data);
-        if(pin) setPicks(data.items.filter(s=>!s.saved));
+        if(pin) setPicks(outcome()?[]:data.items.filter(s=>!s.saved));
         else if(!initialPickOffered && !saved && !pos && data.items.length===1 && data.items[0].can_cite) {
           // Returning from the saved list must not undo a deliberate deselection.
           initialPickOffered = true;
@@ -128,12 +129,15 @@ export default function WikiSaveAnswerDialog(props:Props) {
           statement:statement().trim(),sources:intended()}));
         return;
       }
-      const saved=await evidenceCenter(workspace,'save-sources',{sources:intended()});
+      const saved=await evidenceCenter(workspace,'save-sources',{sources:intended(),...side});
       if(stop.signal.aborted) return;
       for(const evidence_id of saved) window.dispatchEvent(new CustomEvent(BOOKMARK,
         {detail:{workspace,evidence_id,saved:true}}));
+      const addedExcerpt=picks().some(s=>s.side_source_id);
       setSources(data=>data && ({...data,items:data.items.map(s=>saved.includes(s.id)?{...s,saved:true}:s)}));
       setPicks([]);setOutcome('已收藏 '+saved.length+' 条原文');
+      // Project excerpts have their own version. Fetch it before expanding or citing.
+      if(addedExcerpt) setReload(n=>n+1);
     } catch(e) {if(!stop.signal.aborted)setError(reason(e));}
     finally {setBusy(false);}
   }
@@ -149,6 +153,10 @@ export default function WikiSaveAnswerDialog(props:Props) {
         <button class="ak-mode" disabled={busy()} aria-pressed={!saving()} onClick={()=>switchMode('wiki')}>整理到 Wiki</button>
       </nav>
       <div class="ak-body tcode-scrollbar" ref={body}>
+        <Show when={rows().some(s=>s.side_source_id)}>
+          <p class="ak-empty">{saving() ? '收藏会将选中的侧聊原文摘录和出处存入项目证据库，不会注入对话或复制附件。'
+            : '仅在侧聊中的原文，请先切换到「收藏原文」将摘录存入项目，再用于 Wiki 审核。'}</p>
+        </Show>
         <Show when={!saving()}>
           <div class="ak-line">
             <strong>目标条目</strong>
@@ -212,7 +220,8 @@ export default function WikiSaveAnswerDialog(props:Props) {
                 if(expanded() || full()) { setExpanded(!expanded());return; }
                 setLoading(true);setWarning('');
                 try {
-                  const data=await evidenceCenter(workspace,'answer-sources',{ids:[s.id],expand:true},controller.signal);
+                  const data=await evidenceCenter(workspace,'answer-sources',{ids:[s.side_source_id || s.id],expand:true,
+                    ...(s.side_source_id ? side : {})},controller.signal);
                   if (controller.signal.aborted) return;
                   const item=data.items[0];
                   if(!item || item.version!==s.version) throw new Error('原文已变更或失效，请刷新并重新选择。');
@@ -226,6 +235,7 @@ export default function WikiSaveAnswerDialog(props:Props) {
                     disabled={busy()||(saving()?s.saved:!s.can_cite||(!checked()&&picks().length>=8))}
                     onChange={e=>choose(s,e.currentTarget.checked)}/>
                   <strong>{title(s)}</strong>
+                  <Show when={s.side_source_id}><small>侧聊摘录</small></Show>
                   <Show when={s.saved}><small>已收藏</small></Show>
                 </label>
                 <Show when={s.locator}><small>{wikiLocator(s.locator)}</small></Show>
@@ -240,10 +250,10 @@ export default function WikiSaveAnswerDialog(props:Props) {
                     </button>
                     <Show when={expanded()&&full()?.truncated}><small>仅显示前 32,000 字</small></Show>
                   </Show>
-                  <Show when={saving() && !s.truncated}>
+                  <Show when={saving() && !s.truncated && (!s.side_source_id || s.saved)}>
                     <button class="ak-link" disabled={busy()} onClick={()=>jump(s)}>证据库查看 ↗</button>
                   </Show>
-                  <Show when={!saving() && !s.can_cite}><small>仅可收藏，缺少可定位的原始来源</small></Show>
+                  <Show when={!saving() && !s.can_cite}><small>{s.side_source_id?'请先收藏到项目':'仅可收藏，缺少可定位的原始来源'}</small></Show>
                   <Show when={!saving() && marked(s)}>
                     <select aria-label={'引用关系：'+title(s)} disabled={busy()}
                       value={marked(s)?.relation||'context_only'}

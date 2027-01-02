@@ -10,12 +10,20 @@ describe('modelDisplayLabel', () => {
       .toBe('DeepSeek V4 Flash · 实验室网关');
   });
 
+  it('identifies the connected provider even when two logins return the same model name', () => {
+    for (const [id, label] of [['opencode-go','OpenCode Go'], ['codex-chatgpt','Codex · ChatGPT'], ['local-ollama','Ollama']]) {
+      expect(modelDisplayLabel({id: id + '/model-a', name: 'model-a', provider_id: id})).toBe(label + ' · model-a');
+    }
+  });
+
   it('hides managed IDs for legacy options and preserves unmanaged runtime labels', () => {
     const id = 'desktop-ab1234/vendor/text';
     expect(modelDisplayLabel({ id, name: id })).toBe('vendor/text');
     expect(modelDisplayLabel({ id, name: '文本模型', provider_name: 'desktop-ab1234' })).toBe('文本模型');
     expect(modelDisplayLabel({ id: 'web-model-cd4567/text', name: 'text' })).toBe('text');
-    expect(modelDisplayLabel({ id: 'opencode-go/kimi', name: 'opencode-go/kimi' })).toBe('opencode-go/kimi');
+    expect(modelDisplayLabel({ id: 'custom/kimi', name: 'custom/kimi' })).toBe('custom/kimi');
+    expect(modelDisplayLabel({ id: 'opencode-go/kimi', name: 'opencode-go/kimi' })).toBe('OpenCode Go · kimi');
+    expect(modelDisplayLabel({ id: 'local-ollama/demo', name: 'local-ollama/demo' })).toBe('Ollama · demo');
     expect(modelDisplayLabel({ id: '', name: '无可用模型' })).toBe('无可用模型');
   });
 });

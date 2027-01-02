@@ -185,6 +185,11 @@
 .canvas-spatial-list button{text-align:left;font-size:12px;white-space:normal}
 .canvas-spatial small{display:block;color:var(--text-secondary);line-height:1.6}
 .intelligent-canvas-stage iframe[hidden]{display:none}
+.intelligent-canvas-stage iframe.portrait-diagram {
+  height:auto;
+  min-height:280px;
+  max-height:clamp(420px, 76dvh, 800px);
+}
 @container(max-width:620px){.canvas-solid-host{height:320px}}
 
 .intelligent-canvas-zoom[hidden]{display:none}

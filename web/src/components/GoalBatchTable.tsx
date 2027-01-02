@@ -2,6 +2,7 @@ import { For, Show, createSignal } from 'solid-js';
 import { downloadGoalTable, type BatchUse, type GoalBatch } from '../api/goalMode';
 import { batchResult, localStamp, resultNumber, sourceLabels, thresholdLabel } from '../utils/goalResearch';
 import './GoalResearchPanel.css';
+import {ReadingPage} from './ResearchReadings';
 
 export default function GoalBatchTable(props: {
   batches: GoalBatch[]; preview?: GoalBatch; limit?: number; onCorrect?:(item:GoalBatch) => void;
@@ -90,10 +91,10 @@ export default function GoalBatchTable(props: {
             <Show when={batch.review_note}><p>更正前的判断 · {batchResult(batch)}{batch.delta == null ? '' : ' · 原差值 ' + batch.delta}</p></Show>
             <Show when={batch.supersedes_id}><p>更正「{props.batches.find(b => b.id === batch.supersedes_id)?.label}」 · {batch.correction_reason}</p></Show>
             <p>至少 {batch.min_repeats} 次 · 原始读数（{batch.unit}）</p>
-            <p class="goal-raw">{batch.values.join('，')}</p>
+            <ReadingPage values={batch.values}/>
             <Show when={batch.reference}><p>出处 · {batch.reference}</p></Show>
             <Show when={batch.job_id}><p>MCP 作业 · <code>{batch.job_id}</code></p></Show>
-            <Show when={batch.filename}><p>{batch.generated_table ? '手动读数导出' : '原表'} · {batch.filename}　列 · {batch.column}</p></Show>
+            <Show when={batch.filename}><p>{batch.generated_table ? '读数导出' : '原表'} · {batch.filename}　列 · {batch.column}</p></Show>
             <Show when={batch.sha256}><details>
               <summary>文件版本 · <code>{batch.sha256!.slice(0,12)}</code></summary>
               <Show when={batch.relative_path}><p>工作区 · {batch.relative_path}</p></Show>

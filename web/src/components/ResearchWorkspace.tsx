@@ -1,15 +1,20 @@
 import { namedSite } from '../siteSession';
-import { researchStatusLabel, researchFieldLabel, researchValueText, userFacingTitle, toolDisplayLabel, researchAgentLabel } from '../utils/userFacingLabels';
+import { packContentRows } from '../utils/researchPackUi';
+import { researchStatusLabel, researchValueText, userFacingTitle, toolDisplayLabel, researchAgentLabel } from '../utils/userFacingLabels';
 import { promptAction } from './FeedbackDialog';
-import { readResearchSections, confirmResearchReproduction } from '../utils/researchReads';
+import { readResearchSections, confirmResearchReproduction, reproductionIssues } from '../utils/researchReads';
 import { latestScopedRead } from '../utils/latestScopedRead';
 import { confirmAction, showFeedback } from './FeedbackDialog';
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { dismissDetailsOnOutsideClick } from '../utils/dismissDetails';
 import { openCardDetail } from '../utils/cardTransition';
 import TabIndicator from './TabIndicator';
+import FirstResearchQuestion from './FirstResearchQuestion';
+import { listenResearchChanges } from '../api/researchControl';
+import { composerIdentity } from '../stores/composer';
 import {
   confirmResearchCandidate,
+  checkResearchReproduction,
   createResearchReproduction,
   deleteResearchProject,
   removeResearchPackListing,
@@ -24,6 +29,7 @@ import {
   includeResearchActivity,
   includeResearchEvent,
   inspectResearchPackImport,
+  getResearchPackAsset,
   listResearchCandidates,
   listResearchActivities,
   listResearchPackAssets,
@@ -58,6 +64,7 @@ import { sessionStore } from '../stores/session';
 type Props = {
   workspaceId?: string;
   active?: boolean;
+  onShowExperiments?: (experimentId: string) => void;
   focusRequest?: {id: string; key: number; project?: ResearchProject; comparison?:ResearchChangeFocus;hypothesis?:HypothesisFocus};
 };
 
@@ -655,9 +662,17 @@ export default function ResearchWorkspace(props: Props) {
   };
 
   const [unavailable,setUnavailable] = createSignal<string[]>([]);
+  const [showQuestions, setShowQuestions] = createSignal(false);
+  let firstQuestionProject = '';
+  // Consume the request on the first overview mount only. Refresh and Back stay on the overview.
+  const openNewQuestion = (id: string) => {
+    const open = firstQuestionProject === id && showQuestions();
+    firstQuestionProject = '';
+    return open;
+  };
   let loadGeneration = 0;
   const load = async (preserveSelection = true) => {
-    const generation = ++loadGeneration, targetWorkspace = workspaceId();
+    const generation = ++loadGeneration, targetWorkspace = workspaceId(), identity = composerIdentity();
     setLoading(true);
     setError('');
     try {
@@ -669,11 +684,12 @@ export default function ResearchWorkspace(props: Props) {
         listResearchPackImports(workspaceId(), false, listingOffsets().import),
         listResearchPackAssets(workspaceId(), false, listingOffsets().asset),
       ], ['功能状态','课题','候选','研究活动','导入记录','研究资料']);
-      if (generation !== loadGeneration || workspaceId() !== targetWorkspace) return;
+      if (generation !== loadGeneration || workspaceId() !== targetWorkspace || identity !== composerIdentity()) return;
       setUnavailable(failed);
       const [h,p,c,a,i,s] = results;
       const healthResult = h.status === 'fulfilled' ? h.value : null;
       const centerResult = p.status === 'fulfilled' ? p.value : {current_project:null,history:[]};
+      setShowQuestions(p.status === 'fulfilled' && p.value.decision_mode === 'suggest');
       const candidateResult = c.status === 'fulfilled' ? c.value : {candidates:[]};
       const activityResult = a.status === 'fulfilled' ? a.value : {activities:[]};
       const importResult = i.status === 'fulfilled' ? i.value : {imports:[],next_offset:undefined,settings:undefined};
@@ -724,10 +740,22 @@ export default function ResearchWorkspace(props: Props) {
     }
   };
 
+  createEffect(() => {
+    composerIdentity();
+    onCleanup(listenResearchChanges(kind => {
+      if (kind === 'suggestions' && props.active) void load();
+    }));
+  });
   createEffect(on(
-    () => [Boolean(props.active), workspaceId()] as const,
-    ([active, workspace], previous) => {
-      if (!previous || workspace !== previous[1]) {
+    () => [Boolean(props.active), workspaceId(), composerIdentity()] as const,
+    ([active, workspace, identity], previous) => {
+      firstQuestionProject = '';
+      if (!previous || workspace !== previous[1] || identity !== previous[2]) {
+        setShowQuestions(false);
+        setProjects([]);
+        setCandidates([]);
+        setSelectedProjectId('');
+        pendingSearchProject = undefined;
         setListingOffsets({'asset':0,'import':0,'removed-asset':0,'removed-import':0}); setListingNext({});
       }
       if (!active) return;
@@ -1064,54 +1092,76 @@ export default function ResearchWorkspace(props: Props) {
     }
   };
 
+  const packScope = () => JSON.stringify([composerIdentity(), workspaceId(), props.active]);
+  const packReads = latestScopedRead(packScope);
+  createEffect(on(packScope, () => {
+    packReads.invalidate();
+    setOpenedAsset(null);
+    setPackInspection(null);
+    setPackImportTitle('');
+    if (busy() === 'pack-inspect' || busy() === 'pack-import') setBusy('');
+  }, { defer: true }));
+  onCleanup(packReads.invalidate);
+
   const inspectPack = async (file?: File) => {
     if (!file) return;
+    const current = packReads.begin();
+    const workspace = workspaceId();
     setBusy('pack-inspect');
     setError('');
     setNotice('');
     setPackInspection(null);
     try {
-      const result = await inspectResearchPackImport(file, workspaceId());
+      const result = await inspectResearchPackImport(file, workspace);
+      if (!current()) return;
       setPackInspection(result.inspection);
       setPackImportTitle(String(result.inspection.inspection_report?.researches?.[0]?.title || ''));
-      setNotice('ResearchPack 已通过结构、Checksum、内容安全和兼容性检查。请核对后再导入。');
-      const imports = await listResearchPackImports(workspaceId());
-      setPackImports(imports.imports || []);
+      const imports = await listResearchPackImports(workspace);
+      if (current()) setPackImports(imports.imports || []);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '检查 ResearchPack 失败');
+      if (current()) setError(e instanceof Error ? e.message : '检查研究包失败');
     } finally {
-      setBusy('');
+      if (current()) setBusy('');
     }
   };
 
   const commitPackImport = async (action: 'copy' | 'open_existing' | 'cancel') => {
     const inspection = packInspection();
-    if (!inspection) return;
-    if (action === 'copy' && !await confirmAction(
-      '确认把这个研究包导入当前研究空间？它不会占用正式课题名额。来源内容保持只读，后续研究记录保存在本地。',
-    )) return;
+    if (!inspection || busy() === 'pack-import' || busy() === 'pack-inspect') return;
+    const current = packReads.begin();
+    const workspace = workspaceId();
+    const study = inspection.source_manifest?.study_report?.read_only === true;
+    if (!study && action === 'copy' && inspection.inspection_report.duplicate?.already_imported &&
+        !await confirmAction('已有这份资料。仍要再导入一份，单独保存后续研究记录吗？', { confirmLabel: '另存一份' })) return;
+    if (!current() || packInspection()?.inspection_id !== inspection.inspection_id) return;
     setBusy('pack-import');
     setError('');
     try {
-      const result = await importResearchPack(
-        inspection.inspection_id,
-        action,
-        packImportTitle().trim(),
-        workspaceId(),
-      );
+      const result = await importResearchPack(inspection.inspection_id, action, packImportTitle().trim(), workspace);
+      if (!current()) return;
       setPackInspection(null);
       if (action === 'cancel') {
         setNotice('已取消本次导入，暂存文件已清理。');
         await load();
         return;
       }
-      setNotice(action === 'open_existing' ? '已打开此前导入的研究资料。' : 'ResearchPack 已导入为资料资产；Agent 可在聊天中渐进读取并继续记录。');
+      const id = result.import.asset_id;
+      setNotice(action === 'open_existing' ? '已选择已有资料。'
+        : study ? '已导入只读报告。' : '已导入研究资料，原件保持只读。');
+      setListingOffsets(previous => ({...previous, asset:0, import:0}));
       await load(false);
-      if (result.import.asset_id) setTab('import');
+      if (!current() || !id || tab() !== 'upload') return;
+      setTab('import');
+      const asset = packAssets().find(item => item.asset_id === id);
+      if (asset) setOpenedAsset(asset);
+      else {
+        const detail = await getResearchPackAsset(id, workspace);
+        if (current() && tab() === 'import' && !openedAsset() && detail.asset.asset_id === id) setOpenedAsset(detail.asset);
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : '导入 ResearchPack 失败');
+      if (current()) setError(e instanceof Error ? e.message : '研究资料暂时无法打开');
     } finally {
-      setBusy('');
+      if (current()) setBusy('');
     }
   };
 
@@ -1119,22 +1169,61 @@ export default function ResearchWorkspace(props: Props) {
     window.dispatchEvent(new CustomEvent('tcode-use-research-pack-in-chat', {
       detail: {
         assetId: asset.asset_id,
+        workspaceId: workspaceId(),
         packId: asset.pack_id,
+        importedAt: asset.imported_at,
         title: asset.title,
       },
     }));
   };
+  const reproductionScope = () => JSON.stringify([
+    workspaceId(), composerIdentity(), activeProjects()[0]?.research_id, sessionStore.currentSessionId(),
+    props.active, tab(), stateView(), openedAsset()?.asset_id,
+  ]);
+  const reproductionReads = latestScopedRead(reproductionScope);
+  createEffect(on(reproductionScope, reproductionReads.invalidate, { defer: true }));
+  onCleanup(reproductionReads.invalidate);
+
   const reproducePackExperiment = async (asset: ResearchPackAsset, experimentId: string, title: string) => {
     const project = activeProjects()[0];
-    if (!project) throw new Error('请先确认当前 Workspace 的正式课题');
-    const target = workspaceId();
-    await confirmResearchReproduction(() => confirmAction(`将在课题“${project.title}”中，基于资料包“${asset.title}”中的“${title}”创建复现记录。兼容性检查通过时会启动复现运行，不只是保存记录。确认继续？`),
-      () => workspaceId() === target && activeProjects()[0]?.research_id === project.research_id, async () => {
-    const result = await createResearchReproduction(project.research_id, asset.asset_id, experimentId, workspaceId(), String(sessionStore.currentSessionId() || ''));
-    setNotice(result.reproduction_ready
-      ? '已创建并启动独立复现实验；结果会冻结后用于原始/复现对比。'
-      : `已创建复现实验，但兼容性检查阻止自动运行：${result.compatibility_issues.join('、')}`);
-    });
+    if (!project) throw new Error('请先确认当前工作区的正式课题。');
+    const workspace = workspaceId();
+    const current = reproductionReads.begin();
+    const target = { asset_id: asset.asset_id, source_experiment_id: experimentId, session_id: String(sessionStore.currentSessionId() || '') };
+    try {
+      const check = await checkResearchReproduction(project.research_id, target, workspace);
+      if (!current()) return;
+      if (!check.reproduction_ready || !check.preview_token || check.compatibility_issues.length) {
+        await showFeedback(`“${title}”的原结果仍可查看。\n\n${reproductionIssues(check) || '条件未核实，请重新检查。'}`,
+          { title: '暂时无法复现', tone: 'warning' });
+        return;
+      }
+      const message = [
+        `将在课题“${project.title}”中创建独立复现实验，使用“${asset.title}”里“${title}”的输入，尝试启动工作流「${check.template_key}」。`,
+        check.workspace_verified ? '工作流版本及已记录的工作区信息匹配。' : '工作流版本匹配。原包未完整记录工作区版本，无法核实。',
+        '原包未采集完整依赖。实际运行可能消耗模型或计算额度。确认继续？',
+      ].join('\n\n');
+      return await confirmResearchReproduction(
+        () => confirmAction(message, { title: '确认复现实验？', confirmLabel: '创建并尝试启动' }),
+        current, async () => {
+          const result = await createResearchReproduction(project.research_id, target, check.preview_token, workspace);
+          if (!current()) return;
+          window.dispatchEvent(new CustomEvent('tcode-experiment-recorded', {
+            detail: { researchId: project.research_id, workspaceId: workspace },
+          }));
+          const message = result.replayed ? '这次确认已处理，未重复启动。'
+            : result.scheduled ? '已提交复现实验。完成后可在实验记录中核对原始结果。'
+            : '已创建复现实验，尚未自动启动。请查看工作流状态。';
+          return { message, open: props.onShowExperiments && (() => {
+            if (!current()) return;
+            setOpenedAsset(null);
+            props.onShowExperiments?.(result.experiment.experiment_id);
+          }) };
+        },
+      );
+    } catch (error) {
+      if (current()) throw error;
+    }
   };
 
   const copyEventContent = async (eventId: string, content: string) => {
@@ -1384,11 +1473,22 @@ export default function ResearchWorkspace(props: Props) {
         </Show>
 
         <Show when={!loading() && !unavailable().includes('课题') && tab() === 'projects'}>
-          <Show when={activeProjects()[0]} fallback={<section class="space-y-3"><h2 class="text-base font-semibold">课题可以随着研究逐步形成</h2><p class="text-sm">可以继续提问、查看资料，或选择候选核对依据。不必先确认课题才能开始研究。</p>
+          <Show when={activeProjects()[0]} fallback={<section class="space-y-3">
+            <Show when={!showQuestions()}>
+              <h2 class="text-base font-semibold">课题可以随着研究逐步形成</h2>
+              <p class="text-sm">可以继续提问、查看资料{candidatePool().length ? '，或选择候选核对依据' : ''}。不必先确认课题才能开始研究。</p>
+            </Show>
+            <Show keyed when={showQuestions() && JSON.stringify([workspaceId(),composerIdentity()])}>
+              {_scope => <FirstResearchQuestion workspaceId={workspaceId()} onStarted={id=>{
+                firstQuestionProject = id;
+                setNotice('已开始跟踪。');
+                void load(false);
+              }}/>}
+            </Show>
             <div class="flex flex-wrap gap-3"><button type="button" class="rounded-lg border p-3 text-sm" onClick={() => setTab('import')}>查看资料与成果</button><button type="button" class="rounded-lg border p-3 text-sm" disabled={namedSite} onClick={() => setShareTarget({mode:'workspace_period',title:'当前工作区的研究经历'})}>分享一段研究经历</button><Show when={archivedProjects().length}><button type="button" class="rounded-lg border p-3 text-sm" onClick={() => setTab('history')}>查看历史课题</button></Show></div>
-            <Show when={!unavailable().includes('候选') && !candidatePool().length}><p class="text-xs">{namedSite ? '暂时没有待确认候选。' : '暂时没有待确认候选。可以开始研究，或在高级菜单重新扫描已有记录。'}</p></Show>
+            <Show when={topicsEnabled() && !unavailable().includes('候选') && !candidatePool().length}><p class="text-xs">{namedSite ? '暂时没有待确认候选。' : '暂时没有待确认候选。可以在高级菜单重新扫描已有记录。'}</p></Show>
             <For each={candidatePool()}>{candidate => <button type="button" class="block w-full rounded-xl border border-[#30383e] p-4 text-left" onClick={() => {selectCandidate(candidate.candidate_id); setTab('candidates');}}><strong>{candidate.suggested_title}</strong><p class="mt-2 text-xs">{candidate.goal_summary || '查看记录并确认研究范围'}</p></button>}</For>
-          </section>}>{project => <ResearchStatePanel onEvidenceMap={p=>{setSelectedProjectId(p.research_id);setTab('evidence');}} workspaceId={workspaceId()} projects={projects()} initialResearchId={project().research_id} view="overview"
+          </section>}>{project => <ResearchStatePanel openNewQuestion={openNewQuestion} showQuestions={showQuestions()} onEvidenceMap={p=>{setSelectedProjectId(p.research_id);setTab('evidence');}} workspaceId={workspaceId()} projects={projects()} initialResearchId={project().research_id} view="overview"
             onShare={p => setShareTarget({mode:'project', researchId:p.research_id, title:p.title})} onProjectChanged={() => load()} />}</Show>
         </Show>
         <Show when={!loading() && tab() === 'review'}>
@@ -1847,26 +1947,22 @@ export default function ResearchWorkspace(props: Props) {
             <Show when={tab() === 'upload'}><section class="rounded-xl border border-[#2a3136] bg-[#11171b] p-4">
               <div class="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <div class="text-[10px] font-semibold uppercase tracking-[0.2em] text-[#c4a7ff]">ResearchPack Importer</div>
-                  <h2 class="mt-1 text-base font-semibold text-[#edf2f7]">检查并导入研究资料</h2>
                   <p class="mt-1 max-w-3xl text-xs leading-5 text-[#8b99a4]">
-                    上传只会触发静态检查；包内 SKILL、脚本、依赖、MCP 和配置不会执行或注册。导入后创建资料包资产和来源项目视图，不创建本地正式课题，也不占用三个课题名额。
+                    先检查再确认导入。来源保持只读，接续记录单独保存。不会启动计算，也不占用课题名额。
                   </p>
                 </div>
-                <span class="rounded-full border border-[#c4a7ff]/30 bg-[#c4a7ff]/8 px-2.5 py-1 text-[11px] text-[#d8c8ff]">只读来源资料 · 本地接力记录</span>
               </div>
               <Show when={!unavailable().includes('导入记录') && !packImportEnabled()}>
                 <div class="mt-3 rounded-lg border border-[#f1a02b]/30 bg-[#f1a02b]/10 px-3 py-2 text-xs text-[#ffc176]">
                   当前 Workspace 未开启 ResearchPack Importer。
                 </div>
               </Show>
-              <label class="mt-4 flex cursor-pointer items-center justify-center rounded-xl border border-dashed border-[#45515a] bg-[#0d1216] px-4 py-8 text-center hover:border-[#c4a7ff]/50">
+              <label class="mt-4 flex cursor-pointer items-center justify-center rounded-xl border border-dashed border-[#45515a] bg-[#0d1216] px-4 py-4 text-center hover:border-[#c4a7ff]/50 focus-within:ring-2">
                 <div>
                   <div class="text-sm font-semibold text-[#d7dee4]">选择 .researchpack.zip</div>
-                  <div class="mt-1 text-xs text-[#71808a]">先检查文件安全、压缩大小、内容完整性、格式兼容性、冲突记录和访问权限</div>
                 </div>
                 <input
-                  class="hidden"
+                  class="sr-only"
                   type="file"
                   accept=".zip,.researchpack.zip,application/zip"
                   disabled={namedSite || !packImportEnabled() || busy() === 'pack-inspect' || busy() === 'pack-import'}
@@ -1887,6 +1983,21 @@ export default function ResearchWorkspace(props: Props) {
                 const report = inspection.inspection_report || {};
                 const duplicate = report.duplicate;
                 const counts = report.import_preview || report.contents || {};
+                if (inspection.source_manifest?.study_report?.read_only === true) {
+                  const existing = !!duplicate?.already_imported;
+                  return <section class="rd rf-copy" aria-label="只读报告导入预览">
+                    <h3>科研专题报告</h3>
+                    <small role="status">{existing?'已导入':'校验通过'} · {formatBytes(inspection.archive_size)} · 仅供阅读</small>
+                    <div class="rd-actions">
+                      <button type="button" class="rd-primary" disabled={namedSite || !!busy()}
+                        onClick={() => void commitPackImport(existing ? 'open_existing' : 'copy')}>
+                        {existing?'打开已有资料':'确认导入只读副本'}
+                      </button>
+                      <button type="button" disabled={namedSite || !!busy()}
+                        onClick={() => void commitPackImport('cancel')}>取消</button>
+                    </div>
+                  </section>;
+                }
                 return (
                   <section class="rounded-xl border border-[#38b46a]/30 bg-[#11171b] p-4">
                     <div class="flex flex-wrap items-start justify-between gap-3">
@@ -1895,16 +2006,16 @@ export default function ResearchWorkspace(props: Props) {
                         <h3 class="mt-1 text-base font-semibold text-[#edf8f1]">{String(report.researches?.[0]?.title || '未命名研究包')}</h3>
                       </div>
                       <div class="flex flex-wrap gap-2 text-[10px]">
-                        <span class="rounded-full border border-[#38b46a]/30 px-2 py-1 text-[#9ee6bb]">Checksum 已验证</span>
+                        <Show when={report.checksums_verified}><span class="rounded-full border border-[#38b46a]/30 px-2 py-1 text-[#9ee6bb]">文件校验通过</span></Show>
                         <span class="rounded-full border border-[#38b46a]/30 px-2 py-1 text-[#9ee6bb]">无自动执行权限</span>
                         <span class="rounded-full border border-[#30383e] px-2 py-1 text-[#9faeb7]">资料格式第 {inspection.schema_version} 版</span>
                       </div>
                     </div>
                     <div class="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-                      <For each={Object.entries(counts)}>
-                        {([key, value]) => (
+                      <For each={packContentRows(counts)}>
+                        {([label, value]) => (
                           <div class="rounded-lg border border-[#293238] bg-[#0d1216] px-3 py-2">
-                            <div class="text-[10px] uppercase text-[#596873]">{researchFieldLabel(key,'相关记录数量')}</div>
+                            <div class="text-[10px] uppercase text-[#596873]">{label}</div>
                             <div class="mt-1 text-sm font-semibold text-[#d7dee4]">{Number(value || 0)}</div>
                           </div>
                         )}
@@ -1915,6 +2026,11 @@ export default function ResearchWorkspace(props: Props) {
                       <div>解压后：{formatBytes(report.uncompressed_bytes)}</div>
                       <div>文件：{Number(report.file_count || 0)}</div>
                     </div>
+                    <Show when={counts.findings_for_review > 0}>
+                      <p class="mt-3 text-xs leading-5" role="status">
+                        {counts.findings_for_review} 条结论有修订或暂缓意见。文件校验通过不代表结论已确认。
+                      </p>
+                    </Show>
                     <Show when={duplicate?.already_imported}>
                       <div class="mt-3 rounded-lg border border-[#38bdf8]/25 bg-[#38bdf8]/8 px-3 py-2 text-xs text-[#8ed5ff]">
                         这个研究包已导入过。可以打开已有资料，或明确创建另一个独立接力分支。
@@ -1935,7 +2051,7 @@ export default function ResearchWorkspace(props: Props) {
                         disabled={namedSite || busy() === 'pack-import'}
                         onClick={() => void commitPackImport('copy')}
                       >
-                        {busy() === 'pack-import' ? '导入中…' : '导入为研究资料'}
+                        {busy() === 'pack-import' ? '导入中…' : duplicate?.already_imported ? '再导入一份' : '确认导入研究资料'}
                       </button>
                       <Show when={duplicate?.already_imported}>
                         <button
@@ -1959,8 +2075,8 @@ export default function ResearchWorkspace(props: Props) {
               }}
             </Show>
 
-            <section class="rounded-xl border border-[#2a3136] bg-[#11171b] p-4">
-              <h3 class="text-sm font-semibold text-[#d7dee4]">最近导入记录</h3>
+            <details class="rounded-xl border border-[#2a3136] bg-[#11171b] px-4 py-1">
+              <summary class="cursor-pointer py-3 text-sm font-semibold text-[#d7dee4]">最近导入记录</summary>
               <Show when={!unavailable().includes('导入记录') && packImports().length === 0}>
                 <div class="mt-3 rounded-lg border border-dashed border-[#34404a] p-6 text-center text-xs text-[#71808a]">还没有 ResearchPack 导入记录。</div>
               </Show>
@@ -1981,7 +2097,7 @@ export default function ResearchWorkspace(props: Props) {
                 </For>
               </div>
               {listingPager('import')}
-            </section></Show>
+            </details></Show>
           </div>
         </Show>
 

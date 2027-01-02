@@ -21,7 +21,7 @@ export function searchMatches(query: string, ...fields: unknown[]): boolean {
 /** Reuse owner/workspace-scoped endpoints; a failed source never hides the others. */
 export async function searchWorkspace(query: string, workspaceId: string, signal: AbortSignal,
   includeArchived = false, limit = 30,
-  onProgress?: (result: {hits: SearchHit[]; warnings: string[]}) => void): Promise<{hits: SearchHit[]; warnings: string[]}> {
+  onProgress?: (result: {hits: SearchHit[]; warnings: string[]}) => void, onlySource?: string): Promise<{hits: SearchHit[]; warnings: string[]}> {
   if (!query.trim() || !workspaceId) return {hits: [], warnings: []};
   const params = new URLSearchParams({workspace_id: workspaceId});
   async function read(path: string, extra: Record<string, string> = {}) {
@@ -103,6 +103,7 @@ export async function searchWorkspace(query: string, workspaceId: string, signal
   const hits: SearchHit[] = [], warnings: string[] = [];
   const found = new Map<number, SearchHit[]>();
   await Promise.all(sources.map(async (source, index) => {
+    if (onlySource && source.label !== onlySource) return;
     if (namedSite && (['蛋白 Run', '文献'].includes(source.label)
         || (source.label === '远程计算' && !pageAvailable('jobs'))
         || (source.label === 'Wiki' && !pageAvailable('wiki'))

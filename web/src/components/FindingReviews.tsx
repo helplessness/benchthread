@@ -4,12 +4,15 @@ import {
   type FindingReview, type ReviewDetail, type ReviewInput, type ReviewSnapshot, type ReviewSource,
 } from '../api/findingReviews';
 import type { ResearchFinding } from '../api/research';
-import { groupReviews, reviewState } from '../utils/findingReviews';
+import { currentReviewAdvice, groupReviews, reviewAdviceLabel, reviewState } from '../utils/findingReviews';
 import { researchStatusLabel } from '../utils/userFacingLabels';
 import FeedbackDialog, { confirmAction } from './FeedbackDialog';
+import { sessionStore } from '../stores/session';
+import FindingFollowUp from './FindingFollowUp';
 import './FindingReviews.css';
 
-type Context = { researchId: string; workspaceId?: string; readOnly?: boolean };
+type Context = { researchId: string; workspaceId?: string; readOnly?: boolean;
+  followUp?:string; onFollowUp?:(id:string)=>void };
 type Selection = { finding: ResearchFinding; key?: string };
 
 function ReviewEditor(props: Context & {
@@ -29,6 +32,10 @@ function ReviewEditor(props: Context & {
   const [relation, setRelation] = createSignal<ReviewInput['relation']>('references');
   const [decision, setDecision] = createSignal<ReviewInput['decision']>('defer');
   const [reason, setReason] = createSignal('');
+  const [requestFollowUp, setRequestFollowUp] = createSignal(false);
+  const [line, setLine] = createSignal(0);
+  const session = sessionStore.currentSessionId();
+  const tracking = () => requestFollowUp() && decision() !== 'keep' && session && props.onFollowUp;
   const [error, setError] = createSignal('');
   const [busy, setBusy] = createSignal(false);
   const [retry, setRetry] = createSignal(0);
@@ -40,7 +47,7 @@ function ReviewEditor(props: Context & {
   let disposed = false;
   onCleanup(() => { disposed = true; });
   createEffect(on([selected, retry], ([id]) => {
-    setError(''); setSource(undefined);
+    setError(''); setSource(undefined); setLine(0);
     if (!id) return;
     let active = true;
     onCleanup(() => { active = false; });
@@ -50,19 +57,23 @@ function ReviewEditor(props: Context & {
   }));
   const save = async () => {
     const item = source();
-    if (!eligible() || !item || busy()) return;
+    if (!eligible() || !item || busy() || session !== sessionStore.currentSessionId()) return;
     setBusy(true); setError('');
     try {
       await recordFindingReview(props.researchId, props.workspaceId, finding.finding_id, {
         finding_revision: finding.current_revision, statement_excerpt: excerpt().trim(),
         source_key: item.key, source_version: item.version, relation: relation(), decision: decision(),
         reason: reason().trim(), expected_review_id: previous()?.review_id || '',
+        ...(tracking() ? {request_session_id:session!,source_line:line()} : {}),
       });
-      if (!disposed) props.onSaved();
+      if (!disposed) {
+        if (tracking()) window.dispatchEvent(new Event('tcode-finding-review-changed'));
+        props.onSaved();
+      }
     } catch (cause) { if (!disposed) setError(cause instanceof Error ? cause.message : '保存复核记录失败'); }
     finally { setBusy(false); }
   };
-  const hasJudgment = () => !!reason().trim() || relation() !== 'references' || decision() !== 'defer';
+  const hasJudgment = () => requestFollowUp() || !!reason().trim() || relation() !== 'references' || decision() !== 'defer';
   const changeSource = async (select: HTMLSelectElement) => {
     const next = select.value;
     if (next === selected()) return;
@@ -72,7 +83,7 @@ function ReviewEditor(props: Context & {
         title: '切换关联材料？', confirmLabel: '清空判断并切换',
       }) || disposed) return;
     }
-    setReason(''); setSelected(next); setRelation('references'); setDecision('defer');
+    setReason(''); setSelected(next); setRelation('references'); setDecision('defer'); setRequestFollowUp(false);
   };
   const close = async () => {
     if (busy()) return;
@@ -127,6 +138,20 @@ function ReviewEditor(props: Context & {
           <textarea rows="2" value={reason()} maxlength="2000" disabled={busy()} onInput={e => setReason(e.currentTarget.value)}
             placeholder="哪些条件影响判断？还有哪些解释？"/>
         </label>
+        <Show when={props.onFollowUp && session && decision() !== 'keep' && source()?.status === 'active'}>
+          <label class="review-track"><input type="checkbox" checked={requestFollowUp()} disabled={busy()}
+            onChange={e => setRequestFollowUp(e.currentTarget.checked)}/> 加入本会话待复核，稍后逐条退修</label>
+          <Show when={tracking() && !source()?.content_truncated && source()?.content.includes('\n')}>
+            <label>定位材料行
+              <select disabled={busy()} value={line()} onChange={e => setLine(Number(e.currentTarget.value))}>
+                <option value="0">整段材料</option>
+                <For each={source()!.content.split(/\r?\n/)}>{(row,n) => <Show when={row.trim()}>
+                  <option value={n()+1}>第 {n()+1} 行 · {row.slice(0,100)}</option>
+                </Show>}</For>
+              </select>
+            </label>
+          </Show>
+        </Show>
         <small>记录随课题共享。保留历次判断，正式结论不变。</small>
       </Show>
       <Show when={error()}><p role="alert">{error()} <button disabled={busy()} onClick={() => setRetry(v => v + 1)}>重新读取</button></p></Show>
@@ -159,12 +184,24 @@ export default function FindingReviews(props: Context & {
       if (active) setSnapshot(items);
     }).catch(cause => { if (active) setError(cause instanceof Error ? cause.message : '复核记录读取失败'); });
   }));
+  const changedFollowUp = () => {
+    window.dispatchEvent(new Event('tcode-finding-review-changed'));
+    setRefresh(n => n + 1);
+  };
   const index = createMemo(() => groupReviews(snapshot()));
   const history = (id: string) => Array.from(index().byFinding.get(id)?.values() || []);
   const change = (entry: FindingReview, finding: ResearchFinding) =>
     reviewState(entry, finding.current_revision, index().sources.get(entry.source_key));
-  const changed = createMemo(() => props.findings.filter(finding =>
+  const impact = (finding: ResearchFinding) => snapshot()?.impacts?.find(row=>
+    row.finding_id===finding.finding_id && row.revision===finding.current_revision);
+  const changed = createMemo(() => props.findings.filter(finding => impact(finding)?.stale ||
     history(finding.finding_id).some(items => change(items[0], finding))));
+  const findingLabel = (item: ResearchFinding) => {
+    if (impact(item)?.stale) return '依据变化 · 需复核';
+    if (!['active', 'context_limited'].includes(item.status)) return researchStatusLabel(item.status);
+    const advice = snapshot() ? currentReviewAdvice(history(item.finding_id), item.current_revision) : item.review_advisory;
+    return reviewAdviceLabel(advice) || (item.status === 'active' ? '当前版本' : researchStatusLabel(item.status));
+  };
   const canWrite = () => !props.readOnly && snapshot()?.read_only === false;
   const draft = (item: FindingReview) => props.onDraft(
     `请核对以下复核意见，给出修订建议，保留不同解释。仅起草文字，不修改正式结论。\n原句：${item.statement_excerpt}\n材料：${item.source_title} · ${item.source_locator} · ${item.source_version.slice(0, 12)}\n复核意见：${item.reason}`);
@@ -173,7 +210,7 @@ export default function FindingReviews(props: Context & {
       <h2 class="text-lg font-semibold">结论</h2>
       <Show when={snapshot()}>
         <button type="button" aria-pressed={onlyChanged()} onClick={() => setOnlyChanged(value => !value)}>
-          {onlyChanged() ? '显示全部' : '需复核'} · {onlyChanged() ? props.findings.length : changed().length}
+          {onlyChanged() ? '显示全部' : '版本有变化'} · {onlyChanged() ? props.findings.length : changed().length}
         </button>
       </Show>
       <button type="button" onClick={props.onReload}>刷新</button>
@@ -186,9 +223,20 @@ export default function FindingReviews(props: Context & {
         {item => <article class="rounded-xl border p-4">
           <div class="review-toolbar">
             <small>第 {item.current_revision} 版 · 已关联证据 {item.evidence_ids.length} 条</small>
-            <small>{item.status === 'active' ? '当前有效' : researchStatusLabel(item.status)}</small>
+            <small>{findingLabel(item)}</small>
           </div>
           <p class="review-statement">{item.statement}</p>
+          <Show when={impact(item)}>{entry=><div class="review-entry" data-changed={entry().stale}>
+            <strong>{entry().stale?'引用已变化，请核对结论':'已核对引用'}</strong>
+            <For each={entry().sources}>{s=><p>{s.title} · 版本 {s.version}</p>}</For>
+          </div>}</Show>
+          <For each={snapshot()?.reviews.filter(review => review.finding_id === item.finding_id &&
+              review.follow_up?.session_id === sessionStore.currentSessionId() && props.onFollowUp)}>
+            {entry => <button class="review-record-link" type="button" onClick={() => props.onFollowUp?.(entry.review_id)}>
+              {entry.follow_up!.closed ? '查看退修记录' : '继续退修'} · {entry.source_title} · 第 {entry.finding_revision} 版
+              {entry.follow_up!.total ? ' · ' + entry.follow_up!.done + '/' + entry.follow_up!.total : ''}
+            </button>}
+          </For>
           <For each={history(item.finding_id)}>{entries => {
             const latest = entries[0];
             const current = () => index().sources.get(latest.source_key);
@@ -200,16 +248,18 @@ export default function FindingReviews(props: Context & {
                   <b>需复核 · {warning()}</b>
                 </Show>
               </div>
-              <blockquote>{latest.statement_excerpt}</blockquote>
+              <Show when={latest.statement_excerpt !== item.statement}>
+                <blockquote>{latest.statement_excerpt}</blockquote>
+              </Show>
               <Show when={warning()}><p>上次判断 · {relationLabels[latest.relation]} · {decisionLabels[latest.decision]}</p></Show>
               <small>上次 · {latest.source_locator || '无定位'} · {latest.source_version.slice(0, 12)}</small>
               <Show when={current() && warning()}><small>当前 · {current()?.locator || '无定位'} · {current()?.version.slice(0, 12)}</small></Show>
               <p>{latest.reason}</p>
               <div class="review-toolbar">
                 <Show when={current()}><button type="button" onClick={() => setSelection({finding: item, key: latest.source_key})}>
-                  {warning() ? '对照当前版本' : '查看与复核'}
+                  {warning() ? '对照当前版本' : canWrite() ? '重新核对这份材料' : '查看材料'}
                 </button></Show>
-                <Show when={canWrite() && !warning() && latest.decision === 'revise'}>
+                <Show when={canWrite() && !warning() && !latest.follow_up && latest.decision === 'revise'}>
                   <button type="button" onClick={() => draft(latest)}>起草修订</button>
                 </Show>
               </div>
@@ -225,15 +275,24 @@ export default function FindingReviews(props: Context & {
           }}</For>
           <Show when={snapshot() && canWrite()}>
             <Show when={snapshot()?.sources.length} fallback={<small>可先关联课题证据，或在实验中登记含读数的快照。</small>}>
-              <button type="button" onClick={() => setSelection({finding: item})}>核对原句与证据</button>
+              <Show when={snapshot()?.sources.some(source => source.status === 'active' &&
+                !index().byFinding.get(item.finding_id)?.has(source.key))}>
+                <button type="button" onClick={() => setSelection({finding: item})}>
+                  {history(item.finding_id).length ? '用其他材料核对' : '核对原句与证据'}
+                </button>
+              </Show>
             </Show>
           </Show>
         </article>}
       </For>
     </div>
+    <Show when={props.followUp && props.workspaceId && props.onFollowUp && sessionStore.currentSessionId() && props.followUp} keyed>
+      {id => <FindingFollowUp target={{review_id:id, workspace_id:props.workspaceId!, research_id:props.researchId,
+        session_id:sessionStore.currentSessionId()!}} close={() => props.onFollowUp?.('')} changed={changedFollowUp}/>}
+    </Show>
     <Show when={selection()} keyed>{chosen =>
       <ReviewEditor researchId={props.researchId} workspaceId={props.workspaceId} readOnly={props.readOnly}
-        selection={chosen} snapshot={snapshot()!} onClose={() => setSelection(undefined)}
+        onFollowUp={props.onFollowUp} selection={chosen} snapshot={snapshot()!} onClose={() => setSelection(undefined)}
         onSaved={() => { setSelection(undefined); setRefresh(n => n + 1); }}/>
     }</Show>
   </section>;

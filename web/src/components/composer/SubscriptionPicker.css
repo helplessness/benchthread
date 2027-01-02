@@ -1,0 +1,92 @@
+.bt-sub-toggle > .source-mark, .bt-sub-toggle > .benchthread-mark {
+  flex:0 0 16px;width:16px;height:16px;border-radius:5px;border:0;
+}
+.bt-sub-toggle > .source-mark svg {width:13px;height:13px}
+.bt-sub-toggle > .source-mark[data-id^=local-] svg {width:15px;height:15px}
+.bt-sub-menu .bt-model-item > span:first-child {min-width:0;overflow-wrap:anywhere}
+.bt-sub-menu .bt-model-item > span:last-child:not(:first-child) {flex:none}
+.bt-sub-menu .bt-model-item:disabled:not([aria-current]) {opacity:.58;cursor:not-allowed}
+.bt-sub-menu .bt-sub-head .source-mark {border-color:var(--bench-line)}
+.bt-sub-menu .bt-sub-head .source-mark:is([data-id=opencode-go],[data-id=cursor]) {color:#fff}
+.bt-sub-menu .bt-sub-head .source-mark[data-id=codex-chatgpt] {color:#175fc1}
+dialog.bt-model-dialog.bt-sub-dialog {
+  position:fixed;overflow-y:auto;overscroll-behavior:contain;padding:0;
+  width:min(410px,calc(100vw - 16px));max-width:none;
+  background:var(--bench-bg);color:var(--bench-text);border:1px solid var(--bench-line);
+  --set-muted:var(--bench-muted);--set-fill:var(--bench-accent);--set-body:var(--bench-text);
+  --set-hair:var(--bench-line);--set-bg:var(--bench-bg);
+}
+.bt-sub-menu.bt-model-body {font-size:13px;line-height:1.45;text-align:left;white-space:normal;padding:13px}
+.bt-sub-menu .bt-model-switch {
+  position:sticky;top:0;z-index:1;margin-bottom:12px;
+  box-shadow:0 -13px 0 0 var(--bench-bg),0 5px 0 var(--bench-bg);
+}
+.bt-sub-menu .bt-model-switch button {min-width:0;min-height:32px;white-space:nowrap}
+.bt-sub-menu .bt-model-switch button:not([aria-pressed=true]):enabled:hover {color:var(--bench-text)}
+.bt-sub-footer {
+  display:flex;align-items:center;justify-content:space-between;gap:4px;
+  margin-top:7px;padding-top:5px;border-top:1px solid var(--bench-line);
+}
+/* Anchor the controls next to the trigger even when a shorter page replaces a long model list. */
+@media (min-height:420px) {
+  .bt-sub-footer:has(nav) {
+    position:sticky;bottom:10px;background:var(--bench-bg);
+    box-shadow:0 11px 0 var(--bench-bg);
+  }
+}
+.bt-sub-footer .bt-model-more {min-width:0;width:auto;margin:0;padding:7px 6px;border:0}
+.bt-sub-footer nav {padding:0;gap:2px;flex-wrap:nowrap;flex:none}
+.bt-sub-footer nav span {order:1;margin:0;padding:0;min-width:30px;text-align:center;font-size:12px}
+.bt-sub-footer nav button {min-width:32px;min-height:32px}
+.bt-sub-footer nav button:last-child {order:2}
+.bt-sub-menu .bt-model-switch+.bt-sub-section {padding-top:0;border-top:0}
+.bt-sub-menu button.bt-source-row {padding:9px 7px;gap:10px}
+.bt-sub-menu .bt-source-row .source-mark {flex:none;width:33px;height:33px;border-radius:10px}
+.bt-sub-menu .bt-source-row .source-mark svg {width:20px;height:20px}
+.bt-sub-menu .bt-source-row span:nth-child(2) {flex:1;overflow-wrap:anywhere}
+.bt-sub-menu .bt-source-row small {margin-top:2px}
+.bt-sub-menu .bt-source-row>span:last-child {color:var(--bench-accent);font-weight:510;font-size:12px}
+.bt-sub-menu .bt-sub-confirm strong {font-size:14px;font-weight:600}
+.bt-sub-menu .bt-sub-confirm p {line-height:1.65}
+@media (max-width:405px) {
+  .bt-sub-menu.bt-model-body {padding:10px}
+  .bt-sub-menu .bt-model-switch {gap:1px}
+  .bt-sub-menu .bt-model-switch button {font-size:12px}
+}
+@media (max-width:325px) {
+  .bt-sub-menu .bt-model-switch:has(:nth-child(4)) {display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+.bt-sub-head {display:flex;gap:10px;align-items:center;padding:2px 4px 5px}
+.bt-sub-head>div {flex:1;min-width:0;line-height:1.55}
+.bt-sub-head strong {font-size:14px;font-weight:620}
+.bt-sub-menu .bt-sub-head small {display:block;font-size:12px;color:var(--bench-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-sub-menu .bt-sub-head button,.bt-sub-menu .bt-sub-warning button,.bt-sub-menu .bt-sub-confirm button {
+  background:var(--bench-active);color:var(--bench-accent);border-radius:7px;
+  padding:6px 9px;flex-shrink:0;font-size:12px;font-weight:550;
+}
+.bt-sub-menu .bt-sub-head button:enabled:hover,.bt-sub-menu .bt-sub-confirm button:hover {
+  background:color-mix(in srgb,var(--bench-accent) 14%,var(--bench-bg))
+}
+.bt-sub-section span {font-size:11px;color:var(--bench-muted)}
+.bt-sub-menu p.bt-sub-warning {color:var(--bench-warn,#ad6925);padding:8px 9px;background:color-mix(in srgb,currentColor 6%,transparent);border-radius:7px;margin:7px 0}
+.bt-sub-section {
+  margin:7px 4px;padding-top:11px;border-top:1px solid var(--bench-line);
+  display:flex;align-items:baseline;justify-content:space-between;gap:7px;
+}
+.bt-sub-menu .go-auxiliary + .bt-sub-section {border-top:0;padding-top:4px}
+.bt-sub-section strong {font-size:12px;font-weight:600}
+.bt-sub-menu input[type=search] {
+  display:block;width:100%;height:32px;padding:0 10px;margin:8px 0;background:var(--bench-bg);
+  color:var(--bench-text);border:1px solid var(--bench-line);border-radius:7px;font-size:13px;
+}
+.bt-sub-options {position:relative;max-height:min(30vh,310px);overflow-y:auto;overscroll-behavior:contain}
+.bt-sub-options .bt-model-item {margin:2px 0;padding:8px 10px}
+.bt-sub-options .bt-model-item small {font-size:11px;margin-top:2px}
+.bt-sub-current {font-size:11px;font-weight:550;flex:none}
+.bt-sub-menu .bt-sub-confirm {margin:8px 4px 0;padding:12px 0 6px;border-top:1px solid var(--bench-line)}
+.bt-sub-menu .bt-sub-confirm p {margin:4px 0 10px}
+.bt-sub-menu .bt-sub-confirm button:first-of-type {margin-right:8px;color:var(--bench-text);background:var(--bench-side)}
+.bt-sub-menu :is(button,input):focus-visible {outline:2px solid var(--bench-accent);outline-offset:-2px}
+@media (max-width:650px) {
+  .bt-sub-head {gap:7px}
+}

@@ -14,6 +14,11 @@ export async function readStructure(url: string, signal: AbortSignal) {
   const bytes = await response.arrayBuffer();
   signal.throwIfAborted();
   if (bytes.byteLength > maxStructureBytes) throw new Error(large);
+  return decodeStructure(bytes);
+}
+
+export async function decodeStructure(bytes: ArrayBuffer) {
+  if (bytes.byteLength > maxStructureBytes) throw new Error('结构文件过大，请下载后查看。');
   const hash = await crypto.subtle.digest('SHA-256', bytes);
   const sha256 = [...new Uint8Array(hash)].map(n => n.toString(16).padStart(2, '0')).join('');
   return {text: new TextDecoder().decode(bytes), sha256};

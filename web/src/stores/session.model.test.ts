@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { hydrateTeamCatalog } from '../utils/teamRegistry';
 import { sanitizeToolCall, sessionStore } from './session';
 
 describe('session model state', () => {
@@ -105,8 +106,9 @@ describe('session model state', () => {
   });
 
   it('starts a new task with the saved agent and selected execution defaults', () => {
+    hydrateTeamCatalog([{key:'planner',display_name:'规划团队',runtime_agent:'notes_runner',visible_agent_name:'notes_entry'}]);
     vi.stubGlobal('localStorage', {
-      getItem: (key: string) => key === 'tcode.settings.defaultAgent.v2' ? 'paper_auto' : null,
+      getItem: (key: string) => key === 'tcode.settings.defaultAgent.v2' ? 'notes_entry' : null,
       setItem: () => undefined,
     });
     sessionStore.setSessions([]);
@@ -116,9 +118,11 @@ describe('session model state', () => {
 
     const created = sessionStore.createSession();
 
-    expect(created.agent_name).toBe('paper_auto');
+    expect(created.agent_name).toBe('notes_entry');
     expect(created.scheduler_mode).toBe('supervisor');
     expect(created.reasoning_effort).toBe('high');
-    expect(sessionStore.selectedAgentName()).toBe('paper_auto');
+    expect(sessionStore.selectedAgentName()).toBe('notes_entry');
+    hydrateTeamCatalog([]);
+    vi.unstubAllGlobals();
   });
 });

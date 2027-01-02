@@ -29,6 +29,8 @@ export class RuntimeWebSocketAdapter {
     const previous = this.projections.get(raw.session_id)
       || createRuntimeProjection(raw.session_id);
     const projection = reduceRuntimeEvent(previous, raw);
+    // A duplicate transport frame must not repeat side effects in the legacy UI.
+    if (projection === previous) return {runtimeEvent:raw, uiEvent:null, projection};
     this.projections.set(raw.session_id, projection);
     if (projection.diagnostics.length > previous.diagnostics.length) {
       console.warn('[tcode-protocol-v2] projection diagnostic', {
@@ -50,6 +52,58 @@ export class RuntimeWebSocketAdapter {
       uiEvent = this.projectCoreEvent(raw);
     }
     return { runtimeEvent: raw, uiEvent, projection };
+  }
+
+  /**
+   * Read only. Repair the projection without dispatching callbacks for old
+   * permissions, tools or notifications. Commit only a complete batch for
+   * the current connection, even if another socket has already taken over.
+   */
+  async recover(url: string, sessionId: string, workdir: string | undefined, current: () => boolean) {
+    const prior = this.projections.get(sessionId);
+    if (!prior?.streamId || !prior.lastEventId || !current()) return;
+    let next = { ...prior, needsSnapshot: false };
+    let count = 0;
+    return new Promise<RuntimeProjection | undefined>(resolve => {
+      let socket: WebSocket;
+      try { socket = new WebSocket(url); } catch { resolve(undefined); return; }
+      let done = false;
+      const finish = (clean = false) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (clean && count && !next.needsSnapshot && current() && this.projections.get(sessionId) === prior) {
+          this.projections.set(sessionId, next);
+          resolve(next);
+        } else resolve(undefined);
+        if (socket.readyState < 2) socket.close();
+      };
+      const timer = setTimeout(() => finish(), 1800);
+      socket.onopen = () => {
+        if (!current() || done) return finish();
+        try {
+          socket.send(JSON.stringify({
+            action: 'replay', session_id: sessionId, workdir_name: workdir,
+            after_sequence: prior.lastSequence, after_event_id: prior.lastEventId, stream_id: prior.streamId,
+          }));
+        } catch { finish(); }
+      };
+      socket.onmessage = event => {
+        try {
+          if (done || !current() || ++count > 256) return finish();
+          const frame:unknown = JSON.parse(event.data);
+          if (!isRuntimeEvent(frame) || frame.session_id !== sessionId) return finish();
+          const snapshot = frame.type === 'messages.snapshot';
+          if (!snapshot && frame.sequence !== next.lastSequence + 1) return finish();
+          const base = snapshot ? createRuntimeProjection(sessionId) : next;
+          next = reduceRuntimeEvent(base, frame);
+          if (next.needsSnapshot || next.lastEventId !== frame.event_id ||
+              (!snapshot && next.streamId !== prior.streamId)) finish();
+        } catch { finish(); }
+      };
+      socket.onerror = () => finish();
+      socket.onclose = event => finish(event.code === 1000);
+    });
   }
 
   projection(sessionId: string): RuntimeProjection | null {

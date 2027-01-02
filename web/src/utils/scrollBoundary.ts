@@ -4,8 +4,12 @@ export function followsChatBottom(
   pane: Pick<HTMLElement, 'scrollTop' | 'scrollHeight' | 'clientHeight'>,
   followedTop?: number,
 ) {
-  return pane.scrollHeight - pane.scrollTop - pane.clientHeight <= 4
-    || pane.scrollTop === followedTop;
+  const bottom = Math.max(0, pane.scrollHeight - pane.clientHeight);
+  // Removing the running dock can clamp scrollTop before the final answer
+  // grows. Trust that clamp only while the auto target is still armed and
+  // the layout actually changed. A gesture clears it even during a resize.
+  return bottom - pane.scrollTop <= 4 || pane.scrollTop === followedTop
+    || (followedTop !== undefined && pane.scrollTop < followedTop && Math.abs(bottom - followedTop) > 1);
 }
 
 // Fixed/popover scroll regions do not reliably chain to their DOM ancestors.

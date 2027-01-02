@@ -12,6 +12,7 @@ export default function NoticeList<T>(props: {
   children: (item: T) => JSX.Element;
   tools?: JSX.Element;
   empty?: string;
+  searchPlaceholder?: string;
 }) {
   const size = 5;
   const [query, setQuery] = createSignal('');
@@ -40,7 +41,7 @@ export default function NoticeList<T>(props: {
       <label class="notice-filter">
         <StudioGlyph name="search" size={15}/>
         <input ref={search} name="notice-search" autocomplete="off" spellcheck={false}
-          placeholder="搜索任务名称或编号…" aria-label={'搜索' + props.label}
+          placeholder={props.searchPlaceholder || '搜索任务名称或编号…'} aria-label={'搜索' + props.label}
           value={query()} onInput={e => filter(e.currentTarget.value)} onKeyDown={e => {
             if (e.key === 'Escape' && !e.isComposing && query()) { e.preventDefault(); e.stopPropagation(); filter(''); }
           }}/>

@@ -40,7 +40,7 @@ export default function WebSearchSettings() {
         setTestResult(response.ok ? data : { ok: false, reason: data.detail || '无法测试连接。' });
       }
     } catch {
-      if (revision === testRevision) setTestResult({ ok: false, reason: '无法联系 TCode 后端，请重试。' });
+      if (revision === testRevision) setTestResult({ ok: false, reason: '无法联系 BenchThread 后端，请重试。' });
     } finally {
       setTesting(false);
     }
@@ -99,7 +99,7 @@ export default function WebSearchSettings() {
     <h2>网页搜索</h2>
     <p>选择 Agent 使用的搜索服务。此设置影响当前实例，搜索失败时不会自动切换服务。</p>
     <Show when={saved()} fallback={<Show when={!error()}><p role="status">正在读取配置…</p></Show>}>
-      <form class="settings-form" onSubmit={save}>
+      <form class="settings-form search-provider-form" onSubmit={save}>
         <label>搜索服务
           <select value={provider()} disabled={busy()} onChange={event => {
             invalidateTest();
@@ -116,7 +116,7 @@ export default function WebSearchSettings() {
         <Show when={provider() === 'searxng'}>
           <label>实例地址<input type="url" value={url()} disabled={busy()} maxLength={2048}
             placeholder="http://127.0.0.1:8888" onInput={event => { invalidateTest(); setUrl(event.currentTarget.value); }} /></label>
-          <p class="settings-muted">实例需允许 JSON 搜索，且能从 TCode 后端访问。留空保留当前地址。</p>
+          <p class="settings-muted">实例需允许 JSON 搜索，且能从 BenchThread 后端访问。留空保留当前地址。</p>
         </Show>
         <Show when={provider() === 'brave'}>
           <label>Brave API Key<input type="password" autocomplete="new-password" value={key()}
@@ -124,10 +124,10 @@ export default function WebSearchSettings() {
             onInput={event => { invalidateTest(); setKey(event.currentTarget.value); }} /></label>
           <p class="settings-muted">{saved()?.brave_key_configured ? '已配置 · 留空保留原 Key。' : '未配置 · 请填写自己的 Key。'}搜索词会发送给 Brave。</p>
         </Show>
-        <div><button type="submit" class="settings-save" disabled={busy() || !['searxng', 'brave'].includes(provider())}>{busy() ? '正在保存…' : '保存更改'}</button></div>
-        <div><button type="button" class="btn" disabled={busy() || testing() || dirty() || !['searxng', 'brave'].includes(provider())}
+        <div class="settings-form-actions"><button type="submit" class="settings-save" disabled={busy() || !['searxng', 'brave'].includes(provider())}>{busy() ? '正在保存…' : '保存更改'}</button>
+        <button type="button" class="btn" disabled={busy() || testing() || dirty() || !['searxng', 'brave'].includes(provider())}
           onClick={() => void testConnection()}>{testing() ? '正在测试…' : '测试连接'}</button></div>
-        <p class="settings-muted">{dirty() ? '请先保存更改，再测试连接。' : '仅点击时发送一条测试搜索；Brave 可能消耗额度。'}</p>
+        <p class="settings-muted">{dirty() ? '请先保存更改，再测试连接。' : '点击测试时发送一次搜索请求，Brave 可能消耗额度。'}</p>
         <p role="status">
           <span aria-hidden="true" style={{ color: testResult() ? testResult()?.ok ? 'var(--tcode-success)' : 'var(--tcode-danger)' : 'var(--tcode-text-muted)' }}>●</span>
           {' '}{testResult()?.ok ? '搜索可用' : testResult() ? '测试失败' : testing() && !dirty() ? '测试中' : '未验证'}

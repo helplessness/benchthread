@@ -1,3 +1,5 @@
+import ResourceList from './ResourceList';
+import ResourcePackages from './ResourcePackages';
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
 import PluginAsyncTargetsSettings from './PluginAsyncTargetsSettings';
 import './PluginPackageImport.css';
@@ -109,6 +111,7 @@ type PluginLoadDiagnostic = {
 };
 
 interface PluginPanelProps {
+  workspaceId?: string;
   width: number;
   embedded?: boolean;
   workdir?: string;
@@ -326,7 +329,7 @@ export default function PluginPanel(props: PluginPanelProps) {
   const unloadPlugin = async (name: string) => {
     const workdir = normalizedWorkdir();
     const activity = await fetch(pluginApiUrl('activity/'+encodeURIComponent(name))).then(r=>r.ok?r.json():null).catch(()=>null);
-    if (activity?.running && !await confirmAction(`当前有 ${activity.running} 项插件任务运行中。卸载后将停止后续团队调用，保留已有结果。也可以返回面板等待完成。`,{title:'卸载运行中的插件',confirmLabel:'继续卸载'})) return;
+    if (activity?.running && !await confirmAction(`当前有 ${activity.running} 项插件任务运行中。停用后将停止后续团队调用，保留已有结果。也可以返回面板等待完成。`,{title:'停用运行中的插件',confirmLabel:'继续停用'})) return;
     if (workdir !== normalizedWorkdir()) return;
     setLoading(true);
     try {
@@ -337,10 +340,10 @@ export default function PluginPanel(props: PluginPanelProps) {
       });
       const data = await response.json();
       if (!data.success) {
-        showMessage('error', data.error || '卸载插件失败');
+        showMessage('error', data.error || '停用插件失败');
         return;
       }
-      showMessage('success', `插件 ${name} 已卸载`);
+      showMessage('success', `插件 ${name} 已停用，安装文件和已有结果已保留`);
       await loadPlugins();
       window.dispatchEvent(new Event('tcode:plugins-changed'));
     } finally {
@@ -350,7 +353,7 @@ export default function PluginPanel(props: PluginPanelProps) {
 
   const deletePlugin = async (name: string) => {
     const workdir = props.workdir;
-    if (!await confirmAction(`删除插件“${name}”？将永久删除当前工作区的插件安装文件、登记和异步连接配置。已有任务记录与结果文件不会删除。此操作不能撤销；需要时可重新导入插件包。`, { title: '删除插件', tone: 'danger', confirmLabel: '删除插件' })) return;
+    if (!await confirmAction(`删除“${name}”的安装文件？将永久删除当前工作区的插件安装文件、登记和异步连接配置。已有任务记录与结果文件不会删除。此操作不能撤销，需要时可重新导入插件包。`, { title: '删除安装文件', tone: 'danger', confirmLabel: '删除安装文件' })) return;
     if (workdir !== props.workdir) return;
     setLoading(true);
     try {
@@ -446,11 +449,13 @@ export default function PluginPanel(props: PluginPanelProps) {
           <button class={tabClass('doctor')} aria-pressed={activeTab() === 'doctor'} onClick={() => setActiveTab('doctor')}>诊断</button>
         </nav></Show>
       </div>
+      <ResourcePackages kind="plugin" workspaceId={props.workspaceId}
+        refresh={async()=>{await loadPlugins(); window.dispatchEvent(new Event('tcode:plugins-changed'));}}/>
       <Show when={installOpen()}>
         <FeedbackDialog title="安装插件" tone="info" onClose={closeInstaller}>
         <section class="plugin-package-import plugin-install-body" aria-label="导入插件包" aria-busy={installing()}>
           <label class="block font-semibold" for="plugin-package-file">导入 .zip 或 .tcode-plugin 插件包</label>
-          <p class="my-2 leading-6">安装到当前工作区并自动登记，无需编辑 plugins.json。导入不会运行代码；加载后仍需单独授权异步 MCP。</p>
+          <p class="my-2 leading-6">安装到当前工作区并自动登记，无需编辑 plugins.json。默认停用，导入不会运行代码。加载后仍需单独授权异步 MCP。</p>
           <p class="mb-3 leading-6">仅导入可信来源。此入口校验包结构与摘要，不验证发布者签名；插件始终按隔离模式安装。</p>
           <input ref={packageInput} id="plugin-package-file" type="file" accept=".zip,.tcode-plugin" disabled={installing()} class="block w-full rounded-lg border border-[#65717c] p-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400" onChange={e => { setPackageFile(e.currentTarget.files?.[0]); setInstallError(''); }} />
           <button type="button" disabled={!packageFile() || installing()} class="mt-3 min-h-10 rounded-lg border border-[#65717c] px-4 py-2 font-semibold hover:bg-[#29353e] focus-visible:outline-2 focus-visible:outline-sky-400 disabled:opacity-50" onClick={() => void installPackage()}>{installing() ? '正在校验并安装…' : '安装插件包'}</button>
@@ -460,7 +465,7 @@ export default function PluginPanel(props: PluginPanelProps) {
           </details>
           <Show when={installError()}><p role="alert" class="mt-3 leading-6">{installError()}</p></Show>
           <Show when={installation()}>{installed => <div class="mt-3 space-y-2" role="status">
-            <p>已安装 {installed().name} v{installed().version}，当前{loadedPlugins().some(p => p.name === installed().name) ? '已加载' : '未加载'}。</p>
+            <p>已安装 {installed().name} v{installed().version}，当前{loadedPlugins().some(p => p.name === installed().name) ? '已加载' : '已停用'}。</p>
             <p class="break-all">位置：{installed().path}</p>
             <Show when={!loadedPlugins().some(p => p.name === installed().name)}>
               <button type="button" disabled={loading()} class="min-h-10 rounded-lg border border-[#65717c] px-4 py-2 font-semibold hover:bg-[#29353e] focus-visible:outline-2 focus-visible:outline-sky-400 disabled:opacity-50" onClick={() => loadPlugin(installed().name, installed().path)}>加载已安装插件</button>
@@ -493,7 +498,7 @@ export default function PluginPanel(props: PluginPanelProps) {
               <details class="plugin-diagnostics">
                 <summary>{Object.keys(pluginErrors()).length} 个插件未能加载 · 查看原因</summary>
                 <div class="space-y-3">
-                  <For each={Object.entries(pluginErrors())}>
+                  <ResourceList label="插件错误" each={Object.entries(pluginErrors())}>
                     {([name, error]) => {
                       const diagnostic = () => pluginDiagnostics()[name] || {};
                       return (
@@ -504,18 +509,18 @@ export default function PluginPanel(props: PluginPanelProps) {
                         </div>
                       );
                     }}
-                  </For>
+                  </ResourceList>
                 </div>
               </details>
             </Show>
             <section aria-label="已安装与可用插件">
               <Show when={availablePlugins().length > 0} fallback={<div class="plugin-empty">还没有插件，点击“安装插件”导入插件包。</div>}>
-                <For each={availablePlugins()}>
+                <ResourceList label="已安装与可用插件" filter={normalizedWorkdir()} each={availablePlugins()}>
                   {(plugin) => (
                     <article class="plugin-card" aria-label={plugin.name}>
                       <div class="plugin-card-heading">
                         <h3>{plugin.name}</h3>
-                        <span class="plugin-state" data-active={plugin.loaded}>{plugin.loaded ? '已加载' : plugin.loadable === false ? '需远程服务' : '未加载'}</span>
+                        <span class="plugin-state" data-active={plugin.loaded}>{plugin.loaded ? '已加载' : plugin.loadable === false ? '需远程服务' : plugin.enabled === false ? '已停用' : '未加载'}</span>
                       </div>
                       <p class="plugin-card-description">{plugin.description || '暂无描述。'}</p>
                       <Show when={plugin.availability_message}><p class="plugin-card-note">{plugin.availability_message}</p></Show>
@@ -529,10 +534,10 @@ export default function PluginPanel(props: PluginPanelProps) {
                       }</For></Show>
                       <div class="plugin-card-actions">
                         <Show when={plugin.loaded} fallback={<Show when={plugin.loadable !== false}><button class="plugin-action plugin-action-primary" disabled={loading()} onClick={() => loadPlugin(plugin.name, plugin.path)}>加载</button></Show>}>
-                          <button class="plugin-action" disabled={loading()} onClick={() => unloadPlugin(plugin.name)} title="停止运行并保留安装文件">卸载</button>
+                          <button class="plugin-action" disabled={loading()} onClick={() => unloadPlugin(plugin.name)} title="停止运行并保留安装文件">停用</button>
                         </Show>
                         <Show when={plugin.path === `${normalizedWorkdir().replace(/\/$/, '')}/.tcode/installed-plugins/${plugin.name}`}>
-                          <button type="button" class="plugin-action plugin-action-danger" disabled={plugin.loaded || loading()} title={plugin.loaded ? '请先卸载，再删除安装文件' : '删除安装文件与配置，保留任务结果'} onClick={() => void deletePlugin(plugin.name)}>删除插件</button>
+                          <button type="button" class="plugin-action plugin-action-danger" disabled={plugin.loaded || loading()} title={plugin.loaded ? '请先停用，再删除安装文件' : '删除安装文件与配置，保留任务结果'} onClick={() => void deletePlugin(plugin.name)}>删除安装文件</button>
                         </Show>
                       </div>
                       <details class="plugin-card-details"><summary>插件详情</summary>
@@ -546,11 +551,11 @@ export default function PluginPanel(props: PluginPanelProps) {
                           <p>代理：{(loaded().agents || []).join('、') || '无'}</p>
                           <p>插件 MCP：{(loaded().mcp_servers || []).map(server => server.name || '未知').join('、') || '无'}</p>
                         </>}</Show>
-                        <Show when={plugin.loaded && plugin.path.includes('/.tcode/installed-plugins/')}><p>删除安装文件前，请先卸载。已有任务结果会保留。</p></Show>
+                        <Show when={plugin.loaded && plugin.path.includes('/.tcode/installed-plugins/')}><p>删除安装文件前，请先停用。已有任务结果会保留。</p></Show>
                       </details>
                     </article>
                   )}
-                </For>
+                </ResourceList>
               </Show>
             </section>
           </div>
@@ -559,7 +564,7 @@ export default function PluginPanel(props: PluginPanelProps) {
         <Show when={activeTab() === 'tools' && !loading()}>
           <Show when={pluginTools().length > 0} fallback={<div class="rounded-2xl border border-dashed border-[#3e484f] bg-[#13191d] py-6 text-center text-sm text-[#8b949e]">暂无插件工具</div>}>
             <div class="space-y-2">
-              <For each={pluginTools()}>
+              <ResourceList label="插件工具" each={pluginTools()}>
                 {(tool) => (
                   <div class="rounded-2xl border border-[#2a3136] bg-[#13191d] p-4">
                     <div class="text-sm font-semibold text-[#8ed5ff]">{tool.id}</div>
@@ -567,7 +572,7 @@ export default function PluginPanel(props: PluginPanelProps) {
                     <div class="mt-3 text-xs text-[#bdc8d1]">插件: {tool.plugin}</div>
                   </div>
                 )}
-              </For>
+              </ResourceList>
             </div>
           </Show>
         </Show>
@@ -575,7 +580,7 @@ export default function PluginPanel(props: PluginPanelProps) {
         <Show when={activeTab() === 'commands' && !loading()}>
           <Show when={pluginCommands().length > 0} fallback={<div class="rounded-2xl border border-dashed border-[#3e484f] bg-[#13191d] py-6 text-center text-sm text-[#8b949e]">暂无插件命令</div>}>
             <div class="space-y-2">
-              <For each={pluginCommands()}>
+              <ResourceList label="插件命令" each={pluginCommands()}>
                 {(command) => (
                   <div class="rounded-2xl border border-[#2a3136] bg-[#13191d] p-4">
                     <div class="text-sm font-semibold text-[#8ed5ff]">/{command.name}</div>
@@ -585,7 +590,7 @@ export default function PluginPanel(props: PluginPanelProps) {
                     <Show when={command.agent}><div class="mt-1 text-xs text-[#9faeb7]">代理: {command.agent}</div></Show>
                   </div>
                 )}
-              </For>
+              </ResourceList>
             </div>
           </Show>
         </Show>
@@ -597,7 +602,7 @@ export default function PluginPanel(props: PluginPanelProps) {
           </div>
           <Show when={hookCatalog().length > 0} fallback={<div class="rounded-2xl border border-dashed border-[#3e484f] bg-[#13191d] py-6 text-center text-sm text-[#8b949e]">暂无钩子事件目录</div>}>
             <div class="space-y-2">
-              <For each={hookCatalog()}>
+              <ResourceList label="插件钩子" each={hookCatalog()}>
                 {(hook) => (
                   <div class="border-b border-[#252c31] px-1 py-3 last:border-0">
                     <div class="flex items-center justify-between gap-3">
@@ -614,7 +619,7 @@ export default function PluginPanel(props: PluginPanelProps) {
                     </Show>
                   </div>
                 )}
-              </For>
+              </ResourceList>
             </div>
           </Show>
         </Show>
@@ -622,7 +627,7 @@ export default function PluginPanel(props: PluginPanelProps) {
         <Show when={activeTab() === 'doctor' && !loading()}>
           <Show when={doctorReports().length > 0} fallback={<div class="rounded-2xl border border-dashed border-[#3e484f] bg-[#13191d] py-6 text-center text-sm text-[#8b949e]">暂无诊断数据</div>}>
             <div class="space-y-2">
-              <For each={doctorReports()}>
+              <ResourceList label="插件诊断" each={doctorReports()}>
                 {(report) => (
                   <div class="rounded-2xl border border-[#2a3136] bg-[#13191d] p-4">
                     <div class="flex items-center justify-between gap-3">
@@ -640,7 +645,7 @@ export default function PluginPanel(props: PluginPanelProps) {
                     <Show when={report.load_error}><div class="mt-3 text-xs text-[#ffb6b0]">{report.load_error}</div></Show>
                   </div>
                 )}
-              </For>
+              </ResourceList>
             </div>
           </Show>
         </Show>

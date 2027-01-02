@@ -61,6 +61,7 @@ export type MCPConfigServer = {
   url: string;
   transport: 'streamable-http' | 'sse';
   enabled: boolean;
+  job_protocol_only?: boolean;
   invocation_mode: 'auto' | 'direct' | 'async';
   submit_via: string;
   connect_timeout: number;

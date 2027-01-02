@@ -1,5 +1,6 @@
 export type ResearchFocus = {
   workspace?: string;
+  sideSessionId?: string;
   pageId?: string;
   claimId?: string;
   proposalId?: string;

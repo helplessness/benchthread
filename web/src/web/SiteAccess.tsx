@@ -2,6 +2,7 @@ import { createSignal, For, onMount, Show } from 'solid-js';
 import { listTenants, login, logout, setTenantEnabled, switchTenant, type TenantSummary } from '../api/auth';
 import { changeSiteSession, leavePage, siteName, siteRegistration, siteRequest, siteUser } from '../siteSession';
 import '../components/SiteAccount.css';
+import ExternalAccount from './ExternalAccount';
 
 export const roleLabel = (value?: string) => value === 'owner' ? '所有者' : value === 'admin' ? '管理员' : '成员';
 
@@ -73,6 +74,7 @@ function Login(props: { join: () => void }) {
     <label>密码<input name="password" type="password" required autocomplete="current-password" /></label>
     <Show when={error()}><p class="site-error" role="alert">{error()}</p></Show>
     <button type="submit" class="site-primary" disabled={busy()}>{busy() ? '登录中…' : '登录'}</button>
+    <ExternalAccount login disabled={busy()} />
     <Show when={siteRegistration() === 'invite'} fallback={<p class="site-subtle">没有账号？请联系本站管理员开户。</p>}>
       <button type="button" disabled={busy()} onClick={props.join}>使用邀请注册</button>
     </Show>
@@ -135,7 +137,7 @@ export default function SiteAccess() {
   return <main class="site-access">
     <section class="site-pane site-access-form">
       <header class="site-stack">
-        <div class="site-wordmark">TCode</div>
+        <div class="site-wordmark">BenchThread</div>
         <h1>{title()}</h1>
         <div><strong>{siteName()}</strong><bdi class="site-origin">{location.origin}</bdi></div>
       </header>

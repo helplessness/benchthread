@@ -1,6 +1,5 @@
-import { For, Show, createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, untrack } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, untrack } from 'solid-js';
 import {
-  askSideQuestion,
   cancelSessionRun,
   chatWithSubagent,
   getChatRuntimeStatus,
@@ -8,22 +7,23 @@ import {
   getSubagents,
   getSideChats,
   injectSideChat,
+  receiveSideChatRelay,
   getTeamWorkers,
   teamChat,
   type SubagentItem,
 } from '../api/client';
-import { sessionStore, type Message, type QuestionRequest, type ToolCall } from '../stores/session';
-import { composerDrafts, type AttachedFile } from '../stores/composer';
+import { sanitizeVisibleMessages, sessionStore, type Message, type QuestionRequest, type ToolCall } from '../stores/session';
+import { composerDrafts, composerKey } from '../stores/composer';
+import { getModels } from '../api/catalog';
+import MessageInput from './MessageInput';
+import { refreshAccount } from '../desktop-app/benchThread';
+import { createSiteModels, managedModel, sideApproval, siteAttachmentError } from './composer/SiteInference';
 import { desktopPrincipal, openSessionEditor, type TextReservation } from '../stores/desktopDraft';
-import { PendingDrafts, SaveState } from './composer/LocalDrafts';
-import FileUpload from './FileUpload';
-import { buildFinalMessage } from './composer/messagePayload';
-import { ComposerAttachmentButton, ComposerInputCard, ComposerSendButton, ComposerTextArea } from './composer/ComposerInput';
-import { composerTextareaHeight } from './composer/createComposerLayout';
-import { createComposerPrediction, useComposerPredictionsEnabled } from './composer/createComposerPrediction';
-import { applySideChatText, readSideChatSelection, saveSideChatSelection, sideChatDraftKey } from '../utils/sideChat';
+import { PendingDrafts } from './composer/LocalDrafts';
+import { buildFinalMessage, isImageAttachment } from './composer/messagePayload';
+import { type createComposerPrediction, latestAssistantReply } from './composer/createComposerPrediction';
+import { applySideChatText, readSideChatSelection, saveSideChatSelection, sideChatDraftKey, type SideChatActions } from '../utils/sideChat';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
-import { sanitizeMessageContentBlocks } from '../utils/contentBlocks';
 import { getToolTextDisplayStats } from '../utils/toolTextDisplay';
 import { toolDisplayLabel } from '../utils/userFacingLabels';
 import { getToolRuntimeSummary, getToolVerificationLabel } from '../utils/toolRuntime';
@@ -41,12 +41,12 @@ type SideChatWorkspaceProps = {
   selectedSessionId?: string;
   pending?: boolean;
   onSelectedSessionChange?: (sessionId: string) => void;
-  onPendingHandled?: () => void;
   onClose?: () => void;
-  embedded?: boolean;
   onQuote?: (text: string) => void;
   sideOnly?: boolean;
-  sourceMessageId?: string;
+  onNewChat?: () => Promise<void>;
+  onOpenSkills?: () => void;
+  onOpenModelSettings?: () => void;
   onDeleted?: () => void;
 };
 
@@ -63,20 +63,6 @@ const isSideQuestionItem = (item: SubagentItem) => {
   const title = String(item.title || '').trim();
   const displayName = String(item.display_name || '').trim();
   return Boolean(item.side_question) || title.includes('旁路提问') || displayName === '旁路提问';
-};
-
-const statusLabel = (status?: string) => {
-  const normalized = String(status || '').trim().toLowerCase();
-  const labels: Record<string, string> = {
-    running: '运行中',
-    completed: '已完成',
-    failed: '失败',
-    idle: '空闲',
-    busy: '忙碌',
-    done: '已完成',
-    cancelled: '已取消',
-  };
-  return labels[normalized] || status || '未知';
 };
 
 const messageRoleLabel = (role?: string) => {
@@ -289,7 +275,7 @@ function SideToolProcessGroup(props: { messageId: string; toolCalls: ToolCall[] 
   );
 }
 
-function SideChatMessage(props: { message: Message; index: number; isolated?: boolean }) {
+function SideChatMessage(props: { sessionId: string; message: Message; index: number; isolated?: boolean }) {
   const role = createMemo(() => String(props.message.role || '').trim().toLowerCase());
   const renderKey = createMemo(() => props.message.id || `side-message-${props.index}`);
   const messageId = createMemo(() => props.message.id || `side-message-${props.index}`);
@@ -392,6 +378,8 @@ function SideChatMessage(props: { message: Message; index: number; isolated?: bo
           </Show>
           <StructuredContentBlocks
             blocks={props.message.content_blocks}
+            sessionId={props.sessionId}
+            inlineVisualizations={props.message.role === 'assistant'}
             allowSessionActions={!props.isolated}
             class={props.message.content ? 'mt-3' : ''}
           />
@@ -406,35 +394,34 @@ function SideChatMessage(props: { message: Message; index: number; isolated?: bo
 
 export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
   let chatContainer: HTMLDivElement | undefined;
-  let sideTextarea: HTMLTextAreaElement | undefined;
   let contentResizeObserver: ResizeObserver | undefined;
   let pendingScrollFrame: number | undefined;
   let messageLoadRequestId = 0;
+  let runtimeLoadRequestId = 0;
+  let lastSettledRequest = '';
   let disposed = false;
   const pageVisible = createPageVisibleSignal();
   const [messageListElement, setMessageListElement] = createSignal<HTMLDivElement>();
   const [items, setItems] = createSignal<SubagentItem[]>([]);
   const [messages, setMessages] = createSignal<Message[]>([]);
   const [localSelectedId, setLocalSelectedId] = createSignal('');
-  const [loadingItems, setLoadingItems] = createSignal(false);
   const [loadingMessages, setLoadingMessages] = createSignal(false);
   const [sending, setSending] = createSignal(false);
-  const [draft, setDraft] = createSignal('');
-  const [composing, setComposing] = createSignal(false);
-  const [attachedFiles, setAttachedFiles] = createSignal<AttachedFile[]>([]);
-  const [showUpload, setShowUpload] = createSignal(false);
+  const [checkingSideRequests, setCheckingSideRequests] = createSignal<string[]>([]);
+  const [teamDraft, setDraft] = createSignal('');
+
   const [uploading, setUploading] = createSignal(false);
-  const uploadPanelId = createUniqueId();
   const [error, setError] = createSignal('');
   const [runtime, setRuntime] = createSignal<RuntimeSnapshot | null>(null);
   const [question, setQuestion] = createSignal<QuestionRequest | null>(null);
   const [stopping, setStopping] = createSignal(false);
   const [injecting, setInjecting] = createSignal(false);
   const [injectionFeedback, setInjectionFeedback] = createSignal('');
-  const [sourceMessageId, setSourceMessageId] = createSignal(props.sourceMessageId || '');
-  const [lastFailedText, setLastFailedText] = createSignal('');
+  // Catalog and history refreshes clear transient fetch errors. Keep a turn
+  // failure until the user dismisses it or starts another turn in this tab.
+  const [turnFailure, setTurnFailure] = createSignal<{message: string; text: string}>();
+  let sentSideText: {requestId: string; text: string} | undefined;
   const liveTextIds = new Set<string>();
-  createEffect(on(() => props.sourceMessageId, id => setSourceMessageId(id || '')));
   const [userScrolledUp, setUserScrolledUp] = createSignal(false);
   let scrollListenerAttached = false;
 
@@ -452,18 +439,17 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
   }
   const newEditor = createMemo(() => sideEditor(''));
   const editor = createMemo(() => requestedSelectedId() ? sideEditor(requestedSelectedId()) : newEditor());
-  createEffect(() => {
-    if (editor()) setDraft(composerDrafts.get(draftKey()).text);
-  });
+  const draft = () => props.sideOnly ? composerDrafts.get(draftKey()).text : teamDraft();
+  const attachedFiles = () => composerDrafts.get(draftKey()).files;
   const updateDraft = (text: string) => {
-    setDraft(text); composerDrafts.update(draftKey(), {text});
-  };
-  const updateFiles = (files: AttachedFile[]) => {
-    setAttachedFiles(files); composerDrafts.update(draftKey(), {files});
+    if (props.sideOnly) composerDrafts.update(draftKey(), {text});
+    else setDraft(text);
   };
   createEffect(on(draftKey, key => {
-    setAttachedFiles(composerDrafts.get(key).files); setShowUpload(false);
-    setComposing(false);
+    runtimeLoadRequestId++;
+    lastSettledRequest = '';
+    sentSideText = undefined;
+    setTurnFailure(undefined);
     setDraft(composerDrafts.get(key).text); setRuntime(null); setMessages([]); setError(''); setQuestion(null); setInjectionFeedback(''); liveTextIds.clear(); messageLoadRequestId++;
   }));
   const orderedItems = createMemo(() =>
@@ -477,46 +463,91 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
   const selectedItem = createMemo(() =>
     orderedItems().find((item) => item.session_id === requestedSelectedId()) || null,
   );
+  const workspace = () => sessionStore.currentSession()?.workspace_id || sessionStore.currentSession()?.workdir_name;
+  const sideModels = createSiteModels(() => {
+    const workspace_id = workspace(), parent = parentSessionId();
+    if (props.sideOnly && isActive() && desktopPrincipal() && workspace_id && parent && requestedSelectedId()) {
+      return { workspace_id, session_id: requestedSelectedId() };
+    }
+  }, undefined, true);
+  const [myModels, setMyModels] = createSignal<Awaited<ReturnType<typeof getModels>>>();
+  const [sourceRevision, setSourceRevision] = createSignal(0);
+  const refreshCapability = () => setSourceRevision(rev => rev + 1);
+  window.addEventListener('tcode:model-source-changed', refreshCapability);
+  onCleanup(() => window.removeEventListener('tcode:model-source-changed', refreshCapability));
+  const [effort, setEffort] = createSignal<ReturnType<typeof sessionStore.selectedReasoningEffort>>('medium');
+  const [switching, setSwitching] = createSignal(false);
+  const expectedModel = () => sideModels.selected()?.ref || sideModels.active()?.local_model || '';
+  const currentModel = () => sideModels.scope() && !sideModels.active()
+    ? '' : expectedModel() || (selectedItem()?.side_isolated ? '' : myModels()?.current_model || '');
+  const isolated = () => selectedItem()?.side_isolated || !!sideModels.active()?.local_model ||
+    managedModel(sideModels.selected());
+  const remote = () => currentModel().startsWith('site:');
+  const attachmentProblem = () => {
+    if (sideModels.active() && selectedItem()?.side_isolated && !expectedModel())
+      return '请为这段侧聊选择模型。';
+    if (remote() && composerDrafts.get(draftKey()).selectedSkills?.length)
+      return '当前官方旁支不支持本机技能。请移除技能或选择自带模型。';
+    if (!attachedFiles().length) return '';
+    if (!remote()) {
+      const images = attachedFiles().filter(isImageAttachment);
+      if (images.length > 2) return '每次最多发送两张图片。';
+      if (images.length && myModels()?.models.find(m => m.id === currentModel())?.supports_images === false)
+        return '当前模型不支持图片。请移除图片或切换到支持图片的模型。';
+      if (images.some(f => !f.path || !f.uploadSha256 || f.sessionId !== requestedSelectedId()))
+        return '请在当前旁支重新选择图片。';
+      return '';
+    }
+    const target = sideModels.selected();
+    if (!target || target.ref !== currentModel() || sideModels.blocked()) return '正在核对所选模型，请稍后再发送。';
+    if (attachedFiles().some(f => f.sessionId !== requestedSelectedId() || !f.uploadSha256 || !f.path))
+      return '请在当前旁支重新添加附件。';
+    return siteAttachmentError(target.inputs, attachedFiles());
+  };
+  createEffect(() => {
+    const parent = parentSessionId(), project = workspace();
+    sourceRevision();
+    if (!props.sideOnly || !isActive() || !desktopPrincipal() || !project || !parent) return;
+    const abort = new AbortController();
+    setMyModels(undefined);
+    void getModels(parent, project, abort.signal).then(result => {
+      if (!abort.signal.aborted) setMyModels(result);
+    }).catch(() => {});
+    onCleanup(() => abort.abort());
+  });
+  const changeModel = async (value: string) => {
+    if (!value || switching() || sending() || uploading() || selectedRunning() || value === currentModel()) return;
+    if (!requestedSelectedId() || !isActive()) return;
+    const key = draftKey();
+    setSwitching(true); setError('');
+    try {
+      const official = value.startsWith('site:');
+      await sideModels.select(official ? value : '', official ? undefined : value);
+    } catch (e) {
+      if (key === draftKey()) {
+        setError(e instanceof Error ? e.message : '切换模型失败。');
+        void sideModels.refresh();
+      }
+    } finally { setSwitching(false); }
+  };
   const selectedRunning = createMemo(() => {
     const currentRuntime = runtime();
-    if (currentRuntime) return Boolean(currentRuntime.running || currentRuntime.guidance_worker_active);
+    if (currentRuntime) return Boolean(currentRuntime.running || currentRuntime.guidance_worker_active || currentRuntime.pending_guidance_count);
     const status = String(selectedItem()?.status || '').trim().toLowerCase();
     return status === 'running' || status === 'busy';
   });
-  const resizeSideTextarea = (element: HTMLTextAreaElement) => {
-    element.style.height = 'auto';
-    element.style.height = `${composerTextareaHeight(element.scrollHeight, 44, 160)}px`;
-  };
-  createEffect(() => {
-    draft();
-    if (sideTextarea) resizeSideTextarea(sideTextarea);
-  });
-
-  const latestReply = createMemo(() => {
-    const history = messages();
-    for (let index = history.length - 1; index >= 0; index--) {
-      const message = history[index];
-      if (message.role === 'user') return;
-      if (message.role === 'assistant') return message;
-    }
-  });
-  const predictionsEnabled = useComposerPredictionsEnabled();
-  const prediction = createComposerPrediction(draftKey, predictionsEnabled, () =>
-    props.sideOnly && isActive() && requestedSelectedId()
-      && !selectedRunning() && !sending() && !question() && !composing()
-      && !draft() && !attachedFiles().length && !showUpload()
-      && !sessionStore.getSessionRuntimeState(requestedSelectedId()).permissionRequest
-      ? latestReply()?.id : undefined,
-  );
-  createEffect(() => {
-    const id = requestedSelectedId();
-    if (!props.sideOnly || !isActive() || !id || selectedRunning() || sending()) return;
-    const reply = latestReply();
-    const requestId = reply?.metadata?.native_chat_request_id;
-    if (reply && typeof requestId === 'string') {
-      untrack(() => prediction.offer(id, reply.id, requestId));
-    }
-  });
+  const latestReply = createMemo(() => latestAssistantReply(messages()));
+  let prediction: ReturnType<typeof createComposerPrediction> | undefined;
+  // Also recover after switching away while a side request was running.
+  createEffect(on(() => {
+    if (!props.sideOnly || !isActive() || sending() || selectedRunning()) return;
+    const id = latestReply()?.metadata?.native_chat_request_id;
+    return id && [editor(), newEditor()].some(e => e?.snapshot()?.pending.some(p => p.request_id === id))
+      ? id : undefined;
+  }, id => {
+    if (!id) return;
+    for (const local of new Set([editor(), newEditor()])) void local?.checkSideReply(id);
+  }));
 
   const scrollToBottom = () => {
     if (!chatContainer) return;
@@ -550,27 +581,8 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
   };
 
   const normalizeMessages = (raw: any[]): Message[] =>
-    (Array.isArray(raw) ? raw : [])
-      .filter((message) => {
-        if (message?.metadata?.side_chat_context || String(message?.content || '').startsWith('[Side Chat Context]')) return false;
-        const role = String(message?.role || '').trim().toLowerCase();
-        return role === 'user' || role === 'assistant' || role === 'system' || role === 'tool';
-      })
-      .map((message, index) => {
-        const contentBlocks = sanitizeMessageContentBlocks(message?.content_blocks);
-        return {
-          id: String(message?.id || `side-message-${index}`),
-          role: (message?.role || 'assistant') as Message['role'],
-          content: String(message?.content || ''),
-          content_blocks: contentBlocks.length > 0 ? contentBlocks : undefined,
-          tool_calls: Array.isArray(message?.tool_calls) ? message.tool_calls : undefined,
-          presentation: message?.presentation || undefined,
-          created_at: message?.created_at,
-          usage: message?.usage || undefined,
-          metadata: message?.metadata,
-          process_notes: message?.process_notes,
-        };
-      });
+    sanitizeVisibleMessages(raw, {includeToolMessages:true}).filter(message =>
+      !message.metadata?.side_chat_context && !message.content.startsWith('[Side Chat Context]'));
 
   const stabilizeMessages = (current: Message[], next: Message[]) => {
     const currentById = new Map(
@@ -586,6 +598,8 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
         JSON.stringify(message.content_blocks || []) === JSON.stringify(previous.content_blocks || []) &&
         JSON.stringify(message.tool_calls || []) === JSON.stringify(previous.tool_calls || []) &&
         JSON.stringify(message.metadata || null) === JSON.stringify(previous.metadata || null) &&
+        JSON.stringify(message.verification || null) === JSON.stringify(previous.verification || null) &&
+        JSON.stringify(message.research_grounding || null) === JSON.stringify(previous.research_grounding || null) &&
         JSON.stringify(message.process_notes || []) === JSON.stringify(previous.process_notes || []) &&
         JSON.stringify(message.usage || null) === JSON.stringify(previous.usage || null);
       return unchanged ? previous : message;
@@ -605,7 +619,6 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
     setLocalSelectedId(normalized);
     if (props.sideOnly) saveSideChatSelection(parentSessionId(), normalized);
     props.onSelectedSessionChange?.(normalized);
-    props.onPendingHandled?.();
     if (load && normalized) {
       void loadSessionMessages(normalized, true, 'force-bottom');
     }
@@ -636,6 +649,11 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
         setError('暂时无法加载这段聊天，请稍后重试。');
         return;
       }
+      if (props.sideOnly && (detail.parent_id !== parentSessionId() || !detail.metadata?.side_question)) {
+        setMessages([]);
+        setError('这段侧聊不属于当前主会话。');
+        return;
+      }
       const nextMessages = normalizeMessages(detail?.messages || []);
       setMessages((current) => props.sideOnly ? reconcileLiveMessages(current,nextMessages) : stabilizeMessages(current, nextMessages));
       if (scrollMode === 'force-bottom') {
@@ -656,6 +674,7 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
   };
 
   const loadRuntime = async (sessionId = requestedSelectedId()) => {
+    const request = ++runtimeLoadRequestId;
     const normalized = String(sessionId || '').trim();
     if (!normalized) {
       setRuntime(null);
@@ -663,7 +682,7 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
     }
     try {
       const snapshot = await getChatRuntimeStatus(normalized);
-      if (disposed || normalized !== requestedSelectedId()) return;
+      if (disposed || request !== runtimeLoadRequestId || normalized !== requestedSelectedId()) return;
       setRuntime(snapshot || null);
     } catch (err) {
       console.error('Failed to load side chat runtime:', err);
@@ -673,13 +692,13 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
   const loadItems = async () => {
     const parentId = parentSessionId();
     if (!isActive() || !parentId) return;
-    setLoadingItems(true);
     setError('');
     try {
       const [subagents, workers] = await Promise.all([
         props.sideOnly ? getSideChats(parentId) : getSubagents(parentId),
         props.sideOnly ? Promise.resolve([]) : getTeamWorkers(parentId),
       ]);
+      if (disposed || parentId !== parentSessionId()) return;
       const nextItems = subagents.filter(item => !isWorkflowExecutionSession(item) && (!props.sideOnly || isSideQuestionItem(item)));
       const seen = new Set(nextItems.map(item => item.session_id));
       for (const worker of workers) {
@@ -724,77 +743,133 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
     } catch (err) {
       console.error('Failed to load side chat items:', err);
       setError(err instanceof Error ? err.message : '加载旁支列表失败');
-    } finally {
-      setLoadingItems(false);
     }
   };
 
-  const refreshAll = async () => {
-    await loadItems();
-  };
+  // Capture both IDs. An action completing after a tab change must never use
+  // the newly selected child, or take over either composer's unsent draft.
+  const sideActions = createMemo<SideChatActions | undefined>(() => {
+    const parentId = parentSessionId(), sessionId = requestedSelectedId();
+    if (!props.sideOnly || !sessionId || !parentId || sessionId === parentId) return;
+    const isCurrent = () => !disposed && isActive() && parentId === parentSessionId()
+      && sessionId === requestedSelectedId() && selectedItem()?.parent_session_id === parentId;
+    const busy = () => selectedRunning() || sending() || uploading() || injecting();
+    return {
+      sessionId, parentId, isCurrent,
+      get messages() { return messages(); },
+      get running() { return !isCurrent() || busy(); },
+      async refresh() {
+        if (isCurrent()) await Promise.all([loadSessionMessages(sessionId, true), loadRuntime(sessionId)]);
+      },
+      async submit(text, editMessageId) {
+        if (!isCurrent() || busy()) throw new Error('请在原侧聊空闲后重试。');
+        if (isolated()) {
+          updateDraft(text);
+          return;
+        }
+        const requestId = generateId();
+        setSending(true); setError(''); setTurnFailure(undefined);
+        try {
+          await chatWithSubagent(parentId, sessionId, text, {
+            integrateToParent:false, background:true, requestId, editMessageId,
+          });
+          if (!isCurrent() || lastSettledRequest === requestId) return;
+          // An older HTTP history/status read must not undo an accepted edit.
+          messageLoadRequestId++; runtimeLoadRequestId++; setLoadingMessages(false);
+          if (editMessageId) {
+            // A fast turn may already have replaced the edited row over SSE.
+            setMessages(current => {
+              const cutoff = current.findIndex(m => m.id === editMessageId);
+              return cutoff < 0 ? current : [...current.slice(0, cutoff),
+                {id:`local-side-user-${requestId}`, role:'user', content:text}];
+            });
+          }
+          if (latestReply()?.metadata?.native_chat_request_id !== requestId) setRuntime({running:true});
+          setInjectionFeedback(''); setUserScrolledUp(false); scheduleScrollToBottom();
+        } finally { setSending(false); }
+      },
+    };
+  });
 
   const sendSideMessage = async () => {
     const originalDraft = draft();
     const files = attachedFiles();
-    const text = props.sideOnly ? buildFinalMessage(originalDraft, files, []) : originalDraft.trim();
+    const question = originalDraft.trim() || (remote() && files.length ? '请查看附件。' : '');
+    const text = props.sideOnly ? buildFinalMessage(question, files, []) : originalDraft.trim();
     const parentId = parentSessionId();
-    let subSessionId = requestedSelectedId();
-    if (!text || !parentId || (!props.sideOnly && !subSessionId) || sending() || uploading() || selectedRunning()) return;
+    const subSessionId = requestedSelectedId();
+    if (!text || !parentId || !subSessionId || sending() || uploading() || selectedRunning()) return;
 
     if (props.sideOnly) {
       const originalKey = draftKey();
+      const {selectedSkills, sendRevision} = composerDrafts.get(originalKey);
+      const reasoningEffort = effort();
+      if (switching() || sideModels.blocked() || attachmentProblem()) return;
+      const expected = expectedModel(), project = workspace();
       const local = editor();
-      const requestId = local || predictionsEnabled() ? generateId() : '';
+      const requestId = generateId();
       let ticket: TextReservation | undefined;
-      setSending(true); setError(''); setLastFailedText(''); setInjectionFeedback('');
+      let confirming = false;
+      const showUnconfirmed = () => setCheckingSideRequests(ids => ids.filter(id => id !== requestId));
+      setSending(true); setError(''); setTurnFailure(undefined); setInjectionFeedback('');
       try {
         if (desktopPrincipal() && !local) throw new Error('本机侧聊尚未就绪');
-        if (local) ticket = await local.prepare('side', text, requestId,
-          () => !disposed && draftKey() === originalKey && editor() === local && draft() === originalDraft);
-        if (!subSessionId) {
-          const created = await askSideQuestion(parentId, text, sessionStore.currentSession()?.agent_name || 'general', {
-            createOnly: true, sourceMessageId: sourceMessageId(),
-          });
-          if (!created) throw new Error('创建侧聊失败');
-          subSessionId = created.session_id;
-          if (disposed || parentId !== parentSessionId() || draftKey() !== originalKey) {
-            if (ticket) await local?.settle(ticket, 'unsent');
-            return;
-          }
-          selectSession(subSessionId, false);
-          setItems(current=>[...current,{session_id:subSessionId,parent_session_id:parentId,agent_name:created.agent_name,title:`侧边聊天 · ${text.slice(0,36)}`,status:'idle',created_at:Date.now()/1000,message_count:0,last_message:text,side_question:true}]);
+        // Resolve the one-use file approval before consuming this child's draft.
+        // Changing tabs, a changed recipient or cancellation leaves the draft intact.
+        let fileTurn;
+        if (files.length && remote()) {
+          const epoch = sideModels.active()?.epoch, version = local?.version;
+          if (!local || !project || !subSessionId || !epoch || !managedModel(sideModels.selected()))
+            throw new Error('请在当前旁支核对模型后再发送附件。');
+          const siteTurn = await sideModels.confirm({text:question, files, message:text, request_id:requestId, allowReports:false});
+          if (!siteTurn || disposed || !isActive() || draftKey() !== originalKey || editor() !== local ||
+              draft() !== originalDraft || attachedFiles() !== files || local.version !== version || selectedRunning() ||
+              sideModels.active()?.epoch !== epoch || sideModels.blocked() || expectedModel() !== expected) return;
+          fileTurn = {sideEpoch:epoch, siteTurn};
         }
-        if (requestId) prediction.beginTurn(requestId, sideChatDraftKey(parentId, subSessionId));
+        if (local) setCheckingSideRequests(ids => [...ids, requestId]);
+        if (local) ticket = await local.prepare('side', text, requestId,
+          () => !disposed && draftKey() === originalKey && editor() === local && draft() === originalDraft &&
+            composerDrafts.get(originalKey).sendRevision === sendRevision && attachedFiles() === files);
+        const approval = fileTurn ?? (ticket && project ? await sideApproval(
+          {workspace_id:project, session_id:subSessionId}, text, requestId, expected) : undefined);
+        const siteTurn = approval?.siteTurn;
+        if (!siteTurn) prediction?.beginTurn(requestId, sideChatDraftKey(parentId, subSessionId));
+        if (originalKey === draftKey()) sentSideText = { requestId, text: originalDraft };
         if (subSessionId === requestedSelectedId()) setRuntime({running:true});
         await chatWithSubagent(parentId, subSessionId, text, {
           integrateToParent:false, background:true, requestId, draftHeaders: ticket?.headers,
+          ...(siteTurn ? {} : {reasoningEffort, selectedSkills,
+            sideImages: files.filter(isImageAttachment).map(f=>({path:f.path!,sha256:f.uploadSha256!}))}),
+          siteTurn, sideEpoch: approval?.sideEpoch, composerPrediction: !siteTurn && prediction?.enabled() ? 'inline' : undefined,
         });
         if (local && ticket) {
-          void local.confirmSide(ticket);
-          composerDrafts.update(originalKey, {files:[]});
+          // Give the background turn time to persist the receipt before
+          // asking the user to reconcile. Never hide a different reservation.
+          confirming = true;
+          void local.confirmSide(ticket).finally(showUnconfirmed);
+          composerDrafts.update(originalKey, {files:[], selectedSkills:[]});
         } else {
-          composerDrafts.update(originalKey, {text:'', files:[]});
-          composerDrafts.update(sideChatDraftKey(parentId, subSessionId), {text:'', files:[]});
+          composerDrafts.update(originalKey, {text:'', files:[], selectedSkills:[]});
         }
         if (disposed || parentId !== parentSessionId() || subSessionId !== requestedSelectedId()) return;
-        if (!local) setDraft('');
-        setAttachedFiles([]); setShowUpload(false);
         setMessages(current => latestReply()?.metadata?.native_chat_request_id === requestId || current.some(m=>m.role==='user' && m.content===text)
           ? current : [...current,{id:`local-side-user-${Date.now()}`,role:'user',content:text}]);
         setUserScrolledUp(false); scheduleScrollToBottom();
         sessionStore.refreshSubagents();
       } catch (err) {
-        if (requestId) prediction.forgetTurn(requestId, sideChatDraftKey(parentId, subSessionId));
+        prediction?.forgetTurn(requestId, sideChatDraftKey(parentId, subSessionId));
         if (local && ticket) await local.settle(ticket, 'unsent');
         if (!local) composerDrafts.update(sideChatDraftKey(parentId, subSessionId), {text:originalDraft, files});
         if (!disposed && parentId === parentSessionId() && subSessionId === requestedSelectedId()) {
-          if (!local) {
-            setDraft(originalDraft); setAttachedFiles(files); setLastFailedText(originalDraft);
-          }
+          if (sentSideText?.requestId === requestId) sentSideText = undefined;
           setRuntime({running:false});
-          setError(err instanceof Error ? err.message : '侧聊发送失败');
+          setTurnFailure({message:err instanceof Error ? err.message : '侧聊发送失败', text:originalDraft});
         }
-      } finally { setSending(false); }
+      } finally {
+        if (!confirming) showUnconfirmed();
+        setSending(false);
+      }
       return;
     }
 
@@ -847,34 +922,10 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
     }
   };
 
-  const toggleSideUpload = async () => {
-    if (sending() || uploading() || selectedRunning() || !parentSessionId()) return;
-    if (showUpload()) { setShowUpload(false); return; }
-    const parentId = parentSessionId();
-    setSending(true); setError('');
-    try {
-      if (!requestedSelectedId()) {
-        const originalKey = draftKey();
-        const saved = composerDrafts.get(originalKey);
-        const created = await askSideQuestion(parentId, '', sessionStore.currentSession()?.agent_name || 'build', {
-          createOnly:true, sourceMessageId:sourceMessageId(),
-        });
-        if (!created) throw new Error('创建侧聊失败');
-        if (disposed || parentId !== parentSessionId()) return;
-        composerDrafts.update(sideChatDraftKey(parentId, created.session_id), saved);
-        selectSession(created.session_id, false);
-        setItems(current=>[...current,{session_id:created.session_id,parent_session_id:parentId,agent_name:created.agent_name,title:'侧边聊天',status:'idle',created_at:Date.now()/1000,message_count:0,last_message:'',side_question:true}]);
-      }
-      setShowUpload(true);
-    } catch (err) {
-      if (!disposed && parentId === parentSessionId()) setError(err instanceof Error ? err.message : '打开附件失败');
-    } finally { setSending(false); }
-  };
-
   const stopSideChat = async () => {
     const id=requestedSelectedId(); if (!id || stopping()) return;
     setStopping(true);
-    prediction.cancelCurrent(sideChatDraftKey(parentSessionId(), id));
+    prediction?.cancelCurrent(sideChatDraftKey(parentSessionId(), id));
     try { await cancelSessionRun(id, {clear_guidance:true}); await loadRuntime(id); await loadSessionMessages(id,true); }
     catch (err) { setError(err instanceof Error ? err.message : '停止失败'); }
     finally { setStopping(false); }
@@ -882,6 +933,15 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
   const injectIntoMain = async () => {
     const parent=parentSessionId(), id=requestedSelectedId();
     if (!parent || !id || injecting() || selectedRunning()) return;
+    if (isolated()) {
+      const reply = latestReply()?.content?.trim();
+      if (!reply || selectedItem()?.parent_session_id !== parent) return;
+      const key = composerKey(parent), draft = composerDrafts.get(key).text;
+      const quote = '旁支回复\n' + reply.split('\n').map(line => '> ' + line).join('\n');
+      if (!draft.includes(quote)) composerDrafts.update(key, { text: [draft, quote].filter(Boolean).join('\n\n') });
+      setInjectionFeedback('已放入主会话输入框，尚未发送。');
+      return;
+    }
     setInjecting(true); setError(''); setInjectionFeedback('');
     try {
       const result = await injectSideChat(parent,id);
@@ -892,18 +952,23 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
     } finally { if (!disposed) setInjecting(false); }
   };
   createEffect(() => {
-    const id=requestedSelectedId();
+    const id=requestedSelectedId(), parent = parentSessionId();
     if (!props.sideOnly || !isActive() || !pageVisible() || !id) return;
     const stream=new EventSource(`/api/subagents/${encodeURIComponent(id)}/events`);
     stream.onmessage=event=>{
-      if (disposed || id!==requestedSelectedId()) return;
+      if (disposed || id!==requestedSelectedId() || parent !== parentSessionId()) return;
       try {
         const payload=JSON.parse(event.data);
         if (payload.type==='side_chat_snapshot') {
+          if (payload.session_id !== id || (payload.parent_id && payload.parent_id !== parent)) return;
+          messageLoadRequestId++; runtimeLoadRequestId++;
           const next=normalizeMessages(payload.messages);
           setMessages(current=>reconcileLiveMessages(current,next,Boolean(payload.runtime?.running)));
           setRuntime(payload.runtime || {running:false}); setQuestion(payload.question || null); setLoadingMessages(false);
           sessionStore.setSessionPermissionRequest(id, payload.permission || null);
+        } else if (payload.type==='side_chat_relay_saved' && payload.parent_session_id === parentSessionId()
+            && payload.message?.metadata?.side_chat_source?.session_id === id) {
+          receiveSideChatRelay(parentSessionId(), payload.message);
         } else if (payload.type==='side_chat_deleted') { stream.close(); props.onDeleted?.(); }
         else if (payload.type==='question') setQuestion(payload);
         else if (payload.type==='question_timeout') setQuestion(null);
@@ -918,12 +983,19 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
           setMessages(current=>applySideChatText(current,payload));
         }
         else if (payload.type==='side_chat_result') {
+          if (remote()) void refreshAccount();
+          lastSettledRequest = payload.request_id || '';
+          runtimeLoadRequestId++;
           setRuntime({running:false,status:payload.status}); setQuestion(null);
           sessionStore.setSessionPermissionRequest(id, null);
           if ((payload.status === 'failed' || payload.status === 'cancelled') && payload.request_id) {
-            prediction.forgetTurn(payload.request_id, sideChatDraftKey(parentSessionId(), id));
+            prediction?.forgetTurn(payload.request_id, sideChatDraftKey(parentSessionId(), id));
           }
-          if(payload.status==='failed') {setError(payload.error || '侧聊运行失败');setLastFailedText([...messages()].reverse().find(m=>m.role==='user')?.content || '');}
+          if (payload.status === 'failed') {
+            setTurnFailure({message:payload.error || '侧聊运行失败',
+              text:sentSideText && sentSideText.requestId === payload.request_id ? sentSideText.text : ''});
+          }
+          if (sentSideText?.requestId === payload.request_id) sentSideText = undefined;
           void loadItems();
         }
         scheduleFollowIfNearBottom();
@@ -996,89 +1068,16 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
 
   return (
     <Show when={props.sideOnly} fallback={
-    <section class="flex min-w-0 flex-1 overflow-hidden bg-[#0f1418]/76" classList={{'collaboration-sidechat': Boolean(props.embedded)}}>
-      <Show when={!props.embedded}>
-      <aside class="flex h-full w-[320px] shrink-0 flex-col border-r border-[#2a3136] bg-[#171c20]/92">
-        <div class="border-b border-[#2a3136] px-4 py-4">
-          <div class="flex items-start justify-between gap-3">
-            <div class="min-w-0">
-              <div class="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#b7a8ff]">Side Chats</div>
-              <div class="mt-1 text-sm font-semibold text-[#f5f7fa]">旁支聊天</div>
-            </div>
-            <button
-              type="button"
-              class="rounded-full border border-[#3e484f] bg-[#171c20] px-2.5 py-1.5 text-[11px] font-semibold text-[#8b949e] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]"
-              onClick={() => void refreshAll()}
-              disabled={loadingItems()}
-            >
-              {loadingItems() ? '刷新中' : '刷新'}
-            </button>
-          </div>
-          <div class="mt-3 rounded-xl border border-[#2a3136] bg-[#10161a] px-3 py-2 text-[11px] text-[#8b949e]">
-            当前主会话：{parentSessionId() ? parentSessionId().slice(0, 8).toUpperCase() : '--'}
-          </div>
-        </div>
-
-        <div class="tcode-scrollbar min-h-0 flex-1 overflow-y-auto p-3">
-          <Show when={props.pending}>
-            <div class="mb-3 rounded-2xl border border-[#7b61ff]/28 bg-[#18122a] px-3 py-3 text-xs text-[#d8ceff]">
-              正在创建新的旁支聊天...
-            </div>
-          </Show>
-          <Show
-            when={orderedItems().length > 0}
-            fallback={
-              <div class="rounded-2xl border border-dashed border-[#3e484f] bg-[#13191d] px-4 py-6 text-sm text-[#8b949e]">
-                暂无旁支或子会话
-              </div>
-            }
-          >
-            <div class="space-y-2">
-              <For each={orderedItems()}>
-                {(item) => {
-                  const selected = () => requestedSelectedId() === item.session_id;
-                  const sideQuestion = () => isSideQuestionItem(item);
-                  return (
-                    <button
-                      type="button"
-                      class={`w-full rounded-2xl border p-3 text-left transition-colors ${selected() ? 'border-[#7b61ff]/45 bg-[#1a1530]' : 'border-[#2a3136] bg-[#13191d] hover:border-[#7bd0ff]/35 hover:bg-[#18212a]'}`}
-                      onClick={() => selectSession(item.session_id)}
-                    >
-                      <div class="flex items-start justify-between gap-2">
-                        <div class="min-w-0">
-                          <div class="truncate text-sm font-semibold text-[#f5f7fa]">
-                            {collaborationActorLabel(item)}
-                          </div>
-                          <div class="mt-1 truncate font-mono text-[10px] text-[#6f7d87]">{item.session_id}</div>
-                        </div>
-                        <span class={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${sideQuestion() ? 'border-[#7b61ff]/35 bg-[#7b61ff]/12 text-[#d8ceff]' : 'border-[#3e484f] bg-[#171c20] text-[#9faeb7]'}`}>
-                          {sideQuestion() ? '旁支' : statusLabel(item.status)}
-                        </span>
-                      </div>
-                      <Show when={item.context?.last_user || item.last_message}>
-                        <div class="mt-2 line-clamp-2 text-[11px] leading-5 text-[#9faeb7]">
-                          {item.context?.last_user || item.last_message}
-                        </div>
-                      </Show>
-                    </button>
-                  );
-                }}
-              </For>
-            </div>
-          </Show>
-        </div>
-      </aside>
-      </Show>
+    <section class="flex min-w-0 flex-1 overflow-hidden bg-[#0f1418]/76 collaboration-sidechat">
 
       <div class="flex min-w-0 flex-1 flex-col">
-        <Show when={props.embedded}>
           <header class="collaboration-chat-header">
             <div><b>侧边讨论</b><Show when={props.onClose}><button type="button" aria-label="关闭侧边讨论" onClick={() => props.onClose?.()}>×</button></Show></div>
             <label>讨论对象<select aria-label="选择侧边讨论对象" value={requestedSelectedId()} onChange={event => selectSession(event.currentTarget.value)}>
               <option value="">选择执行者或独立讨论</option>
               <For each={orderedItems()}>{item => <option value={item.session_id} selected={requestedSelectedId() === item.session_id}>{collaborationActorLabel(item)} · {item.session_id.match(/wf-([a-z0-9]+)/)?.[1] || item.session_id.slice(0,8)}</option>}</For>
             </select></label>
-            <small>所属主会话：{sessionStore.currentSession()?.title || parentSessionId().slice(0, 8)}</small>
+            <small>所属主会话 · {sessionStore.currentSession()?.title || '当前主会话'}</small>
             <Show when={props.pending}><p role="status">正在创建独立讨论…</p></Show>
             <Show when={selectedRunning()}><p>执行者正在运行，暂不能追问。请展开上方任务详情进行指导或中止。</p></Show>
             <Show when={props.onQuote && messages().some(message => message.role === 'assistant' && message.content)}>
@@ -1088,54 +1087,6 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
               }}>引用最新回复到主聊天草稿</button>
             </Show>
           </header>
-        </Show>
-        <Show when={!props.embedded}>
-        <div class="border-b border-[#2a3136] bg-[#0d1216]/88 px-5 py-4 backdrop-blur">
-          <div class="flex flex-wrap items-start justify-between gap-3">
-            <div class="min-w-0">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="font-mono text-[11px] text-[#b7a8ff]">
-                  {requestedSelectedId() ? requestedSelectedId().slice(0, 8).toUpperCase() : '未选择'}
-                </span>
-                <Show when={selectedItem()}>
-                  {(item) => (
-                    <>
-                      <span class={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${selectedRunning() ? 'border-[#f1a02b]/30 bg-[#f1a02b]/12 text-[#ffc176]' : 'border-[#38b46a]/28 bg-[#38b46a]/12 text-[#9ee6bb]'}`}>
-                        {selectedRunning() ? '运行中' : statusLabel(item().status)}
-                      </span>
-                      <span class="rounded-full border border-[#3e484f] bg-[#171c20] px-2 py-0.5 text-[10px] font-semibold text-[#bdc8d1]">
-                        {item().agent_name}
-                      </span>
-                    </>
-                  )}
-                </Show>
-              </div>
-              <h1 class="mt-3 line-clamp-2 text-xl font-semibold tracking-tight text-[#f7fafc]">{selectedTitle()}</h1>
-              <p class="mt-1 max-w-3xl text-sm text-[#9faeb7]">
-                这里是当前主会话派生出来的独立旁支聊天，主线控制台保持原样。
-              </p>
-            </div>
-            <div class="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                class="inline-flex h-8 shrink-0 items-center justify-center whitespace-nowrap rounded-full border border-[#303539] bg-[#171c20] px-3 text-xs font-semibold text-[#bdc8d1] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]"
-                onClick={() => void refreshAll()}
-              >
-                同步
-              </button>
-              <Show when={props.onClose}>
-                <button
-                  type="button"
-                  class="inline-flex h-8 shrink-0 items-center justify-center whitespace-nowrap rounded-full border border-[#303539] bg-[#171c20] px-3 text-xs font-semibold text-[#bdc8d1] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff]"
-                  onClick={() => props.onClose?.()}
-                >
-                  返回控制台
-                </button>
-              </Show>
-            </div>
-          </div>
-        </div>
-        </Show>
 
         <div ref={chatContainer} class="tcode-scrollbar min-h-0 flex-1 overflow-y-auto px-4 py-5 [overflow-anchor:none] md:px-6">
           <Show when={error()}>
@@ -1163,7 +1114,7 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
               >
                 <div ref={setMessageListElement} class="mx-auto flex w-full max-w-5xl flex-col gap-4 py-2">
                   <For each={messages()}>
-                    {(message, index) => <SideChatMessage message={message} index={index()} />}
+                    {(message, index) => <SideChatMessage sessionId={requestedSelectedId()} message={message} index={index()} />}
                   </For>
                 </div>
               </Show>
@@ -1173,7 +1124,7 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
 
         <div class="border-t border-[#2a3136] bg-[#0d1216]/92 px-4 py-4">
           <div class="mx-auto flex max-w-5xl flex-col gap-3 rounded-2xl border border-[#2a3136] bg-[#13191d] p-3 shadow-[0_16px_38px_rgba(0,0,0,0.22)]">
-            <Show when={props.embedded}><small>发送给：{requestedSelectedId() ? selectedTitle() : '尚未选择讨论对象'}</small></Show>
+            <small>{requestedSelectedId() ? '发送给 ' + selectedTitle() : '尚未选择讨论对象'}</small>
             <textarea
               class="tcode-scrollbar min-h-[86px] w-full resize-none rounded-xl border border-[#2a3136] bg-[#0f1418] px-3 py-3 text-sm leading-6 text-[#e6edf3] outline-none transition-colors placeholder:text-[#6f7d87] focus:border-[#7bd0ff]/55"
               placeholder={selectedRunning() ? '这个旁支正在运行，完成后可以继续追问...' : '继续问这个旁支...'}
@@ -1211,22 +1162,38 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
             <h2>侧边聊天</h2>
             <span>{selectedRunning() ? '运行中' : agentDisplayLabel(selectedItem()?.agent_name || sessionStore.currentSession()?.agent_name || '')}</span>
           </div>
-          <button type="button" class="side-chat-inject" aria-label="注入主会话" aria-busy={injecting()}
-            title="将本侧聊新增的提问、回复和执行记录带回主会话"
-            disabled={injecting() || selectedRunning() || sending() || !messages().length} onClick={()=>void injectIntoMain()}>
+          <button type="button" class="side-chat-inject" aria-label={isolated() ? '发回主会话' : '注入主会话'} aria-busy={injecting()}
+            title={isolated() ? '将最新回复放入主会话输入框，保留已有草稿' : '将本侧聊新增的提问、回复和执行记录带回主会话'}
+            disabled={injecting() || selectedRunning() || sending() || (isolated() ? !latestReply()?.content : !messages().length)} onClick={()=>void injectIntoMain()}>
             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
               <path d="M5 16V3m-3 3 3-3 3 3M15 13c0-5-10-2-10-8"/><circle cx="15" cy="15" r="2"/>
             </svg>
-            {injecting() ? '注入中…' : '注入主会话'}
+            {isolated() ? '发回主会话' : injecting() ? '注入中…' : '注入主会话'}
           </button>
-          <p class="side-chat-inject-note" role="status">{injectionFeedback() || '点击注入后，新增讨论才会带回主会话。'}</p>
+          <Show when={injectionFeedback()}><p class="side-chat-inject-note" role="status">{injectionFeedback()}</p></Show>
         </header>
         <div ref={chatContainer} class="side-chat-messages tcode-scrollbar" role="log" aria-label="侧聊消息">
-          <Show when={error()}><div class="side-chat-error" role="alert">{error()}<Show when={lastFailedText()}><button disabled={selectedRunning() || sending()} onClick={()=>{updateDraft(lastFailedText());void sendSideMessage();}}>重试</button></Show></div></Show>
-          <Show when={messages().length} fallback={<div class="side-chat-empty"><b>想单独聊哪一点？</b><p>可以追问主会话里的一条结论，也可以在这里试一个不同的思路。</p></div>}>
+          <Show when={error()}><div class="side-chat-error" role="alert">{error()}</div></Show>
+          <Show when={messages().length} fallback={<div class="side-chat-empty"><b>想单独聊哪一点？</b><p>{isolated()
+            ? '旁支独立对话。点击“发回主会话”可以带回最新回复。'
+            : '想让主线程知道时，直接说“把这个问题告诉主线程”。要带回完整讨论和资料，点击“注入主会话”。'}</p></div>}>
             <div ref={setMessageListElement} class="side-chat-transcript main-chat-transcript mx-auto flex w-full flex-col">
-              <SideChatTranscript messages={messages()} running={selectedRunning()} sessionId={requestedSelectedId()} />
+              <SideChatTranscript messages={messages()} running={selectedRunning()} sessionId={requestedSelectedId()}
+                parentId={parentSessionId()} actions={sideActions()} />
             </div>
+          </Show>
+          <Show when={turnFailure()}>{failure =>
+            <div class="side-chat-error" role="alert">
+              {failure().message}
+              <Show when={failure().text && !draft() && !attachedFiles().length}>
+                <button type="button" disabled={selectedRunning() || sending()} onClick={() => {
+                  if (draft() || attachedFiles().length) return;
+                  updateDraft(failure().text);
+                  setTurnFailure(undefined);
+                }}>放回输入框</button>
+              </Show>
+              <button type="button" onClick={() => setTurnFailure(undefined)}>关闭</button>
+            </div>}
           </Show>
           <Show when={selectedRunning()}><p class="side-chat-progress" role="status">{question() ? '等待你的回答' : '正在回复…'}</p></Show>
           <Show when={question()} keyed>{request=><QuestionCard request={request}/>}</Show>
@@ -1234,52 +1201,21 @@ export default function SideChatWorkspace(props: SideChatWorkspaceProps) {
             <InteractionPanel mode="permissions" sessionId={id()} />
           }</Show>
         </div>
-        <form class="side-chat-composer" onSubmit={event=>{event.preventDefault();void sendSideMessage();}}>
-          <Show when={editor()} keyed>{active => <div class="text-xs" data-side-drafts>
-            <Show when={active !== newEditor() && newEditor()} keyed>{unsent =>
-              <PendingDrafts editor={unsent}/>
-            }</Show>
-            <PendingDrafts editor={active}/>
-            <SaveState editor={active}/>
-          </div>}</Show>
-          <ComposerInputCard compact>
-            <Show when={attachedFiles().length}><ul class="side-chat-attachments" aria-label="侧聊附件">
-              <For each={attachedFiles()}>{file=><li><span title={file.path}>{file.name}</span><button type="button" aria-label={`移除附件 ${file.name}`} disabled={sending() || uploading() || selectedRunning()} onClick={()=>updateFiles(attachedFiles().filter(item=>item.id!==file.id))}>×</button></li>}</For>
-            </ul></Show>
-            <Show when={showUpload() && requestedSelectedId()}><div id={uploadPanelId} class="side-chat-upload">
-              <FileUpload sessionId={requestedSelectedId()} allowFolders={false} disabled={sending() || selectedRunning()} onUploadingChange={setUploading}
-                onUpload={files=>updateFiles([...attachedFiles(), ...files.map(file=>({id:crypto.randomUUID(),name:file.filename,path:file.path,file:file.file,mode:'path' as const,source:'upload' as const,sessionId:file.sessionId}))])}/>
-            </div></Show>
-            <div class="relative">
-              <ComposerTextArea compact label="侧聊问题" placeholder={selectedRunning() ? '正在回复，可以先写下一条消息…' : '输入消息…'}
-                value={draft()} disabled={!parentSessionId() || sending()}
-                ref={element => { sideTextarea = element; queueMicrotask(() => resizeSideTextarea(element)); }}
-                prediction={prediction} onComposition={setComposing}
-                onInput={event => updateDraft(event.currentTarget.value)}
-                onAccept={updateDraft}
-                onKeyDown={event => {
-                  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && !composing()) {
-                    event.preventDefault();
-                    void sendSideMessage();
-                  }
-                }} />
-            </div>
-            <div class="composer-toolbar">
-              <div class="composer-tools-left">
-                <ComposerAttachmentButton open={showUpload()} controls={uploadPanelId} label="添加侧聊附件"
-                  disabled={sending() || uploading() || selectedRunning() || !parentSessionId()} onClick={() => void toggleSideUpload()} />
-              </div>
-              <div class="composer-tools-right">
-                <Show when={selectedRunning()} fallback={<ComposerSendButton compact sending={sending()}
-                  disabled={(!draft().trim() && !attachedFiles().length) || uploading() || sending() || !parentSessionId()} />}>
-                  <button type="button" disabled={stopping()} aria-busy={stopping()} title="中止当前回合及其执行中的工作" onClick={()=>void stopSideChat()}
-                    class="inline-flex shrink-0 items-center justify-center gap-2 rounded-full border border-[#ff9c96]/28 bg-[#ff9c96]/12 px-3 py-2 text-xs font-semibold text-[#ffd0cb] disabled:opacity-50">
-                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" class="h-3.5 w-3.5"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm5 11H7v-2h10v2z"/></svg>{stopping() ? '正在中止…' : '停止'}</button>
-                </Show>
-              </div>
-            </div>
-          </ComposerInputCard>
-        </form>
+        <Show when={editor() !== newEditor() && newEditor()} keyed>{unsent =>
+          <PendingDrafts editor={unsent} hidden={checkingSideRequests()}/>
+        }</Show>
+        <MessageInput onOpenSkills={props.onOpenSkills} onOpenModelSettings={props.onOpenModelSettings} side={{
+          id: requestedSelectedId, active: isActive, workspace, draftKey, messages,
+          agentName: () => selectedItem()?.agent_name || sessionStore.currentSession()?.agent_name || 'build',
+          running:selectedRunning, sending, stopping, currentModel, siteModels:sideModels, editor,
+          availableModels: () => myModels()?.models ?? [], pending:checkingSideRequests,
+          bindPrediction: controller => { prediction = controller; }, onUploading:setUploading,
+          waiting: () => !!question() || !!sessionStore.getSessionRuntimeState(requestedSelectedId()).permissionRequest,
+          newChat: props.onNewChat, effort, changeEffort:setEffort,
+          changeModel, attachmentProblem, blocked: () => sending() || switching() || uploading() || !parentSessionId() || !requestedSelectedId(),
+          send:sendSideMessage, stop:stopSideChat,
+        }}/>
+
       </section>
     </Show>
   );

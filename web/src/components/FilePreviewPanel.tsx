@@ -18,6 +18,7 @@ import type { SessionReading } from '../stores/sessionPlaces';
 
 interface FilePreviewPanelProps {
   path?: string;
+  sideSessionId?: string;
   siteFile?: SiteFileSource;
   reading?: SessionReading;
   workspaceId?: string;
@@ -55,11 +56,12 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
   const previewUrl = () => {
     if (isHtmlFile(path())) {
       const params = new URLSearchParams({ path: path() });
+      if (props.sideSessionId) params.set('side_session_id', props.sideSessionId);
       if (props.workspaceId) params.set('workspace_id', props.workspaceId);
       if (props.workdir) params.set('workdir', props.workdir);
       return `/api/files/html-preview?${params}`;
     }
-    return getInlineFileUrl(path(), props.workdir, props.workspaceId);
+    return getInlineFileUrl(path(), props.workdir, props.workspaceId, props.sideSessionId);
   };
 
   // Session polling can replace the session object without changing these values.
@@ -67,14 +69,15 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
   const selectedPath = createMemo(path);
   const workspace = createMemo(() => props.workspaceId);
   const workdir = createMemo(() => props.workdir);
+  const side = createMemo(() => props.sideSessionId);
   const source = createMemo(() => props.siteFile);
   const origin = props.siteFile && 'message_id' in props.siteFile ? sessionStore.currentSessionId() : undefined;
   const session = createMemo(() => source() && namedSite ? sessionStore.currentSessionId() : '');
   const generation = createMemo(() => session() ? sessionStore.currentSession()?.metadata?.workspace_generation : 0);
   const folder = createMemo(parentPath);
-  createEffect(on([folder, workspace, workdir, source, session, generation], () => openMember()));
-  createEffect(on([folder, workspace, workdir, source, session, generation, retry, member],
-    async ([selected, workspaceId, workdir, target, sessionId, generation, , child]) => {
+  createEffect(on([folder, workspace, workdir, source, session, generation, side], () => openMember()));
+  createEffect(on([folder, workspace, workdir, source, session, generation, side, retry, member],
+    async ([selected, workspaceId, workdir, target, sessionId, generation, sideId, , child]) => {
     const controller = new AbortController();
     onCleanup(() => controller.abort());
     setContent(''); setError(''); setVersion('');
@@ -102,12 +105,13 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
         }
       }
       if (isStructurePath(selected)) {
-        const structure = await readStructure(getInlineFileUrl(selected, workdir, workspaceId), controller.signal);
+        const structure = await readStructure(getInlineFileUrl(selected, workdir, workspaceId, sideId), controller.signal);
         if (!controller.signal.aborted) { setContent(structure.text); setVersion(structure.sha256); }
         return;
       }
       if (isRichPreview() || isZipFile(selected)) return;
       const params = new URLSearchParams({ path: selected });
+      if (sideId) params.set('side_session_id', sideId);
       if (workspaceId) params.set('workspace_id', workspaceId);
       if (workdir) params.set('workdir', workdir);
       const response = await fetch(`/api/files/content?${params}`, { signal: controller.signal });
@@ -148,6 +152,7 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
         <a class="ml-auto shrink-0 rounded px-3 py-2 text-sm text-[#b6c2c9]" download=""
           href={`/api/files/download?${new URLSearchParams({
             path: path(), ...(props.workspaceId ? { workspace_id: props.workspaceId } : {}),
+            ...(props.sideSessionId ? { side_session_id: props.sideSessionId } : {}),
             ...(props.workdir ? { workdir: props.workdir } : {}),
           })}`}>下载</a>
       </Show>
@@ -190,7 +195,9 @@ export default function FilePreviewPanel(props: FilePreviewPanelProps) {
         </Show>
         <Show when={isZipFile(path())}><p class="text-sm">ZIP 压缩包可下载后查看。</p></Show>
         <Show when={!isRichPreview() && !isZipFile(path()) && !isStructurePath(path())}>
-          <TextFilePreview path={path()} content={content()} truncated={truncated()} sha256={version()} workspaceId={workspace()} />
+          {/* The excerpt picker currently uses the active main session as its source. */}
+          <TextFilePreview path={path()} content={content()} truncated={truncated()} sha256={version()}
+            workspaceId={side() ? undefined : workspace()} />
         </Show>
       </Show>
     </div>

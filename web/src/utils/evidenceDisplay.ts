@@ -102,12 +102,15 @@ const PATH_FIELDS = new Set([
 ]);
 
 // The site and Job Protocol expose these task numbers to the user for lookup.
-const INTERNAL_ID = /\b(?:pack|ev|asset|research|event|session|workflow|run|activity|finding|conflict|claim|chunk|anchor|paper|fact|proposal|revision|experiment|episode|link)-[0-9a-f]{8,}[a-z0-9_.:-]*\b|\b(?:evidence|paper|source|artifact|workflow_run|stage|private-evidence|private-assertion):[^\s,，;；\]\)]+|(?<!\bexec-)(?<!\btcode-job-)\b[0-9a-f]{32}\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const INTERNAL_ID = /\b(?:pack|ev|asset|research|event|session|workflow|run|activity|finding|conflict|claim|chunk|anchor|paper|fact|proposal|revision|experiment|episode|link)-[0-9a-f]{8,}[a-z0-9_.:-]*\b|\b(?:evidence|paper|source|artifact|workflow_run|stage|private-evidence|private-assertion):[^\s,，;；\]\)]+|\bexp-[0-9a-f]{32}\b|(?<!\bexec-)(?<!\btcode-job-)\b[0-9a-f]{32}\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 const INTERNAL_LABEL = /^(?:pack|ev|asset|research|event|session|workflow|run|activity|finding|conflict|claim|chunk|anchor|paper|fact|proposal|revision|experiment|episode|link)-[a-z0-9][a-z0-9_.:-]*$/i;
 const INTERNAL_TOOL = /\b(?:paper_(?:library|literature|prepare|wiki|research)[a-z0-9_]*|tcode_evidence_[a-z0-9_]+|evidence_(?:search|graph|doctor|write)|assign_task|job_submit|job_describe_target_tool|mcp__[a-z0-9_]+)\b/gi;
 
 export const userFacingEvidenceText = (value: string) => value.split(/(\[evidence:[A-Za-z0-9_.:-]+\])/g).map(part =>
-  /^\[evidence:/.test(part) ? part : part.replace(INTERNAL_ID, identifier => /^pack-/i.test(identifier) ? '研究包' : '来源资料')
+  /^\[evidence:/.test(part) ? part : part.replace(INTERNAL_ID, identifier => {
+    if (/^exp-/i.test(identifier)) return '实验 ' + identifier.slice(-8);
+    return /^pack-/i.test(identifier) ? '研究包' : '来源资料';
+  })
     .replace(INTERNAL_TOOL, tool => /(?:lookup|search)/.test(tool) ? '检索资料' : /doctor/.test(tool) ? '检查证据' : /(?:get_record|read)/.test(tool) ? '读取资料' : '处理资料'),
 ).join('');
 

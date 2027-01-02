@@ -1,4 +1,6 @@
 /** Chat sockets, streaming messages, guidance and interaction state. */
+import { activeHistory } from './rowSync';
+import { notifyQueueChange, reportPausedQueue } from './queueSync';
 import { untrack } from 'solid-js';
 import { confirmModelSwitch } from '../utils/modelSwitchNotice';
 import { AGENT_EVENTS_PROTOCOL_VERSION } from '../protocol/generated';
@@ -36,6 +38,7 @@ import {
   processNoteStatusText,
   streamHeartbeatStatusText,
 } from '../utils/runStatus';
+import { toolDisplayLabel } from '../utils/userFacingLabels';
 import { resolveExecutionAgentName } from '../utils/teamRegistry';
 import { invalidateWorkflowRunCache } from './cache';
 import type { WorkspaceFileRef } from './files';
@@ -62,7 +65,6 @@ const cancelRequestedSessions = new Set<string>();
 const pendingGuidanceCounts = new Map<string, number>();
 const pendingGuidanceInterrupts = new Map<string, boolean>();
 const workflowBackgroundSessions = new Set<string>();
-const contextCompactingSessions = new Set<string>();
 const supersededModelMessages = new Set<string>();
 const latestModelStreamEpochs = new Map<string, number>();
 
@@ -310,6 +312,15 @@ function updateSessionMessages(
   writeSessionMessages(targetSessionId, updater(base));
 }
 
+/** Socket replay, side-chat SSE and history can carry the same durable note. */
+export function receiveSideChatRelay(sessionId: string, note: Message) {
+  if (!sessionId || !note?.id || note.role !== 'user' || !note.metadata?.side_chat_source?.session_id) return;
+  const current = getSessionMessagesSnapshot(sessionId);
+  if (current.some(item => item.id === note.id)) return;
+  const created = Number(note.created_at);
+  writeSessionMessages(sessionId, [...current, {...note, created_at: created < 1e12 ? created * 1000 : created}]);
+}
+
 function markLastAssistantCompleted(targetSessionId: string) {
   updateSessionMessages(targetSessionId, (previous) => {
     const messages = [...previous];
@@ -351,11 +362,11 @@ function markLastAssistantCancelledForSession(targetSessionId: string) {
   });
 }
 
-function markLastAssistantErrorForSession(targetSessionId: string, errorText: string) {
+function markLastAssistantErrorForSession(targetSessionId: string, errorText: string, expectedId?: string) {
   updateSessionMessages(targetSessionId, (prev) => {
     const updated = [...prev];
     const last = updated[updated.length - 1];
-    if (!last || last.role !== 'assistant') return updated;
+    if (!last || last.role !== 'assistant' || (expectedId && last.id !== expectedId)) return updated;
 
     const normalizedError = String(errorText || '').trim() || '请求失败';
     const rendered = `发生错误: ${normalizedError}`;
@@ -373,8 +384,11 @@ export type SendMessageOptions = {
   siteAttachments?: import('./space').Entry['ref'][];
   siteTurn?: object;
   onSiteAdmission?: () => void;
+  onUserMessageBound?: () => void;
+  onLocalDraftEcho?: (remove: () => void) => void;
   onDraftDelivery?: (state: 'sent' | 'rejected' | 'received') => void;
   onNativeReplyCompleted?: (sessionId: string, assistantMessageId: string) => void;
+  composerPrediction?: 'inline';
   async_continuation_id?: string;
   site_task_proof?: string;
   selected_skills?: string[];
@@ -544,11 +558,25 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     metadata: { source_runtime_id: selectedRuntimeId },
   });
 
+  // The desktop editor owns the definitive delivery receipt. Give it a way
+  // to retract just this attempt if the original draft is actually restored.
+  if (options.desktopDraft && options.onLocalDraftEcho) {
+    const originalSession = sessionId;
+    options.onLocalDraftEcho(() => {
+      const rows = getSessionMessagesSnapshot(originalSession);
+      const kept = rows.filter(row => row.id !== optimisticUserMessageId && row.id !== optimisticAssistantMessageId);
+      if (kept.length !== rows.length) writeSessionMessages(originalSession, kept);
+    });
+  }
+
   browserLiveStore.beginObservationTurn(sessionId);
   sessionStore.setSessionDeliveryTurnRunning(sessionId, true);
   setIsRunning(true);
   setStatus('思考中');
-  if (sessionId) contextCompactingSessions.delete(sessionId);
+  if (sessionId) {
+    sessionStore.setContextPhase(sessionId);
+    sessionStore.setContextNotice(sessionId);
+  }
   sessionStore.setRunningTool(null);
   sessionStore.setPermissionRequest(null);
   sessionStore.setQuestionRequest(null);
@@ -564,12 +592,13 @@ export async function sendMessage(message: string, options: SendMessageOptions =
     // A terminal frame can arrive just before the peer's normal close.
     // Only its handler may reconcile history while that read is in flight.
     let readingTerminalFrame = false;
+    let reconcileStream = false;
+    let observedV2 = false;
     let deliveredReplyId = '';
     let ws: WebSocket;
+    const socketUrl = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/chat?protocol_version=${encodeURIComponent(AGENT_EVENTS_PROTOCOL_VERSION)}`;
     try {
-      ws = new WebSocket(
-        `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/chat?protocol_version=${encodeURIComponent(AGENT_EVENTS_PROTOCOL_VERSION)}`, protocols,
-      );
+      ws = new WebSocket(socketUrl, protocols);
     } catch (error) {
       sessionStore.setSessionIsRunning(sessionId, false);
       sessionStore.setSessionStatus(sessionId, '无法建立聊天连接');
@@ -611,12 +640,14 @@ export async function sendMessage(message: string, options: SendMessageOptions =
       // Keep site reconciliation bounded even if the connection disappears
       // between the WebSocket reply and the history request.
       const latest = await getSession(targetSessionId, {
+        ...(namedSite ? {} : { reader: activeHistory(targetSessionId) }),
         bustCache: true, signal: namedSite ? AbortSignal.timeout(8000) : undefined,
       });
       if (!current() || !latest || latest.session_id !== targetSessionId || !Array.isArray(latest.messages)) return false;
       if (userId && (!latest.metadata?.chat_version || latest.metadata.chat_version === chatVersion ||
         !latest.messages.some(item => item.role === 'user' && item.id === userId))) return false;
       if (replace && !latest.metadata?.chat_version) return false;
+      sessionStore.updateContext(targetSessionId, latest.metadata, true);
       if (namedSite && latest.metadata?.chat_version) {
         sessionStore.setSessions(items => items.map(row => row.session_id === targetSessionId
           ? { ...row, metadata: { ...row.metadata, chat_version: latest.metadata!.chat_version,
@@ -628,6 +659,12 @@ export async function sendMessage(message: string, options: SendMessageOptions =
       return true;
     };
 
+    const recoverStream = async (id: string) => {
+      if (namedSite || !observedV2 || !requestSent || !ownsRequest(id)) return;
+      return runtimeWebSocketAdapter.recover(socketUrl, id, selectedWorkdirName,
+        () => ownsRequest(id) && !cancelRequestedSessions.has(id));
+    };
+
     ws.onopen = () => {
       activeWsSessionId = sessionId || null;
       ws.send(JSON.stringify({
@@ -637,6 +674,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
         selected_skills: options.selected_skills,
         session_id: sessionId,
         request_id: clientRequestId,
+        composer_prediction: options.composerPrediction,
         desktop_draft: options.desktopDraft,
         site_attachments: namedSite ? options.siteAttachments : undefined,
         saved_draft_revision: namedSite ? options.savedDraftRevision : undefined,
@@ -681,6 +719,8 @@ export async function sendMessage(message: string, options: SendMessageOptions =
       try {
         const rawData: unknown = JSON.parse(event.data);
         const adaptedFrame = runtimeWebSocketAdapter.consume(rawData);
+        if (adaptedFrame.runtimeEvent?.session_id === socketSessionId) observedV2 = true;
+        if (adaptedFrame.projection?.needsSnapshot) reconcileStream = true;
         const data = adaptedFrame.uiEvent;
         if (!data) return;
         const targetSessionId = String(data.session_id || sessionId || '').trim();
@@ -693,6 +733,9 @@ export async function sendMessage(message: string, options: SendMessageOptions =
           return;
         }
 
+        if (targetSessionId && data.context_usage && data.type === 'message') {
+          sessionStore.updateContext(targetSessionId, data);
+        }
         const upsertStreamedAssistantText = (
           payload: {
             message_id?: string;
@@ -786,6 +829,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
                 }
               }
               if (modelCallUserId && incomingSessionId === sessionId && selectedRuntimeId === 'tcode-native') {
+                options.onUserMessageBound?.();
                 updateSessionMessages(incomingSessionId, messages => messages.map(item =>
                   item.role === 'user' && item.id === optimisticUserMessageId
                     ? { ...item, metadata: { ...item.metadata, model_call_user_id: modelCallUserId } }
@@ -879,14 +923,15 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               }
             } else if (data.status === 'using_tool') {
               const toolEvent = data as ToolUsingEvent;
+              const toolStatus = '正在' + toolDisplayLabel(toolEvent.tool_name, toolEvent.tool_args);
               if (targetSessionId) {
-                sessionStore.setSessionStatus(targetSessionId, `正在使用工具：${toolEvent.tool_name}`);
+                sessionStore.setSessionStatus(targetSessionId, toolStatus);
                 sessionStore.setSessionRunningTool(targetSessionId, {
                   tool_name: toolEvent.tool_name || 'unknown',
                   tool_args: toolEvent.tool_args || {},
                 });
               } else {
-                setStatus(`正在使用工具：${toolEvent.tool_name}`);
+                setStatus(toolStatus);
                 sessionStore.setRunningTool({
                   tool_name: toolEvent.tool_name || 'unknown',
                   tool_args: toolEvent.tool_args || {},
@@ -924,7 +969,6 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               });
             } else if (data.status === 'cancelled') {
               closeDisposition = 'terminal';
-              if (targetSessionId) contextCompactingSessions.delete(targetSessionId);
               if (targetSessionId) {
                 workflowBackgroundSessions.delete(targetSessionId);
                 sessionStore.setSessionStatus(targetSessionId, '已取消');
@@ -987,7 +1031,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             if (data.phase === 'wiki') notifyWikiQueue(targetSessionId);
             const heartbeatStatus = streamHeartbeatStatusText(
               data,
-              Boolean(targetSessionId && contextCompactingSessions.has(targetSessionId)),
+              Boolean(targetSessionId && sessionStore.getSessionRuntimeState(targetSessionId).contextPhase === 'running'),
               targetSessionId ? sessionStore.getSessionRuntimeState(targetSessionId) : undefined,
             );
             if (targetSessionId) {
@@ -999,6 +1043,12 @@ export async function sendMessage(message: string, options: SendMessageOptions =
           }
           
           case 'message':
+            if (data.role === 'user' && data.metadata?.side_chat_source) {
+              receiveSideChatRelay(targetSessionId, {
+                role: 'user', id: data.message_id, content: data.content,
+                created_at: data.created_at, metadata: data.metadata,
+              });
+            }
             if (data.role === 'assistant' && targetSessionId) {
               if (data.metadata?.wiki_execution) notifyWikiQueue(targetSessionId, true);
               updateSessionMessages(targetSessionId, (prev) => {
@@ -1151,22 +1201,31 @@ export async function sendMessage(message: string, options: SendMessageOptions =
           case 'agent_event':
             if (data.session_id) {
               const eventKind = String(data.kind || '').trim().toLowerCase();
+              // Context assembly is per-call telemetry, not a completed child
+              // task. Keep the current model/tool status and agent roster.
+              if (eventKind === 'model_context_assembly') break;
+              if (eventKind === 'process_note' && targetSessionId) {
+                sessionStore.setSessionStatus(targetSessionId, processNoteStatusText(data));
+                break;
+              }
               if (eventKind === 'guidance.lifecycle' && targetSessionId) {
                 const lifecycleStatus = String(data.status || '').trim().toLowerCase();
+                const queued = data.mode === 'queue';
+                const subject = queued ? '排队消息' : '追加指导';
                 const labels: Record<string, string> = {
-                  classifying: '正在理解追加指导',
-                  pending: '已收到，将在下一个安全点应用',
-                  claimed: '正在接入追加指导',
-                  deferred: '追加指导正在等待当前交互结束',
-                  applying: '正在应用追加指导并重新规划',
-                  applied: '追加指导已应用',
-                  superseded: '旧追加指导已被新指导替代',
-                  cancelled: '追加指导已取消',
-                  failed: '追加指导应用失败',
+                  classifying: `正在理解${subject}`,
+                  pending: queued ? '已排队，当前轮结束后处理' : '已收到追加指导，等待本轮接入',
+                  claimed: `正在接入${subject}`,
+                  deferred: `${subject}正在等待当前交互结束`,
+                  applying: queued ? '正在启动下一轮' : '正在应用追加指导并重新规划',
+                  applied: queued ? '排队消息已开始处理' : '追加指导已应用',
+                  superseded: `${subject}已被替代`,
+                  cancelled: `${subject}已取消`,
+                  failed: `${subject}处理失败`,
                 };
                 sessionStore.setSessionStatus(
                   targetSessionId,
-                  labels[lifecycleStatus] || '追加指导状态已更新',
+                  labels[lifecycleStatus] || `${subject}状态已更新`,
                 );
                 break;
               }
@@ -1218,9 +1277,10 @@ export async function sendMessage(message: string, options: SendMessageOptions =
                 );
                 sessionStore.setSessionStatus(
                   targetSessionId,
+                  data.presentation === 'image_answer' ? '正在回答图片问题' :
                   String(data.status || '').trim().toLowerCase() === 'completed'
-                    ? '正在决定下一步'
-                    : '正在生成说明',
+                    ? data.presentation === 'final' ? '正在整理回复' : '正在决定下一步'
+                    : data.presentation === 'commentary' ? '正在生成行动说明' : '正在回复',
                 );
                 break;
               }
@@ -1229,10 +1289,17 @@ export async function sendMessage(message: string, options: SendMessageOptions =
                 const compactionStatus = String(data.status || '').trim().toLowerCase();
                 const statusText = contextCompactionStatusText(data);
                 const eventParentSessionId = String(data.parent_session_id || sessionId || '').trim();
-                if (compactionStatus === 'running') {
-                  contextCompactingSessions.add(targetSessionId);
-                } else {
-                  contextCompactingSessions.delete(targetSessionId);
+                const progressing = compactionStatus === 'running' || compactionStatus === 'retrying';
+                sessionStore.setContextPhase(targetSessionId, progressing ? compactionStatus : undefined);
+                if (compactionStatus === 'running') sessionStore.updateContext(targetSessionId, {context_usage: data});
+                if (compactionStatus === 'completed') {
+                  sessionStore.updateContext(targetSessionId, data);
+                  if (sessionStore.getSessionRuntimeState(targetSessionId).contextNotice?.kind === 'failure') {
+                    sessionStore.setContextNotice(targetSessionId);
+                  }
+                }
+                if (compactionStatus === 'failed' || compactionStatus === 'error') {
+                  sessionStore.setContextNotice(targetSessionId, {kind: 'failure', text: statusText});
                 }
                 sessionStore.setSessionStatus(
                   targetSessionId,
@@ -1253,6 +1320,8 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               }
 
               if (eventKind === 'llm_progress' && targetSessionId) {
+                if (sessionStore.getSessionRuntimeState(targetSessionId).contextPhase === 'running') break;
+                if (data.status !== 'running') sessionStore.setContextPhase(targetSessionId);
                 sessionStore.setSessionStatus(
                   targetSessionId,
                   llmProgressStatusText(data),
@@ -1335,7 +1404,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
 
                 const normalizedStatus = String(data.status || '').trim().toLowerCase();
                 if (normalizedStatus === 'running' && data.tool_name) {
-                  sessionStore.setSessionStatus(targetSessionId, `正在使用工具：${data.tool_name}`);
+                  sessionStore.setSessionStatus(targetSessionId, '正在' + toolDisplayLabel(data.tool_name, data.tool_args));
                   sessionStore.setSessionRunningTool(targetSessionId, {
                     tool_name: data.tool_name || 'unknown',
                     tool_args: data.tool_args || {},
@@ -1552,7 +1621,7 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             options.onDraftDelivery?.('rejected');
             // Remove only the placeholders for an unaccepted attempt. Never
             // write its error over the preceding turn's assistant reply.
-            const unsent = (namedSite || !!options.siteTurn) && !admitted;
+            const unsent = (namedSite || !!options.siteTurn || !!options.onUserMessageBound) && !admitted;
             if (unsent && targetSessionId) {
               updateSessionMessages(targetSessionId, current => current.filter(
                 item => item.id !== optimisticUserMessageId && item.id !== optimisticAssistantMessageId));
@@ -1562,7 +1631,6 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               ? receiptConflict
               : formatAgentRunError(data.error);
             closeDisposition = 'terminal';
-            if (targetSessionId) contextCompactingSessions.delete(targetSessionId);
             if (targetSessionId) {
               workflowBackgroundSessions.delete(targetSessionId);
               sessionStore.setSessionRunningTool(targetSessionId, null);
@@ -1580,7 +1648,16 @@ export async function sendMessage(message: string, options: SendMessageOptions =
               );
             }
             if (targetSessionId) {
-              if (!unsent) markLastAssistantErrorForSession(targetSessionId, displayError);
+              if (!unsent && data.code === 'context_length_exceeded') {
+                sessionStore.setContextNotice(targetSessionId, {
+                  kind: 'overflow', text: displayError, messageId: optimisticUserMessageId,
+                });
+                updateSessionMessages(targetSessionId, current => current.filter(
+                  item => item.id !== optimisticAssistantMessageId || !isAssistantPlaceholder(item)));
+              } else if (!unsent) {
+                markLastAssistantErrorForSession(targetSessionId, displayError,
+                  options.desktopDraft && !admitted ? optimisticAssistantMessageId : undefined);
+              }
               // A failed provider call can still have committed the user message.
               // Reconcile that exact receipt or show a conflicting turn in full.
               // Never re-send a draft or adopt a version without its history.
@@ -1631,7 +1708,6 @@ export async function sendMessage(message: string, options: SendMessageOptions =
           closeDisposition = 'terminal';
           if (targetSessionId) {
             workflowBackgroundSessions.delete(targetSessionId);
-            contextCompactingSessions.delete(targetSessionId);
           }
           if (targetSessionId) {
             sessionStore.setSessionRunningTool(targetSessionId, null);
@@ -1695,10 +1771,13 @@ export async function sendMessage(message: string, options: SendMessageOptions =
             && selectedRuntimeId === 'tcode-native' && !options.async_continuation_id
             && finishedRun
             && data.role === 'assistant' && assistantMessageId && String(data.content || '').trim();
-          if (namedSite && finishedRun && targetSessionId) {
+          if ((namedSite || reconcileStream) && finishedRun && targetSessionId) {
             readingTerminalFrame = true;
             siteStreams.delete(ws);
-            await syncSessionSnapshot(targetSessionId, () => ownsVersion(targetSessionId, selectedVersion));
+            const recovered = reconcileStream && await recoverStream(targetSessionId);
+            const confirmed = ownsRequest(targetSessionId) &&
+              await syncSessionSnapshot(targetSessionId, () => ownsVersion(targetSessionId, selectedVersion));
+            if (confirmed && reconcileStream && !recovered && ownsRequest(targetSessionId)) runtimeWebSocketAdapter.reset(targetSessionId);
             if (!ownsRequest(targetSessionId)) { settleResolved(); ws.close(); return; }
           }
           if (terminal?.run_id === clientRequestId && terminal.session_id === targetSessionId) options.onDraftDelivery?.('received');
@@ -1727,7 +1806,6 @@ export async function sendMessage(message: string, options: SendMessageOptions =
       if (readingTerminalFrame) return;
       const targetSessionId = socketSessionId;
       unregisterChatSocket(ws);
-      if (targetSessionId) contextCompactingSessions.delete(targetSessionId);
       if (settled) return;
       if (options.round_ref && !requestSent) {
         sessionStore.setSessionIsRunning(targetSessionId, false);
@@ -1772,7 +1850,13 @@ export async function sendMessage(message: string, options: SendMessageOptions =
         : null;
       if (targetSessionId) {
         if (!ownsVersion(targetSessionId, version)) { settleResolved(); return; }
+        const recovered = online && runtime ? await recoverStream(targetSessionId) : undefined;
+        if (!ownsVersion(targetSessionId, version)) { settleResolved(); return; }
         const merged = await syncSessionSnapshot(targetSessionId, () => ownsVersion(targetSessionId, version));
+        if (ownsRequest(targetSessionId) && merged) {
+          if (recovered?.runs[clientRequestId]?.status === 'run.finished') options.onDraftDelivery?.('received');
+          if (observedV2 && !namedSite && !recovered) runtimeWebSocketAdapter.reset(targetSessionId);
+        }
         // A newer snapshot may have completed the task while we read history.
         if (!ownsRequest(targetSessionId) || (!merged && !ownsVersion(targetSessionId, version))) {
           settleResolved();
@@ -1902,6 +1986,7 @@ const outcomeConfirmationErrorMessage = (data: any) => {
 
 export async function confirmOutcomeResult(options: {
   sessionId: string;
+  parentSessionId?: string;
   messageId: string;
   decision: OutcomeConfirmationDecision;
   feedback?: string;
@@ -1916,6 +2001,7 @@ export async function confirmOutcomeResult(options: {
     },
     body: JSON.stringify({
       session_id: options.sessionId,
+      parent_session_id: options.parentSessionId,
       message_id: options.messageId,
       decision: options.decision,
       feedback: options.feedback || '',
@@ -2038,6 +2124,22 @@ export async function respondPermission(requestId: string, response: 'once' | 'a
   }
 }
 
+/** Stop one observed reply. Never retry via a WebSocket or whole-session cancellation. */
+export async function stopReply(sessionId: string, replyId: string): Promise<void> {
+  if (!sessionId || !replyId) throw new Error('当前没有可停止的回复');
+  const params = new URLSearchParams({ session_id: sessionId, reply_id: replyId });
+  const response = await fetch(`${API_BASE}/api/chat/stop-reply?${params}`, {
+    method: 'POST', redirect: 'error',
+  });
+  const result = await response.json().catch(() => null);
+  if (response.status === 409) throw new Error('回复已变化，请核对当前会话');
+  if (!response.ok || result?.status !== 'stopping' || result?.session_id !== sessionId || result?.reply_id !== replyId) {
+    throw new Error('未能确认停止，请查看最新状态');
+  }
+  // Only the original stream can declare itself stopped. A delayed response
+  // might arrive after the next queued message has already begun.
+}
+
 export async function cancelMessage(targetTurn?: string): Promise<void> {
   const { currentSessionId } = sessionStore;
   const sessionId = currentSessionId();
@@ -2052,7 +2154,7 @@ export async function cancelMessage(targetTurn?: string): Promise<void> {
 
   try {
     const resp = await cancelSessionRun(sessionId, {
-      clear_guidance: true, target_turn_id: targetTurn,
+      clear_guidance: true, preserve_paused: !namedSite, target_turn_id: targetTurn,
     });
     if (composerIdentity() !== identity) return;
 
@@ -2097,6 +2199,7 @@ export async function cancelMessage(targetTurn?: string): Promise<void> {
 }
 
 export type ChatRuntimeStatus = {
+  pending_permission_id?: string;
   session_id: string;
   running: boolean;
   chat_running?: boolean;
@@ -2125,6 +2228,7 @@ export type GuidanceStatus =
   | 'failed';
 
 export type ChatGuidanceQueueItem = {
+  editable?: boolean;
   id: string;
   message: string;
   sequence?: number;
@@ -2146,6 +2250,7 @@ export type ChatGuidanceQueueItem = {
 
 export type ChatGuidanceQueue = ChatRuntimeStatus & {
   active_turn_id?: string;
+  reply_id?: string;
   status: string;
   items: ChatGuidanceQueueItem[];
   deleted_guidance_id?: string;
@@ -2157,6 +2262,7 @@ export type CancelSessionOptions = {
   auto_replan?: boolean;
   controller_session_id?: string;
   clear_guidance?: boolean;
+  preserve_paused?: boolean;
 };
 
 function normalizeChatGuidanceQueue(
@@ -2166,6 +2272,7 @@ function normalizeChatGuidanceQueue(
 ): ChatGuidanceQueue {
   const normalized: ChatGuidanceQueue = {
     active_turn_id: typeof data?.active_turn_id === 'string' ? data.active_turn_id : undefined,
+    reply_id: typeof data?.reply_id === 'string' ? data.reply_id : undefined,
     status: String(data?.status || fallbackStatus),
     session_id: String(data?.session_id || sessionId),
     running: isForegroundChatRunning(data || {}),
@@ -2183,6 +2290,7 @@ function normalizeChatGuidanceQueue(
       ? data.items
           .map((item: any) => ({
             id: String(item?.id || '').trim(),
+            ...(item?.editable === true && typeof item.message === "string" ? {editable:true} : {}),
             message: String(item?.message || item?.message_preview || '').trim(),
             sequence: Number.isFinite(Number(item?.sequence)) ? Number(item.sequence) : undefined,
             mode: item?.mode === 'steer' || item?.mode === 'queue' ? item.mode : undefined,
@@ -2204,6 +2312,11 @@ function normalizeChatGuidanceQueue(
       : [],
   };
 
+  // Pending user messages and relayed notes share the same server receipt IDs.
+  sessionStore.setGuidanceStatuses(normalized.session_id,
+    Object.fromEntries(normalized.items.map(item => [item.id,
+      item.status === 'pending' && item.deferred_reason === 'user_paused' ? 'paused' : item.status || 'pending',
+    ])));
   updatePendingGuidanceMeta(
     normalized.session_id,
     normalized.pending_guidance_count,
@@ -2227,9 +2340,23 @@ export async function getChatGuidanceQueue(sessionId: string, signal?: AbortSign
   return normalizeChatGuidanceQueue(data, sessionId);
 }
 
+export async function changeChatQueue(session:string, action:'edit'|'pause'|'resume'|'steer',
+  items:ChatGuidanceQueueItem[], message?:string, turn?:string) {
+  const response = await fetch(API_BASE + '/api/chat/guidance/' + encodeURIComponent(session), {
+    method:'PATCH', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({action, versions:Object.fromEntries(items.map(i=>[i.id,i.version])), message, target_turn_id:turn}),
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(()=>({}));
+    throw new Error(data?.detail?.message || (typeof data?.detail === 'string' && data.detail) || '队列更新失败，请重新核对');
+  }
+  if (!namedSite) notifyQueueChange(session);
+}
+
 export async function deleteChatGuidanceItem(
   sessionId: string,
   guidanceId: string,
+  expectedVersion?: number,
 ): Promise<ChatGuidanceQueue> {
   if (!sessionId) {
     throw new Error('没有活动会话');
@@ -2239,13 +2366,15 @@ export async function deleteChatGuidanceItem(
   }
 
   const resp = await fetch(
-    `${API_BASE}/api/chat/guidance/${encodeURIComponent(sessionId)}/${encodeURIComponent(guidanceId)}`,
+    `${API_BASE}/api/chat/guidance/${encodeURIComponent(sessionId)}/${encodeURIComponent(guidanceId)}`
+      + (expectedVersion == null ? '' : '?expected_version=' + expectedVersion),
     { method: 'DELETE' },
   );
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(String(data?.detail || data?.error || '删除排队指导失败'));
+    throw new Error(String(data?.detail?.message || data?.detail || data?.error || '取消发送失败'));
   }
+  if (!namedSite) notifyQueueChange(sessionId);
   return normalizeChatGuidanceQueue(data, sessionId, 'deleted');
 }
 
@@ -2284,6 +2413,8 @@ export async function getChatRuntimeStatus(sessionId: string, signal?: AbortSign
       }
     }
     const normalized: ChatRuntimeStatus = {
+      pending_permission_id: data.permission_request?.session_id === sessionId && data.permission_request?.tool_name
+        ? data.permission_request.request_id : undefined,
       session_id: String(data.session_id || sessionId),
       running: isForegroundChatRunning(data),
       chat_running: typeof data.chat_running === 'boolean' ? data.chat_running : undefined,
@@ -2351,6 +2482,8 @@ export async function getChatRuntimeStatus(sessionId: string, signal?: AbortSign
       Boolean(normalized.guidance_worker_active),
       Boolean(normalized.pending_guidance_interrupt),
     );
+    if (!namedSite && data.session_id === sessionId && latestPermissionPoll.get(pollKey) === poll)
+      reportPausedQueue(sessionId, data.paused_queue_count);
     if (tracker && tracker.last === last && latestPermissionPoll.get(pollKey) === poll &&
         activeChatSockets.get(sessionId) === socket && data.session_id === sessionId) {
       if (normalized.running || data.chat_running !== false || data.permission_request || data.question_request ||
@@ -2430,6 +2563,7 @@ export async function cancelSessionRun(
   if (options.auto_replan) params.set('auto_replan', 'true');
   if (options.controller_session_id) params.set('controller_session_id', options.controller_session_id);
   if (options.clear_guidance) params.set('clear_guidance', 'true');
+  if (options.preserve_paused && !namedSite) params.set('preserve_paused', 'true');
   if (namedSite && options.target_turn_id) params.set('target_turn_id', options.target_turn_id);
 
   const resp = await fetch(`${API_BASE}/api/chat/cancel?${params.toString()}`, {
@@ -2512,7 +2646,7 @@ export async function guideSession(
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     const detail = typeof data?.detail === 'string' ? data.detail : data?.detail?.message;
-    throw new Error(String(detail || data?.error || '追加指导请求失败'));
+    throw new Error(String(detail || data?.error || '消息提交失败'));
   }
 
   const normalized = {
@@ -2559,6 +2693,8 @@ export async function guideSession(
   if (normalized.interrupt_requested && activeWsSessionId === normalized.session_id) {
     activeWsSessionId = null;
   }
+  if (!namedSite && (normalized.accepted_mode === 'queue' || options.mode === 'queue'))
+    notifyQueueChange(sessionId);
   return normalized;
 }
 

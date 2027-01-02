@@ -446,7 +446,7 @@ export default function BrowserLivePanel(props: BrowserLivePanelProps) {
     <Show when={item().status === 'waiting_login'}>
       <section aria-label="浏览器登录确认" class="rounded-lg border border-current/20 p-3">
         <p role="status">需要登录 {item().title || '目标网站'}，当前读取已暂停。</p>
-        <p>请前往 TCode 桌面端处理登录请求。</p>
+        <p>请前往 BenchThread 桌面端处理登录请求。</p>
       </section>
     </Show>
     <Show when={item().status === 'login_interrupted'}>

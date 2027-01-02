@@ -24,7 +24,9 @@ export function contextCompactionStatusText(event: Record<string, any>): string 
     return details ? `正在压缩上下文（${details}）` : '正在压缩上下文';
   }
 
+  if (status === 'retrying') return '模型输入超限，正在缩短本次请求并重试';
   if (status === 'completed') {
+    if (event.fallback) return '已改用原文节选，聊天记录已保留';
     const original = finiteNumber(event.original_tokens);
     const compressed = finiteNumber(event.compressed_tokens);
     const saved = finiteNumber(event.tokens_saved);
@@ -36,7 +38,14 @@ export function contextCompactionStatusText(event: Record<string, any>): string 
   }
 
   if (status === 'skipped') return '上下文无需压缩，继续思考中';
-  if (status === 'failed' || status === 'error') return '上下文压缩失败，正在恢复';
+  if (status === 'cancelled') return '已停止压缩，聊天记录已保留';
+  if (status === 'failed' && event.reason === 'summary_length') {
+    return '模型摘要达到输出上限，自动重试一次后仍不完整。原对话已保留。';
+  }
+  if (status === 'failed' && event.reason === 'summary_budget') {
+    return '模型窗口不足以生成摘要。请切换到上下文窗口更大的模型，原对话已保留。';
+  }
+  if (status === 'failed' || status === 'error') return '未完成压缩，已保留原对话';
   return '正在处理上下文';
 }
 
@@ -138,8 +147,8 @@ export function llmProgressStatusText(event: Record<string, any>): string {
   if (status === 'matching_skills' || phase === 'matching_skills') return '正在选择本次任务需要的功能';
   if (status === 'timeout') return '主模型响应超时，正在使用已完成的工具结果收尾';
   if (status === 'error') return '主模型响应失败，正在恢复';
-  if (status === 'completed') return '主模型已返回，正在整理回答';
-  if (phase === 'final_response') return '工具结果已就绪，正在生成最终回答';
+  if (status === 'completed') return '正在处理模型回复';
+  if (phase === 'final_response') return '工具已返回结果，正在核对';
   return '等待主模型响应';
 }
 
@@ -148,7 +157,8 @@ export function processNoteStatusText(event: Record<string, any>): string {
   if (message) return message.replace(/\b(?:mcp_[a-z0-9_]+|[a-z]+(?:_[a-z0-9]+){2,})\b/gi, toolDisplayLabel);
 
   const phase = String(event.phase || '').trim().toLowerCase();
-  const toolName = event.tool_name ? toolDisplayLabel(event.tool_name) : '';
+  const label = event.tool_name ? toolDisplayLabel(event.tool_name) : '';
+  const toolName = label === '执行任务' ? '' : label;
   const toolCount = Number(event.tool_count);
   if (phase === 'turn_start') return '开始处理请求';
   if (phase === 'preparing') return '我正在准备运行上下文';
@@ -177,11 +187,19 @@ export function outcomeValidationStatusText(event: Record<string, any>): string 
   return '验证中';
 }
 
+// A terminal record can carry a default confidence without any scoring run.
+// Use its provenance, not the number: a measured 50% remains meaningful.
+export function isUnscoredTerminal(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const check = value as Record<string, unknown>;
+  return check.validator === 'terminal_fallback' && !check.advisory && !check.confidence_components;
+}
+
 export function outcomeVerificationSummary(value: unknown): string {
   const payload = value && typeof value === 'object' ? value as Record<string, any> : {};
   const status = String(payload.verification_status || '').trim().toUpperCase();
   const confidence = Math.max(0, Math.min(1, finiteNumber(payload.confidence)));
-  const score = confidence > 0 ? ` ${Math.round(confidence * 100)}%` : '';
+  const score = !isUnscoredTerminal(payload) && confidence > 0 ? ` ${Math.round(confidence * 100)}%` : '';
   if (status === 'VERIFIED') return `已验证${score}`;
   if (status === 'PARTIAL') return `部分验证${score}`;
   if (status === 'UNVERIFIED') return `未验证${score}`;

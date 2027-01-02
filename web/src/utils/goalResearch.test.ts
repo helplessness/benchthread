@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { goalRequest, previewGoalBatch, type GoalState, type BatchInput } from '../api/goalMode';
 import { goalSummaryStatus, goalStatusLabel, goalLabels } from './goalStatus';
-import { affectedBaselines, batchResult, jobLabel, readValues } from './goalResearch';
+import { affectedBaselines, batchResult, jobLabel, jobProgress, readValues } from './goalResearch';
 import { goalAnswerNotice, goalBudgetClock, goalBudgetExhausted, goalControlNotice } from './runBudget';
 import { deriveTaskLifecyclePhase } from './taskLifecycle';
 import { taskRuntimeSessionOutcomeBadge } from './sessionRuntimeNotices';
@@ -19,6 +19,7 @@ describe('research goal', () => {
   });
   afterEach(() => vi.unstubAllGlobals());
   it.each([
+    ['submission_unknown', '提交结果待核对'],
     ['verification_failed', '验收未通过'], ['verification_unavailable', '验收暂不可用'],
     ['stalled', '多轮无新进展'], ['waiting_review', '等待审核'], ['waiting_answer', '等待回答'],
   ])('explains why a goal paused without changing the resume state (%s)', (display_status, label) => {
@@ -46,6 +47,16 @@ describe('research goal', () => {
     expect(taskRuntimeSessionOutcomeBadge(session.task_runtime,null,session.goal_status)?.label).toBe(goalStatusLabel(goal));
     expect(goalStatusLabel(goal)).not.toBe('已完成验收');
   });
+  it('distinguishes queue acceptance, dispatch, delivery, and stale or failed synchronization', () => {
+    const job = {identifier:'LOCAL-123', status:'waiting_external', accepted:true, created_at:100};
+    expect(jobLabel(job)).toBe('本地已受理');
+    expect(jobLabel({...job, dispatched:true})).toBe('执行端已接单');
+    expect(jobLabel({...job, status:'completed', pending_receipt:true})).toBe('回执待同步');
+    expect(jobProgress(job,1901).hint).toContain('30 分钟');
+    expect(jobProgress({...job, heartbeat_at:1900},1901).hint).not.toContain('30 分钟');
+    expect(jobProgress({...job, sync_error:true},1901).priority).toBeLessThan(jobProgress(job,100).priority);
+    expect(jobProgress({...job, status:'completed', validated:true},1901).hint).toBe('');
+  });
   it('does not translate missing verification or failed receipt delivery into acceptance', () => {
     expect(goalSummaryStatus({...base,status:'completed'}).goal_terminal_status).toBe('completed_unverified');
     const job = {status:'completed',identifier:'LOCAL-1'};
@@ -53,6 +64,7 @@ describe('research goal', () => {
     expect(jobLabel({...job,validated:false})).toBe('回执未通过');
     expect(jobLabel({...job,validated:true})).toBe('回执已核验');
     expect(jobLabel({...job,status:'running',sync_error:true})).toBe('同步异常');
+    expect(jobLabel({...job,status:'terminated'})).toBe('已终止');
     expect(batchResult({...draft,id:'one',values:[1,2],mean:1.5,issues:[],meets_threshold:false})).toBe('均值未达标');
   });
   it('keeps signed, zero, and fractional readings, rejecting gaps and non-finite values', () => {

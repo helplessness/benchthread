@@ -1,9 +1,11 @@
 import { For, Show, createMemo, createSignal, onCleanup } from 'solid-js';
 import { listResearchExperiments, type ResearchExperiment } from '../api/research';
 import { readGoalHistory, type GoalBatch, type GoalRecord, type GoalState } from '../api/goalMode';
-import { jobLabel, localStamp } from '../utils/goalResearch';
+import { jobLabel, jobProgress, jobStamp, localStamp } from '../utils/goalResearch';
+import { hideTargetId } from '../utils/asyncResultSummary';
 import GoalBatchTable from './GoalBatchTable';
 import GoalBatchForm from './GoalBatchForm';
+import ResearchDecisionPanel from './ResearchDecisionPanel';
 import './GoalResearchPanel.css';
 
 type PanelProps = {
@@ -20,40 +22,60 @@ function GoalJobs(props: PanelProps) {
       detail:{sessionId:props.sessionId, workspaceId:props.workspaceId, id},
     })));
   };
-  const live = (status:string) => ['queued','running','waiting_external','collecting','unknown'].includes(status);
-  const ordered = createMemo(() => jobs().slice().reverse().sort((a,b) => Number(live(b.status)) - Number(live(a.status))));
-  return <Show when={jobs().length || props.goal.status === 'waiting_external'}>
-    <section class="goal-lab-section">
+  const unavailable = () => props.goal.external_runtime?.source === 'unavailable';
+  const unconfirmed = () => props.goal.external_runtime?.unconfirmed || 0;
+  const openList = () => props.close(() => window.dispatchEvent(new CustomEvent('tcode-open-goal-jobs', {
+    detail:{sessionId:props.sessionId, workspaceId:props.workspaceId},
+  })));
+  const rows = createMemo(() => {
+    const sorted = jobs().slice().reverse().map(job => ({job, ...jobProgress(job, props.now)}))
+      .sort((a,b) => a.priority - b.priority);
+    return new Map(sorted.map(row => [row.job.identifier, row]));
+  });
+  // Key by acceptance ID so an open disclosure and keyboard focus survive polling.
+  const visible = () => Array.from(rows().keys()).slice(0, all() ? undefined : 3);
+  return <Show when={jobs().length || unconfirmed() || unavailable() || props.goal.status === 'waiting_external'}>
+    <section class="goal-lab-section" aria-label="MCP 作业">
       <div class="goal-heading">
         <h3>MCP 作业</h3>
-        <small>{jobs().filter(job => job.validated).length} / {jobs().length} 份回执已核验</small>
+        <Show when={jobs().length} fallback={<button type="button" class="goal-text-action" onClick={openList}>查看作业列表</button>}>
+          <small>{jobs().filter(job => job.validated).length} / {jobs().length} 份回执已核验</small>
+        </Show>
       </div>
-      <Show when={jobs().length && props.goal.external_runtime?.source === 'local_snapshot'}
-        fallback={<p>本地暂无完整的作业记录，请到作业列表核对。此处不会重新提交。</p>}>
-        <p>按本地同步记录显示。回执通过只表示结果已收回，不作为实测。</p>
+      <Show when={jobs().length > 0 && (unavailable() || unconfirmed())}>
+        <div class="goal-job-check">
+          <span>{unconfirmed() ? `${unconfirmed()} 项审批尚未关联到具体作业。` : '本地记录暂不可用，以下进度可能有延迟。'}</span>
+          <button type="button" class="goal-text-action" onClick={openList}>查看作业列表</button>
+        </div>
       </Show>
       <ol class="goal-jobs">
-        <For each={all() ? ordered() : ordered().slice(0,3)}>{job => {
-          const stamp = () => job.received_at || job.heartbeat_at || job.updated_at || job.created_at;
-          const stale = () => (live(job.status) || job.pending_receipt) && stamp() && props.now - stamp()! > 1800;
+        <For each={visible()}>{id => {
+          const row = () => rows().get(id)!;
+          const job = () => row().job;
+          const label = () => hideTargetId(job().tool || job().server || '异步作业');
+          const server = () => job().server || '';
+          const opaque = () => hideTargetId(server()) !== server();
           return <li>
             <div class="goal-job-summary">
-              <span data-status={job.validated ? 'received' : 'pending'}>{jobLabel(job)}</span>
-              <strong>{job.tool || job.server || '异步作业'}</strong>
-              <button class="goal-text-action" type="button" onClick={() => openJob(job.identifier)}>查看原作业</button>
+              <span data-status={job().validated ? 'received' : row().priority === 0 ? 'attention' : 'pending'}>{jobLabel(job())}</span>
+              <strong>{label()}</strong>
+              <button class="goal-text-action" type="button" aria-label={'查看原作业 · ' + label()} onClick={() => openJob(id)}>查看原作业</button>
             </div>
-            <small>{job.server && job.tool ? job.server + ' · ' : ''}{job.received_at ? '收回' : job.heartbeat_at ? '心跳' : job.updated_at ? '同步' : '提交'} {localStamp(stamp())}
-              {job.validated && job.artifacts != null ? ' · ' + job.artifacts + ' 个产物' : ''}</small>
-            <Show when={stale()}><p>超过 30 分钟没有新记录，远端进度待核对。</p></Show>
+            <small>{server() && job().tool && !opaque() ? server() + ' · ' : ''}{job().received_at ? '收到回执' : job().heartbeat_at ? '心跳' : job().updated_at ? '同步' : '提交'} {localStamp(jobStamp(job()))}
+              {job().validated && job().artifacts != null ? ' · ' + job().artifacts + ' 个产物' : ''}
+              {job().recovered ? ' · 已恢复关联' : ''}</small>
+            <Show when={row().hint}><p>{row().hint}</p></Show>
             <details><summary>作业编号与时间</summary>
-              <code>{job.identifier}</code>
-              <p>受理 {localStamp(job.created_at)} · 最近同步 {localStamp(job.updated_at)}</p>
-              <Show when={job.heartbeat_at}><p>最近心跳 {localStamp(job.heartbeat_at)}</p></Show>
+              <code>{id}</code>
+              <Show when={opaque()}><p>服务编号 <code>{server()}</code></p></Show>
+              <p>受理 {localStamp(job().created_at)} · 最近同步 {localStamp(job().updated_at)}</p>
+              <Show when={job().heartbeat_at}><p>最近心跳 {localStamp(job().heartbeat_at)}</p></Show>
             </details>
           </li>;
         }}</For>
       </ol>
-      <Show when={jobs().length > 3}><button type="button" class="goal-text-action" onClick={() => setAll(!all())}>{all() ? '收起作业' : '查看全部作业（' + jobs().length + '）'}</button></Show>
+      <Show when={jobs().length > 3}><button type="button" class="goal-text-action" aria-expanded={all()} onClick={() => setAll(!all())}>{all() ? '收起作业' : '查看全部作业（' + jobs().length + '）'}</button></Show>
+      <Show when={jobs().some(j => j.validated)}><p>核验表示计算结果已收回，不能替代实验实测。</p></Show>
     </section>
   </Show>;
 }
@@ -73,7 +95,7 @@ function GoalExperimentLink(props: PanelProps) {
     try {
       const result = await listResearchExperiments(project,props.workspaceId);
       if (project !== props.goal.research_id) return;
-      setSelection(linked()?.experiment_id || '');
+      setSelection(linked()?.experiment_id || (result.experiments.length===1 ? result.experiments[0].experiment_id : ''));
       setOptions(result.experiments);
     } catch (err) {
       setMessage(err instanceof Error ? err.message : '暂时无法获取实验');
@@ -131,7 +153,7 @@ function GoalExperimentLink(props: PanelProps) {
         </div>
       </div>}</Show>
       <Show when={writing()}><div class="goal-entry">
-        <label>结论或下一步（可选）<textarea value={note()} maxLength={2000} onInput={e => setNote(e.currentTarget.value)}/></label>
+        <label>结论或下一步（可选）<textarea rows={1} placeholder="留空即可直接保存当前数据" value={note()} maxLength={2000} onInput={e => setNote(e.currentTarget.value)}/></label>
         <p>将当前目标、资料版本、{props.goal.batches?.length || 0} 批数据与 {props.goal.external_runtime?.jobs?.length || 0} 项作业的本地记录追加到「{linked()?.title}」。不冻结实验，不启动计算。</p>
         <div class="goal-actions">
           <button type="button" class="btn-primary" disabled={props.busy} onClick={append}>确认保存快照</button>
@@ -202,6 +224,7 @@ function GoalHistory(props: PanelProps) {
 }
 
 export default function GoalResearchPanel(props: PanelProps) {
+  const [researchOpen,setResearchOpen] = createSignal(false);
   const [editor,setEditor] = createSignal<'batch' | 'wait'>();
   const [correction,setCorrection] = createSignal<GoalBatch>();
   const [request,setRequest] = createSignal('');
@@ -209,7 +232,8 @@ export default function GoalResearchPanel(props: PanelProps) {
   const [feedback,setFeedback] = createSignal('');
   const active = () => !['stopped','completed'].includes(props.goal.status);
   const waiting = () => props.goal.status === 'waiting_data';
-  const canWait = () => props.goal.review_wait_started_at == null && ['ready','paused','blocked','needs_input','waiting_external','waiting_data'].includes(props.goal.status);
+  const canWait = () => !props.goal.external_runtime?.unconfirmed && props.goal.review_wait_started_at == null &&
+    ['ready','paused','blocked','needs_input','waiting_external','waiting_data'].includes(props.goal.status);
   const batches = () => props.goal.batches || [];
   const files = () => props.goal.files || [];
   const assets = () => props.goal.research_context?.assets || [];
@@ -244,7 +268,10 @@ export default function GoalResearchPanel(props: PanelProps) {
       </Show>
       <Show when={editor() === 'wait'}>
         <form class="goal-entry" onSubmit={e => {e.preventDefault(); void hold();}}>
-          <label>等待哪些数据<textarea maxLength={2000} required placeholder="填写缺少的批次、条件或重复次数" value={request()} onInput={e => setRequest(e.currentTarget.value)} /></label>
+          <div class="goal-actions"><For each={['补充重复读数','补充对照数据','核对实验条件']}>{choice=>
+            <button type="button" aria-pressed={request()===choice} onClick={()=>{setRequest(choice);changed();}}>{choice}</button>
+          }</For></div>
+          <label>等待哪些数据<input maxLength={2000} required placeholder="点选上方选项，或简短说明" value={request()} onInput={e => setRequest(e.currentTarget.value)} /></label>
           <label>预期到达时间（可选）<input type="datetime-local" value={due()} onInput={e => setDue(e.currentTarget.value)} /></label>
           <p>等待时不计执行时间。远端作业会继续，结果回传和到达预期时间都不会自动启动下一轮。</p>
           <div class="goal-actions">
@@ -271,6 +298,13 @@ export default function GoalResearchPanel(props: PanelProps) {
     </section>
     <Show when={waiting()}><GoalJobs {...props} /></Show>
     <GoalExperimentLink {...props} />
+    <Show when={props.goal.experiment?.research_id || props.goal.research_id}>{id=>
+      <details class="goal-lab-section" onToggle={e=>setResearchOpen(e.currentTarget.open)}>
+        <summary>问题、实验计划与科研建议</summary>
+        <Show when={researchOpen()}><ResearchDecisionPanel researchId={id()} workspaceId={props.workspaceId}
+          live={{sessionId:props.sessionId,goal:props.goal}}/></Show>
+      </details>
+    }</Show>
     <Show when={props.goal.history?.length}><GoalHistory {...props}/></Show>
     <Show when={files().length || assets().length || wiki() || props.goal.research_round}>
       <details class="goal-lab-section"><summary>已关联的资料与文件版本</summary>

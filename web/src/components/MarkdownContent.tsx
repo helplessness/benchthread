@@ -1,3 +1,4 @@
+import { loadHighlightJs } from '../utils/highlight';
 import DOMPurify from 'dompurify';
 import { linkWikiProse, type WikiMatcher } from '../utils/wikiInline';
 import { isZipFile } from '../utils/filePreview';
@@ -10,7 +11,7 @@ import { Portal } from 'solid-js/web';
 import { sessionStore } from '../stores/session';
 import ImageLightbox, {
   ZoomableImage,
-  type LightboxImageSource,
+  imageSelection,
   usesSingleTapImagePreview,
 } from './ImageLightbox';
 import {
@@ -45,6 +46,7 @@ type MarkdownContentProps = {
   wikiMatcher?: WikiMatcher;
   readableWikiIds?: string[];
   allowSessionActions?: boolean;
+  sideSessionId?: string;
 };
 
 type EvidenceDetail = {
@@ -120,10 +122,6 @@ type LocalFileMenuState = {
 
 const CODE_FONT_FAMILY = 'JetBrains Mono, SFMono-Regular, SF Mono, Menlo, Consolas, Liberation Mono, monospace';
 const MATH_DELIMITER_PATTERN = /(^|[^\\])(?:\$\$|\\\(|\\\[|\$[^$\s])/m;
-type HighlightJsApi = typeof import('highlight.js/lib/core').default;
-type HighlightLanguageModule = typeof import('highlight.js/lib/languages/plaintext');
-
-let highlightJsPromise: Promise<HighlightJsApi> | null = null;
 let mathRendererPromise: Promise<typeof import('katex/contrib/auto-render').default> | null = null;
 let mermaidPromise: Promise<typeof import('mermaid').default> | null = null;
 let mermaidConfigured = false;
@@ -189,7 +187,7 @@ const highlightAssistantCallouts = (content: string) => {
 };
 
 const buildMarkdownRenderer = (workspaceId: string, role: MarkdownRole, managedPaths: boolean,
-  fileAliases?: ReadonlyMap<string, string>, wikiLinks = false) => {
+  fileAliases?: ReadonlyMap<string, string>, wikiLinks = false, sideSessionId?: string) => {
   const renderer = new marked.Renderer();
   const displayLocalPath = (path: string) => path.startsWith('/') ? path : `/workspace/${path}`;
   const publishedPath = (path: string) => managedPaths && role === 'assistant'
@@ -235,14 +233,14 @@ const buildMarkdownRenderer = (workspaceId: string, role: MarkdownRole, managedP
     }
 
     const localPath = isLocalFileRef(rawTarget) ? normalizeInlineFilePath(rawTarget, managedPaths) : '';
-    const safeHref = escapeHtml(toInlineHref(rawTarget, workspaceId, managedPaths));
+    const safeHref = escapeHtml(toInlineHref(rawTarget, workspaceId, managedPaths, sideSessionId));
     const titleAttr = (title || localPath) ? ` title="${escapeHtml(title || displayLocalPath(localPath))}"` : '';
     const extension = localPath.match(/\.([a-z0-9]{1,8})$/i)?.[1].toUpperCase();
     const pathAttr = localPath ? ` data-local-path="${escapeHtml(localPath)}" data-file-type="${extension || '文件'}"` : '';
     const externalAttr = localPath ? '' : ' target="_blank" rel="noreferrer"';
     if (localPath && isImageFileRef(localPath)) {
       const safeAlt = escapeHtml(String(tokens.map((token) => token.raw || '').join('') || '图片'));
-      return `<a class="markdown-inline-image-link" href="${safeHref}"${titleAttr}${pathAttr}><img class="markdown-inline-image" src="${safeHref}" alt="${safeAlt}" loading="lazy" /></a>`;
+      return `<img class="markdown-inline-image" src="${safeHref}" alt="${safeAlt}" loading="lazy"${pathAttr} />`;
     }
     return `<a href="${safeHref}"${titleAttr}${pathAttr}${externalAttr}>${body}</a>`;
   };
@@ -252,7 +250,7 @@ const buildMarkdownRenderer = (workspaceId: string, role: MarkdownRole, managedP
     if (!rawTarget) return '';
 
     const localPath = isLocalFileRef(rawTarget) ? normalizeInlineFilePath(rawTarget, managedPaths) : '';
-    const src = escapeHtml(toInlineHref(rawTarget, workspaceId, managedPaths));
+    const src = escapeHtml(toInlineHref(rawTarget, workspaceId, managedPaths, sideSessionId));
     const safeAlt = escapeHtml(String(text || '图表证据'));
     const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
     const pathAttr = localPath ? ` data-local-path="${escapeHtml(localPath)}"` : '';
@@ -275,67 +273,6 @@ const buildMarkdownRenderer = (workspaceId: string, role: MarkdownRole, managedP
   };
 
   return renderer;
-};
-
-const loadHighlightJs = async () => {
-  if (!highlightJsPromise) {
-    // 完整 highlight.js 会把约 190 种语言全部下载到浏览器。这里只注册
-    // TCode 对话中常见的语言，未知语言仍按安全的纯文本代码块展示。
-    highlightJsPromise = Promise.all([
-      import('highlight.js/lib/core'),
-      import('highlight.js/styles/github.css'),
-      import('highlight.js/lib/languages/bash'),
-      import('highlight.js/lib/languages/c'),
-      import('highlight.js/lib/languages/cpp'),
-      import('highlight.js/lib/languages/csharp'),
-      import('highlight.js/lib/languages/css'),
-      import('highlight.js/lib/languages/diff'),
-      import('highlight.js/lib/languages/dockerfile'),
-      import('highlight.js/lib/languages/go'),
-      import('highlight.js/lib/languages/java'),
-      import('highlight.js/lib/languages/javascript'),
-      import('highlight.js/lib/languages/json'),
-      import('highlight.js/lib/languages/markdown'),
-      import('highlight.js/lib/languages/plaintext'),
-      import('highlight.js/lib/languages/python'),
-      import('highlight.js/lib/languages/rust'),
-      import('highlight.js/lib/languages/sql'),
-      import('highlight.js/lib/languages/typescript'),
-      import('highlight.js/lib/languages/xml'),
-      import('highlight.js/lib/languages/yaml'),
-    ]).then(([coreModule, , ...languageModules]) => {
-      const hljs = coreModule.default;
-      const names = [
-        'bash',
-        'c',
-        'cpp',
-        'csharp',
-        'css',
-        'diff',
-        'dockerfile',
-        'go',
-        'java',
-        'javascript',
-        'json',
-        'markdown',
-        'plaintext',
-        'python',
-        'rust',
-        'sql',
-        'typescript',
-        'xml',
-        'yaml',
-      ];
-      languageModules.forEach((module, index) => {
-        hljs.registerLanguage(
-          names[index],
-          (module as HighlightLanguageModule).default,
-        );
-      });
-      return hljs;
-    });
-  }
-  return highlightJsPromise;
 };
 
 const loadMathRenderer = async () => {
@@ -536,13 +473,33 @@ const enhanceRenderedContent = async (
   isCurrentRun: () => boolean,
 ) => {
   renderEvidenceMarkerButtons(container);
-  container.querySelectorAll('img.markdown-inline-image').forEach((image) => {
+  container.querySelectorAll<HTMLImageElement>('img.markdown-inline-image').forEach((image) => {
     if (!image.getAttribute('title')) image.setAttribute('title', '双击查看大图');
     if (!image.closest('a,button')) {
       image.setAttribute('role', 'button');
       image.setAttribute('tabindex', '0');
       image.setAttribute('aria-label', `查看大图：${image.getAttribute('alt') || '图片'}`);
     }
+    const showFailure = () => {
+      if (!container.contains(image)) return;
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'chat-image-retry';
+      retry.textContent = '图片加载失败，点击重试';
+      retry.setAttribute('aria-label', `重新加载图片：${image.alt || '图片'}`);
+      const link = image.closest('a');
+      const node = link && link.children.length === 1 && !link.textContent?.trim() ? link : image;
+      node.replaceWith(retry);
+      retry.onclick = event => {
+        event.preventDefault();
+        event.stopPropagation();
+        retry.replaceWith(node);
+        image.src = image.src;
+        image.focus({ preventScroll: true });
+      };
+    };
+    image.onerror = showFailure;
+    if (image.complete && !image.naturalWidth && image.getAttribute('src')) showFailure();
   });
 
   const codeBlocks = Array.from(container.querySelectorAll('pre code')).filter(
@@ -561,13 +518,13 @@ const enhanceRenderedContent = async (
 };
 
 const renderMarkdown = (content: string, role: MarkdownRole, workspaceId: string, managedPaths: boolean,
-  fileAliases?: ReadonlyMap<string, string>, wikiLinks = false) => {
+  fileAliases?: ReadonlyMap<string, string>, wikiLinks = false, sideSessionId?: string) => {
   const imageCompatibleContent = autoEmbedStandaloneImagePaths(content);
   const source = role === 'assistant' ? highlightAssistantCallouts(imageCompatibleContent) : imageCompatibleContent;
   const html = marked.parse(source, {
     gfm: true,
     breaks: true,
-    renderer: buildMarkdownRenderer(workspaceId, role, managedPaths, fileAliases, wikiLinks),
+    renderer: buildMarkdownRenderer(workspaceId, role, managedPaths, fileAliases, wikiLinks, sideSessionId),
   });
 
   return DOMPurify.sanitize(String(html || ''), {
@@ -621,7 +578,7 @@ export default function MarkdownContent(props: MarkdownContentProps) {
     loading: false,
     error: '',
   });
-  const [inlineLightboxImage, setInlineLightboxImage] = createSignal<LightboxImageSource | null>(null);
+  const [inlineLightboxImage, setInlineLightboxImage] = createSignal<ReturnType<typeof imageSelection> | null>(null);
   const [localFileMenu, setLocalFileMenu] = createSignal<LocalFileMenuState | null>(null);
   const resolvedFilePaths = new Map<string, Promise<string>>();
 
@@ -631,6 +588,7 @@ export default function MarkdownContent(props: MarkdownContentProps) {
     const currentSession = sessionStore.currentSession();
     return String(currentSession?.workspace_id || currentSession?.workdir_name || '').trim();
   });
+  const canOpenReferences = () => props.allowSessionActions !== false || Boolean(props.sideSessionId);
   const openLocalFile = (path: string) => {
     // A result may contain identical basenames in different subdirectories.
     // Resolve relative links against the original turn before the project tree.
@@ -641,11 +599,11 @@ export default function MarkdownContent(props: MarkdownContentProps) {
       return;
     }
     if (!isZipFile(path)) {
-      sessionStore.requestFilePreview(path);
+      sessionStore.requestFilePreview(path, undefined, props.sideSessionId);
       return;
     }
     const link = document.createElement('a');
-    link.href = toInlineHref(path, workspaceId(), true);
+    link.href = toInlineHref(path, workspaceId(), true, props.sideSessionId);
     link.download = '';
     link.click();
   };
@@ -740,7 +698,7 @@ export default function MarkdownContent(props: MarkdownContentProps) {
     const raw = String(props.content || '');
     if (!raw) return '';
     try {
-      const html = renderMarkdown(raw, role(), workspaceId(), surface === 'desktop', props.fileAliases, Boolean(props.onWikiLink));
+      const html = renderMarkdown(raw, role(), workspaceId(), surface === 'desktop', props.fileAliases, Boolean(props.onWikiLink), props.sideSessionId);
       const output = html || escapeHtml(raw).replace(/\n/g, '<br>');
       if (role() !== 'assistant' && role() !== 'tool') return output;
       const container = document.createElement('div');
@@ -788,14 +746,7 @@ export default function MarkdownContent(props: MarkdownContentProps) {
   const fileNameFromPath = (localPath: string) => localPath.split('/').filter(Boolean).pop() || localPath;
 
   const openInlineImage = (image: HTMLImageElement) => {
-    const src = String(image.currentSrc || image.src || '').trim();
-    if (!src) return;
-    const localPath = String(image.dataset.localPath || image.closest('[data-local-path]')?.getAttribute('data-local-path') || '').trim();
-    setInlineLightboxImage({
-      src,
-      alt: String(image.alt || image.title || localPath.split('/').pop() || '图片'),
-      downloadName: localPath || undefined,
-    });
+    if (image.getAttribute('src')) setInlineLightboxImage(imageSelection(image));
   };
 
   const evidenceImageUrl = (image: EvidenceImage) => {
@@ -820,9 +771,9 @@ export default function MarkdownContent(props: MarkdownContentProps) {
           }
 
           const inlineImage = target.closest('img.markdown-inline-image');
-          if (inlineImage instanceof HTMLImageElement && usesSingleTapImagePreview()) {
+          if (inlineImage instanceof HTMLImageElement) {
             event.preventDefault();
-            openInlineImage(inlineImage);
+            if (usesSingleTapImagePreview() || event.detail === 0) openInlineImage(inlineImage);
             return;
           }
 
@@ -830,13 +781,13 @@ export default function MarkdownContent(props: MarkdownContentProps) {
           const evidenceId = String(evidenceButton?.dataset?.evidenceId || '').trim();
           if (evidenceId) {
             event.preventDefault();
-            if (props.allowSessionActions === false) return;
+            if (!canOpenReferences()) return;
             if (evidenceButton?.dataset.citationKind === 'knowledge') {
-              openCitation({ kind: 'knowledge', id: evidenceId }, evidenceButton);
+              openCitation({ kind: 'knowledge', id: evidenceId }, evidenceButton, props.sideSessionId);
             } else if (props.onEvidenceClick) {
               props.onEvidenceClick(evidenceId);
             } else {
-              openCitation({ kind: 'evidence', id: evidenceId }, evidenceButton);
+              openCitation({ kind: 'evidence', id: evidenceId }, evidenceButton, props.sideSessionId);
             }
             return;
           }
@@ -845,12 +796,12 @@ export default function MarkdownContent(props: MarkdownContentProps) {
           const localPath = String(localRef?.dataset?.localPath || '').trim();
           if (!localPath) return;
           event.preventDefault();
-          if (props.allowSessionActions !== false) openLocalFile(localPath);
+          if (canOpenReferences()) openLocalFile(localPath);
         }}
         onMouseOver={(event) => {
           if (props.allowSessionActions === false) return;
           const target = event.target;
-          if (!(target instanceof Element)) return;
+          if (!(target instanceof Element) || target.matches('img.markdown-inline-image')) return;
           const localRef = target.closest('[data-local-path]') as HTMLElement | null;
           const localPath = String(localRef?.dataset?.localPath || '').trim();
           if (!localPath || !localRef || localRef.dataset.fullPathResolved === 'true') return;
@@ -882,7 +833,7 @@ export default function MarkdownContent(props: MarkdownContentProps) {
           const localPath = String(localRef?.dataset?.localPath || '').trim();
           if (!localPath) return;
           event.preventDefault();
-          if (props.allowSessionActions !== false) openLocalFile(localPath);
+          if (canOpenReferences()) openLocalFile(localPath);
         }}
         onDblClick={(event) => {
           const target = event.target;

@@ -5,6 +5,7 @@ import {
   getWikiProposal,
 } from '../api/paperWiki';
 import { sessionStore } from '../stores/session';
+import type { SideChatActions } from '../utils/sideChat';
 import {
   wikiActionOperationLabel,
   type WikiActionPayload,
@@ -19,11 +20,12 @@ const proposalStatusLabel = (status: string) => ({
   superseded: '已被替代',
 }[String(status || '').trim()] || status || '未知');
 
-export default function WikiActionCard(props: { action: WikiActionPayload }) {
+export default function WikiActionCard(props: { action: WikiActionPayload; side?: SideChatActions }) {
   const [busy, setBusy] = createSignal(false);
   const [status, setStatus] = createSignal(String(props.action.proposal_status || 'pending_review'));
   const [notice, setNotice] = createSignal('');
   const [error, setError] = createSignal('');
+  const [verifiedProjectProposal, setVerifiedProjectProposal] = createSignal(!props.side);
   const workspaceId = createMemo(() => (
     String(props.action.workspace_id || sessionStore.currentSession()?.workspace_id || '').trim()
   ));
@@ -36,10 +38,20 @@ export default function WikiActionCard(props: { action: WikiActionPayload }) {
 
   const refreshProposal = async () => {
     try {
+      if (props.side && workspaceId() !== sessionStore.currentSession()?.workspace_id) {
+        setError('此提案不属于当前项目。');
+        return;
+      }
       const current = await getWikiProposal(props.action.proposal_id, workspaceId());
+      if (props.side && current.proposal_hash !== props.action.proposal_hash) {
+        setError('项目提案与侧聊记录不一致，请在项目 Wiki 里重新核对。');
+        return;
+      }
+      setVerifiedProjectProposal(true);
       setStatus(String(current.status || ''));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : '无法读取 Wiki Proposal');
+      setError(props.side ? '项目中暂时找不到对应提案。可以用回答下方的「收藏与整理」提交审核。'
+        : reason instanceof Error ? reason.message : '无法读取 Wiki Proposal');
     }
   };
 
@@ -48,21 +60,25 @@ export default function WikiActionCard(props: { action: WikiActionPayload }) {
   });
 
   const openReview = () => {
+    if (!verifiedProjectProposal() || (props.side && !props.side.isCurrent())) return;
     window.dispatchEvent(new CustomEvent('tcode-open-paper-wiki', {
       detail: {
-        workspaceId: workspaceId(),
+        workspace: workspaceId(),
+        review: true,
         proposalId: props.action.proposal_id,
       },
     }));
   };
 
   const confirmApply = async () => {
-    if (!directConfirm() || !pending() || busy()) return;
+    const side = props.side;
+    if (!directConfirm() || !pending() || busy() || !verifiedProjectProposal() || (side && !side.isCurrent())) return;
     setBusy(true);
     setError('');
     setNotice('');
     try {
       const current = await getWikiProposal(props.action.proposal_id, workspaceId());
+      if (side && !side.isCurrent()) return;
       if (current.status !== 'pending_review') {
         setStatus(current.status);
         setNotice(`Proposal 当前状态为“${proposalStatusLabel(current.status)}”，没有重复执行。`);
@@ -80,7 +96,7 @@ export default function WikiActionCard(props: { action: WikiActionPayload }) {
       );
       setStatus(applied.status);
       setNotice('Wiki 变更已应用；服务端已重新校验 Proposal Hash 和页面 Revision。');
-      sessionStore.setStatus('Wiki 变更已应用');
+      if (!side) sessionStore.setStatus('Wiki 变更已应用');
       window.dispatchEvent(new CustomEvent('tcode-wiki-changed', {
         detail: {
           workspaceId: workspaceId(),
@@ -131,7 +147,7 @@ export default function WikiActionCard(props: { action: WikiActionPayload }) {
           </div>
         </Show>
 
-        <Show when={!directConfirm()}>
+        <Show when={verifiedProjectProposal() && !directConfirm()}>
           <div class="mt-3 rounded-lg border border-[#f1a02b]/25 bg-[#f1a02b]/8 px-3 py-2 text-xs leading-5 text-[#ffc176]">
             {simple() ? '请打开 Wiki 审核页确认这条结论；正式 Wiki 还没有改变。' : '该 Proposal 包含内容或 Claim 变更，必须进入完整 Wiki 审核页逐项核对，聊天卡片不会直接应用。'}
           </div>
@@ -139,7 +155,7 @@ export default function WikiActionCard(props: { action: WikiActionPayload }) {
         <Show when={notice()}><div class="mt-3 text-xs text-[#9ee6bb]">{notice()}</div></Show>
         <Show when={error()}><div class="mt-3 text-xs text-[#fca5a5]">{error()}</div></Show>
 
-        <div class="mt-4 flex flex-wrap gap-2">
+        <Show when={verifiedProjectProposal()}><div class="mt-4 flex flex-wrap gap-2">
           <Show when={directConfirm() && pending() && !simple()}>
             <button
               type="button"
@@ -157,7 +173,7 @@ export default function WikiActionCard(props: { action: WikiActionPayload }) {
           >
             打开 Wiki 审核页
           </button>
-        </div>
+        </div></Show>
       </div>
     </div>
   );

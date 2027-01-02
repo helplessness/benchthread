@@ -83,3 +83,6 @@
   .command-menu-header { padding: 6px 8px; }
 }
 @media (prefers-reduced-motion: reduce) { .command-menu-option { transition: none; } }
+.command-menu > nav { display:flex; align-items:center; gap:8px; padding:0 10px; color:var(--command-text); flex-shrink:0; }
+.command-menu > nav span { margin-right:auto; font-size:13px; }
+.command-menu > nav button { min-width:36px; min-height:36px; font-size:20px; }

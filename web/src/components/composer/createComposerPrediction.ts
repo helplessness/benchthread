@@ -1,8 +1,10 @@
 import { namedSite, pageStorage } from '../../siteSession';
-import { createEffect, createSignal, onCleanup, onMount, untrack } from 'solid-js';
+import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from 'solid-js';
 import { predictNextMessage } from '../../api/sessions';
 import { composerDrafts } from '../../stores/composer';
 import { editorFor } from '../../stores/desktopDraft';
+import type { Message } from '../../stores/session';
+import { createPageVisibleSignal } from '../../utils/pageVisibility';
 import { preferenceKeys, readBooleanPreference } from '../../utils/userPreferences';
 
 const storageKey = 'tcode-composer-prediction-turn';
@@ -30,7 +32,15 @@ function saveHint(key: string, hint?: {messageId: string; text: string}) {
     else pageStorage().removeItem(id);
   } catch { /* The live suggestion still works. */ }
 }
-type PendingPrediction = { messageId: string; controller: AbortController };
+type PendingPrediction = { sessionId: string; messageId: string; requestId: string; controller?: AbortController };
+const idleMs = 350;
+
+export function latestAssistantReply(history: readonly Message[]) {
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i].role === 'user') return;
+    if (history[i].role === 'assistant') return history[i];
+  }
+}
 
 export function useComposerPredictionsEnabled() {
   const read = () => !namedSite && readBooleanPreference(preferenceKeys.composerPredictions, true);
@@ -58,8 +68,12 @@ function readTurns(): Map<string, string> {
   return new Map();
 }
 
-export function createComposerPrediction(scope: () => string, enabled: () => boolean, visibleReplyId: () => string | undefined) {
+export function createComposerPrediction(
+  scope: () => string, enabled: () => boolean, visibleReplyId: () => string | undefined,
+  replyMetadata?: () => Message['metadata'],
+) {
   const turns = new Map<string, string>();
+  const staged = new Set<string>();
   const [pending, setPending] = createSignal(new Map<string, PendingPrediction>());
   let disposed = false;
 
@@ -90,22 +104,24 @@ export function createComposerPrediction(scope: () => string, enabled: () => boo
 
   const cancelCurrent = (key = scope()) => {
     if (trackedTurn(key)) updateTurn(key);
+    staged.delete(key);
     saveHint(key);
     composerDrafts.update(key, { prediction: undefined });
     const request = pending().get(key);
     if (request) {
-      request.controller.abort();
+      request.controller?.abort();
       removePending(key);
     }
   };
 
   const cancelRequests = () => {
-    for (const { controller } of untrack(pending).values()) controller.abort();
+    for (const { controller } of untrack(pending).values()) controller?.abort();
     setPending(new Map());
   };
   createEffect(() => {
     if (enabled()) return;
-    const keys = new Set([...turns.keys(), ...untrack(pending).keys()]);
+    const keys = new Set([...turns.keys(), ...untrack(pending).keys(), ...staged]);
+    staged.clear();
     turns.clear();
     try {
       pageStorage().removeItem(storageKey);
@@ -118,15 +134,25 @@ export function createComposerPrediction(scope: () => string, enabled: () => boo
 
   const offer = (sessionId: string, messageId: string, requestId: string, key = scope()) => {
     if (disposed || !enabled() || trackedTurn(key) !== requestId) return;
-    forgetTurn(requestId, key);
+    if (untrack(pending).get(key)?.requestId === requestId) return;
+    setPending(current => new Map(current).set(key, { sessionId, messageId, requestId }));
+  };
 
+  const stage = (key: string, messageId: string, text: string) => {
+    const prediction = { messageId, text };
+    staged.add(key);
+    saveHint(key, prediction);
+    composerDrafts.update(key, { prediction });
+  };
+
+  const requestPrediction = (key: string, item: PendingPrediction) => {
+    const { sessionId, messageId, requestId } = item;
+    forgetTurn(requestId, key);
     const controller = new AbortController();
-    setPending(current => new Map(current).set(key, { messageId, controller }));
+    setPending(current => new Map(current).set(key, { ...item, controller }));
     void predictNextMessage(sessionId, messageId, controller.signal).then(suggestion => {
       if (pending().get(key)?.controller === controller && enabled() && suggestion) {
-        const prediction = { messageId, text: suggestion };
-        saveHint(key, prediction);
-        composerDrafts.update(key, { prediction });
+        stage(key, messageId, suggestion);
       }
     }).catch(() => {
       // A prediction is optional; it must not change the chat's status.
@@ -134,6 +160,40 @@ export function createComposerPrediction(scope: () => string, enabled: () => boo
       if (pending().get(key)?.controller === controller) removePending(key);
     });
   };
+
+  // A reply may finish while the user is already writing, the composer is
+  // hidden or the renderer is reloading. Keep only the turn ID until the
+  // matching input can actually display the suggestion.
+  const pageVisible = typeof document === 'undefined' ? () => true : createPageVisibleSignal();
+  const ready = createMemo(() => {
+    const item = pending().get(scope());
+    return item && !item.controller && enabled() && item.messageId === visibleReplyId() ? item : undefined;
+  });
+  createEffect(() => {
+    const item = ready();
+    if (!item) return;
+    const key = scope();
+    const metadata = replyMetadata?.();
+    // A completion can beat the final metadata during reconnect. Never
+    // substitute another reply or start a prediction on a partial snapshot.
+    if (replyMetadata && metadata?.native_chat_request_id !== item.requestId) return;
+    const cached = tabHint(key, item.messageId);
+    if (metadata?.skip_composer_prediction === true || cached) {
+      forgetTurn(item.requestId, key);
+      removePending(key);
+      const hint = metadata?.composer_suggestion;
+      if (!cached && typeof hint === 'string' && hint.trim() && hint.length <= 320 && !/[\r\n]/.test(hint)) {
+        stage(key, item.messageId, hint);
+      }
+      return;
+    }
+    // Older servers have no inline marker. Preserve their idle-only protocol.
+    if (!pageVisible()) return;
+    const timer = setTimeout(() => {
+      if (!disposed && ready() === item && trackedTurn(key) === item.requestId) requestPrediction(key, item);
+    }, idleMs);
+    onCleanup(() => clearTimeout(timer));
+  });
 
   const beginTurn = (requestId: string, key = scope()) => {
     cancelCurrent(key);
@@ -149,12 +209,14 @@ export function createComposerPrediction(scope: () => string, enabled: () => boo
   };
   const isGenerating = () => {
     const messageId = visibleReplyId();
-    return Boolean(enabled() && messageId && pending().get(scope())?.messageId === messageId);
+    const item = pending().get(scope());
+    return Boolean(enabled() && messageId && item?.controller && item.messageId === messageId);
   };
   const dismiss = () => {
+    staged.delete(scope());
     saveHint(scope());
     composerDrafts.update(scope(), { prediction: undefined });
   };
 
-  return { text, isGenerating, dismiss, beginTurn, offer, forgetTurn, cancelCurrent };
+  return { enabled, text, isGenerating, dismiss, beginTurn, offer, forgetTurn, cancelCurrent };
 }

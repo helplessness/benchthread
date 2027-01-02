@@ -151,6 +151,14 @@ html[data-reduce-motion=true] :is(.session-workspace-group,.session-workspace-ch
 .studio-theme .side-chat-bubble { font-size:14px; }
 .studio-theme .main-chat-transcript .main-chat-row--user .message-enter { background:var(--tcode-surface-soft)!important; border-color:var(--tcode-border); }
 .user-message-text.is-long { max-height:var(--user-message-preview-height,192px);overflow:hidden; }
+.side-relay-source { display:flex;align-items:center;justify-content:flex-end;gap:4px;color:var(--tcode-text-muted);font-size:12px;line-height:1.5;padding:0 4px 4px;white-space:nowrap; }
+.side-relay-source :not(.side-relay-title) { flex:none; }
+.side-relay-title { min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+button.side-relay-title { min-height:26px;color:var(--tcode-primary-strong);cursor:pointer; }
+button.side-relay-title:hover { text-decoration:underline; }
+button.side-relay-title:focus-visible { outline:2px solid var(--tcode-primary);outline-offset:1px;border-radius:4px; }
+.side-relay-source + .user-message-item .user-message-expand { margin-top:4px;padding:2px 0;background:transparent;border:0;font-size:13px; }
+.side-relay-status { display:block;margin-top:6px;color:var(--tcode-text-muted);font-size:12px; }
 .user-message-text.is-long.is-expanded { max-height:max(var(--user-message-preview-height,192px),min(480px,55dvh));overflow-y:auto;overscroll-behavior-y:auto;scrollbar-gutter:stable; }
 .user-message-text pre { max-height:none;overflow:visible;white-space:pre-wrap;overflow-wrap:anywhere; }
 .user-message-text:focus-visible { outline:2px solid var(--tcode-primary);outline-offset:3px;border-radius:6px; }
@@ -656,9 +664,12 @@ html[data-reduce-motion=true] .session-list-scroll .session-row { transition: no
   .composer-goal-slot[open]>.composer-goal-control { position:absolute;left:0;bottom:calc(100% + 10px);z-index:62;padding:12px;max-width:100%;border:1px solid var(--tcode-border);border-radius:12px;background:var(--tcode-surface);box-shadow:0 8px 28px #0002; }
 }
 @container composer (max-width:420px) {
-  .composer-model-slot>summary { display:block; }
+  .composer-model-slot:not(.composer-inline-model)>summary { display:block; }
   .composer-model-slot:not([open])>.composer-model-fields { display:none; }
-  .composer-model-slot[open]>.composer-model-fields { position:absolute;right:0;bottom:calc(100% + 10px);z-index:62;padding:12px;border:1px solid var(--tcode-border);border-radius:12px;background:var(--tcode-surface);box-shadow:0 8px 28px #0002; }
+  .composer-inline-model, .composer-inline-model .composer-model-fields { min-width:0; }
+  .composer-inline-model .composer-model-fields { flex-wrap:wrap; justify-content:flex-end; }
+  .composer-inline-model .bt-model-toggle { max-width: min(240px, calc(100cqw - 92px)); }
+  .composer-model-slot:not(.composer-inline-model)[open]>.composer-model-fields { position:absolute;right:0;bottom:calc(100% + 10px);z-index:62;padding:12px;border:1px solid var(--tcode-border);border-radius:12px;background:var(--tcode-surface);box-shadow:0 8px 28px #0002; }
   .composer-tools-right>div { flex-wrap:nowrap;gap:4px; }
   .composer-tools-right>div>button { padding:6px;font-size:11px; }
 }

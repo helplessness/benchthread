@@ -90,6 +90,18 @@ const messageSnapshotEqual = (left: Message, right: Message) => (
   JSON.stringify(left.metadata || null) === JSON.stringify(right.metadata || null)
 );
 
+// A second client can already display the request when the cloud Agent
+// finishes. Only adopt its one visible reply. A new user turn, an edit,
+// a partial snapshot or an existing draft still requires explicit review.
+export function followsCloudTurn(before: Message[], source: Message[], visible: Message[]) {
+  const last = before[before.length - 1], answer = source[source.length - 1];
+  return last?.role === 'user' && !!last.id && answer?.role === 'assistant' && !!answer.id
+    && !answer.presentation && !!answer.content.trim()
+    && source.length === before.length + 1 && source.length === visible.length
+    && before.every((m, i) => !!m.id && messageSnapshotEqual(m, source[i]))
+    && source.every((m, i) => messageSnapshotEqual(m, visible[i]));
+}
+
 const hasProcessNotes = (message: any) =>
   Array.isArray(message?.process_notes) && message.process_notes.length > 0;
 

@@ -19,6 +19,20 @@ it('leaves a reader in place after a small upward scroll and resumes at the bott
   expect(followsChatBottom(pane)).toBe(true);
 });
 
+it('keeps the tail when removing the running dock clamps scroll before the final row grows', () => {
+  // Chromium delivers a single scroll event after both layout changes.
+  const pane = { scrollTop: 2300, clientHeight: 783, scrollHeight: 3083 };
+  const autoBottom = pane.scrollTop;
+  pane.scrollTop -= 60;
+  pane.scrollHeight -= 60;
+  pane.scrollHeight += 96;
+  expect(followsChatBottom(pane, autoBottom)).toBe(true);
+  // A wheel, pointer, keyboard, or search action revokes the auto position.
+  expect(followsChatBottom(pane)).toBe(false);
+  pane.scrollHeight -= 36;
+  expect(followsChatBottom(pane, autoBottom)).toBe(false);
+});
+
 it('hands off at both edges, preserves nested scrolling, zoom and wheel units', () => {
   const outer = { parentElement: null, scrollTop: 100, clientHeight: 200, scrollHeight: 900, scrollBy: vi.fn() };
   const viewport = { parentElement: outer, scrollTop: 0, clientHeight: 100, scrollHeight: 300 };

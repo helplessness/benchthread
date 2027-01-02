@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { FindingReview, ReviewSource } from '../api/findingReviews';
-import { groupReviews, reviewState } from './findingReviews';
+import { currentReviewAdvice, groupReviews, reviewState } from './findingReviews';
 
 const source: ReviewSource = {
   key:'evidence:id', kind:'evidence', version:'v1', title:'校准前', locator:'第 1 行', status:'active',
@@ -26,6 +26,11 @@ describe('human finding reviews', () => {
     ]});
     expect(history.byFinding.get('f')?.get(source.key)).toEqual([latest, review]);
     expect(history.byFinding.get('f')?.size).toBe(2);
+    const entries = Array.from(history.byFinding.get('f')!.values());
+    expect(currentReviewAdvice(entries, 1)).toBe('revise');
+    expect(currentReviewAdvice(entries, 2)).toBeUndefined();
+    expect(currentReviewAdvice([[{...latest, decision:'keep'}, latest]], 1)).toBeUndefined();
+    expect(currentReviewAdvice([[{...latest, decision:'defer'}], [latest]], 1)).toBe('revise');
     expect(history.sources.get('batch:id')).toBeUndefined();
     expect(groupReviews().byFinding.size).toBe(0);
   });

@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.dshlib.common import atomic_write_text
+from scripts.dshlib.common import sync_generated_files
 from tcode_agent.protocol.models import protocol_schema_document
 from tcode_agent.protocol.v2 import protocol_schema_document as protocol_v2_schema_document
 
@@ -143,20 +143,9 @@ def generate(*, check: bool = False) -> bool:
             version_constant="AGENT_EVENTS_PROTOCOL_VERSION",
         ),
     }
-    stale: list[Path] = []
-    for path, content in outputs.items():
-        if path.is_file() and path.read_text(encoding="utf-8") == content:
-            continue
-        stale.append(path)
-        if not check:
-            atomic_write_text(path, content)
-
-    if stale and check:
-        print("协议生成文件已过期: " + ", ".join(str(path.relative_to(REPO_ROOT)) for path in stale))
-        print("请运行: python scripts/generate_web_protocol.py")
+    if not sync_generated_files(REPO_ROOT, outputs, check=check):
+        print("请运行 python scripts/generate_web_protocol.py 更新协议。", file=sys.stderr)
         return False
-    for path in stale:
-        print(f"generated {path.relative_to(REPO_ROOT)}")
     return True
 
 

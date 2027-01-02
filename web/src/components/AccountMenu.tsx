@@ -39,7 +39,11 @@ export default function AccountMenu(props: {
       onFocusOut={event => { if (event.relatedTarget && !menu.contains(event.relatedTarget as Node)) menu.open = false; }}>
       <summary ref={trigger} aria-label={`${props.onLogout ? '当前账号' : '当前位置'} · ${props.identity}`} data-hint="">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
-          <circle cx="12" cy="8" r="3.5"/><path d="M5 20v-2a7 7 0 0 1 14 0v2" stroke-linecap="round"/>
+          <Show when={props.onConnections && !props.onLogout} fallback={
+            <><circle cx="12" cy="8" r="3.5"/><path d="M5 20v-2a7 7 0 0 1 14 0v2" stroke-linecap="round"/></>
+          }>
+            <rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8m-4-4v4" stroke-linecap="round"/>
+          </Show>
         </svg>
         {props.onLogout ? '账号' : props.location ? <bdi class="truncate max-w-32">{props.location}</bdi> : '本机'}
       </summary>

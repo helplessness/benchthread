@@ -84,6 +84,14 @@ describe('run status text', () => {
     })).toBe('上下文压缩完成（104K → 31K，节省 73K tokens），继续思考中');
   });
 
+  it('explains exhausted summary output without exposing provider details', () => {
+    const failure = {status: 'failed', reason: 'summary_length', error: 'private response'};
+    expect(contextCompactionStatusText(failure)).toContain('自动重试一次后仍不完整');
+    expect(contextCompactionStatusText(failure)).not.toContain('private');
+    expect(contextCompactionStatusText({...failure, reason: 'summary_budget'})).toContain('窗口不足');
+    expect(contextCompactionStatusText({...failure, reason: 'invalid_summary'})).toContain('已保留原对话');
+  });
+
   it('distinguishes model waiting from a compaction heartbeat', () => {
     const event = { phase: 'first-item', stalled_for_seconds: 45, last_activity_kind: 'llm_progress:running' };
     expect(streamHeartbeatStatusText(event, false)).toBe('等待主模型响应（已等待 45 秒，最近活动：主模型正在生成回答）');
@@ -104,7 +112,7 @@ describe('run status text', () => {
       .toBe('等待运行进展');
     expect(streamHeartbeatStatusText({ phase: 'first-item' }, false, {
       runningTool: { tool_name: 'mcp_paper-search-mcp_search' },
-    })).toBe('等待文献检索与整理返回');
+    })).toBe('等待检索资料返回');
     expect(streamHeartbeatStatusText({ last_activity_kind: 'tool_runtime_progress:running' }))
       .toBe('等待工具返回（最近活动：工具状态已更新）');
     expect(streamHeartbeatStatusText({ last_activity_kind: 'llm_progress:running' }, false, {
@@ -144,7 +152,8 @@ describe('run status text', () => {
     expect(llmProgressStatusText({
       status: 'running',
       phase: 'final_response',
-    })).toBe('工具结果已就绪，正在生成最终回答');
+    })).toBe('工具已返回结果，正在核对');
+    expect(llmProgressStatusText({status: 'completed', phase: 'final_response'})).toBe('正在处理模型回复');
     expect(llmProgressStatusText({
       status: 'timeout',
       phase: 'final_response',
@@ -164,6 +173,10 @@ describe('run status text', () => {
       '部分验证 61%',
     );
     expect(outcomeVerificationSummary({ verification_status: 'NOT_REQUIRED', confidence: 1 })).toBe('');
+    expect(outcomeVerificationSummary({ validator: 'terminal_fallback', verification_status: 'UNVERIFIED', confidence: .5 }))
+      .toBe('未验证');
+    expect(outcomeVerificationSummary({ validator: 'deterministic', verification_status: 'PARTIAL', confidence: .5 }))
+      .toBe('部分验证 50%');
   });
 
   it('adds a concise evidence-based explanation only when score details exist', () => {
@@ -206,6 +219,12 @@ describe('run status text', () => {
   });
 
   it('shows public process notes without needing raw reasoning text', () => {
+    expect(processNoteStatusText({ phase: 'tool_start', tool_name: 'inspect_file' }))
+      .toBe('我开始运行工具：检查文件');
+    expect(processNoteStatusText({ phase: 'tool_start', tool_name: 'glob' }))
+      .toBe('我开始运行工具：查找文件');
+    expect(processNoteStatusText({ phase: 'tool_start', tool_name: 'grep' }))
+      .toBe('我开始运行工具：搜索文件内容');
     expect(processNoteStatusText({
       kind: 'process_note',
       phase: 'tool_selection',
@@ -215,16 +234,16 @@ describe('run status text', () => {
       kind: 'process_note',
       phase: 'tool_start',
       tool_name: 'paper_literature_search',
-    })).toBe('我开始运行工具：文献检索与整理');
+    })).toBe('我开始运行工具：检索资料');
     expect(processNoteStatusText({
       kind: 'process_note',
       phase: 'tool_progress',
       tool_name: 'paper_library_ingest_pdf',
-    })).toBe('工具 文献检索与整理 仍在运行');
+    })).toBe('工具仍在运行');
     expect(processNoteStatusText({
       kind: 'process_note',
       message: '工具 paper_literature_search 已完成，正在整理结果',
-    })).toBe('工具 文献检索与整理 已完成，正在整理结果');
+    })).toBe('工具 检索资料 已完成，正在整理结果');
   });
 
   it('translates harness timeout errors into actionable status text', () => {

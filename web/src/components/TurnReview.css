@@ -1,0 +1,119 @@
+.turn-review-open {
+  color: var(--tcode-primary-strong);
+  font-size: 13px;
+  font-weight: 550;
+  border: 1px solid var(--tcode-border);
+  border-radius: 10px;
+  padding: 6px 12px;
+}
+.turn-review-open:hover,
+.turn-review button[aria-pressed='true'] {
+  background: var(--tcode-surface-soft);
+}
+.feedback-dialog:has(.turn-review) {
+  width: min(760px, calc(100vw - 24px));
+  overflow-wrap: anywhere;
+}
+.turn-review {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+  font-size: 14px;
+}
+.turn-review h3 {
+  font-weight: 650;
+  margin-block: 6px;
+}
+.turn-review p,
+.turn-review small {
+  color: var(--tcode-text-muted);
+  white-space: pre-wrap;
+}
+.turn-review section {
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--tcode-surface-soft);
+  min-width: 0;
+}
+.turn-review summary {
+  cursor: pointer;
+  padding: 8px;
+}
+.turn-review .tr-row {
+  display: grid;
+  grid-template-columns: minmax(54px, 15%) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  border-top: 1px solid var(--tcode-border);
+  padding: 10px 0;
+}
+.turn-review .tr-row button,
+.turn-review .tr-note button {
+  min-width: 0;
+  min-height: 36px;
+  padding: 4px 10px;
+}
+.turn-review .tr-note {
+  border-top: 1px solid var(--tcode-border);
+  background: var(--tcode-surface);
+  padding: 8px 0;
+}
+.turn-review .tr-note textarea {
+  width: 100%;
+  display: block;
+  margin-block: 6px;
+}
+.turn-review .tr-diff {
+  max-height: 38vh;
+  overflow: auto;
+  font:
+    13px/1.6 ui-monospace,
+    monospace;
+  margin-block: 8px;
+}
+.turn-review .tr-diff button {
+  display: flex;
+  min-height: 24px;
+  border: none;
+  border-radius: 0;
+  text-align: left;
+  width: 100%;
+  font: inherit;
+  padding: 2px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.turn-review .tr-diff button span {
+  flex: 0 0 54px;
+  color: var(--tcode-text-muted);
+}
+.turn-review .tr-diff [data-kind='add'] {
+  background: #38af7026;
+}
+.turn-review .tr-diff [data-kind='remove'] {
+  background: #da584026;
+}
+.turn-review .tr-diff button:hover {
+  outline: 1px solid currentColor;
+  outline-offset: -1px;
+}
+
+.turn-review .tr-totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.turn-review .tr-totals li {
+  background: var(--tcode-surface-soft);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+.turn-review .tr-totals strong {
+  font-variant-numeric: tabular-nums;
+}
+.turn-review .tr-note button + button {
+  margin-inline-start: 6px;
+}

@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import solid from 'vite-plugin-solid';
 import tailwindcss from '@tailwindcss/vite';
@@ -34,11 +35,17 @@ const enforceJavaScriptChunkBudget = (): Plugin => ({
 });
 
 export default defineConfig(({ mode }) => ({
+  worker: { format: 'es' },
   resolve: {
     dedupe: ['@codemirror/state', '@codemirror/view'],
     // Only officePlugin is used from Open File Viewer. Its optional PDF
     // plugin still references two builds. Keep one matching the site's worker.
-    alias: [{ find: /^pdfjs-dist\/legacy\/build\/pdf\.mjs$/, replacement: 'pdfjs-dist/build/pdf.mjs' }],
+    alias: [
+      { find: /^pdfjs-dist\/legacy\/build\/pdf\.mjs$/, replacement: 'pdfjs-dist/build/pdf.mjs' },
+      // emf-converter's optional Node fallback resolves to a native binary on
+      // a clean npm ci. Both browser renderers already use DOM/OffscreenCanvas.
+      { find: /^@napi-rs\/canvas$/, replacement: fileURLToPath(new URL('./src/utils/nodeCanvas.browser.ts', import.meta.url)) },
+    ],
   },
   optimizeDeps: { include: ['@codemirror/state', '@codemirror/view', '@codemirror/autocomplete', '@codemirror/commands', '@codemirror/language', '@codemirror/lang-markdown', '@codemirror/search'] },
   plugins: [
@@ -47,6 +54,9 @@ export default defineConfig(({ mode }) => ({
     enforceJavaScriptChunkBudget(),
   ],
   build: {
+    // HTML favicons and the shared app mark must resolve to the same asset
+    // regardless of which entry Vite processes first.
+    assetsInlineLimit: (file: string) => /[\\/]src[\\/]brand\.svg$/.test(file) ? false : undefined,
     modulePreload: {
       resolveDependencies(_filename, dependencies, context) {
         if (context.hostType !== 'html') return dependencies;
@@ -65,7 +75,7 @@ export default defineConfig(({ mode }) => ({
       },
     },
     rollupOptions: {
-      input: { main: 'index.html', desktop: 'desktop.html', molstar: 'molstar.html' },
+      input: { main: 'index.html', desktop: 'desktop.html', molstar: 'molstar.html', phone: 'phone.html' },
       output: {
         manualChunks(id) {
           const moduleId = id.replace(/\\/g, '/');

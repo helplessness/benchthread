@@ -519,6 +519,13 @@ export function createWorkbench(openTaskBoard?: () => void) {
       if (Date.now() - (checked.get(group.site.binding) || 0) >= 10000) void refresh(group.site.id, true);
     }, 15000);
     window.addEventListener('message', receive);
+    const purged = (event: Event) => {
+      const { site, project, sessions } = (event as CustomEvent<{site: Site; project?: ProjectRef; sessions?: string[]}>).detail;
+      if (!bound(site)) return;
+      if (project) retireDrafts(site, project, sessions);
+      void refresh(site.id, true, true);
+    };
+    window.addEventListener('tcode:site-purge', purged);
     window.addEventListener('tcode:site-connections', update);
     window.addEventListener('online', resume);
     window.addEventListener('focus', resume);
@@ -530,6 +537,7 @@ export function createWorkbench(openTaskBoard?: () => void) {
       updates.forEach(timer => clearTimeout(timer));
       clearInterval(periodic); clearInterval(activeList); clearInterval(timer);
       window.removeEventListener('message', receive);
+      window.removeEventListener('tcode:site-purge', purged);
       window.removeEventListener('tcode:site-connections', update);
       window.removeEventListener('online', resume);
       window.removeEventListener('focus', resume);

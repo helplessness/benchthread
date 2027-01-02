@@ -16,8 +16,27 @@ export interface UploadedFile {
   relativePath?: string;
   filename: string;
   sessionId?: string;
+  uploadSha256?: string;
   artifactRef?: { kind: 'artifact'; artifact_id: string; service_id?: string };
   bundleRef?: { kind: 'artifact_bundle'; bundle_id: string; service_id?: string };
+}
+
+// Use one session-bound upload for the picker, sketch and explicitly chosen
+// project references in a side chat. The site will recheck the returned digest.
+export async function uploadChatFile(file: File, sessionId: string, signal?: AbortSignal): Promise<UploadedFile> {
+  if (!sessionId || file.size > 100 * 1024 * 1024) throw Error('请选择会话和不超过 100 MB 的文件');
+  const form = new FormData();
+  form.append('file', file);
+  const response = await fetch('/api/files/upload?' + new URLSearchParams({session_id:sessionId}),
+    {method:'POST', body:form, signal});
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw Error(String(data.detail || `上传失败 (${response.status})`));
+  if (data.session_id && data.session_id !== sessionId) throw Error('会话已切换，请重新选择文件。');
+  const path = String(data.display_path || data.container_path || data.relative_path || data.path || '').trim();
+  if (!path) throw Error('上传未返回文件路径，请重试');
+  return {file, path, displayPath:path, sessionId, filename:data.filename || file.name, uploadSha256:data.sha256,
+    hostPath:String(data.path || '').trim() || undefined, containerPath:String(data.container_path || '').trim() || undefined,
+    relativePath:String(data.relative_path || '').trim() || undefined};
 }
 
 interface FileUploadProps {
@@ -161,41 +180,13 @@ export default function FileUpload(props: FileUploadProps) {
             sessionStore.setSessionStatus(sessionId, '会话已切换，本次上传附件未加入新会话；请重新选择文件。');
             break;
           }
-          if (file.size > 100 * 1024 * 1024) throw new Error('单文件不能超过 100MB');
           setProgress(`正在上传 ${file.name}`);
-          const formData = new FormData();
-          formData.append('file', file);
-          const params = new URLSearchParams({ session_id: sessionId });
-        
-          const resp = await fetch(`/api/files/upload?${params.toString()}`, {
-            method: 'POST', signal: approved,
-            body: formData,
-          });
-        
-          if (!resp.ok) {
-            const error = await resp.json().catch(() => ({}));
-            throw new Error(String(error.detail || `上传失败 (${resp.status})`));
-          }
-        
-          const data = await resp.json();
-          const responseSessionId: string = String(data.session_id || sessionId || '').trim();
-          if (!targetIsCurrent() || responseSessionId !== sessionId) {
+          const uploaded = await uploadChatFile(file, sessionId, approved);
+          if (!targetIsCurrent()) {
             sessionStore.setSessionStatus(sessionId, '文件已保存；会话已切换，请返回原会话重新选择附件。');
             continue;
           }
-          const displayPath = String(
-            data.display_path || data.container_path || data.relative_path || data.path || '',
-          ).trim();
-          uploadedFiles.push({
-            file,
-            path: displayPath,
-            displayPath,
-            hostPath: String(data.path || '').trim() || undefined,
-            containerPath: String(data.container_path || '').trim() || undefined,
-            relativePath: String(data.relative_path || '').trim() || undefined,
-            filename: data.filename,
-            sessionId: responseSessionId,
-          });
+          uploadedFiles.push(uploaded);
         } catch (error) {
           failed.push({ file, error: error instanceof Error ? error.message : '网络错误，请重试' });
         }
@@ -203,8 +194,7 @@ export default function FileUpload(props: FileUploadProps) {
       
       // Notify parent component with uploaded file info
       if (!approved?.aborted && uploadedFiles.length && composerIdentity() === identity && targetIsCurrent()) {
-        if (props.sitePreview || station.enabled()) props.onUpload?.(uploadedFiles, failed.length);
-        else props.onUpload?.(uploadedFiles);
+        props.onUpload?.(uploadedFiles, failed.length);
       }
       setProgress(uploadedFiles.length ? `已添加 ${uploadedFiles.length} 个附件` : '');
     } catch (e) {

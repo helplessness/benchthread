@@ -1,4 +1,6 @@
 import { workspaceStorage, namedSite, siteScope, installedOwner, siteName, tellShell } from '../siteSession';
+import { rowReader } from '../api/rowSync';
+import { createSnooze } from './sessionSnooze';
 import { toolDisplayLabel } from '../utils/userFacingLabels';
 import FeedbackDialog, { confirmAction, showFeedback } from './FeedbackDialog';
 import { siteWorkspacePurge } from '../api/workdirs';
@@ -9,6 +11,7 @@ import { useClientPlatform } from '../clientPlatform';
 import { SessionSources, type StationRow, type SessionCommand, type StationCommand } from './sessionSources';
 import { For, Show, useContext, createSignal, createEffect, createMemo, on, onMount, onCleanup } from 'solid-js';
 import { Portal } from 'solid-js/web';
+import { isPhoneWeb, mobileBack } from '../mobile/browserLayout';
 import { sessionStore, type Session } from '../stores/session';
 import { composerDrafts, composerIdentity } from '../stores/composer';
 import { sessionFromSummary, sessionTimestamp as normalizeTimestampMs, type SessionNavigator } from '../stores/sessionNavigation';
@@ -44,7 +47,7 @@ import {
   pendingQuestionSessions, sessionAttention, sessionWorkspaceId, type RuntimeNotice,
 } from '../utils/sessionRuntimeNotices';
 import { preferenceKeys, readPreference } from '../utils/userPreferences';
-import UsageDetailModal from './UsageDetailModal';
+import UsageDetailModal, { formatUsageTokens } from './UsageDetailModal';
 import { reorderSessions, sessionDragSort, stationSort } from '../utils/sessionReorder';
 import {
   activityLabels, folderCommand, siteFolderPreferences, type FolderOperation, parseWorkspaceList, sessionActivity, sessionIsRunning, sessionWorkspaceKey, sidebarRuntime,
@@ -84,6 +87,7 @@ interface SessionListProps {
   workdirs: () => WorkdirItem[];
   refreshDirectory: () => Promise<WorkdirItem[]>;
   reviewNotices: RuntimeNotice[];
+  onFindings?: (snapshot?: import('../api/sessions').FindingSummary) => void;
   onOpenReview: (notice: RuntimeNotice) => void;
   onOpenInteraction: (sessionId: string, kind: 'permission' | 'question') => void;
   embedded?: boolean;
@@ -126,7 +130,7 @@ export default function SessionList(props: SessionListProps) {
   let searchInput!: HTMLInputElement;
   let searchButton!: HTMLButtonElement;
   const closeSessionSearch = () => { setSessionSearch(''); setSearchOpen(false); searchButton.focus(); };
-  const [sessionFilter, setSessionFilter] = createSignal<'all' | 'active' | 'attention' | 'completed'>('all');
+  const [sessionFilter, setSessionFilter] = createSignal<'all' | 'active' | 'attention' | 'completed' | 'later'>('all');
   const filtering = () => Boolean(sessionSearch().trim()) || sessionFilter() !== 'all';
   const [pinnedSessions, setPinnedSessions] = createSignal<string[]>(
     (() => { try { const value = JSON.parse(workspaceStorage().getItem('tcode.pinned-sessions') || '[]'); return Array.isArray(value) ? value.map(String) : []; } catch { return []; } })(),
@@ -210,13 +214,19 @@ export default function SessionList(props: SessionListProps) {
     }
   };
 
+  const sidebarReader = namedSite ? undefined : rowReader('sessions');
   let sidebarListRequest = 0;
   let archiveCountsRevision = 0;
   const getSidebarSessions = async () => {
     const revision = ++sidebarListRequest;
-    const result = await getSessionList({ includeArchiveCounts: true });
-    if (disposed || revision <= archiveCountsRevision) return;
+    const owner = composerIdentity();
+    const result = await getSessionList({ includeArchiveCounts: true, reader:sidebarReader }).catch(error => {
+      if (!disposed && owner === composerIdentity() && revision === sidebarListRequest) props.onFindings?.();
+      throw error;
+    });
+    if (disposed || owner !== composerIdentity() || revision <= archiveCountsRevision) return;
     archiveCountsRevision = revision;
+    props.onFindings?.(result.findings);
     setArchiveCounts(new Map(Object.entries(result.archiveCounts)));
     return result.sessions;
   };
@@ -299,6 +309,8 @@ export default function SessionList(props: SessionListProps) {
     };
     // The installed page already has an outer multi-site list and a verified
     // selection. A second hidden list must never pick a different session.
+    window.addEventListener('tcode-finding-review-changed', scheduleSummaryRefresh);
+    onCleanup(() => window.removeEventListener('tcode-finding-review-changed', scheduleSummaryRefresh));
     if (installedOwner) {
       // Backfill once for secondary actions (history, search and deletion).
       // The navigation target already has a verified detail. Refresh only
@@ -391,6 +403,9 @@ export default function SessionList(props: SessionListProps) {
   const workspaceMutationActive = () => Boolean(
     creatingSession() || savingFolder() || deletingWorkdirName() || purgingWorkdirName() || restoringWorkdirName(),
   );
+  mobileBack(showWorkdirModal, () => {
+    if (!workspaceMutationActive()) setShowWorkdirModal(false);
+  });
   const pendingWorkdir = () => newWorkdirName().trim();
   const selectedRow = () => pendingWorkdir() ? '' : selectedWorkdirName();
   const chooseWorkdir = (name: string) => {
@@ -409,6 +424,15 @@ export default function SessionList(props: SessionListProps) {
     const deleted = await getDeletedWorkdirs();
     if (!disposed && trashRequest === current && owner === siteScope()) setDeletedWorkdirs(deleted);
   };
+  onMount(() => {
+    const reconcile = (event: Event) => {
+      const item = (event as CustomEvent<DeletedWorkdirItem>).detail;
+      if (item?.generation && item.status === 'deleted') props.forgetWorkspace(item.workspace_id, item.generation);
+      void refreshDeleted().catch(() => undefined);
+    };
+    window.addEventListener('tcode:storage-purge', reconcile);
+    onCleanup(() => window.removeEventListener('tcode:storage-purge', reconcile));
+  });
   const refreshWorkdirs = async () => {
     const [items] = await Promise.all([props.refreshDirectory(), refreshDeleted()]);
     return items;
@@ -603,7 +627,7 @@ export default function SessionList(props: SessionListProps) {
   const handleSelectSession = async (sessionId: string) => {
     sources?.onLocal();
     const opened = await props.navigation.open(sessionId);
-    if (!disposed && opened && window.innerWidth < 1024) props.onSelect?.();
+    if (!disposed && opened && (window.innerWidth < 1024 || isPhoneWeb())) props.onSelect?.();
     return opened;
   };
 
@@ -863,6 +887,18 @@ export default function SessionList(props: SessionListProps) {
   };
 
   const running = (session: Session) => sessionIsRunning(session, rowRuntime(session));
+  const snooze = createSnooze(orderKey + ':later', sessionStore.sessions, running, attention,
+    () => setSortAnnouncement('暂缓状态仅在本次打开时有效'));
+  const laterCount = createMemo(() => sessionStore.sessions().filter(s=>!s.is_archived && snooze.get(s.session_id)).length);
+  const deferSession = (id:string, hours:number|'attention'|'tomorrow', finish=false) => {
+    setContextMenu(null);
+    if (!snooze.change(id,typeof hours==='number'?hours*3600000:hours,finish)) {
+      setSortAnnouncement('这项任务需要处理，已保留显示');
+      return;
+    }
+    setSortAnnouncement(hours ? '已移至稍后查看，任务继续运行' : '已恢复显示');
+    if (!hours && !laterCount()) setSessionFilter('all');
+  };
   // The status filter can hide a running sibling. A folded folder still represents the whole workspace.
   const activityByWorkspace = createMemo(() => grouped() && workspacePreferences().collapsed.length && !sessionSearch().trim()
     ? workspaceActivity(orderedSessions(), running, pendingAction) : undefined);
@@ -873,7 +909,8 @@ export default function SessionList(props: SessionListProps) {
     return orderedSessions().filter(session => {
       if (session.is_archived) return false;
       if (query && ![session.title, props.workspaceLabel?.(session.workspace_id || session.workdir_name || ''), session.workdir_name, session.workdir, workspacePreferences().names[sessionWorkspaceKey(session)]].some(value => String(value || '').toLocaleLowerCase().includes(query))) return false;
-      if (filter === 'all') return true;
+      if (filter === 'later') return !!snooze.get(session.session_id);
+      if (filter === 'all') return !!query || !snooze.get(session.session_id);
       if (filter === 'active') return running(session);
       const outcome = taskRuntimeSessionOutcomeBadge(session.task_runtime, session.goal_terminal_status, session.goal_status);
       const completed = outcome?.status === 'completed' || (!outcome && !session.goal_terminal_status && !session.goal_status
@@ -1044,7 +1081,7 @@ export default function SessionList(props: SessionListProps) {
               </svg>
             </div>
             <div>
-              <div class="text-lg font-bold tracking-tight text-[#f7fafc]">Tcode 助手</div>
+              <div class="text-lg font-bold tracking-tight text-[#f7fafc]">BenchThread 助手</div>
               <div class="text-[10px] uppercase tracking-[0.28em] text-[#7f8b93]">编排指挥中心</div>
             </div>
           </div>
@@ -1128,8 +1165,8 @@ export default function SessionList(props: SessionListProps) {
             <input ref={searchInput} type="search" value={sessionSearch()} onInput={event=>setSessionSearch(event.currentTarget.value)} placeholder="任务或工作区" aria-label="搜索任务" tabIndex={searchOpen() ? 0 : -1} disabled={!searchOpen()} />
             <button type="button" class="session-search-close" aria-label="清除并收起搜索" data-hint="" tabIndex={searchOpen() ? 0 : -1} disabled={!searchOpen()} onClick={closeSessionSearch}>×</button>
           </div>
-          <select value={sessionFilter()} onChange={event=>setSessionFilter(event.currentTarget.value as 'all' | 'active' | 'attention' | 'completed')} aria-label="筛选任务状态">
-            <option value="all">全部状态</option><option value="active">运行中</option><option value="attention">待处理</option><option value="completed">已完成</option>
+          <select value={sessionFilter()} onChange={event=>setSessionFilter(event.currentTarget.value as ReturnType<typeof sessionFilter>)} aria-label="筛选任务状态">
+            <option value="all">全部状态</option><option value="active">运行中</option><option value="attention">待处理</option><option value="completed">已完成</option><option value="later">稍后查看 ({laterCount()})</option>
           </select>
         </div>
       </div>
@@ -1212,6 +1249,9 @@ export default function SessionList(props: SessionListProps) {
                 const runtimeLabel = createMemo(() => {
                   const state = rowActivity();
                   if (state && state !== 'running' && state !== 'unread') return activityLabels[state].session;
+                  const later = snooze.get(session().session_id);
+                  if (later?.until===null) return '需要我时恢复';
+                  if (later) return (later.wakeOnFinish ? '完成或 ' : '') + new Date(later.until).toLocaleString([], {month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'}) + ' 恢复';
                   if (sessionFilter() === 'attention') return attention(session())?.label || outcomeBadge()?.label || '';
                   const runtimeStatus = String(runtime().status || '');
                   if (runtime().permissionRequest) return '等待权限';
@@ -1278,7 +1318,7 @@ export default function SessionList(props: SessionListProps) {
             purge={item => void handlePurgeWorkdir(item.workspace_id)}/>
         </Show>
         </Show>
-        {sources?.stations(sessionSearch, sessionFilter, stationRow, grouped)}
+        {sessionFilter() !== 'later' && sources?.stations(sessionSearch, () => sessionFilter() as import('./sessionSources').SessionFilter, stationRow, grouped)}
       </div>
 
       <Show when={contextMenu()} keyed>{menu =>
@@ -1319,6 +1359,16 @@ export default function SessionList(props: SessionListProps) {
           </Show>
           <Show when={!menu.isResearch && !menu.researchId}>
             <button role="menuitem" onClick={()=>menuAction(menu,'research')}>查看研究课题与候选</button>
+          </Show>
+          <Show when={!menu.station}>
+            <Show when={snooze.get(menu.sessionId)} fallback={<>
+              <button role="menuitem" onClick={()=>deferSession(menu.sessionId,1)}>稍后查看 · 1 小时</button>
+              <button role="menuitem" onClick={()=>deferSession(menu.sessionId,'tomorrow')}>明早 9 点恢复</button>
+              <button role="menuitem" onClick={()=>deferSession(menu.sessionId,24,true)}>完成时恢复 · 最长 24 小时</button>
+              <button role="menuitem" onClick={()=>deferSession(menu.sessionId,'attention')}>异常或需要我时恢复</button>
+            </>}>
+              <button role="menuitem" onClick={()=>deferSession(menu.sessionId,0)}>恢复显示</button>
+            </Show>
           </Show>
           <button role="menuitem" disabled={menu.station?.running} onClick={()=>menuAction(menu,'archive')}>归档</button>
           <button role="menuitem" class="danger" disabled={menu.station ? menu.station.running : Boolean(deletingSessionIds()[menu.sessionId])}
@@ -1378,7 +1428,7 @@ export default function SessionList(props: SessionListProps) {
               title="查看每个 session 与 agent 的 token 用量"
             >
               <span class="text-[#7f8b93]">累计令牌</span>
-              <span class="font-mono text-[#7ee787]" title={sessionStore.usageStats().totalTokens.toLocaleString()}>{(sessionStore.usageStats().totalTokens / 1e8).toFixed(4)} 亿</span>
+              <span class="font-mono text-[#7ee787]" title={sessionStore.usageStats().totalTokens.toLocaleString()}>{formatUsageTokens(sessionStore.usageStats().totalTokens)}</span>
             </button>
             <button
               type="button"
@@ -1387,7 +1437,7 @@ export default function SessionList(props: SessionListProps) {
               title="查看输入/输出 token 明细"
             >
               <span class="text-[#7f8b93]">输入 / 输出</span>
-              <span class="font-mono" title={`${sessionStore.usageStats().promptTokens.toLocaleString()} / ${sessionStore.usageStats().completionTokens.toLocaleString()}`}>{(sessionStore.usageStats().promptTokens / 1e8).toFixed(4)} / {(sessionStore.usageStats().completionTokens / 1e8).toFixed(4)} 亿</span>
+              <span class="font-mono" title={`${sessionStore.usageStats().promptTokens.toLocaleString()} / ${sessionStore.usageStats().completionTokens.toLocaleString()}`}>{formatUsageTokens(sessionStore.usageStats().promptTokens)} / {formatUsageTokens(sessionStore.usageStats().completionTokens)}</span>
             </button>
           </div>
         </div>
@@ -1429,8 +1479,8 @@ export default function SessionList(props: SessionListProps) {
           }
         }}/>}
       </Show>
-      <Show when={showWorkdirModal()}>
-        <div class="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+      <Show when={showWorkdirModal()}><Portal>
+        <div class="task-create-overlay fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
           <div role="dialog" aria-labelledby="new-task-heading" class="task-create-panel flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border shadow-2xl">
             <div class="flex items-center justify-between border-b border-[#2a3136] px-5 py-4">
               <div>
@@ -1614,7 +1664,7 @@ export default function SessionList(props: SessionListProps) {
             </div>
           </div>
         </div>
-      </Show>
+      </Portal></Show>
 
       <Show when={batchOpen()}>
         <WorkspaceBatchDialog active={workdirs()} deleted={deletedWorkdirs()} onClose={() => setBatchOpen(false)}

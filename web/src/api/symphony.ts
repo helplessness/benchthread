@@ -57,6 +57,7 @@ export type SymphonyLocalIssue = {
   description?: string;
   state?: string;
   tracker_status?: string;
+  queue_warning?: 'local_executor_not_configured' | 'web_bridge_unavailable';
   labels?: string[];
   created_at?: string;
   updated_at?: string;

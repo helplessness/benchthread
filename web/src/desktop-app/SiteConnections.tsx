@@ -2,13 +2,15 @@ import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { desktop } from './bridge';
 import { confirmAction } from '../components/FeedbackDialog';
+import { accountBusy, benchAccount, membership, officialName, officialStatus, openBenchAccount, refreshAccount } from './benchThread';
+import { resourceReason } from '../api/resourceCatalog';
 import '../components/SiteAccount.css';
 
 export type Connection = {
   id: string; name: string; origin: string; registration: 'invite' | 'admin'; alias: string;
   status: 'authorizing' | 'offline' | 'online' | 'reauth' | 'review' | 'checking';
   validUntil?: number; retryable?: boolean;
-  instance?: string; binding?: string; subject?: { email: string; tenant: string; userId?: string }; remember: boolean; warning: boolean; official: boolean;
+  instance?: string; binding?: string; subject?: { email: string; tenant: string; userId?: string }; remember: boolean; warning: boolean; official: boolean; cloud?: boolean;
 };
 export type SiteAction = {
   action: 'list' | 'discover' | 'cancel' | 'save' | 'login' | 'logout' | 'remove' | 'check' | 'workspace' | 'alias' | 'browser' | 'mount' | 'release';
@@ -27,6 +29,9 @@ const warning = '本机已退出，服务器撤销未确认。请登录该站点
 // Site results contain display data only. Keep an open dialog in sync with
 // the main process when a device has been revoked in another browser.
 const [checked, setChecked] = createSignal<SiteResult>();
+
+export const connectedSites = () => checked()?.sites ?? [];
+export const hasOfficialSite = () => !!checked()?.official || connectedSites().some(site => site.official);
 
 export function knownSite(id: string, origin: string) {
   return checked()?.sites.find(item => item.id === id && item.origin === origin);
@@ -173,6 +178,33 @@ export default function SiteConnections(props: { origin?: string; onClose: () =>
       <button type="button" onClick={close} disabled={!target() && busy()}>{target() ? '取消' : '关闭'}</button>
     </header>
     <Show when={target()} keyed fallback={<>
+      <Show when={benchAccount().configured}>
+        <article aria-label="官方服务连接状态" class="site-block bt-official">
+          <div class="site-row">
+            <strong>{officialName()}</strong>
+            <span class="site-status" data-active={officialStatus() === '已连接'}>{officialStatus()}</span>
+          </div>
+          <Show when={membership()} fallback={<p>{benchAccount().error || benchAccount().notice ||
+            (benchAccount().offline ? '暂时无法验证账号和站点连接。' : '登录后自动连接已授权的服务。')}</p>}>{member => <>
+            <For each={member().resources} fallback={<p>暂未开通服务</p>}>{item =>
+              <div class="site-row"><span>{item.name}</span>
+                <span>{item.available ? item.kind === 'model' ? '可在对话中选择' : '已连接计算权益' : resourceReason(item.reason)}</span>
+              </div>}
+            </For>
+            <p class="site-subtle">{member().cloud
+              ? '在官方云端新建的项目和任务保存在云端。本机项目不会自动上传。'
+              : '会话和文件保留在本机。使用服务器工作区或提交计算任务需要单独授权。'}</p>
+          </>}</Show>
+          <div class="site-row">
+            <Show when={membership() || benchAccount().offline}>
+              <button type="button" disabled={accountBusy()} onClick={() => void refreshAccount()}>重新检查连接</button>
+            </Show>
+            <button type="button" disabled={accountBusy()} onClick={() => { close(); openBenchAccount(); }}>
+              {membership() ? '查看账号与权益' : '登录 BenchThread'}
+            </button>
+          </div>
+        </article>
+      </Show>
       <form class="site-row site-add" onSubmit={e => {
         e.preventDefault();
         if (!busy()) void act({ action: 'discover', origin: url() });
@@ -185,9 +217,9 @@ export default function SiteConnections(props: { origin?: string; onClose: () =>
         <p class="site-subtle">登录后，服务器项目会出现在侧栏。本机文件不会自动上传。</p>
       </Show>
       <Show when={data()?.official && !data()?.sites.some(s => s.official)}>
-        <button disabled={busy()} onClick={() => void act({ action: 'discover', origin: data()?.official })}>连接官方站点</button>
+        <button disabled={busy()} onClick={() => void act({ action: 'discover', origin: data()?.official })}>连接官方工作区</button>
       </Show>
-      <For each={data()?.sites}>{item => <article class="site-block">
+      <For each={data()?.sites.filter(s => !s.cloud)}>{item => <article class="site-block">
         <div class="site-row">
           <strong>{item.alias || item.name} · {item.official ? '官方' : '自建'}</strong>
           <span class="site-status" data-active={item.status === 'online'}>{statuses[item.status]}</span>

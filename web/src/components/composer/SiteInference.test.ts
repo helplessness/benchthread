@@ -1,17 +1,49 @@
 import { expect, it } from 'vitest';
 import { selectedPixels } from './SiteImageSelection';
-import { directText, receiptSummary, siteNotice, textConsentKey } from './SiteInference';
+import { deliveryText, directText, receiptSummary, siteAttachmentError, siteNotice, textConsentKey } from './SiteInference';
 
 type Context = Parameters<typeof textConsentKey>[0];
 type View = Parameters<typeof textConsentKey>[1];
 const draft = (text: string): Context => ({ text, message: text, request_id: 'request', files: [], allowReports: true });
+it('checks the receiving model before approving a side file or a PNG selection', () => {
+  const file = (name: string): Context['files'][number] => ({ id:name, path:'/workspace/upload/' + name, name, mode:'path' });
+  const png = file('one.PNG'), txt = file('notes.txt');
+  expect(siteAttachmentError(['text'], [txt])).toBeUndefined();
+  expect(siteAttachmentError(['text'], [png])).toContain('当前模型不支持图片');
+  expect(siteAttachmentError(['text','png'], [file('two.jpg')])).toContain('PNG');
+  expect(siteAttachmentError(['text','png'], [png, file('two.png')])).toContain('一张');
+  expect(siteAttachmentError(['text','png'], [txt, png])).toBeUndefined();
+  expect(siteAttachmentError(['text'], Array(5).fill(txt))).toContain('4');
+});
 const preview = (text: string): View => ({
   approval: { rid: 'unique-per-turn', proof: 'single-use' },
   target: { ref: 'site:first', id: 'chat', version: 'one', name: 'chat', label: 'lab',
     account: 'staff@example.test', tenant: 't', site: 's', origin: 'https://lab.test', recipient: 'lab',
     inputs: ['text'], official: false, tools: true },
-  messages: [{ role: 'system', content: 'local chat' }, { role: 'user', content: text }],
-  history: {}, tools: [{ name: 'write', description: 'new report' }],
+  messages: [{ role: 'user', content: text }],
+  history: {}, history_count: 0, template: 'a'.repeat(64),
+});
+
+it('names the model and distinguishes direct text from individual review and file consent', () => {
+  const target = { ...preview('hello').target, official: true, name: 'DeepSeek V4.1 Flash', recipient: 'OpenCode Go' };
+  expect(deliveryText(target, true)).toContain('直接发送给 DeepSeek V4.1 Flash');
+  expect(deliveryText(target, false)).toContain('发送给 DeepSeek V4.1 Flash 前，都会请你确认');
+  for (const direct of [false, true]) {
+    expect(deliveryText(target, direct)).toContain('发送文件或图片前，需要单独确认');
+    expect(deliveryText(target, direct)).not.toMatch(/OpenCode|https:|@/);
+  }
+});
+
+it('uses the selected authorized model on Enter while keeping files and changed processors out', () => {
+  const v = preview('hi');
+  v.target.official = true;
+  v.approval.full_access = false;
+  const choice = { selected: v.target, epoch: 'now' };
+  expect(directText(draft('hi'), v, choice, false)).toBe(false);
+  v.target.catalog = { label:'Chat', ref:'approved', product:'chat', version:1, revision:1, payer:'个人', expires_at:123 };
+  expect(directText(draft('hi'), v, choice, false)).toBe(true);
+  expect(directText(draft('hi'), { ...v, target:{ ...v.target, recipient:'other' } }, choice, false)).toBe(false);
+  expect(directText({ ...draft('hi'), files:[{} as Context['files'][number]] }, v, choice, false)).toBe(false);
 });
 
 it('only the fresh user text varies and the preference holds no message or proof', () => {
@@ -32,18 +64,18 @@ it('never skips review of a different receiver, operation, epoch, or template', 
   }
   expect(textConsentKey(draft1, view, 'new-epoch')).not.toBe(key);
   expect(textConsentKey({ ...draft1, allowReports: false }, view, 'epoch')).not.toBe(key);
-  expect(textConsentKey(draft1, { ...view, tools: [] }, 'epoch')).not.toBe(key);
-  view.messages[0].content += ' changed';
-  expect(textConsentKey(draft1, view, 'epoch')).not.toBe(key);
+  expect(textConsentKey(draft1, { ...view, template: 'b'.repeat(64) }, 'epoch')).not.toBe(key);
+  expect(textConsentKey(draft1, { ...view, template: '' }, 'epoch')).toBeUndefined();
+  expect(textConsentKey(draft1, { ...view, history_count: 1 }, 'epoch')).toBeUndefined();
 });
 
 it('files, images, history, tool output or any mismatch require separate review', () => {
   const d = draft('hello'), v = preview('hello');
-  const [sys, user] = v.messages;
+  const [user] = v.messages;
   expect(textConsentKey({ ...d, files: [{} as Context['files'][number]] }, v, 'epoch')).toBeUndefined();
   expect(textConsentKey({ ...d, message: 'changed' }, v, 'epoch')).toBeUndefined();
-  for (const messages of [[sys, { ...user, image: 'pixels' }], [sys, user, user],
-    [sys, { ...user, role: 'tool' }], [sys, { ...user, content: 'different' }], []]) {
+  for (const messages of [[{ ...user, image: 'pixels' }], [user, user], [{ ...user, role: 'system' }],
+    [{ ...user, role: 'tool' }], [{ ...user, content: 'different' }], []]) {
     expect(textConsentKey(d, { ...v, messages }, 'epoch')).toBeUndefined();
   }
 });
@@ -86,7 +118,7 @@ it('full access follows the selected recipient and applies to newly typed text a
   expect(directText(d, { ...v, approval: { ...v.approval, full_access: false } }, choice, true)).toBe(false);
   expect(directText(d, { ...v, target: { ...v.target, account: 'different' } }, choice, true)).toBe(false);
   expect(directText({ ...d, files: [{} as Context['files'][number]] }, v, choice, true)).toBe(false);
-  expect(directText(d, { ...v, messages: [...v.messages, v.messages[1]] }, choice, true)).toBe(false);
+  expect(directText(d, { ...v, messages: [...v.messages, v.messages[0]] }, choice, true)).toBe(false);
   expect(directText({ ...d, message: 'with implicit context' }, v, choice, true)).toBe(false);
   v.approval.full_access = false;
   const grant = { key: textConsentKey(d, v, choice.epoch)!, reports: true };

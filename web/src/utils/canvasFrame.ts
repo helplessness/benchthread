@@ -2,6 +2,17 @@ import DOMPurify from 'dompurify';
 import type { CanvasExplosion } from '../api/canvas';
 import { explosionPortion } from './canvasAnimation';
 
+// Accept only the numeric geometry of the validated SVG's root. Tall processes
+// need more room than the default landscape frame, including after a reload.
+export function portraitRatio(source: string): string | undefined {
+  const viewBox = /^<svg\b[^>]*?\bviewBox="([^"]+)"/.exec(source)?.[1];
+  if (!viewBox) return;
+  const values = viewBox.trim().split(/[\s,]+/).map(Number);
+  const [, , width, height] = values;
+  if (values.length !== 4 || !values.every(Number.isFinite) || width <= 0 || height <= width) return;
+  return `${width} / ${height}`;
+}
+
 // The only executable code in this frame is this fixed host-owned selection
 // and motion bridge. Source SVG is sanitized again and has no active content privileges.
 export function canvasFrame(source: string, partIds: string[], nonce: string, style: 'clay' | 'manual' = 'clay', partLabels: Record<string, string> = {}, explosions: Record<string, CanvasExplosion> = {}, isometric = false): string {

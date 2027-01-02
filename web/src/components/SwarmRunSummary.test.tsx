@@ -75,7 +75,7 @@ describe('actual swarm execution summary', () => {
       participant_count: 2, successful_count: 2, status: 'completed',
     } });
     const html = renderToString(() => <SwarmRunSummary metadata={tool?.metadata} />).replace(/<!--[\s\S]*?-->/g, '');
-    expect(html).toContain('Swarms 设计分工 · TCode 蜂群按权限执行');
+    expect(html).toContain('Swarms 设计分工 · BenchThread 蜂群按权限执行');
     expect(html).toContain('蜂群实际参与：2 个成员');
     expect(html).not.toContain('已回退');
     expect(html).not.toContain('→');

@@ -1,0 +1,189 @@
+/* The handset attribute belongs to the standalone Web app. It is never set by either desktop frame. */
+html.studio-theme[data-phone-web] {
+  --mobile-pad-start: max(12px, env(safe-area-inset-left));
+  --mobile-pad-end: max(12px, env(safe-area-inset-right));
+}
+html.studio-theme[data-phone-web] .studio-shell {
+  position: fixed; inset: var(--phone-top, 0) 0 auto; height: var(--phone-height, 100dvh);
+  display: flex; flex-direction: column; flex-wrap: nowrap; width: 100%; min-width: 0; min-height: 0;
+  overflow: hidden; padding: env(safe-area-inset-top) 0 0; isolation: isolate;
+}
+html.studio-theme[data-phone-web] .studio-shell :is(button,summary) { -webkit-tap-highlight-color: transparent; touch-action: manipulation }
+html.studio-theme[data-phone-web] .studio-shell :is(button,summary):active { opacity: .74 }
+html.studio-theme[data-phone-web] .studio-shell > [hidden],
+html.studio-theme[data-phone-web] .studio-shell :is(.studio-divider,.studio-sidebar-split,.studio-work-tabs),
+html.studio-theme[data-phone-web=chat] .studio-shell .studio-topbar { display: none !important }
+html.studio-theme[data-phone-web] .studio-shell :is(.studio-work,.studio-context,.studio-explorer) {
+  position: relative; inset: auto; width: 100%; min-width: 0; min-height: 0; flex: 1 1 0; height: auto; max-height: none;
+  transform: none; padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right);
+}
+html.studio-theme[data-phone-web] .studio-shell .studio-work { overflow: hidden; display: flex; flex-direction: column }
+html.studio-theme[data-phone-web] .studio-shell #studio-main { position: relative; flex: 1; min-height: 0; width: 100%; height: auto }
+html.studio-theme[data-phone-web] .studio-shell .mobile-head {
+  flex: none; display: grid; align-items: center; grid-template-columns: 44px minmax(0,1fr) 44px;
+  padding: 7px max(6px, env(safe-area-inset-right)) 7px max(6px, env(safe-area-inset-left));
+  gap: 6px; background: var(--bench-bg); color: var(--bench-text); border-bottom: 1px solid var(--bench-line);
+}
+.mobile-head button { display: grid; justify-items: center; align-content: center; min-height: 44px; color: inherit; min-width: 0 }
+.mobile-head button.mobile-heading { justify-items: start; text-align: left }
+.mobile-head :is(strong,small) { display: block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.mobile-head strong { font-size: 16px; line-height: 1.48; font-weight: 630 }
+.mobile-head small { font-size: 12px; line-height: 1.6; color: var(--bench-muted) }
+html.studio-theme[data-phone-web] .studio-shell .studio-rail {
+  display: flex; width: 100%; height: auto; min-height: 52px; flex: none; flex-direction: row; gap: 8px;
+  padding: 4px var(--mobile-pad-end) 4px var(--mobile-pad-start); justify-content: space-between; overflow-x: auto;
+}
+html.studio-theme[data-phone-web] .studio-shell .studio-rail button { min-height: 44px; min-width: 44px; padding: 2px 6px }
+html.studio-theme[data-phone-web] .studio-shell .studio-explorer {
+  display: flex; flex-direction: column; overflow: auto; overscroll-behavior: contain; padding-bottom: env(safe-area-inset-bottom);
+}
+html.studio-theme[data-phone-web] .studio-shell .studio-explorer>header { height: auto; min-height: 56px }
+html.studio-theme[data-phone-web] .studio-shell .studio-explorer>header>button { min-height: 44px }
+html.studio-theme[data-phone-web] .studio-shell .studio-resource-nav {
+  min-height: 0; max-height: none; flex: none; overflow: visible; border-bottom: 1px solid var(--bench-line);
+}
+html.studio-theme[data-phone-web] .studio-shell .studio-resource-nav summary { min-height: 44px }
+html.studio-theme[data-phone-web] .studio-shell .studio-sessions,
+html.studio-theme[data-phone-web] .studio-shell .studio-sessions :is([data-embedded=true],.session-list-scroll) {
+  flex: 1 0 auto; min-height: auto; height: auto; display: flex; flex-direction: column; overflow: visible;
+}
+html.studio-theme[data-phone-web] .studio-shell .studio-sessions [data-embedded=true] { position: relative }
+html.studio-theme[data-phone-web] .studio-shell .studio-context { padding-bottom: env(safe-area-inset-bottom) }
+html.studio-theme[data-phone-web] .task-create-overlay {
+  inset: var(--phone-top,0px) 0 auto; height: var(--phone-height,100dvh); padding: max(10px, env(safe-area-inset-top))
+    var(--mobile-pad-end) max(10px,env(safe-area-inset-bottom)) var(--mobile-pad-start);
+}
+html.studio-theme[data-phone-web] .task-create-panel { max-height: 100% }
+html.studio-theme[data-phone-web] .task-create-panel>div:first-child>button { flex: none; white-space: nowrap }
+html.studio-theme[data-phone-web] .task-create-panel :is(button,input[type=text]) { min-height: 42px }
+html.studio-theme[data-phone-web] .task-create-panel input[type=text] { font-size: 16px }
+html.studio-theme[data-phone-web] .studio-chat-body>[data-chat-timeline]:has(.studio-welcome) {
+  grid-row: 1; padding-bottom: 0; scroll-padding-bottom: 0;
+}
+html.studio-theme[data-phone-web] .studio-shell .studio-welcome {
+  padding-top: min(15dvh, max(6px,calc((var(--phone-height,100dvh) - 552px) / 2)));
+}
+html.studio-theme[data-phone-keyboard] .studio-welcome :is(p,small,.benchthread-mark) { display: none }
+html.studio-theme[data-phone-keyboard] .studio-welcome .welcome-actions { margin-top: 4px }
+
+/* Preserve the mounted account, activity feed and session controls, including their own listeners. */
+html.studio-theme[data-phone-web] .studio-shell .studio-topbar {
+  position: relative; inset: auto; flex: 1 1 auto; min-height: 0; max-height: none; height: auto;
+  display: flex; flex-flow: column nowrap; align-items: stretch; justify-content: flex-start;
+  overflow: auto; padding: 16px var(--mobile-pad-end) 20px var(--mobile-pad-start); gap: 12px;
+}
+html.studio-theme[data-phone-web] .studio-shell .studio-topbar>.studio-identity,
+html.studio-theme[data-phone-web]:not([data-phone-web=more]) .studio-shell .studio-topbar>.studio-chat-header,
+html.studio-theme[data-phone-web]:not([data-phone-web=me]) .studio-shell .studio-profile,
+html.studio-theme[data-phone-web=me] .studio-shell .studio-tools,
+html.studio-theme[data-phone-web=more] .studio-shell .studio-tools .studio-notices,
+html.studio-theme[data-phone-web=notices] .studio-shell .studio-tools>:not(.studio-notices),
+html.studio-theme[data-phone-web=notices] .studio-shell .studio-notices>summary { display: none !important }
+html.studio-theme[data-phone-web] .studio-topbar :is(.studio-chat-header,.studio-tools,.studio-profile) {
+  position: static; display: flex; flex-wrap: wrap; height: auto; min-height: 44px; flex: none;
+  padding: 0; width: 100%; overflow: visible; gap: 8px; justify-content: flex-start; border: none;
+}
+html.studio-theme[data-phone-web] .studio-shell .studio-profile :is(button,summary),
+html.studio-theme[data-phone-web] .studio-tools :is(button,summary) { min-width: 44px; min-height: 44px }
+html.studio-theme[data-phone-web] .studio-shell .studio-profile { display: grid; grid-template-columns: minmax(0,1fr) }
+html.studio-theme[data-phone-web] .studio-shell .studio-profile>button,
+html.studio-theme[data-phone-web] .studio-shell .studio-topbar .studio-profile .studio-account-menu>summary,
+html.studio-theme[data-phone-web=more] .studio-shell .studio-tools :is(.studio-right-toggle,.studio-inspector-toggle) {
+  font-size: 15px; justify-content: flex-start; gap: 14px; display: flex; align-items: center;
+  width: 100%; padding-inline: 10px; border-radius: 9px; color: var(--bench-text);
+}
+html.studio-theme[data-phone-web=more] .studio-shell .studio-tools .studio-inspector-toggle-wrap { width: 100% }
+html.studio-theme[data-phone-web=more] .studio-shell .studio-tools .desktop-services>summary {
+  display: flex; justify-content: flex-start; gap: 14px; font-size: 15px; padding-inline: 10px; width: auto;
+}
+html.studio-theme[data-phone-web=more] .studio-shell .studio-tools :is(.studio-open-tabs-picker, .desktop-services[open]>div) {
+  position: fixed; left: var(--mobile-pad-start); right: var(--mobile-pad-end); top: calc(var(--phone-top,0px) + 68px + env(safe-area-inset-top));
+  width: auto; max-height: calc(var(--phone-height,100dvh) - 152px - env(safe-area-inset-top)); overflow-y: auto; z-index: 4;
+}
+html.studio-theme[data-phone-web=more] .studio-shell .studio-topbar>.studio-chat-header { order: -1; padding-bottom: 10px; border-bottom: 1px solid var(--bench-line) }
+html.studio-theme[data-phone-web] .studio-shell .studio-profile .studio-account-menu { width: auto }
+html.studio-theme[data-phone-web] .studio-shell .studio-account-menu { position: static }
+html.studio-theme[data-phone-web] .studio-shell .studio-account-popup {
+  position: absolute; left: var(--mobile-pad-start); right: var(--mobile-pad-end); top: 138px;
+  bottom: auto; max-height: none; width: auto; transform: none;
+}
+.mobile-origin { display: flex; gap: 14px; align-items: center; min-height: 60px; border-bottom: 1px solid var(--bench-line); padding-bottom: 14px }
+.mobile-origin small { display: block; overflow-wrap: anywhere; color: var(--bench-muted) }
+html.studio-theme[data-phone-web=notices] .studio-shell .studio-topbar { padding: 0 }
+html.studio-theme[data-phone-web=notices] .studio-shell .studio-topbar :is(.studio-tools,.studio-notices),
+html.studio-theme[data-phone-web=notices] .studio-shell .studio-topbar .studio-notices .studio-notices-menu {
+  position: static; display: flex; flex-direction: column; align-items: stretch; min-height: 0; flex: 1; gap: 0;
+  margin: 0; width: 100%; max-width: none; max-height: none; box-shadow: none; transform: none; border: 0; border-radius: 0;
+  flex-wrap: nowrap; inset: auto;
+}
+html.studio-theme[data-phone-web=notices] .studio-shell .studio-topbar .studio-notices .studio-notices-menu { height: 100%; overflow-y: auto }
+html.studio-theme[data-phone-web] .studio-notices-menu .notice-kinds { flex-wrap: wrap; padding-inline: 8px }
+html.studio-theme[data-phone-web] .studio-notices-menu .notice-close,
+html.studio-theme[data-phone-web] .studio-notices-menu:has(.mobile-no-notices) .notice-kinds { display: none }
+.mobile-no-notices { margin: min(16vh,120px) auto; color: var(--bench-muted); font-size: 15px }
+html.studio-theme[data-phone-web] .studio-shell .mobile-tabs { width: 100%; flex: none; position: relative; z-index: 2 }
+html.studio-theme[data-phone-web] .composer-tools-left button.mobile-options {
+  display: grid; place-items: center; background: transparent; color: var(--bench-muted); border: 0;
+}
+html.studio-theme[data-phone-web] .composer-input-card:not(:has(.mobile-options[aria-expanded=true]))
+  :is(.composer-config-row,button[aria-label=绘制草图]),
+html.studio-theme[data-phone-web] [data-composer] :is(.composer-key-hint,.composer-footer-hint,.composer-resize-row) { display: none }
+html.studio-theme[data-phone-web] .studio-shell [data-composer] .composer-input-card {
+  padding: 7px 10px; border-radius: 18px; box-shadow: 0 3px 12px #0b442014;
+}
+html.studio-theme[data-phone-web] .studio-shell .composer-input-card textarea {
+  font-size: 16px; line-height: 1.55; max-height: min(26dvh,156px); padding: 6px;
+}
+html.studio-theme[data-phone-web] .studio-shell .composer-toolbar { gap: 6px; margin: 0; align-items: center }
+html.studio-theme[data-phone-web] .studio-shell .composer-toolbar button { min-width: 44px; min-height: 44px; touch-action: manipulation }
+html.studio-theme[data-phone-web] .studio-shell .composer-tools-left { gap: 4px }
+html.studio-theme[data-phone-web] .studio-shell [data-composer] .composer-tools-right button[type=submit] { height: 44px }
+html.studio-theme[data-phone-web] .studio-shell [data-composer] .composer-files {
+  max-height: max(52px, min(128px, calc(var(--phone-height,100dvh) * .16)));
+  overflow-y: auto; overscroll-behavior: contain; margin: 0 0 6px;
+}
+html.studio-theme[data-phone-web] .studio-shell [data-composer] .composer-file {
+  padding: 2px 4px 2px 11px; border-radius: 13px; gap: 6px; align-items: center; flex-direction: row;
+}
+html.studio-theme[data-phone-web] .composer-file .flex-wrap { flex-wrap: nowrap }
+html.studio-theme[data-phone-web] .composer-file .flex-wrap>span { display: none }
+html.studio-theme[data-phone-web] .composer-file .flex-wrap>svg { flex: none }
+html.studio-theme[data-phone-web] .composer-file button { min-height: 44px }
+html.studio-theme[data-phone-web] .composer-file>div:last-child button { min-width: 44px }
+html.studio-theme[data-phone-web] .composer-file [title="切换附件传递模式"]::after { content:' ⇄' }
+html.studio-theme[data-phone-web] .composer-file button[aria-label^="移除附件"] { border: 0; background: transparent }
+html.studio-theme[data-phone-web] [data-composer] [aria-label=上传附件][role=region] {
+  max-height: min(44dvh, 360px); overflow: auto; margin: 4px auto; overscroll-behavior: contain;
+}
+html.studio-theme[data-phone-web] .studio-shell [data-composer][data-running=true] .composer-toolbar { flex-wrap: wrap }
+html.studio-theme[data-phone-web] [data-running=true] .composer-tools-left { flex: 0 0 auto }
+html.studio-theme[data-phone-web] [data-running=true] .composer-tools-right { flex: 1 1 175px; justify-content: flex-end }
+html.studio-theme[data-phone-web] [data-running=true] .composer-tools-right button { gap: 4px }
+html.studio-theme[data-phone-web] [data-running=true] .composer-tools-right button>svg { display: none }
+html.studio-theme[data-phone-web] [data-running=true] .composer-tools-right>div { gap: 6px; justify-content: flex-end; width: 100% }
+html.studio-theme[data-phone-web] [data-composer][data-running=true]:has(.mobile-options[aria-expanded=false]) .context-meter { display: none }
+html.studio-theme[data-phone-web] [data-composer][data-running=true] .composer-tools-right>div button {
+  padding-inline: 6px; white-space: nowrap; font-size: 13px;
+}
+html.studio-theme[data-phone-web] .bench-queue-dialog[open] {
+  width: 100vw; height: var(--phone-height,100dvh); max-width: none; max-height: none; border: 0; margin: 0;
+  border-radius: 0; top: var(--phone-top,0); padding: env(safe-area-inset-top) env(safe-area-inset-right)
+  env(safe-area-inset-bottom) env(safe-area-inset-left); background: var(--bench-bg);
+}
+html.studio-theme[data-phone-web] .bench-queue-dialog[open] .bench-queue-content { max-height: 100%; height: 100%; border-radius: 0; overflow-y: auto }
+html.studio-theme[data-phone-web] .bench-queue-dialog .bench-queue-columns { height: auto; grid-template-columns: minmax(0,1fr) }
+html.studio-theme[data-phone-web] .bench-queue-dialog .bench-queue-columns>section>div:last-child { flex: none; overflow: visible }
+html.studio-theme[data-phone-web] .bench-queue-dialog .bench-queue-columns>section[data-empty=true] { display: none }
+html.studio-theme[data-phone-web] .bench-queue-dialog .bench-queue-body { flex: none }
+@media (orientation: landscape) and (max-height:560px) {
+  html.studio-theme[data-phone-web] .studio-shell .mobile-head { padding-block: 0 }
+  html.studio-theme[data-phone-web] .studio-shell .studio-welcome { padding-block: 12px; gap: 6px }
+  html.studio-theme[data-phone-web] .studio-shell .studio-welcome :is(.benchthread-mark,small,p) { display: none }
+  html.studio-theme[data-phone-web] .studio-shell .studio-welcome .welcome-actions { margin: 4px 0 }
+  html.studio-theme[data-phone-web] .studio-shell .studio-welcome button { min-height: 44px }
+  .mobile-head button.mobile-heading { display: flex; align-items: center; gap: 12px; overflow: hidden }
+  html.studio-theme[data-phone-web] .studio-shell .composer-input-card:not(:has(.mobile-options[aria-expanded=true])) {
+    display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center;
+  }
+  html.studio-theme[data-phone-web] .studio-shell [data-running=false] .composer-toolbar { max-width: 42vw }
+}

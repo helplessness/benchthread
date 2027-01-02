@@ -4,12 +4,19 @@ import { isWorkflowModeAgent, usesFixedScheduler } from '../../utils/teamRegistr
 import { agentDisplayLabel, reasoningEffortLabel, reasoningEffortOptions } from './executionLabels';
 import { autoSwarmAvailability, schedulerHelp } from '../../utils/schedulerCapabilities';
 import SchedulerOptions from './SchedulerOptions';
-import { modelDisplayLabel } from './modelSelection';
+import { modelDisplayLabel, isBoundModel } from './modelSelection';
+import { currentGrant } from '../../desktop-app/subscriptionSnapshot';
+import SubscriptionPicker from './SubscriptionPicker';
+import { desktop } from '../../desktop-app/bridge';
+import { namedSite } from '../../siteSession';
+import BenchModelPicker, { type StationGroup } from './BenchModelPicker';
+import { benchAccount } from '../../desktop-app/benchThread';
 import type { ModelOption } from '../../api/catalog';
 
 type RuntimeOption = { runtime_id: string; display_name: string; available: boolean; enabled: boolean; capabilities?: Record<string, unknown> };
 
 type ExecutionSettingsProps = {
+  side?: Pick<import('../MessageInput').SideComposer, 'id' | 'agentName' | 'running' | 'blocked' | 'effort'>;
   goalControlRef?: (element: HTMLDivElement) => void;
   goalMode?: Accessor<boolean>;
   guidingGoal?: Accessor<boolean>;
@@ -29,7 +36,12 @@ type ExecutionSettingsProps = {
     available: Accessor<ModelOption[]>;
     visible: Accessor<ModelOption[]>;
     loading?: Accessor<boolean>;
-    sites?: Accessor<{ label: string; origin: string; models: { ref: string; name: string; id: string; official: boolean }[]; error?: string }[]>;
+    sites?: Accessor<StationGroup[]>;
+    scope?: Accessor<{session_id: string; workspace_id: string} | undefined>;
+    desktopScope?: Accessor<boolean>;
+    onManage?: () => void;
+    onBoundPending?: (busy: boolean) => void;
+    onBoundChanged?: (model: string) => void;
     error: Accessor<string>;
     pending: Accessor<boolean>;
     onChange: (id: string) => Promise<void>;
@@ -42,18 +54,19 @@ type ExecutionSettingsProps = {
 };
 
 // The model selector follows the input card's width, including split panes.
-export function bindModelSlot(details: HTMLDetailsElement) {
+export function bindModelSlot(details: HTMLDetailsElement, direct: Accessor<boolean> = () => false) {
   const pane = details.closest('.composer-input-card');
   let compact: boolean | undefined;
   const observer = new ResizeObserver(([entry]) => {
     const next = entry.contentRect.width <= 420;
-    if (next !== compact) details.open = !next;
+    if (next !== compact) details.open = direct() || !next;
     compact = next;
   });
   if (pane) observer.observe(pane);
   else details.open = true;
+  createEffect(() => { details.open = direct() || !compact; });
   const dismiss = (e: PointerEvent) => {
-    if (compact && details.open && !details.contains(e.target as Node)) details.open = false;
+    if (compact && !direct() && details.open && !details.contains(e.target as Node)) details.open = false;
   };
   document.addEventListener('pointerdown', dismiss);
   onCleanup(() => {
@@ -63,16 +76,36 @@ export function bindModelSlot(details: HTMLDetailsElement) {
 }
 
 export default function ExecutionSettings(props: ExecutionSettingsProps) {
+  const sessionId = props.side?.id ?? sessionStore.currentSessionId;
+  const running = props.side?.running ?? sessionStore.isRunning;
+  const agentName = props.side?.agentName ?? sessionStore.selectedAgentName;
   const [showExecution, setShowExecution] = createSignal(false);
   const panelId=createUniqueId();
   let root!:HTMLDivElement;
   let trigger!:HTMLButtonElement;
   let executionPanel: HTMLDivElement | undefined;
   let modelSelectRef: HTMLSelectElement | undefined;
+  let openBenchPicker: (() => void) | undefined;
+  let openSubscription: (() => void) | undefined;
+  const desktopPicker = () => !!desktop?.modelSettings && !namedSite && !!props.model.onManage
+    && props.runtime.selected() === 'tcode-native';
+  const boundSource = () => desktopPicker() && isBoundModel(props.model.selected());
+  const efforts = () => boundSource()
+    ? reasoningEffortOptions.filter(value => currentGrant()?.efforts?.includes(value))
+    : reasoningEffortOptions;
+  const effort = () => props.side ? props.side.effort() : sessionStore.selectedReasoningEffort();
+  const useBenchPicker = () => !!(props.model.desktopScope?.() && (benchAccount().configured ||
+    props.model.sites?.().some(group => group.official && group.balance)));
   onMount(()=>{
     const details = root.querySelector<HTMLDetailsElement>('.composer-model-slot')!;
-    bindModelSlot(details);
+    bindModelSlot(details, () => desktopPicker() || useBenchPicker());
     props.model.onMenuReady?.(() => {
+      if (desktopPicker()) { openSubscription?.(); return; }
+      if (useBenchPicker()) {
+        details.open = true;
+        openBenchPicker?.();
+        return;
+      }
       if (!modelSelectRef?.isConnected || modelSelectRef.disabled) return;
       details.open = true;
       modelSelectRef.focus();
@@ -102,39 +135,56 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
   const selectedModelLabel = () => {
     const id = props.model.selected();
     const option = props.model.visible().find(item => item.id === id);
+    if (id.startsWith('site:')) return option?.name || '请重新选择模型';
     return option ? modelLabel(option) : id ? modelDisplayLabel({ id, name: id }) : '选择模型';
   };
   const emptyModelLabel = () => props.model.loading?.() ? '正在加载模型…' : props.model.error() ? '模型加载失败' : '无可用模型';
-  const switching = () => props.runtime.pending() || props.model.pending() || props.agentPending?.() || sessionStore.isRunning();
-  const planning = () => sessionStore.selectedAgentName() === 'plan' || sessionStore.currentSession()?.metadata?.plan_mode === true;
+  const switching = () => props.runtime.pending() || props.model.pending() || props.agentPending?.() || props.side?.blocked() || running();
+  const planning = () => agentName() === 'plan' || (!props.side && sessionStore.currentSession()?.metadata?.plan_mode === true);
   const showScheduler = () => {
-    const name = sessionStore.selectedAgentName();
+    const name = agentName();
     const agent = props.agents().find(item => item.name === name);
-    return isNativeHarness() && !props.goalMode?.() && !planning()
+    return !props.side && isNativeHarness() && !props.goalMode?.() && !planning()
       && agent?.mode !== 'manager' && !usesFixedScheduler(name) && !isWorkflowModeAgent(name);
   };
   const nativeCapabilities = () => props.runtime.available().find(item => item.runtime_id === 'tcode-native')?.capabilities;
   const autoSwarm = () => autoSwarmAvailability(nativeCapabilities());
   const [schedulerReset, setSchedulerReset] = createSignal<string | null>(null);
   const selectScheduler = (mode: ReturnType<typeof sessionStore.selectedSchedulerMode>) => {
-    const id = sessionStore.currentSessionId();
+    const id = sessionId();
     if (id) sessionStore.updateSessionSchedulerMode(id, mode);
     else sessionStore.setSelectedSchedulerMode(mode);
   };
   createEffect(() => {
-    if (nativeCapabilities()?.schedulerModes && showScheduler() && !sessionStore.isRunning()
+    if (nativeCapabilities()?.schedulerModes && showScheduler() && !running()
       && !autoSwarm().available && sessionStore.selectedSchedulerMode() === 'auto_swarm_builder') {
       selectScheduler('supervisor');
-      setSchedulerReset(sessionStore.currentSessionId());
+      setSchedulerReset(sessionId());
     }
   });
 
   return (
     <div ref={root} class="composer-execution-settings" onKeyDown={event=>{if(event.key==='Escape'&&showExecution()){event.preventDefault();event.stopPropagation();setShowExecution(false);trigger.focus();}}}>
       <div class="composer-execution-controls">
-        <details class="composer-model-slot">
+        <details class="composer-model-slot" classList={{"composer-inline-model":desktopPicker() || useBenchPicker()}}>
           <summary aria-label="展开模型选择" title="模型与推理强度">模型</summary>
           <div class="composer-model-fields">
+        <Show when={!desktopPicker()} fallback={
+          <SubscriptionPicker selected={props.model.selected()} label={selectedModelLabel()}
+            running={running()} disabled={!!switching() || !sessionId()} manage={() => props.model.onManage?.()}
+            available={props.model.available} sites={props.model.sites} scope={props.model.scope} side={!!props.side}
+            empty={emptyModelLabel()} change={props.model.onChange} refreshModels={props.model.onRefresh}
+            permissions={props.model.hasDetails?.() ? props.model.toggleDetails : undefined}
+            pending={busy=>props.model.onBoundPending?.(busy)} changed={model=>props.model.onBoundChanged?.(model)}
+            ready={open => { openSubscription = open; }}/>
+        }>
+        <Show when={!useBenchPicker()} fallback={
+          <BenchModelPicker selected={props.model.selected} available={props.model.available} sites={props.model.sites}
+            disabled={switching() || !sessionId()} empty={emptyModelLabel()}
+            onRefresh={props.model.onRefresh} onChange={props.model.onChange} onManage={props.model.onManage}
+            onPermissions={props.model.hasDetails?.() ? props.model.toggleDetails : undefined}
+            ready={open => { openBenchPicker = open; }}/>
+        }>
         <select
           ref={modelSelectRef}
           aria-label="模型"
@@ -144,7 +194,7 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
           value={props.model.selected()}
           onFocus={() => props.model.onRefresh?.()}
           onChange={(event) => void props.model.onChange(event.currentTarget.value)}
-          disabled={switching() || !sessionStore.currentSessionId() || props.model.available().length === 0}
+          disabled={switching() || !sessionId() || props.model.available().length === 0}
         >
           <Show when={props.model.sites?.()?.length || props.model.selected().startsWith('site:')} fallback={
             <For each={props.model.visible()} fallback={<option value="">{emptyModelLabel()}</option>}>
@@ -163,33 +213,37 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
             </optgroup>
             </Show>
             <For each={props.model.sites?.()}>{group =>
-              <optgroup label={(group.models[0]?.official ? '官方云端' : '自建 · ' + group.label) + ' · ' + new URL(group.origin).host}>
+              <optgroup label={group.models[0]?.official ? '官方模型' : '自建 · ' + group.label + ' · ' + new URL(group.origin).host}>
                 <For each={group.models} fallback={<option disabled>{group.error ? '模型暂不可用' : '暂无授权模型'}</option>}>
-                  {v => <option value={v.ref} title={v.id}>{v.name} · {group.models.filter(m => m.name === v.name).length > 1 ? v.id : group.label}</option>}
+                  {(v, index) => <option value={v.ref}>{v.catalog?.label || v.name}
+                    {!v.official && ' · ' + (group.models.filter(m => m.name === v.name).length > 1 ? '模型 ' + (index() + 1) : group.label)}</option>}
                 </For>
               </optgroup>
             }</For>
           </Show>
         </select>
-        <Show when={props.model.hasDetails?.()}>
+        </Show>
+        </Show>
+        <Show when={!desktopPicker() && !useBenchPicker() && props.model.hasDetails?.()}>
           <button type="button" class="site-info" aria-expanded={props.model.showDetails?.()}
-            title="模型详情与发送设置" aria-label="模型详情与发送设置" onClick={() => props.model.toggleDetails?.()}>
+            title="模型权限" aria-label="模型权限" onClick={() => props.model.toggleDetails?.()}>
             <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none"
               stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
               <circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.3"/>
             </svg>
           </button>
         </Show>
-        <Show when={isNativeHarness() && !props.guidingGoal?.() && !props.model.selected().startsWith('site:')}>
+        <Show when={isNativeHarness() && efforts().length > 0 && !props.guidingGoal?.() && !props.model.selected().startsWith('site:')}>
           <select
             aria-label="推理强度"
             class="select select-sm h-8 w-[96px] px-2 text-[11px] backdrop-blur-md"
             style={{ background: 'color-mix(in srgb, var(--tcode-surface) 72%, transparent)', color: 'var(--tcode-text)', 'border-color': 'var(--tcode-border)' }}
-            value={sessionStore.selectedReasoningEffort()}
+            value={effort()}
             onChange={(event) => props.handleReasoningEffortChange(event.currentTarget.value as 'minimal' | 'low' | 'medium' | 'high')}
             disabled={switching()}
           >
-            <For each={reasoningEffortOptions}>
+            <Show when={boundSource() && !efforts().includes(effort())}><option disabled value={effort()}>默认</option></Show>
+            <For each={efforts()}>
               {(effort) => <option value={effort}>{reasoningEffortLabel(effort)}</option>}
             </For>
           </select>
@@ -231,7 +285,7 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
                 await props.runtime.onChange(select.value);
                 select.value = props.runtime.selected();
               }}
-              disabled={switching()}
+              disabled={!!props.side || switching()}
             >
               <For each={props.runtime.available()}>
                 {(runtime) => (
@@ -246,7 +300,7 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
 
           <Show when={isNativeHarness()} fallback={
             <p class="self-center text-xs leading-5 text-[var(--tcode-text-muted)] md:col-span-2">
-              运行模式由当前 Harness 管理，切回 TCode 后可设置原生模式和调度器。
+              运行模式由当前 Harness 管理，切回 BenchThread 后可设置原生模式和调度器。
             </p>
           }>
             <label class="min-w-0">
@@ -254,16 +308,16 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
               <select
                 aria-label="运行模式"
                 class="select select-sm w-full border-[#2a3136] bg-[#0b1013] text-[#e6edf3]"
-                value={sessionStore.selectedAgentName()}
+                value={agentName()}
                 onChange={async (event) => {
                   const select = event.currentTarget;
                   await props.handleAgentChange(select.value);
-                  select.value = sessionStore.selectedAgentName();
+                  select.value = agentName();
                 }}
-                disabled={switching()}
+                disabled={!!props.side || switching()}
               >
                 <For each={props.agents().length > 0 ? props.agents() : [{ name: 'build', description: '', mode: 'primary' }]}>
-                  {(agent) => <option value={agent.name} selected={agent.name === sessionStore.selectedAgentName()}>
+                  {(agent) => <option value={agent.name} selected={agent.name === agentName()}>
                     {agentDisplayLabel(agent.name)}
                   </option>}
                 </For>
@@ -293,7 +347,7 @@ export default function ExecutionSettings(props: ExecutionSettingsProps) {
                 <span class="mt-1 block text-[11px] leading-5 text-[var(--tcode-text-muted)]">{schedulerHelp[sessionStore.selectedSchedulerMode()]}</span>
                 <Show when={!autoSwarm().available}>
                   <span class="mt-1 block text-[11px] leading-5 text-[#9faeb7]">
-                    自动群体构建不可用：{autoSwarm().reason}{schedulerReset() && schedulerReset() === sessionStore.currentSessionId() && sessionStore.selectedSchedulerMode() === 'supervisor' ? ' 已切换为监督式。' : ''}
+                    自动群体构建不可用：{autoSwarm().reason}{schedulerReset() && schedulerReset() === sessionId() && sessionStore.selectedSchedulerMode() === 'supervisor' ? ' 已切换为监督式。' : ''}
                   </span>
                 </Show>
               </label>

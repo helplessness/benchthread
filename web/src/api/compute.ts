@@ -1,9 +1,11 @@
 import type { Property } from './computeFiles';
+import type { ResourceMark } from './resourceCatalog';
 import { capabilities, siteName, siteOrigin, siteScope, siteUser } from '../siteSession';
 import type { Entry, Station } from './space';
 
 export type Location = Station & { instance: string };
 export type Target = {
+  catalog?: ResourceMark;
   target_id: string;
   target_version: string;
   contract_digest: string;

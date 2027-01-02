@@ -1,5 +1,8 @@
 import { For, Show, createSignal, onMount } from 'solid-js';
-import { desktop, type DesktopModelService } from './bridge';
+import type { DesktopModelService } from './bridge';
+import { modelRequest as call } from './subscriptionSnapshot';
+import ClientConnections from './ClientConnections';
+import type { SubscriptionState } from './clientSources';
 import { confirmAction, SettingsFormDialog } from '../components/FeedbackDialog';
 import '../components/ModelSettings.css';
 
@@ -18,7 +21,30 @@ const jevPresets = {
 const labels = {chat:'聊天', decision:'快速决策', embedding:'嵌入'} as const;
 type ModelKind = DesktopModelService['kind'];
 
-export default function DesktopModelSettings(props:{onChanged:()=>void}) {
+type SettingsProps = {onChanged:()=>void; panel?:'sources'|'services'; onSources?:()=>void; onServicesReady?:()=>void};
+
+type Settings = Awaited<ReturnType<typeof call>>;
+
+export default function DesktopModelSettings(props:SettingsProps) {
+  const [settings,setSettings]=createSignal<Settings>();
+  const [error,setError]=createSignal('');
+  const load=async()=>{
+    setError('');
+    try { setSettings(await call({action:'list'})); }
+    catch (e) { setError(e instanceof Error && e.message || '模型配置加载失败，请重试。'); }
+  };
+  onMount(load);
+  return <div class="model-settings">
+    <Show when={settings()} keyed fallback={
+      <Show when={error()} fallback={<p role="status">正在加载模型服务…</p>}>
+        <p role="alert" class="model-settings-feedback">{error()}</p>
+        <button type="button" onClick={load}>重新加载模型配置</button>
+      </Show>
+    }>{initial=><ModelServiceEditor {...props} initial={initial}/>}</Show>
+  </div>;
+}
+
+export function ModelServiceEditor(props:SettingsProps & {initial:Settings}) {
   const [services,setServices]=createSignal<DesktopModelService[]>([]);
   const [defaultChat,setDefaultChat]=createSignal('');
   const [defaultDecision,setDefaultDecision]=createSignal('');
@@ -36,18 +62,14 @@ export default function DesktopModelSettings(props:{onChanged:()=>void}) {
   const [clearKey,setClearKey]=createSignal(false);
   const [showKey,setShowKey]=createSignal(false);
   const [busy,setBusy]=createSignal(false);
+  const [subscription,setSubscription]=createSignal<SubscriptionState>();
+  const manual = () => props.panel === 'services';
   const [message,setMessage]=createSignal('');
   const [success,setSuccess]=createSignal<boolean|'partial'>(false);
-  const [ready,setReady]=createSignal(false);
   const [secure,setSecure]=createSignal(false);
   const [localOnly,setLocalOnly]=createSignal(false);
-  const call=async(payload:Record<string,unknown>)=>{
-    if(!desktop?.modelSettings)throw new Error('请重启桌面端以加载模型配置功能');
-    const result=await desktop.modelSettings(payload);
-    if(result.ok===false)throw new Error(result.message || '操作失败');
-    return result;
-  };
-  const apply=(result:Awaited<ReturnType<typeof call>>)=>{
+  const apply=(result:Settings)=>{
+    if(result.subscriptions) setSubscription(result.subscriptions);
     if(result.services)setServices(result.services);
     if(result.default_chat!==undefined)setDefaultChat(result.default_chat);
     if(result.default_decision!==undefined)setDefaultDecision(result.default_decision);
@@ -55,8 +77,8 @@ export default function DesktopModelSettings(props:{onChanged:()=>void}) {
     if(result.secure_storage!==undefined)setSecure(result.secure_storage);
     if(result.embedding_local_only!==undefined)setLocalOnly(result.embedding_local_only);
   };
-  const load=()=>{setMessage('');void call({action:'list'}).then(result=>{apply(result);setReady(true);}).catch(error=>setMessage(error.message));};
-  onMount(load);
+  apply(props.initial);
+  onMount(()=>props.onServicesReady?.());
   const edit=(service?:DesktopModelService,kind:ModelKind='chat',selected='')=>{
     const preset = jevPresets.typesafe;
     const initial:DesktopModelService = service ?? (kind==='decision'
@@ -107,16 +129,30 @@ export default function DesktopModelSettings(props:{onChanged:()=>void}) {
     }catch(error){setMessage(error instanceof Error?error.message:'切换失败');}
     finally{setBusy(false);}
   };
-  return <div class="model-settings">
-    <p class="model-settings-security">密钥通过系统加密保存，不写入配置文件或浏览器存储。{ready()&&!secure()?'当前系统密钥存储不可用，请先解锁。':''}</p>
-    <Show when={localOnly()}><p class="model-settings-feedback">启动环境启用了仅本地向量策略。嵌入服务可保存和测试，但检索不会向外部模型发送内容；需调整启动环境策略后启用。</p></Show>
+  return <>
+    <Show when={!manual() && !subscription()}>
+      <p role="status" class="model-settings-feedback">此桌面版本暂未提供模型来源。请更新桌面端后重试。</p>
+    </Show>
+    <Show when={!manual() && subscription()}>{state=>
+      <ClientConnections state={state()} defaultChat={defaultChat()} request={call} setBusy={setBusy} disabled={busy() || !!draft()}
+        update={(value,changed)=>{apply(value);setMessage('');if(changed)props.onChanged();}}/>
+    }</Show>
+    <Show when={manual() && subscription()?.selected}>
+      <div class="source-locked"><h3>我的模型已暂停</h3>
+        <p>保留了原来的服务和密钥。要使用或编辑这些服务，请在模型来源中选择“切回我的模型”。</p>
+        <button type="button" onClick={()=>props.onSources?.()}>管理模型来源</button>
+      </div>
+    </Show>
+    <Show when={manual() && !subscription()?.selected}>
+      <p class="model-settings-security">可配置自托管或按量付费的服务。{secure()?'密钥由系统加密保存。':'系统密钥存储不可用，仍可连接免密钥的本地服务。'}</p>
+    </Show>
+    <Show when={manual() && localOnly()}><p class="model-settings-feedback">启动环境启用了仅本地向量策略。嵌入服务可保存和测试，但检索不会向外部模型发送内容；需调整启动环境策略后启用。</p></Show>
     <Show when={message()&&!draft()}><p role="status" class="model-settings-feedback" data-success={success()}>{message()}</p></Show>
-    <Show when={!ready()&&message()}><button type="button" onClick={load}>重新加载模型配置</button></Show>
-    <Show when={!ready() && !message()}><p>正在加载模型服务…</p></Show>
+    <Show when={manual() && !subscription()?.selected}>
     <For each={['chat','decision','embedding'] as const}>{kind=><section class="settings-section" data-service-kind={kind}>
       <div class="model-service-heading">
         <h3>{labels[kind]}模型服务</h3>
-        <button type="button" disabled={busy()||!ready()} onClick={()=>edit(undefined,kind)}>{kind==='decision'?'配置 Jev':'添加'+labels[kind]+'服务'}</button>
+        <button type="button" disabled={busy()} onClick={()=>edit(undefined,kind)}>{kind==='decision'?'配置 Jev':'添加'+labels[kind]+'服务'}</button>
       </div>
       <Show when={kind==='decision'}>
         <p class="model-service-description">能在本地核实的步骤不会调用模型。其余快速判断默认使用主模型，也可以交给 Jev。Jev 只接收判断问题和必要的文字片段，不接收截图或整段对话。可在编辑服务时单独允许 Jev 辅助目标模式的 RSI。</p>
@@ -177,5 +213,6 @@ export default function DesktopModelSettings(props:{onChanged:()=>void}) {
       <footer class="feedback-dialog-actions"><button type="button" disabled={!testModel()} onClick={()=>void run('test')}>测试连接</button><button type="button" onClick={requestClose}>取消</button><button type="submit" class="feedback-primary">{value().kind==='decision'?(clearKey()&&!key()?'清除密钥并停用':'保存并启用'):'保存服务'}</button></footer>
       </fieldset>
     </form>}</SettingsFormDialog>}</Show>
-  </div>;
+    </Show>
+  </>;
 }

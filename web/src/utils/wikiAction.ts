@@ -38,6 +38,15 @@ export const wikiActionFromTool = (tool: ToolCall): WikiActionPayload | null => 
   return raw as WikiActionPayload;
 };
 
+export function wikiActionReceipts(tools: readonly ToolCall[]) {
+  const byId = new Map<string, WikiActionPayload>();
+  for (const tool of tools) {
+    const action = wikiActionFromTool(tool);
+    if (action && !tool.error && tool.state === 'completed') byId.set(action.proposal_id, action);
+  }
+  return [...byId.values()];
+}
+
 export const wikiActionOperationLabel = (type: string) => ({
   archive_page: '归档',
   restore_page: '恢复',

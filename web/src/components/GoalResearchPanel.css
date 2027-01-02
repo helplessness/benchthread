@@ -15,6 +15,8 @@
 .goal-mode-overlay .goal-text-action,.goal-batches .goal-text-action { min-height:30px; padding:2px; font-size:13px; text-decoration:underline; text-underline-offset:3px; color:var(--tcode-primary); }
 .goal-entry,.goal-mode-confirm,.goal-data-request { display:grid; gap:10px; padding:14px; border-radius:10px; background:var(--tcode-bg); }
 .goal-entry fieldset { min-width:0; }
+.goal-mode-overlay .goal-entry .goal-table-consent { display:flex; flex-direction:row; align-items:center; gap:6px; cursor:pointer; }
+.goal-mode-overlay .goal-entry .goal-table-consent input[type=checkbox] { width:16px; height:16px; padding:0; flex-shrink:0; accent-color:var(--tcode-primary); }
 .goal-entry legend { margin-bottom:8px; font-weight:650; }
 .goal-entry .goal-actions { margin-top:8px; }
 .goal-entry label,.goal-form-grid > div { font-size:13px; }
@@ -38,9 +40,18 @@
 .goal-jobs { list-style:none; padding:0; margin:0; }
 .goal-jobs li { padding:8px 0; }
 .goal-jobs li+li { border-top:1px dashed var(--tcode-border); }
-.goal-job-summary strong { flex:1; min-width:7em; font-weight:600; font-size:13px; }
-.goal-job-summary span { color:var(--tcode-text); }
+.goal-job-check { display:flex; align-items:center; flex-wrap:wrap; gap:4px 12px; border-inline-start:3px solid var(--tcode-accent); padding:6px 10px; font-size:13px; background:var(--tcode-bg); }
+.goal-job-check span { flex:1 1 14em; }
+.goal-job-summary strong { flex:1 1 7em; min-width:0; font-weight:600; font-size:13px; }
+.goal-job-summary span { display:inline-flex; align-items:center; gap:6px; color:var(--tcode-text); font-weight:600; }
+.goal-job-summary span::before { content:""; width:7px; height:7px; border:1.5px solid currentColor; border-radius:50%; }
+.goal-job-summary [data-status=attention] { color:var(--tcode-danger); }
+.goal-job-summary [data-status=attention]::before { border-radius:1px; transform:rotate(45deg); }
+.goal-job-summary [data-status=received]::before { background:currentColor; }
 .goal-job-summary [data-status=received] { color:var(--tcode-primary); }
+.goal-jobs :is(button,summary):focus-visible,.goal-job-check button:focus-visible { outline:2px solid var(--tcode-primary); outline-offset:2px; }
+.goal-jobs small { font-variant-numeric:tabular-nums; }
+.goal-jobs li > p { color:var(--tcode-text); font-size:13px; }
 .goal-jobs summary { font-weight:400; color:var(--tcode-text-muted); font-size:12px; }
 .goal-batches { min-width:0; line-height:1.45; margin-top:8px; }
 .goal-batches table { table-layout:fixed; font-size:13px; color:var(--tcode-text); width:100%; border-collapse:collapse; text-align:left; font-variant-numeric:tabular-nums; }
@@ -52,9 +63,17 @@
 .goal-batches small { display:block; font-weight:400; margin-top:3px; }
 .goal-batches tr[data-preview=true] { background:var(--tcode-surface); }
 .goal-batches tr[data-warning=true] td:last-child { color:var(--tcode-accent); }
-.goal-batches .goal-disclose { display:inline; text-align:left; font-weight:600; min-height:0!important; line-height:1.45; }
+.goal-batches button:is(.goal-disclose,.goal-baseline) {
+  display:inline-block; min-width:28px; min-height:28px; max-width:100%;
+  padding:2px 0; text-align:left; overflow-wrap:anywhere; vertical-align:top;
+}
+.goal-batches button:is(.goal-disclose,.goal-baseline):focus-visible { outline:2px solid var(--tcode-primary); outline-offset:2px; }
+@media(pointer:coarse) {
+  .goal-batches button:is(.goal-disclose,.goal-baseline) { min-height:40px; }
+}
+.goal-batches .goal-disclose { font-weight:600; line-height:1.45; }
 .goal-disclose span { margin-left:4px; color:var(--tcode-primary); }
-.goal-batches button.goal-baseline { display:inline; min-height:0; padding:2px 0; text-align:left; text-decoration:underline; text-underline-offset:3px; color:var(--tcode-primary); }
+.goal-batches button.goal-baseline { text-decoration:underline; text-underline-offset:3px; color:var(--tcode-primary); }
 .goal-batch-detail { background:var(--tcode-bg); }
 .goal-batch-detail p { font-size:12px; overflow-wrap:anywhere; margin:4px 0; }
 .goal-batch-detail .goal-raw { max-height:130px; overflow:auto; color:var(--tcode-text); }

@@ -1,4 +1,4 @@
-import { Show } from 'solid-js';
+import { lazy, Show } from 'solid-js';
 import type { ClientPlatform, WorkspaceFileActionsProps } from '../clientPlatform';
 import { desktop } from './bridge';
 import { connectDesktopBrowserTabs } from './browserTabs';
@@ -61,10 +61,18 @@ export const desktopPlatform: ClientPlatform = {
   </>),
   resolveFileLocation: desktop?.resolveFile,
   copyText: desktop?.copyText,
+  copyImage: desktop?.copyImage,
   onDownloadResult: desktop?.onDownloadResult,
   connectBrowserTabs: desktop ? connectDesktopBrowserTabs : undefined,
   BrowserPanel: desktop ? DesktopBrowserPanel : undefined,
   ModelSettings: desktop ? DesktopModelSettings : undefined,
+  StorageSettings: lazy(() => import('./DesktopStorageSettings')),
+  MobileSettings: desktop?.mobileAccess ? lazy(() => import('./MobileSettings')) : undefined,
   InternetContentSettings: desktop ? InternetContentSettings : undefined,
   connectNotifications: desktop ? connectDesktopNotifications : undefined,
+  researchNotifications: desktop?.notifyResearch ? {
+    permission:desktop.researchNotificationAccess,
+    notify: desktop.notifyResearch, subscribe: desktop.onNotification,
+    dismiss: id=>{void desktop?.dismissTaskNotice?.(id).catch(()=>{});},
+  } : undefined,
 };

@@ -20,13 +20,22 @@ describe('goal composer attachment wiring', () => {
     expect(branch).toContain('const done = await submitGoalMessage(finalMessage');
     expect(branch).toContain("if (ticket) await local?.settle(ticket, done ? 'confirm' : 'unsent')");
     expect(branch).toContain('if (done) {');
-    expect(branch).toContain('if (!ticket && sessionId === sessionStore.currentSessionId()');
-    expect(branch).toContain('sessionId === sessionStore.currentSessionId()');
+    expect(branch).toContain('if (identity !== composerIdentity() || !sessionId) return;');
+    expect(branch).toContain('if (!ticket && sessionId === sessionIdForInput()');
+    expect(branch).toContain('if (isGuidance && sessionId === sessionIdForInput())');
     expect(branch).toContain('buildFinalMessage() === finalMessage) resetComposer()');
     const panel = readFileSync(new URL('./GoalModePanel.tsx', import.meta.url), 'utf8');
     expect(panel).toContain('const limit = active() ? 2000 : 4000');
     expect(panel).toContain('将内容附件切换为路径模式');
   });
+  it('quotes a completed run without assuming a provider or authorizing submission', () => {
+    const panel = readFileSync(new URL('./ResearchSessionPanel.tsx', import.meta.url), 'utf8');
+    expect(panel).toContain("!item.frozen_at && !readOnly() && run.lifecycle_status === 'completed'");
+    expect(panel).toContain('不要提交计算。');
+    expect(panel).toContain('research_id:props.researchId, experiment_id:item.experiment_id, run_id:run.run_id');
+    expect(panel).not.toContain('Boltz 计算轮次');
+  });
+
   it('keeps time and round extensions independent and explicitly submitted', () => {
     const panel = readFileSync(new URL('./GoalModePanel.tsx', import.meta.url), 'utf8');
     expect(panel).toContain('extra_rounds: extraRounds(), extra_minutes: extraMinutes()');

@@ -1,11 +1,48 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { sendMessage, cancelMessage, getChatRuntimeStatus, hasActiveChatSocket, respondPermission, respondQuestion, respondQuestions } from './client';
+import { sendMessage, cancelMessage, stopReply, getChatGuidanceQueue, getChatRuntimeStatus, hasActiveChatSocket, respondPermission, respondQuestion, respondQuestions } from './client';
 import { sessionStore } from '../stores/session';
 import { markAsyncCompletionContinued } from './sessions';
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe('session interaction failures and races', () => {
+  it('only stops the observed reply and never falls back to clearing the session or queue', async () => {
+    const id = 'mobile-stop';
+    sessionStore.setSessionIsRunning(id, true);
+    const http = vi.fn()
+      .mockResolvedValueOnce(Response.json({session_id:id,reply_id:'first',items:[]}))
+      .mockResolvedValueOnce(Response.json({status:'stopping',session_id:id,reply_id:'first'}))
+      .mockResolvedValueOnce(Response.json({}, {status:409}))
+      .mockResolvedValueOnce(Response.json({}, {status:404}));
+    vi.stubGlobal('fetch', http);
+    const queue = await getChatGuidanceQueue(id);
+    await stopReply(id, queue.reply_id!);
+    await expect(stopReply(id, 'first')).rejects.toThrow('回复已变化');
+    await expect(stopReply(id, 'unknown')).rejects.toThrow('未能确认');
+    await expect(stopReply(id, '')).rejects.toThrow('没有可停止');
+    expect(http).toHaveBeenCalledTimes(4);
+    for (const [path, opts] of http.mock.calls.slice(1)) {
+      expect(path).toContain('/api/chat/stop-reply?session_id=mobile-stop&reply_id=');
+      expect(opts).toEqual({method:'POST',redirect:'error'});
+    }
+    expect(sessionStore.getSessionRuntimeState(id).isRunning).toBe(true);
+    sessionStore.setSessionIsRunning(id, false);
+  });
+  it('keeps queue, in-turn and side-chat receipts scoped to the correct session', async () => {
+    const id = 'guidance-receipts';
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({session_id:id,items:[
+      {id:'q',mode:'queue',status:'cancelled',message:'相同正文'},
+      {id:'p',mode:'queue',status:'pending',deferred_reason:'user_paused',message:'暂不处理'},
+      {id:'s',mode:'steer',status:'applied',message:'相同正文'},
+      {id:'relay',mode:'steer',source:'side_chat',status:'failed',message:'侧聊'},
+    ]}))));
+    await getChatGuidanceQueue(id);
+    expect(sessionStore.getSessionRuntimeState(id).guidanceStatuses).toEqual({
+      q:'cancelled', p:'paused', s:'applied', relay:'failed',
+    });
+    expect(sessionStore.getSessionRuntimeState('unrelated').guidanceStatuses).toBeUndefined();
+  });
+
   it.each([true, false])('only merges the newest permission poll per session (newest empty: %s)', async empty => {
     const id = `poll-order-${empty}`, other = id + '-other';
     const waiting: Array<(r: Response) => void> = [];
@@ -175,6 +212,47 @@ it('normalizes detached async work without claiming the chat composer', async ()
   const runtime = await getChatRuntimeStatus(id);
   expect(runtime).toMatchObject({ running: false, chat_running: false, background_running: true, child_session_active: true });
   expect(sessionStore.getSessionRuntimeState(id).deliveryTurnRunning).toBe(false);
+});
+
+it.each([false,true])('only retracts a rejected desktop attempt when the editor confirms restoration (refresh=%s)', async refresh => {
+  const id = 'pending-draft-' + refresh;
+  const previous = [
+    { id:'old', role:'user' as const, content:'相同正文' },
+    { id:'answer', role:'assistant' as const, content:'保留原答复' },
+  ];
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    onopen?: () => void;
+    onmessage?: (frame: {data: string}) => void;
+    constructor() { queueMicrotask(() => this.onopen?.()); }
+    send() {
+      if (refresh) sessionStore.setMessages([...previous]);
+      queueMicrotask(() => this.onmessage?.({data:JSON.stringify({
+        type:'error',code:'draft_not_reserved',error:'请核对原稿',session_id:id,done:true,
+      })}));
+    }
+    close() { this.readyState = 3; }
+  }
+  vi.stubGlobal('window', {location:{protocol:'http:',host:'localhost'}});
+  vi.stubGlobal('WebSocket', Socket);
+  const error = vi.spyOn(console,'error').mockImplementation(() => {});
+  try {
+    sessionStore.setCurrentSessionId(id);
+    sessionStore.setMessages([...previous]);
+    let retract: (()=>void) | undefined;
+    await expect(sendMessage('相同正文', {
+      desktopDraft:'test-context', onLocalDraftEcho: remove => { retract = remove; },
+    })).rejects.toThrow('请核对原稿');
+    expect(sessionStore.messages().length).toBe(refresh ? 2 : 4);
+    expect(sessionStore.messages()[1].content).toBe('保留原答复');
+    const newer = {id:'new',role:'user' as const,content:'相同正文'};
+    sessionStore.setMessages([...sessionStore.messages(),newer]);
+    expect(retract).toBeTypeOf('function');
+    retract!();
+    retract!();
+    expect(sessionStore.messages().map(row => row.id)).toEqual(['old','answer','new']);
+  } finally { error.mockRestore(); }
 });
 
 it('protects a new turn from a stale idle poll even before its socket opens', async () => {

@@ -148,7 +148,7 @@ export default function FeishuDiagnostics(props: {
               <li>{dateTime(row.received_at)}　{row.source === 'live' ? '实时收到消息' : '从飞书历史记录补收'}</li>
               <Show when={!row.reason} fallback={<li>{reasons[row.reason] || '未通过接收规则'}</li>}>
                 <li>身份和会话范围已核对{row.session_number ? '，会话 #' + row.session_number : ''}</li>
-                <Show when={row.admission === 'accepted' && row.stage !== 'accepted'}><li>已提交至 TCode</li></Show>
+                <Show when={row.admission === 'accepted' && row.stage !== 'accepted'}><li>已提交至 BenchThread</li></Show>
                 <li>{row.kind === 'ping' ? '收发测试，未调用模型' : stages[row.stage] || '已接收'}</li>
                 <Show when={row.delivery}><li>{delivery(row)}{row.delivered_at ? '　' + time(row.delivered_at) : ''}
                   {row.attempts ? '，累计发送失败 ' + row.attempts + ' 次' : ''}

@@ -452,7 +452,13 @@ html.studio-theme .studio-shell .main-chat-row .markdown-content {
 .studio-shell .main-chat-row .markdown-content :not(pre)>code { color: var(--bench-accent) }
 html.studio-theme .studio-shell .main-chat-row--user .user-message-item {
   border: 0; border-radius: 16px 16px 4px 16px; position: relative;
-  background: color-mix(in srgb,var(--bench-side) 60%,var(--bench-hover)) !important;
+  background: var(--user-bubble, color-mix(in srgb,var(--bench-side) 60%,var(--bench-hover))) !important;
+}
+.studio-shell .user-message-item[data-guidance-mode=steer] {
+  --user-bubble: color-mix(in srgb, var(--bench-accent) 8%, var(--bench-bg));
+}
+.studio-shell .user-message-item[data-guidance-mode=queue] {
+  --user-bubble: color-mix(in srgb, var(--bench-warn) 9%, var(--bench-bg));
 }
 .studio-shell .main-chat-row--user .message-body { padding: 13px 17px }
 .studio-shell .main-chat-row--user .user-message-actions {
@@ -664,7 +670,7 @@ html.studio-theme .studio-shell .studio-chat-header>.run-directory-trigger { wid
   }
   .studio-rail button[aria-label="浏览器"]::after { display: none }
   .studio-shell .studio-topbar .studio-identity { gap: 0 }
-  .studio-shell .studio-topbar .studio-identity .studio-brand svg { width: 24px }
+  .studio-shell .studio-topbar .studio-identity .studio-brand .benchthread-mark { width: 24px; height: 24px }
   html.studio-theme .studio-shell .studio-topbar .studio-brand b { display: none }
   .studio-topbar :is(.studio-chat-info,.studio-notices,.studio-inspector-toggle-wrap) { position: static }
   .studio-topbar .studio-chat-info-popover,.studio-topbar .studio-notices .studio-notices-menu,

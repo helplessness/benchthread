@@ -1,7 +1,12 @@
 import type { StudioPage } from '../utils/studioLayout';
+import brand from '../brand.svg';
 
 // One stroke weight across the two navigation levels, tabs and header.
 const paths = {
+  person: 'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0M4.5 21v-1a6 6 0 0 1 6-6h3a6 6 0 0 1 6 6v1',
+  menu: 'M4 6h16M4 12h12M4 18h16',
+  back: 'm14 5-7 7 7 7',
+  phone: 'M7 2.5h10q1.5 0 1.5 1.5v16q0 1.5-1.5 1.5H7q-1.5 0-1.5-1.5V4Q5.5 2.5 7 2.5M11 18.5h2',
   new: 'M12 5v14M5 12h14',
   more: 'M5 12a1 1 0 1 0-2 0 1 1 0 0 0 2 0m8 0a1 1 0 1 0-2 0 1 1 0 0 0 2 0m8 0a1 1 0 1 0-2 0 1 1 0 0 0 2 0',
   next: 'm9 6 6 6-6 6',
@@ -29,6 +34,7 @@ const paths = {
   wiki: 'M5 3h14v18H5q-2 0-2-2V5q0-2 2-2zM3 19q0-2 2-2h14M8 7h7M8 11h5',
   ontology: 'M9 2h6v6H9zM2 16h6v6H2zM16 16h6v6h-6zM12 8v4M5 16v-4h14v4',
   scheduled: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l4 2',
+  steer: 'M5 4v8a4 4 0 0 0 4 4h11m-5-5 5 5-5 5',
   'runtime-workflow': 'M4 6h9m-4-4 4 4-4 4M20 18h-9m4 4-4-4 4-4M4 12v6h3m13-6V6h-3',
   workflow: 'M3 4h6v6H3zM15 14h6v6h-6zM9 7h6q3 0 3 3v4M7 16H4v4',
   kanban: 'M3 4h18v16H3zM9 4v16m6-16v16M5 8h2m4 3h2m4-4h2',
@@ -58,10 +64,8 @@ const paths = {
 } as const;
 
 export function BenchThreadMark(props: {size?: number}) {
-  return <svg class="benchthread-mark" width={props.size ?? 29} height={props.size ?? 29} viewBox="0 0 32 32"
-    fill="none" stroke="currentColor" stroke-width="3.15" stroke-linecap="round" aria-hidden="true">
-    <path d="M4 16 15 5c5-5 12 1 7 6L10 23M4 23 16 11c2-2 5-3 8-2 5 2 5 7 2 10L15 30M10 29l11-11c3-3-1-7-4-4L5 26" transform="translate(0 -1)"/>
-  </svg>;
+  return <img class="benchthread-mark" src={brand} alt="" draggable={false}
+    width={props.size ?? 29} height={props.size ?? 29} />;
 }
 
 export type GlyphName = keyof typeof paths;

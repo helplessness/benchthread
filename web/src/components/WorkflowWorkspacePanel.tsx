@@ -1,3 +1,5 @@
+import ResourceList from './ResourceList';
+import ResourcePackages from './ResourcePackages';
 import { capabilities, namedSite, workspaceStorage, pageStorage, siteScope } from '../siteSession';
 import { desktopPrincipal } from '../stores/desktopDraft';
 import { generateId } from '../utils/id';
@@ -932,7 +934,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     if (!goal) return setError('请先填写需要规划的复杂任务');
     setDraftAction('create'); setError('');
     try {
-      const result = await createWorkflowDraft({ ...currentScope(), goal, model: currentSession()?.model || 'local-qwen/qwen3.8:latest' });
+      const result = await createWorkflowDraft({ ...currentScope(), goal, model: currentSession()?.model || undefined });
       setSelectedDraftId(result.draft.draft_id); setCatalogMode('temporary'); setDraftGoal('');
       await refreshData(); setActionFeedback('临时 DAG 已生成，请检查并编辑后确认');
     } catch (nextError) { setError(nextError instanceof Error ? nextError.message : '生成临时 Workflow 失败'); }
@@ -1206,7 +1208,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
     try {
       const template = JSON.parse(await file.text());
       const goal = String(template.description || template.display_name || '导入的临时 Workflow');
-      const result = await createWorkflowDraft({ ...currentScope(), goal, model: currentSession()?.model || 'local-qwen/qwen3.8:latest', template });
+      const result = await createWorkflowDraft({ ...currentScope(), goal, model: currentSession()?.model || undefined, template });
       setSelectedDraftId(result.draft.draft_id); setCatalogMode('temporary'); await refreshData();
       setActionFeedback('临时 Workflow 已导入并通过契约校验');
     } catch (nextError) { setError(nextError instanceof SyntaxError ? '流程 JSON 格式有误，尚未执行。请检查引号、逗号和括号后重新导入。' : nextError instanceof Error ? nextError.message : '导入临时 Workflow 失败'); }
@@ -1261,7 +1263,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
         setSelectedStageId(preferredStageId);
       }
       if (!candidateSourceStageId() || !validStageIds.includes(candidateSourceStageId())) {
-        setCandidateSourceStageId(preferredStageId || 'candidate_generation');
+        setCandidateSourceStageId(preferredStageId);
       }
       if (!candidateId()) {
         setCandidateId(suggestCandidateId(run));
@@ -1799,6 +1801,10 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
         <p>上次刷新：{lastUpdatedAt() || '-'}</p>
       </details>
       <div class="bench-workflow-body space-y-4">
+        <Show when={props.mode!=='temporary'}>
+          <ResourcePackages kind="workflow" workspaceId={currentSession()?.workspace_id || currentScope().workdir_name}
+            refresh={()=>refreshData()}/>
+        </Show>
         <Show when={!canExecute()}>
           <p class="site-subtle">本站未启用隔离执行。可以编辑草稿和查看已有记录，暂时无法规划或运行工作流。</p>
         </Show>
@@ -2255,7 +2261,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                     when={runs().length > 0}
                     fallback={<div class="rounded-2xl border border-dashed border-[#3e484f] bg-[#0d1216] px-4 py-5 text-sm text-[#8b949e]">当前会话还没有流程运行实例。</div>}
                   >
-                    <For each={runs()}>
+                    <ResourceList label="流程运行记录" filter={currentScope().session_id} each={runs()}>
                       {(run) => (
                         <button
                           class={`w-full rounded-2xl border px-3 py-3 text-left transition-colors ${selectedRun()?.run_id === run.run_id ? 'border-[#7bd0ff]/35 bg-[#10202a]' : 'border-[#2a3136] bg-[#0d1216] hover:border-[#3e484f] hover:bg-[#12191e]'}`}
@@ -2273,7 +2279,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                           </div>
                         </button>
                       )}
-                    </For>
+                    </ResourceList>
                   </Show>
                 </div>
                 </div>
@@ -2398,7 +2404,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                     </div>
 
                     <div class="mt-3 space-y-3">
-                      <For each={asyncHistory()}>
+                      <ResourceList label="异步任务历史" filter={selectedRun()?.run_id} each={asyncHistory()}>
                         {(item) => (
                           <div class="rounded-2xl border border-[#2a3136] bg-[#13191d] px-3 py-3">
                             <div class="flex flex-wrap items-start justify-between gap-3">
@@ -2436,7 +2442,7 @@ export default function WorkflowWorkspacePanel(props: WorkflowWorkspacePanelProp
                             </Show>
                           </div>
                         )}
-                      </For>
+                      </ResourceList>
                     </div>
                   </div>
                 </Show>

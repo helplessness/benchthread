@@ -79,7 +79,7 @@ export default function PluginAsyncTargetsSettings(props: { workspaceId?: string
       <details><summary>高级：声明与目标标识</summary><p class="settings-muted">声明文件：{target.declaration_files.join('、')}<br/>目标标识：<code>{target.server}</code></p></details>
       <label>计算 MCP 地址<input type="url" value={url()} onInput={e => { setUrl(e.currentTarget.value); setApproved(false); }} placeholder="https://compute.example.com/mcp" required /></label>
       <details><summary>可选：服务认证</summary><label>Bearer Token 环境变量名（可选，不是令牌值）<input value={tokenEnv()} onInput={e => { setTokenEnv(e.currentTarget.value); setApproved(false); }} placeholder="TCODE_PLUGIN_TOKEN_MY_COMPUTE" /></label>
-      <p class="settings-muted">令牌在 TCode 后端的运行环境中设置，变量名以 TCODE_PLUGIN_TOKEN_ 开头，修改后需重启。这里不会保存或回显令牌明文。</p></details>
+      <p class="settings-muted">令牌在 BenchThread 后端的运行环境中设置，变量名以 TCODE_PLUGIN_TOKEN_ 开头，修改后需重启。这里不会保存或回显令牌明文。</p></details>
       <label class="plugin-target-consent"><input type="checkbox" checked={approved()} onChange={e => setApproved(e.currentTarget.checked)} />我允许向此服务器发送本插件任务的输入文件和参数</label>
       <DynamicHeadersEditor value={dynamicHeaders()} onChange={value => { setDynamicHeaders(value); setApproved(false); }} disabled={busy()} />
       <div class="mcp-editor-actions">
@@ -98,7 +98,7 @@ export default function PluginAsyncTargetsSettings(props: { workspaceId?: string
       <button type="button" onClick={() => void load()} disabled={loading()}>刷新插件目标</button></div>
     <Show when={error()}><p role="alert">{error()}</p></Show>
     <Show when={catalog()}>{data => <>
-      <Show when={data().targets.length && !data().management_configured}><p role="alert">注册令牌未配置：在 TCode 和 Job Protocol 中设置相同的 TMCP_TARGET_REGISTRY_TOKEN。</p></Show>
+      <Show when={data().targets.length && !data().management_configured}><p role="alert">注册令牌未配置：在 BenchThread 和 Job Protocol 中设置相同的 TMCP_TARGET_REGISTRY_TOKEN。</p></Show>
       <Show when={data().targets.length} fallback={<p>当前工作区没有声明异步计算目标的插件。安装插件后点击刷新。</p>}>
         <For each={data().targets}>{target => <Card target={target} />}</For>
       </Show>

@@ -162,6 +162,32 @@ export function sameCompletedReceipt(a: JobWorkspace, b: JobWorkspace) {
 }
 
 export default function JobWorkspacePanel(props: JobWorkspacePanelProps) {
+  return <Show when={props.workspace?.execution_channel==='research'} fallback={<StandardWorkspace {...props}/>}>
+    <LocalQuestionReceipt workspace={props.workspace!}/>
+  </Show>;
+}
+
+// Research jobs do not enter the generic runtime monitor. The original
+// question is the only owner of the approval, result and cancellation.
+function LocalQuestionReceipt(props:{workspace:JobWorkspace}) {
+  const steps=[
+    ['approved_at','本次已同意'],['accepted_at','本机受理'],['started_at','开始计算'],
+    ['returned_at','回执返回'],['settled_at','核账完成'],
+  ] as const;
+  const receipt=()=>props.workspace.research_receipt;
+  const local=(n:number)=>new Date(n*1000).toLocaleString('zh-CN',{hour12:false});
+  return <section aria-label="本机核对任务" class="rd rf-receipt">
+    <Show when={props.workspace.issue_identifier}>{v=><p>本机受理号　{v()}</p>}</Show>
+    <Show when={props.workspace.job_id}>{v=><p>作业号　{v()}</p>}</Show>
+    <Show when={receipt()} fallback={<p>{jobStatusLabel(props.workspace.status||'')} · 结果和取消操作请回到原研究问题查看。</p>}>
+      <ol><For each={steps}>{([key,label])=><Show when={receipt()?.[key]}>{at=>
+        <li>{label} <time dateTime={new Date(at()*1000).toISOString()}>{local(at())}</time></li>
+      }</Show>}</For></ol>
+    </Show>
+  </section>;
+}
+
+function StandardWorkspace(props: JobWorkspacePanelProps) {
   const [hydratedWorkspace, setHydratedWorkspace] = createSignal<JobWorkspace | null>(null);
   const [runtimeJob, setRuntimeJob] = createSignal<RuntimeJob | null>(null);
   const [runtimeEvents, setRuntimeEvents] = createSignal<RuntimeJobEvent[]>([]);

@@ -27,13 +27,13 @@ export default function LoginForm(props: LoginFormProps) {
 
   return (
     <div class="desktop-login flex min-h-screen items-center justify-center bg-[#0f1418] px-4 text-[#dee3e8]">
-      <div class="desktop-login-intro"><span>Tcode</span><h2>你的研究，<br/>从这里继续。</h2><p>组织文件与知识，连接远程计算，<br/>推进每一个研究任务。</p><div>会话与协作 · 工作流 · 文献与知识 · 插件</div></div>
+      <div class="desktop-login-intro"><span>BenchThread</span><h2>你的研究，<br/>从这里继续。</h2><p>组织文件与知识，连接远程计算，<br/>推进每一个研究任务。</p><div>会话与协作 · 工作流 · 文献与知识 · 插件</div></div>
       <form
         class="w-full max-w-sm rounded border border-[#2a3136] bg-[#171c20] p-6 shadow-[0_24px_80px_rgba(0,0,0,0.42)]"
         onSubmit={submit}
       >
         <div class="mb-5">
-          <h1 class="text-xl font-semibold text-[#f7fafc]">登录 Tcode</h1>
+          <h1 class="text-xl font-semibold text-[#f7fafc]">登录 BenchThread</h1>
           <p class="mt-1 text-sm text-[#9faeb7]">使用已配置的账号进入工作区。</p>
         </div>
         <label class="mb-3 block">

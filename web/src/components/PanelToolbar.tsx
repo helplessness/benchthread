@@ -1,6 +1,7 @@
 import { Show, onCleanup, onMount, type JSX } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { StudioGlyph } from './StudioGlyph';
+import { mobileBack } from '../mobile/browserLayout';
 import './QueueDialog.css';
 
 /** Keep queues and their details above the workbench. The native modal owns
@@ -9,6 +10,7 @@ export function QueueDialog(props: {
   label: string; empty?: boolean; detail?: boolean; onClose: () => void; children: JSX.Element;
 }) {
   let panel!: HTMLDialogElement;
+  mobileBack(() => true, () => props.onClose());
   let trigger: HTMLElement | null;
   onMount(() => {
     trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;

@@ -1,4 +1,15 @@
 /* Keep the message column still while interacting with a result. */
+.inline-visualization-loading {
+  display:grid;
+  align-content:center;
+  min-height:clamp(220px, 40vw, 350px);
+  padding:16px;
+  border:1px solid var(--tcode-border);
+  border-radius:14px;
+  color:var(--tcode-text-muted);
+  font-size:13px;
+  overflow-wrap:anywhere;
+}
 .smart-results {
   container-type:inline-size;
   width:min(100%, 640px);
@@ -75,4 +86,39 @@ dialog.smart-result-viewer {
 .sent-smart-ref pre {
   max-height:min(32dvh,240px); overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere;
   font-size:12px; line-height:1.6; padding:8px 0; color:inherit; background:none; overscroll-behavior:contain;
+}
+
+.inline-results { display:grid; gap:14px; grid-template-columns:minmax(0,1fr); width:100%; min-width:0 }
+.inline-results [data-inline-visualization] { min-width:0; overflow-wrap:anywhere }
+.inline-results .intelligent-canvas > .intelligent-canvas-header {
+  gap:8px; padding:12px 16px; display:flex; align-items:center; flex-wrap:wrap;
+}
+.inline-results .intelligent-canvas > .intelligent-canvas-header > div:first-child { flex:1 1 130px; min-width:0 }
+.inline-results .intelligent-canvas > .intelligent-canvas-header h3 { font-size:15px; line-height:1.45; text-wrap:balance; margin:0 }
+.inline-results .intelligent-canvas-header .intelligent-canvas-toolbar { gap:4px; margin-left:auto; justify-content:end }
+.inline-results .intelligent-canvas-header .intelligent-canvas-toolbar button:has(.studio-glyph) {
+  padding:6px; min-width:34px; min-height:34px; color:var(--tcode-text-muted);
+}
+.inline-results .intelligent-canvas:not(.intelligent-page):popover-open {
+  position:fixed; inset:0; width:min(1260px,calc(100% - 24px)); max-height:calc(100dvh - 32px);
+  margin:auto; overflow:auto; overscroll-behavior:contain; box-shadow:0 20px 64px #17223530;
+}
+.inline-results .intelligent-canvas:popover-open::backdrop { background:#18223450; backdrop-filter:blur(8px) }
+.inline-results .intelligent-canvas:popover-open > .intelligent-canvas-header {
+  position:sticky; top:0; z-index:5; background:var(--tcode-surface);
+}
+.inline-results .inline-result-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; justify-content:end }
+.inline-visualization .inline-result-actions { padding:8px 18px }
+.inline-results .intelligent-canvas .intelligent-canvas-content[hidden] { display:none }
+/* Put the diagram in view before the wrapped toolbars on narrow screens. */
+@container (max-width: 600px) {
+  .inline-results [data-inline-visualization=diagram] .intelligent-canvas-content:not([hidden]) {
+    display:flex; flex-direction:column;
+  }
+  .inline-results [data-inline-visualization=diagram] .intelligent-canvas-body { order:-1 }
+  .inline-results [data-inline-visualization=diagram] .intelligent-canvas-history { order:-2 }
+  .inline-results [data-inline-visualization=diagram] .intelligent-canvas-stage { padding:8px }
+}
+@media(pointer:coarse) {
+  .inline-results .intelligent-canvas-header .intelligent-canvas-toolbar button:has(.studio-glyph) { min-width:44px; min-height:44px }
 }

@@ -282,11 +282,6 @@ html.studio-theme .asset-change-path { min-width:0; word-break:normal; overflow-
 html.studio-theme .asset-change-size { flex:none; white-space:nowrap; color:#687462; }
 html.studio-theme .asset-change-hashes { margin:8px 0 12px; line-height:1.7; }
 html.studio-theme .asset-change-hashes summary { cursor:pointer; }
-html.studio-theme .asset-change-diff { padding:8px 0; border-color:#dce3d8; border-radius:8px; font-size:13px; line-height:1.75; }
-html.studio-theme .asset-change-diff>div { min-width:max-content; padding:0 12px; }
-html.studio-theme .asset-change-diff>div[data-prefix="+"] { background:#edf6ee; }
-html.studio-theme .asset-change-diff>div[data-prefix="-"] { background:#fcf0ed; }
-html.studio-theme .asset-change-diff>div[data-prefix="@"], html.studio-theme .asset-change-diff>div[data-header="true"] { color:#687462!important; background:#f4f6f1; }
 html.studio-theme .studio-chat-header { height:auto;min-height:46px;padding:6px 14px;gap:10px; }
 
 /* Keep the composer centered within the chat pane, including split layouts. */
@@ -365,6 +360,31 @@ html.studio-theme [data-composer] > :is(form, .composer-resize-row) {
   width: var(--chat-composer-width, clamp(640px, 86%, 780px));
   max-width: 100%;
   margin-inline: auto;
+}
+/* Capture the chat palette before the inspector applies its own surface colors. */
+html.studio-theme .studio-shell {
+  --chat-surface: var(--tcode-surface);
+  --chat-surface-soft: var(--tcode-surface-soft);
+  --chat-surface-muted: var(--tcode-surface-muted);
+  --chat-border: var(--tcode-border);
+  --chat-border-strong: var(--tcode-border-strong);
+  --chat-text: var(--tcode-text);
+  --chat-text-muted: var(--tcode-text-muted);
+  --chat-text-dim: var(--tcode-text-dim);
+  --chat-primary: var(--tcode-primary);
+  --chat-primary-strong: var(--tcode-primary-strong);
+}
+html.studio-theme [data-side-composer] {
+  --tcode-surface: var(--chat-surface);
+  --tcode-surface-soft: var(--chat-surface-soft);
+  --tcode-surface-muted: var(--chat-surface-muted);
+  --tcode-border: var(--chat-border);
+  --tcode-border-strong: var(--chat-border-strong);
+  --tcode-text: var(--chat-text);
+  --tcode-text-muted: var(--chat-text-muted);
+  --tcode-text-dim: var(--chat-text-dim);
+  --tcode-primary: var(--chat-primary);
+  --tcode-primary-strong: var(--chat-primary-strong);
 }
 html.studio-theme .composer-input-card {
   --composer-card-background: var(--tcode-surface);

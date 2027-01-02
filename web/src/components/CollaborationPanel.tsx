@@ -63,7 +63,7 @@ export default function CollaborationPanel(props: Props) {
         <Show when={treeVisited()}><div hidden={props.tab !== 'tree'}><Suspense fallback={fallback}><SubagentsWorkspace active={props.active && props.tab === 'tree'}/></Suspense></div></Show>
         <Show when={teamVisited()}><div hidden={props.tab !== 'records'}><Suspense fallback={fallback}><TeamWorkspace active={props.active && props.tab === 'records'}/></Suspense></div></Show>
         <Show when={discussionVisited()}><div hidden={props.tab !== 'discussion'}><Suspense fallback={fallback}>
-          <SideChatWorkspace embedded active={props.active && props.tab === 'discussion'} selectedSessionId={props.selectedSessionId} pending={props.pending}
+          <SideChatWorkspace active={props.active && props.tab === 'discussion'} selectedSessionId={props.selectedSessionId} pending={props.pending}
             onSelectedSessionChange={props.onSelected} onClose={closeDiscussion} onQuote={props.onQuote}/>
         </Suspense></div></Show>
       </div>

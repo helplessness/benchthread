@@ -282,7 +282,7 @@ export default function ComputerUsePanel() {
       <p>{state()?.enabled ? '应用开关已开启；macOS 系统权限需单独通过检查，具体任务仍需授权。' : '已关闭；Agent 不能读取应用画面或操作电脑。'}</p>
       <p role="status">{error() || (state()?.available ? '所有动作都受当前任务、应用、窗口和控制代际约束。' : '本机 Driver 尚未配置。')}</p>
       <Show when={state()?.permissions}>{permissions => <p class="computer-permissions">
-        权限归属 {permissions().identity_verified ? 'TCode' : '未知（已阻断）'} · 辅助功能 {permissions().accessibility ? '已确认' : permissions().status === 'known' ? '进程未确认' : '检查未完成'} · 屏幕录制 {permissions().screen_recording ? '已确认' : permissions().status === 'known' ? '进程未确认' : '检查未完成'}
+        权限归属 {permissions().identity_verified ? 'BenchThread' : '未知（已阻断）'} · 辅助功能 {permissions().accessibility ? '已确认' : permissions().status === 'known' ? '进程未确认' : '检查未完成'} · 屏幕录制 {permissions().screen_recording ? '已确认' : permissions().status === 'known' ? '进程未确认' : '检查未完成'}
       </p>}</Show>
       </Show>
       <Show when={state()?.enabled && state()?.permissions && (state()?.permissions?.accessibility !== true || state()?.permissions?.screen_recording !== true || !state()?.permissions?.identity_verified)}>
@@ -306,7 +306,10 @@ export default function ComputerUsePanel() {
       </Show>
       <Show when={state()?.pending_approval}>{pending => <div class="computer-approval">
         <Show when={error()}><span role="alert">{error()}</span></Show>
-        <strong>{summary().navigation_proposal ? `允许 TCode 使用 ${readable('application', '此应用')} 吗？` : readable('title', '允许这次操作吗？')}</strong>
+        <strong>{summary().navigation_proposal ? `允许 BenchThread 使用 ${readable('application', '此应用')} 吗？` : readable('title', '允许这次操作吗？')}</strong>
+        <Show when={summary().phone_initiated}>
+          <strong>{summary().phone_preview ? '手机发起，允许后这台手机可查看本次操作的窗口画面。' : '手机发起，本次操作不会向手机共享画面。'}</strong>
+        </Show>
         <Show when={summary().navigation_proposal} fallback={<>
           <Show when={summary().purpose}><span>{readable('purpose')}</span></Show>
           <Show when={summary().exact_action}><ExactComputerAction text={readable('exact_action')} /></Show>
@@ -342,7 +345,7 @@ export default function ComputerUsePanel() {
         </Show>
         <Show when={summary().local_preview_proposal}><label>
           <input type="checkbox" checked={localPreview()} onChange={event => setLocalPreview(event.currentTarget.checked)} />
-          本轮在 TCode 主窗口内实时预览此窗口，停止控制或任务授权到期时收起
+          本轮在 BenchThread 主窗口内实时预览此窗口，停止控制或任务授权到期时收起
         </label></Show>
         <Show when={summary().control_proposal}><label>
           <input type="checkbox" checked={rememberControl()} onChange={event => setRememberControl(event.currentTarget.checked)} />

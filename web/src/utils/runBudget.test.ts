@@ -5,6 +5,31 @@ import { formatKnownCost, goalAnswerNotice, goalBudgetClock, goalBudgetExhausted
 
 const goal = {status:'paused', deadline:200, rounds_used:2, max_rounds:4} as GoalState;
 
+it('does not ask users to cancel completed jobs, or call a missing receipt verified', () => {
+  const closed = {...goal, status:'completed', completion_verified:true};
+  const jobs = ['A','B'].map(identifier => ({identifier, status:'completed', validated:true}));
+  const runtime = {source:'local_snapshot' as const, jobs};
+  const notice = goalControlNotice({...closed, external_runtime:runtime});
+  expect(notice).toContain('2 项计算的回执均已核验');
+  expect(notice).not.toContain('取消');
+  for (const change of [{unconfirmed:1}, {active:1}, {collecting:1},
+    {jobs:[jobs[0], {...jobs[1], validated:false}]}, {jobs:[{...jobs[0], sync_error:true}]}]) {
+    expect(goalControlNotice({...closed, external_runtime:{...runtime,...change}})).toContain('需要核对');
+  }
+  expect(goalControlNotice({...closed, external_runtime:{...runtime, source:'unavailable'}})).toContain('暂时无法读取');
+  expect(goalControlNotice(closed)).not.toContain('计算的回执');
+});
+
+it('distinguishes an uncertain submission from an unanswered review or interrupted storage', () => {
+  const uncertain = {...goal, status:'needs_input', display_status:'submission_unknown', reason:'等待审批'};
+  expect(goalControlNotice(uncertain, 100)).toContain('不会重新提交');
+  expect(goalControlNotice(uncertain, 100)).toContain('核对原作业');
+  expect(goalControlNotice(uncertain, 100)).not.toContain('等待审批');
+  const offline = {...goal, status:'waiting_external', external_runtime:{source:'unavailable' as const}};
+  expect(goalControlNotice(offline, 100)).toContain('自动重试');
+  expect(goalControlNotice({...offline, status:'waiting_data'}, 100)).toContain('由你确认');
+});
+
 it('points to only the missing budget and accepts explicit grants above 100 total rounds', () => {
   const exhausted = {...goal, status:'budget_exhausted', rounds_used:100, max_rounds:100};
   expect(goalExtensionHint(exhausted, 0, 0, 201)).toContain('轮次和时间');

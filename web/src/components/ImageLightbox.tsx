@@ -1,6 +1,8 @@
-import { Show, createEffect, createSignal, onCleanup, onMount } from 'solid-js';
+import { Show, createSignal, onCleanup, onMount } from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { useClientPlatform } from '../clientPlatform';
+import { StudioGlyph } from './StudioGlyph';
+import './ImageLightbox.css';
 
 export type LightboxImageSource = {
   src: string;
@@ -8,16 +10,12 @@ export type LightboxImageSource = {
   downloadName?: string;
 };
 
-type ImageLightboxProps = {
-  image: LightboxImageSource | null;
-  onClose: () => void;
-};
+type Selection = { images: LightboxImageSource[]; index: number };
 
 type ZoomableImageProps = LightboxImageSource & {
   class?: string;
   loading?: 'eager' | 'lazy';
   title?: string;
-  onError?: () => void;
 };
 
 const MIN_SCALE = 0.25;
@@ -32,6 +30,7 @@ export const lightboxDownloadName = (image: LightboxImageSource | null) => {
   const explicit = String(image?.downloadName || '').trim();
   if (explicit) return explicit.split('/').pop() || 'image';
   const source = String(image?.src || '').split(/[?#]/, 1)[0];
+  if (/^(?:data|blob):/i.test(source)) return 'image';
   try {
     return decodeURIComponent(source.split('/').pop() || '') || 'image';
   } catch {
@@ -45,227 +44,268 @@ export const usesSingleTapImagePreview = () => (
   && window.matchMedia('(hover: none), (pointer: coarse)').matches
 );
 
-export default function ImageLightbox(props: ImageLightboxProps) {
-  const desktop = useClientPlatform().surface === 'desktop';
+// Snapshot only this message's rendered pictures, in reading order. Do not
+// prefetch full-resolution files or mix adjacent turns into the gallery.
+export function imageSelection(target: HTMLImageElement): Selection {
+  const scope = target.closest('[data-chat-gallery]') || target.closest('.markdown-content');
+  const nodes = scope ? Array.from(scope.querySelectorAll<HTMLImageElement>(
+    'img[data-zoomable],img.markdown-inline-image',
+  )).filter(img => img.hasAttribute('src') && (img.closest('[data-chat-gallery]') || img.closest('.markdown-content')) === scope) : [];
+  if (!nodes.includes(target)) nodes.push(target);
+  return {
+    index: nodes.indexOf(target),
+    images: nodes.map(img => ({
+      src: img.currentSrc || img.src,
+      alt: img.alt,
+      downloadName: img.dataset.downloadName || img.closest<HTMLElement>('[data-local-path]')?.dataset.localPath,
+    })),
+  };
+}
+
+export function imageDownloadUrl(src: string, origin: string) {
+  if (!src) return '';
+  let url: URL;
+  try { url = new URL(src, origin); } catch { return ''; }
+  if (url.protocol === 'blob:' || /^data:image\//i.test(src)) return src;
+  if (url.origin !== origin || !/^https?:$/.test(url.protocol)) return '';
+  if (url.pathname === '/api/files/inline') url.pathname = '/api/files/download';
+  return url.href;
+}
+
+export default function ImageLightbox(props: {
+  image: LightboxImageSource | Selection | null;
+  onClose: () => void;
+}) {
+  return <Show when={props.image} keyed>{source =>
+    <Portal>
+      <ImageViewer selection={'images' in source ? source : { images: [source], index: 0 }} onClose={props.onClose}/>
+    </Portal>
+  }</Show>;
+}
+
+function ImageViewer(props: { selection: Selection; onClose: () => void }) {
+  const platform = useClientPlatform();
+  const images = props.selection.images;
+  const [index, setIndex] = createSignal(props.selection.index);
+  const image = () => images[index()];
   const [scale, setScale] = createSignal(1);
-  const [offsetX, setOffsetX] = createSignal(0);
-  const [offsetY, setOffsetY] = createSignal(0);
-  const [viewMode, setViewMode] = createSignal<'fit' | 'original'>('fit');
+  const [offset, setOffset] = createSignal({x: 0, y: 0});
+  const [original, setOriginal] = createSignal(false);
   const [dragging, setDragging] = createSignal(false);
-  let dragPointerId: number | null = null;
-  let dragStartX = 0;
-  let dragStartY = 0;
-  let dragOriginX = 0;
-  let dragOriginY = 0;
-  let dragMoved = false;
-  let bodyOverflowBeforeOpen = '';
-  let bodyScrollLocked = false;
+  const [state, setState] = createSignal<'loading' | 'ready' | 'error'>('loading');
+  const [status, setStatus] = createSignal('');
+  let dialog!: HTMLDialogElement;
+  let picture!: HTMLImageElement;
+  let drag: { id: number; x: number; y: number } | undefined;
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const resetPosition = () => {
-    setOffsetX(0);
-    setOffsetY(0);
-  };
-
-  const fitToWindow = () => {
-    setViewMode('fit');
+  function reset(actualSize = false) {
+    setOriginal(actualSize);
     setScale(1);
-    resetPosition();
-  };
+    setOffset({x: 0, y: 0});
+    stopDrag();
+  }
 
-  const showOriginalSize = () => {
-    setViewMode('original');
-    setScale(1);
-    resetPosition();
-  };
+  function zoom(delta: number) {
+    setScale(value => clampImageScale(value + delta));
+    if (!original() && scale() <= 1) setOffset({x: 0, y: 0});
+  }
 
-  const setSafeScale = (next: number) => {
-    const normalized = clampImageScale(next);
-    setScale(normalized);
-    if (normalized <= 1 && viewMode() === 'fit') resetPosition();
-  };
+  function step(delta: number) {
+    if (images.length < 2) return;
+    reset();
+    setState('loading');
+    setStatus('');
+    setIndex(i => (i + delta + images.length) % images.length);
+  }
 
-  const zoomBy = (delta: number) => setSafeScale(scale() + delta);
+  function stopDrag() {
+    if (drag && picture.hasPointerCapture(drag.id)) picture.releasePointerCapture(drag.id);
+    drag = undefined;
+    setDragging(false);
+  }
 
-  const toggleZoom = () => {
-    if (viewMode() !== 'fit' || Math.abs(scale() - 1) > 0.01) {
-      fitToWindow();
+  function handleKeyDown(event: KeyboardEvent) {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+    switch (event.key) {
+      case 'Escape': props.onClose(); break;
+      case '+': case '=': zoom(ZOOM_STEP); break;
+      case '-': zoom(-ZOOM_STEP); break;
+      case '0': reset(); break;
+      case 'ArrowLeft': step(-1); break;
+      case 'ArrowRight': step(1); break;
+      default: return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  onMount(() => {
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    window.addEventListener('keydown', handleKeyDown, true);
+    queueMicrotask(() => { if (dialog.isConnected) dialog.showModal(); });
+    onCleanup(() => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+      clearTimeout(noticeTimer);
+      document.body.style.overflow = previousOverflow;
+      dialog.close();
+    });
+  });
+
+  function notify(message: string) {
+    clearTimeout(noticeTimer);
+    setStatus(message);
+    noticeTimer = setTimeout(() => setStatus(''), 3000);
+  }
+
+  async function copyImage() {
+    const current = picture;
+    const {naturalWidth: width, naturalHeight: height} = current;
+    // Check before allocating the canvas, using the desktop bridge limits.
+    if (width * height > 32_000_000 || Math.max(width, height) > 32768) {
+      notify('图片过大，请直接下载');
       return;
     }
-    setSafeScale(2);
-  };
-
-  const stopDragging = (event?: PointerEvent & { currentTarget: HTMLElement }) => {
-    if (dragPointerId !== null && event?.currentTarget.hasPointerCapture(dragPointerId)) {
-      event.currentTarget.releasePointerCapture(dragPointerId);
-    }
-    dragPointerId = null;
-    setDragging(false);
-  };
-
-  const startDragging = (event: PointerEvent & { currentTarget: HTMLElement }) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    dragPointerId = event.pointerId;
-    dragStartX = event.clientX;
-    dragStartY = event.clientY;
-    dragOriginX = offsetX();
-    dragOriginY = offsetY();
-    dragMoved = false;
-    event.currentTarget.setPointerCapture(event.pointerId);
-    setDragging(true);
-  };
-
-  const moveImage = (event: PointerEvent & { currentTarget: HTMLElement }) => {
-    if (!dragging() || dragPointerId !== event.pointerId) return;
-    if (Math.abs(event.clientX - dragStartX) > 4 || Math.abs(event.clientY - dragStartY) > 4) {
-      dragMoved = true;
-    }
-    setOffsetX(dragOriginX + event.clientX - dragStartX);
-    setOffsetY(dragOriginY + event.clientY - dragStartY);
-  };
-
-  const handleWheel = (event: WheelEvent) => {
-    event.preventDefault();
-    zoomBy(event.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP);
-  };
-
-  const handleKeyDown = (event: KeyboardEvent) => {
-    if (!props.image) return;
-    if (event.key === 'Escape') props.onClose();
-    if (event.key === '+' || event.key === '=') zoomBy(ZOOM_STEP);
-    if (event.key === '-') zoomBy(-ZOOM_STEP);
-    if (event.key === '0') fitToWindow();
-  };
-
-  createEffect(() => {
-    if (props.image) {
-      fitToWindow();
-      if (!bodyScrollLocked) {
-        bodyOverflowBeforeOpen = document.body.style.overflow;
-        document.body.style.overflow = 'hidden';
-        bodyScrollLocked = true;
+    try {
+      if (!platform.copyImage && (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined')) throw Error();
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw Error();
+      ctx.drawImage(current, 0, 0);
+      const png = new Promise<Blob>((resolve, reject) =>
+        canvas.toBlob(blob => blob ? resolve(blob) : reject(), 'image/png'));
+      if (platform.copyImage) {
+        const blob = await png;
+        if (blob.size > 32 * 1024 * 1024) {
+          if (current === picture) notify('图片过大，请直接下载');
+          return;
+        }
+        await platform.copyImage(new Uint8Array(await blob.arrayBuffer()));
+      } else {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
       }
-    } else if (bodyScrollLocked) {
-      document.body.style.overflow = bodyOverflowBeforeOpen;
-      bodyScrollLocked = false;
+      if (current === picture) notify('已复制图片');
+    } catch {
+      if (current === picture) notify('无法复制，请下载后使用');
     }
-  });
+  }
 
-  onMount(() => window.addEventListener('keydown', handleKeyDown));
-  onCleanup(() => {
-    window.removeEventListener('keydown', handleKeyDown);
-    if (bodyScrollLocked) document.body.style.overflow = bodyOverflowBeforeOpen;
-  });
+  const downloadUrl = () => imageDownloadUrl(image().src, location.origin);
+  async function downloadExternal() {
+    const source = image();
+    try {
+      if (!/^https?:$/.test(new URL(source.src, location.origin).protocol)) throw Error();
+      const response = await fetch(source.src, { credentials: 'omit' });
+      if (!response.ok || !response.headers.get('content-type')?.startsWith('image/')) throw Error();
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = lightboxDownloadName(source);
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    } catch {
+      if (source === image()) notify('无法下载，请在原站查看');
+    }
+  }
 
-  return (
-    <Show when={props.image}>
-      {(image) => (
-        <Portal>
-          <div
-            class="fixed inset-0 z-[2200] flex flex-col bg-black/88 backdrop-blur-sm"
-            role="dialog"
-            aria-modal="true"
-            aria-label="图片大图预览"
-            onClick={(event) => {
-              if (event.target === event.currentTarget) props.onClose();
+  return <dialog ref={dialog} class="image-viewer" role="dialog" aria-modal="true" aria-label="图片大图预览"
+    onCancel={event => { event.preventDefault(); props.onClose(); }}>
+    <header>
+      <div class="image-viewer-name" aria-live="polite">
+        <Show when={images.length > 1}><span>{index() + 1} / {images.length}</span></Show>
+        <bdi>{image().alt || lightboxDownloadName(image())}</bdi>
+      </div>
+      <div class="image-viewer-controls">
+        <button type="button" aria-label="缩小图片" title="缩小图片 (-)" disabled={scale() <= MIN_SCALE} onClick={() => zoom(-ZOOM_STEP)}>−</button>
+        <span>{Math.round(scale() * 100)}%</span>
+        <button type="button" aria-label="放大图片" title="放大图片 (+)" disabled={scale() >= MAX_SCALE} onClick={() => zoom(ZOOM_STEP)}>＋</button>
+        <button type="button" aria-pressed={!original() && scale() === 1} onClick={() => reset()}>适应窗口</button>
+        <button type="button" aria-pressed={original() && scale() === 1} onClick={() => reset(true)}>原始尺寸</button>
+      </div>
+      <div class="image-viewer-actions">
+        <button type="button" disabled={state() !== 'ready'} aria-label="复制图片" onClick={copyImage}>复制</button>
+        <Show when={downloadUrl()} fallback={<button type="button" onClick={downloadExternal}>下载</button>}>
+          {url => <a href={url()} download={lightboxDownloadName(image())}>下载</a>}
+        </Show>
+        <button type="button" aria-label="关闭图片预览" title="关闭 (Esc)" onClick={props.onClose}><StudioGlyph name="close" size={20}/></button>
+      </div>
+    </header>
+    <div class="image-viewer-stage" onClick={event => { if (event.target === event.currentTarget) props.onClose(); }}
+      onWheel={event => {
+        event.preventDefault();
+        if (event.deltaY) zoom(event.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP);
+      }}>
+      <Show when={state() !== 'error'} fallback={
+        <div class="image-viewer-error" role="status">
+          图片加载失败
+          <button type="button" onClick={() => setState('loading')}>重新加载</button>
+        </div>
+      }>
+        <Show when={image()} keyed>{source =>
+          <img ref={picture} src={source.src} alt={source.alt || '大图预览'} draggable={false}
+            title="滚轮缩放，拖动移动，双击复原"
+            classList={{original: original(), dragging: dragging()}}
+            style={{ transform: `translate3d(${offset().x}px, ${offset().y}px, 0) scale(${scale()})` }}
+            onLoad={event => { if (event.currentTarget === picture) setState('ready'); }}
+            onError={event => { if (event.currentTarget === picture) setState('error'); }}
+            onDblClick={e => { e.preventDefault(); reset(); }}
+            onPointerDown={e => {
+              if (e.button !== 0 || !e.isPrimary) return;
+              e.preventDefault();
+              drag = { id: e.pointerId, x: e.clientX - offset().x, y: e.clientY - offset().y };
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setDragging(true);
             }}
-          >
-            <div class="relative z-10 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#0b1014]/92 px-3 py-2.5 text-[#e6edf3] sm:px-5">
-              <div class="min-w-0">
-                <div class="truncate text-sm font-semibold">{image().alt || lightboxDownloadName(image())}</div>
-                <div class="mt-0.5 text-[10px] text-[#8b949e]">滚轮缩放 · 拖拽移动 · 双击复位 · Esc 关闭</div>
-              </div>
-              <div class="flex flex-wrap items-center justify-end gap-1.5">
-                <button type="button" class="rounded-lg border border-[#303b43] bg-[#171d22] px-2.5 py-1.5 text-xs hover:border-[#7bd0ff]/55" onClick={() => zoomBy(-ZOOM_STEP)} aria-label="缩小图片">−</button>
-                <span class="min-w-[52px] text-center text-xs tabular-nums text-[#b9c5cc]">{Math.round(scale() * 100)}%</span>
-                <button type="button" class="rounded-lg border border-[#303b43] bg-[#171d22] px-2.5 py-1.5 text-xs hover:border-[#7bd0ff]/55" onClick={() => zoomBy(ZOOM_STEP)} aria-label="放大图片">＋</button>
-                <button type="button" class={`rounded-lg border px-2.5 py-1.5 text-xs ${viewMode() === 'fit' ? 'border-[#7bd0ff]/55 bg-[#143141] text-[#9bddff]' : 'border-[#303b43] bg-[#171d22] text-[#c9d4da]'}`} onClick={fitToWindow}>适应窗口</button>
-                <button type="button" class={`rounded-lg border px-2.5 py-1.5 text-xs ${viewMode() === 'original' ? 'border-[#7bd0ff]/55 bg-[#143141] text-[#9bddff]' : 'border-[#303b43] bg-[#171d22] text-[#c9d4da]'}`} onClick={showOriginalSize}>原始尺寸</button>
-                <Show when={!desktop || !image().src.includes('/api/files/')}><a class="rounded-lg border border-[#303b43] bg-[#171d22] px-2.5 py-1.5 text-xs text-[#c9d4da] hover:border-[#7bd0ff]/55" href={image().src} download={lightboxDownloadName(image())}>下载</a></Show>
-                <button type="button" class="ml-1 inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#3a454d] bg-[#171d22] text-lg text-[#d6e0e5] hover:border-[#da6b66]/65 hover:text-[#ffb6b0]" onClick={props.onClose} aria-label="关闭图片预览">×</button>
-              </div>
-            </div>
-
-            <div
-              class={`relative min-h-0 flex-1 touch-none overflow-hidden ${dragging() ? 'cursor-grabbing' : 'cursor-grab'}`}
-              onClick={(event) => {
-                if (dragMoved) {
-                  dragMoved = false;
-                  return;
-                }
-                const target = event.target;
-                if (target instanceof Element && target.closest('img')) return;
-                props.onClose();
-              }}
-              onWheel={handleWheel}
-              onDblClick={(event) => {
-                event.preventDefault();
-                toggleZoom();
-              }}
-              onPointerDown={startDragging}
-              onPointerMove={moveImage}
-              onPointerUp={stopDragging}
-              onPointerCancel={stopDragging}
-            >
-              <div class="absolute inset-0 flex items-center justify-center p-3 sm:p-6">
-                <img
-                  src={image().src}
-                  alt={image().alt || '大图预览'}
-                  draggable={false}
-                  class="block select-none object-contain shadow-[0_24px_90px_rgba(0,0,0,0.5)]"
-                  style={{
-                    'max-width': viewMode() === 'fit' ? 'calc(100vw - 1.5rem)' : 'none',
-                    'max-height': viewMode() === 'fit' ? 'calc(100vh - 6.5rem)' : 'none',
-                    transform: `translate3d(${offsetX()}px, ${offsetY()}px, 0) scale(${scale()})`,
-                    'transform-origin': 'center center',
-                    transition: dragging() ? 'none' : 'transform 120ms ease-out',
-                  }}
-                />
-              </div>
-            </div>
-          </div>
-        </Portal>
-      )}
-    </Show>
-  );
+            onPointerMove={e => {
+              if (drag && e.pointerId === drag.id) setOffset({ x: e.clientX - drag.x, y: e.clientY - drag.y });
+            }}
+            onPointerUp={stopDrag} onPointerCancel={stopDrag} onLostPointerCapture={stopDrag}
+          />
+        }</Show>
+        <Show when={state() === 'loading'}><span class="image-viewer-loading" role="status">正在加载…</span></Show>
+      </Show>
+      <Show when={images.length > 1}>
+        <button type="button" class="image-prev" aria-label="上一张" title="上一张 (←)" onClick={() => step(-1)}><StudioGlyph name="next" size={24}/></button>
+        <button type="button" class="image-next" aria-label="下一张" title="下一张 (→)" onClick={() => step(1)}><StudioGlyph name="next" size={24}/></button>
+      </Show>
+      <Show when={status()}><div class="image-viewer-notice" role="status">{status()}</div></Show>
+    </div>
+  </dialog>;
 }
 
 export function ZoomableImage(props: ZoomableImageProps) {
-  const [open, setOpen] = createSignal(false);
-  const source = (): LightboxImageSource => ({
-    src: props.src,
-    alt: props.alt,
-    downloadName: props.downloadName,
-  });
-
+  const [open, setOpen] = createSignal<Selection>();
+  const [failed, setFailed] = createSignal('');
   const openPreview = (event: MouseEvent | KeyboardEvent) => {
+    if (!(event.currentTarget instanceof HTMLImageElement)) return;
     event.preventDefault();
     event.stopPropagation();
-    setOpen(true);
+    setOpen(imageSelection(event.currentTarget));
   };
 
-  return (
-    <>
+  return <>
+    <Show when={failed() !== props.src} fallback={
+      <button type="button" class="chat-image-retry" aria-label={`重新加载图片：${props.alt || '图片'}`}
+        onClick={() => setFailed('')}><span>加载失败</span>重试</button>
+    }>
       <img
-        src={props.src}
-        alt={props.alt || '图片'}
+        src={props.src} alt={props.alt || '图片'}
         class={`${props.class || ''} cursor-zoom-in select-none`.trim()}
-        loading={props.loading || 'lazy'}
-        role="button"
-        tabindex="0"
-        aria-label={`查看大图：${props.alt || '图片'}`}
-        title={props.title || '查看大图'}
+        loading={props.loading || 'lazy'} data-zoomable="" data-download-name={props.downloadName}
+        role="button" tabindex="0" aria-label={`查看大图：${props.alt || '图片'}`}
+        title={props.title || '双击查看大图'}
         onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') openPreview(event); }}
         draggable={false}
-        onError={() => props.onError?.()}
+        onError={() => setFailed(props.src)}
         onClick={(event) => {
-          if (usesSingleTapImagePreview()) openPreview(event);
+          if (usesSingleTapImagePreview() || event.detail === 0) openPreview(event);
         }}
         onDblClick={openPreview}
       />
-      <Show when={open()}>
-        <ImageLightbox image={source()} onClose={() => setOpen(false)} />
-      </Show>
-    </>
-  );
+    </Show>
+    <ImageLightbox image={open() || null} onClose={() => setOpen(undefined)}/>
+  </>;
 }

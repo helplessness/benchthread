@@ -1,4 +1,5 @@
 import type { DownloadResult } from '../clientPlatform';
+import type { SourceGrant, SourceReview, SubscriptionState } from './clientSources';
 export type DesktopPermissionMode = 'ask' | 'review' | 'full';
 
 export type BrowserCommand = { action: 'attach' | 'detach' | 'close' | 'state' | 'menu' | 'navigate' | 'back' | 'forward' | 'reload' | 'zoom' | 'fit' | 'quick' | 'find' | 'print' | 'screenshot' | 'clear-data' | 'downloads-enabled' | 'reveal-download'; bounds?: { x: number; y: number; width: number; height: number }; url?: string; factor?: number; text?: string; pageToken?: string; forward?: boolean; enabled?: boolean; preview?: boolean; id?: string };
@@ -21,8 +22,12 @@ export type ComputerState = {
 };
 export type ProjectFolderSet = {revision: number; default_id: string | null; roots: {id: string; path: string; name: string; access: 'ro'|'rw'; available: boolean}[]};
 export type ProjectFolderChoice = { id: string; path: string; name: string };
+import type { BenchAction, BenchResult, ResourceAction, ResourcePackage } from './benchThread';
 import type { SiteAction, SiteResult } from './SiteConnections';
+import type { MobileAction, MobileResult } from './MobileSettings';
 type DesktopBridge = {
+  storage?: (action: 'summary' | 'cache' | 'logs' | 'legacy' | 'reveal') =>
+    Promise<{cache?: number; logs?: number | null; legacy?: number; partial?: boolean}>;
   setTheme?: (theme: 'light' | 'dark') => Promise<void>;
   openProject?: () => Promise<{ name: string } | null>;
   selectProjectFolders?: (draftId?: string) => Promise<{ draftId: string; folders: ProjectFolderChoice[] } | null>;
@@ -35,8 +40,13 @@ type DesktopBridge = {
   chatPermissions?: (sessionId: string, mode?: DesktopPermissionMode) => Promise<{
     mode: DesktopPermissionMode; active_mode: DesktopPermissionMode | null;
   }>;
+  benchThread?: {
+    (payload: BenchAction): Promise<BenchResult>;
+    (payload: ResourceAction): Promise<{packages?:ResourcePackage[]; installed?:boolean; error?:string}>;
+  };
   siteAccount?: (payload: SiteAction) => Promise<SiteResult>;
-  modelSettings?: (payload: Record<string, unknown>) => Promise<{ok?: boolean; text_verified?: boolean; message?: string; services?: DesktopModelService[]; default_chat?: string; default_embedding?: string; default_decision?: string; secure_storage?: boolean; embedding_local_only?: boolean}>;
+  mobileAccess?: (payload: MobileAction) => Promise<MobileResult>;
+  modelSettings?: (payload: Record<string, unknown>) => Promise<{ok?: boolean; text_verified?: boolean; message?: string; services?: DesktopModelService[]; default_chat?: string; default_embedding?: string; default_decision?: string; secure_storage?: boolean; embedding_local_only?: boolean; subscriptions?: SubscriptionState; review?: SourceReview; active_grant?: SourceGrant; revision?: string; site_catalog?: {groups: import('../components/composer/BenchModelPicker').StationGroup[]; epoch:string}; site_ref?: string}>;
   browserPanel?: BrowserBridge['panel'];
   onBrowserNewTab?: BrowserBridge['onNewTab'];
   workspace: (workspaceId: string, action: 'finder' | 'terminal') => Promise<void>;
@@ -45,11 +55,14 @@ type DesktopBridge = {
   openFile: (workspaceId: string, path: string, chooseApp?: boolean) => Promise<void>;
   copyFilePath: (workspaceId: string, path: string) => Promise<{ path: string }>;
   copyText?: (text: string) => Promise<{ success: boolean }>;
+  copyImage?: (png: Uint8Array) => Promise<void>;
   saveFile: (resource: { path: string; workspaceId?: string; jobId?: string; root?: string }) => Promise<void>;
   onDownloadResult?: (callback: (result: DownloadResult) => void) => () => void;
   taskReceipts?: () => Promise<Record<string, string>>;
   updateTaskReceipt?: (key: string, value: string | null) => Promise<void>;
   notify: (event: { id: string; title: string; body: string }) => Promise<boolean>;
+  researchNotificationAccess?: (request:boolean)=>Promise<import('../api/researchControl').NativeAccess>;
+  notifyResearch?: (event:{id:string;purpose:string})=>Promise<import('../api/researchControl').PopupReceipt>;
   dismissTaskNotice?: (id: string) => Promise<void>;
   browserControl?: BrowserBridge['control'];
   browserInput?: BrowserBridge['input'];

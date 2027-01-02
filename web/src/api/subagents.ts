@@ -165,6 +165,7 @@ export type SubagentItem = {
     state?: 'ok' | 'warning' | 'exhausted';
   };
   side_question?: boolean;
+  side_isolated?: boolean;
   source_parent_agent?: string;
 };
 
@@ -208,7 +209,14 @@ export async function chatWithSubagent(
     output_format?: Record<string, any>;
     outcome_contract?: Record<string, any>;
     background?: boolean;
+    editMessageId?: string;
     requestId?: string;
+    siteTurn?: object;
+    sideEpoch?: string;
+    sideImages?: {path: string; sha256: string}[];
+    selectedSkills?: string[];
+    reasoningEffort?: 'minimal' | 'low' | 'medium' | 'high';
+    composerPrediction?: 'inline';
     draftHeaders?: Record<string, string>;
   } = {},
 ): Promise<{
@@ -256,7 +264,14 @@ export async function chatWithSubagent(
       output_format: options.output_format,
       outcome_contract: options.outcome_contract,
       background: options.background,
+      edit_message_id: options.editMessageId,
       request_id: options.requestId,
+      site_turn: options.siteTurn,
+      side_epoch: options.sideEpoch,
+      side_images: options.sideImages,
+      selected_skills: options.selectedSkills,
+      reasoning_effort: options.reasoningEffort,
+      composer_prediction: options.composerPrediction,
     }),
   });
 

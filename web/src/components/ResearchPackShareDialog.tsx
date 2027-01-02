@@ -1,5 +1,9 @@
 import {groupResearchKnowledgeIssues} from '../utils/researchKnowledgeDisplay';
-import { For, Show, createMemo, createSignal, onMount } from 'solid-js';
+import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import {composerIdentity} from '../stores/composer';
+import {explain, localTime, readResearch, operationId, postResearch} from '../api/researchControl';
+import type {StudyExport, StudyPreview} from '../api/researchStudy';
+import {preventEnter} from './ResearchEvidence';
 
 import ResearchDialog from './ResearchDialog';
 import {
@@ -45,6 +49,61 @@ const formatBytes = (value?: number) => {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 };
+
+/** The minimal, read-only scope uses the same archive/download service, without a range form. */
+export function StudyPackShare(props:{workspaceId?:string; path:string; binding:string; stale:()=>void}) {
+  const [preview,setPreview]=createSignal<StudyPreview>();
+  const [archive,setArchive]=createSignal<StudyExport>();
+  const [error,setError]=createSignal('');
+  const [busy,setBusy]=createSignal(false);
+  const operation=operationId(), key=props.binding, account=composerIdentity();
+  let disposed=false;
+  onCleanup(()=>{disposed=true;});
+  const current=()=>!disposed && account===composerIdentity() && key===props.binding;
+  const fail=(reason:unknown)=>{
+    if(!current())return;
+    if([401,403,404,409,410].includes(Number((reason as {status?:number})?.status))){
+      setPreview();setArchive();props.stale();
+    }else setError(explain(reason));
+  };
+  onMount(async()=>{
+    try{
+      const result=await readResearch<StudyPreview>(props.path,props.workspaceId,{binding:key});
+      if(current() && result.source_digest===key)setPreview(result);
+    }catch(e){fail(e);}
+  });
+  const build=async()=>{
+    const p=preview();
+    if(!current() || !p?.export_ready || busy() || archive())return;
+    setBusy(true);setError('');
+    try{
+      const result=await postResearch<StudyExport>(props.path,{operation_id:operation,expected_revision:p.revision,
+        binding:key,preview_digest:p.preview_digest,acknowledge_privacy:true},props.workspaceId);
+      if(current())setArchive(result);
+    }catch(e){fail(e);}
+    finally{if(current())setBusy(false);}
+  };
+  return <section class="rf-share" aria-label="研究包范围预览" aria-busy={busy()}>
+    <Show when={preview()} fallback={!error() && <p role="status">正在核对移交范围…</p>}>{p=><>
+      <h3>只读研究包</h3>
+      <p>{p().counts.questions} 个问题 · {p().counts.tables} 张表 · {p().counts.paper_references} 条文献引用 · 预计 {formatBytes(p().estimated_bytes)}</p>
+      <p>含问题、预测、反例、汇总读数和可核对的版本标识。请确认这些内容可以分享。</p>
+      <p>不含{p().missing.join('、')}。</p>
+      <details><summary>查看将导出的正文</summary><pre>{p().readable}</pre></details>
+      <p>仅生成副本，不会主动发送。已保存到本地的副本无法远程撤回。</p>
+      <Show when={archive()} fallback={
+        <button type="button" disabled={!p().export_ready || busy()} onKeyDown={preventEnter} onClick={()=>void build()}>
+          {busy()?'正在生成…':'确认范围并生成副本'}
+        </button>
+      }>{item=><div role="status">
+        <p>已生成 · {localTime(item().created_at)}</p>
+        <a href={researchPackDownloadUrl(item().pack_id,props.workspaceId)} download={item().archive_name}>下载只读研究包</a>
+        <details><summary>文件校验值</summary><code>{item().sha256}</code></details>
+      </div>}</Show>
+    </>}</Show>
+    <Show when={error()}><p role="alert">{error()}</p></Show>
+  </section>;
+}
 
 export default function ResearchPackShareDialog(props: Props) {
   const initialBounds = researchPackPeriodBounds('30');
@@ -310,6 +369,8 @@ export default function ResearchPackShareDialog(props: Props) {
                     <div class="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
                       <For each={[
                         ['来源项目', value.researches],
+                        ['来源实验', value.experiments],
+                        ['研究结论', value.findings],
                         ['已保存研究经历', value.experiences],
                         ['待归属研究经历', value.unassigned],
                         ['产物', value.artifacts],
@@ -317,7 +378,7 @@ export default function ResearchPackShareDialog(props: Props) {
                         ['辅助研究记录', value.supporting],
                         ['排除临时记录', value.transientExcluded],
                         ['隐私排除项', value.privacyExcluded],
-                      ] as Array<[string, number]>}>
+                      ].filter(([, count]) => Number(count) > 0) as Array<[string, number]>}>
                         {([label, count]) => (
                           <div class="rounded-lg border border-[#293238] bg-[#11171b] px-3 py-2">
                             <div class="text-[10px] text-[#71808a]">{label}</div>
@@ -327,6 +388,14 @@ export default function ResearchPackShareDialog(props: Props) {
                       </For>
                     </div>
                   )}
+                </Show>
+                <Show when={item.counts?.findings_for_review > 0}>
+                  <p class="mt-3 text-xs leading-5" role="status">
+                    {item.counts.findings_for_review} 条结论有修订或暂缓意见。分享时保留原文和提示，核对批注不会改写结论。
+                  </p>
+                </Show>
+                <Show when={item.counts?.findings > 0}>
+                  <p class="mt-2 text-xs leading-5">退修批注卡不随包发送。研究摘要仍可能包含模型对批注的转述。</p>
                 </Show>
                 <Show when={(item.issues || []).length > 0}>
                   <div class="mt-4 space-y-2">

@@ -6,7 +6,7 @@ export const studioPages = [
   { id: 'structure', label: '三维结构', group: '任务', mark: '构' },
   { id: 'protein-runs', label: '实验运行', group: '任务', mark: '验' },
   { id: 'assets', label: '文件', group: '任务', mark: '文' },
-  { id: 'changes', label: '任务改动', group: '任务', mark: '改' },
+  { id: 'changes', label: '改动审阅', group: '任务', mark: '改' },
   { id: 'symphony', label: '运行总览', group: '任务', mark: '总' },
   { id: 'sidechat', label: '旁支聊天', group: '任务', mark: '支' },
   { id: 'team', label: '团队协作', group: '任务', mark: '队' },

@@ -4,6 +4,7 @@ import { BenchThreadMark, StudioGlyph } from './StudioGlyph';
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from 'solid-js';
 import { defaultStudioLayout, parseStudioLayout, studioDimensions, inspectorAnchors, snapInspector, splitInspectorLimit, splitChatMinimum, rubberWidth, drawerSpringStep, studioPages, studioPanels, type StudioPage, type StudioPanel, type ResizablePanel } from '../utils/studioLayout';
 import type { RuntimeNotice } from '../utils/sessionRuntimeNotices';
+import { distinctRequests, noticeIdentity, type ResearchActions } from '../utils/actionNotices';
 import { tabGlyph, type CompanionBarProps } from './CompanionTabs';
 import type { CompanionView } from '../utils/companionState';
 export type StudioShellProps = {
@@ -31,8 +32,10 @@ export type StudioShellProps = {
   onInspectorTabSelect?: (id: string) => void;
   inspectorRequest?: number; inspectorCloseRequest?: number; inspectorTitle?: string; onInspectorVisibility?: (visible: boolean) => void;
   onOpenTaskBoard?: () => void;
-  completionNotices?: (onCount: (count: number) => void, close: () => void, isOpen: () => boolean) => JSX.Element;
-  notices: RuntimeNotice[]; onNoticeSelect: (notice: RuntimeNotice) => void;
+  onPhoneTasks?: () => void;
+  completionNotices?: (onCount: (count: number) => void, close: () => void, isOpen: () => boolean,
+    research: {summary:(value:ResearchActions)=>void;isOpen:()=>boolean}) => JSX.Element;
+  noticesIncomplete?: boolean; notices: RuntimeNotice[]; onNoticeSelect: (notice: RuntimeNotice) => void;
   noticeCounts: Record<'jobs' | 'review' | 'workflow', number>;
   contextTabs?: ReadonlyArray<{id: string; label: string}>;
   activeContextTab?: string;
@@ -45,6 +48,7 @@ export type StudioShellProps = {
 };
 
 interface PanelSizing {
+  browserLayout?: ReturnType<typeof import('../mobile/browserLayout').createBrowserLayout>;
   storagePrefix: string;
   treeShare: number;
   railWidth: number;
@@ -58,9 +62,9 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   const [hiddenNotices, setHiddenNotices] = createSignal<string[]>( (() => {
     try { const value = JSON.parse(workspaceStorage().getItem(noticeStorageKey) || '[]'); return Array.isArray(value) ? value.filter(item => typeof item === 'string') : []; } catch { return []; }
   })());
-  const noticeKey = (notice: RuntimeNotice) => JSON.stringify([props.identity, props.workspace, notice.runtimeId, notice.revision || '']);
+  const noticeKey = (notice: RuntimeNotice) => JSON.stringify([props.identity, noticeIdentity(notice), notice.revision || '']);
   const hiddenKeys = createMemo(() => new Set(hiddenNotices()));
-  const visibleNotices = createMemo(() => props.notices.filter(notice => !hiddenKeys().has(noticeKey(notice))));
+  const visibleNotices = createMemo(() => props.notices.filter(notice => notice.kind === 'review' || !hiddenKeys().has(noticeKey(notice))));
   const hiddenCount = () => props.notices.length - visibleNotices().length;
   const saveHidden = (keys: string[]) => {
     setHiddenNotices(keys);
@@ -87,7 +91,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
   const [viewport,setViewport]=createSignal({width:1440});
   // Narrow windows keep the navigation collapsed independently of the
   // desktop split. The sidebar remains mounted for shortcuts and dialogs.
-  const narrow = createMemo(() => viewport().width <= 780);
+  const narrow = createMemo(() => viewport().width <= 780 || !!sizing.browserLayout?.phone());
   const [navigationOpen, setNavigationOpen] = createSignal(false);
   const [compactInspector, setCompactInspector] = createSignal(false);
   createEffect(on([narrow, () => props.sidebarCloseRequest, () => props.identity], () => setCompactInspector(false), {defer:true}));
@@ -198,9 +202,11 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     }
     if (page !== 'settings') setOpened(previous => previous.includes(page) ? previous : [...previous, page]);
   }));
-  createEffect(()=>{
-    if(props.sidebarRequest>0){setFocused(false);setLayout(previous=>({...previous,hidden:{...previous.hidden,tree:false}}));}
-  });
+  createEffect(on(() => props.sidebarRequest, request => {
+    if (!request) return;
+    setFocused(false);
+    if (!narrow()) setLayout(previous => ({...previous, hidden:{...previous.hidden,tree:false}}));
+  }));
   const save=()=>{try{workspaceStorage().setItem(storageKey(),JSON.stringify(layout()));}catch{/* Layout remains usable without storage. */}};
   createEffect(on(() => props.inspectorRequest, request => {
     if (request) {
@@ -341,13 +347,18 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
       if(event.key!=='Escape' || event.defaultPrevented || document.querySelector('dialog[open]')) return;
       finishDrag(true);
       if (inspectorPickerOpen()) return closeInspectorPicker();
-      if (noticeMenu?.open) { noticeMenu.open=false; noticeMenu.querySelector('summary')?.focus(); return; }
+      if (noticeMenu?.open) {
+        noticeMenu.open=false;
+        if (sizing.browserLayout?.panel() === 'notices') sizing.browserLayout.close();
+        else noticeMenu.querySelector('summary')?.focus();
+        return;
+      }
       if (navigationOpen()) { closeNavigation(); root.querySelector<HTMLButtonElement>('.studio-nav-toggle')?.focus(); }
     };
     const click = (event: MouseEvent) => {
       // "More" and "later" remove their own trigger before the click bubbles.
       const path = event.composedPath();
-      if (noticeMenu && !path.includes(noticeMenu)) noticeMenu.open = false;
+      if (noticeMenu && !path.includes(noticeMenu) && sizing.browserLayout?.panel() !== 'notices') noticeMenu.open = false;
     };
     const dismissPicker = (event: PointerEvent) => {
       if (inspectorPickerOpen() && !inspectorPicker?.contains(event.target as Node)) closeInspectorPicker();
@@ -384,27 +395,41 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     </button>
   );
   const Notices = () => {
-    type Category = 'review' | 'running' | 'receipts';
+    type Category = 'review' | 'running' | 'receipts' | 'research';
+    const [research,setResearch] = createSignal<ResearchActions>({bell:0,pending:[],available:false});
     const [open, setOpen] = createSignal(false);
     const [chosen, choose] = createSignal<Category>();
     const [receipts, setReceipts] = createSignal(0);
-    const review = createMemo(() => visibleNotices().filter(n => n.kind === 'review'));
+    const review = createMemo(() => distinctRequests([...visibleNotices().filter(n => n.kind === 'review'),
+      ...(research().available ? research().actions || [] : [])]));
     const running = createMemo(() => visibleNotices().filter(n => n.kind !== 'review'));
-    const total = () => visibleNotices().length + receipts();
-    const available = () => props.notices.length + receipts() > 0;
+    const incomplete = () => props.noticesIncomplete || research().incomplete;
+    const researchCount = () => Math.max(0, research().bell - research().pending.length
+      - (research().actions?.filter(n => !n.externalId).length || 0));
+    const total = () => review().length + running().length + receipts() + researchCount();
+    const available = () => props.notices.length + receipts() > 0 || research().available || incomplete();
+    const status = () => incomplete() ? '运行提醒，尚未同步完整' + (review().length ? '，已知待处理 ' + review().length + ' 项' : '')
+      : `运行提醒，共 ${total()} 项，其中待处理 ${review().length} 项，任务回执 ${receipts()} 项${research().available ? '，科研动态 '+researchCount()+' 项' : ''}${hiddenCount() ? '，另有 ' + hiddenCount() + ' 项已隐藏' : ''}`;
     const categories = [
       { key: 'review', label: '待处理', count: () => review().length },
       { key: 'running', label: '运行中', count: () => running().length },
       { key: 'receipts', label: '回执', count: receipts },
+      { key: 'research', label: '科研', count: researchCount },
     ] as const;
     // An empty category with hidden rows must still be reachable from receipts.
-    const hasItems = (key: Category) => key === 'receipts' ? receipts() > 0
-      : props.notices.some(n => (n.kind === 'review') === (key === 'review'));
+    const hasItems = (key: Category) => key === 'research' ? research().available : key === 'receipts' ? receipts() > 0
+      : key === 'review' ? review().length > 0 : props.notices.some(n => n.kind !== 'review');
     const active = () => categories.find(c => c.key === chosen() && hasItems(c.key))?.key
       || categories.find(c => c.count())?.key || categories.find(c => hasItems(c.key))?.key;
     const current = () => active() === 'review' ? review() : running();
-    const close = () => { noticeMenu.open = false; };
-    createEffect(() => { if (!available() && noticeMenu) close(); });
+    const sheet = () => sizing.browserLayout?.panel() === 'notices';
+    const close = () => {
+      noticeMenu.open = false;
+      if (sheet()) sizing.browserLayout?.close();
+    };
+    createEffect(() => { if (!available() && noticeMenu && !sheet()) close(); });
+    createEffect(on(sheet, visible => { noticeMenu.open = visible; }, {defer:true}));
+    createEffect(() => { if (sizing.browserLayout?.phone()) sizing.browserLayout.setNotifications(total()); });
     createEffect(on(() => [props.workspace, props.identity], close, {defer:true}));
     function toggle() {
       // Don't switch category out from under someone reading a receipt.
@@ -412,42 +437,53 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
       else choose(undefined);
       setOpen(noticeMenu.open);
     }
-    return <><span class="sr-only" role="status" aria-atomic="true">{total() ? `运行提醒 ${total()} 项，待处理 ${review().length} 项` : ''}</span>
+    return <><span class="sr-only" role="status" aria-atomic="true">{total() || incomplete() ? status() : ''}</span>
     <details ref={noticeMenu} class="studio-notices" onToggle={toggle}
-      data-review={review().length > 0} hidden={!available()}>
-      <summary aria-label={`运行提醒，共 ${total()} 项，其中待处理 ${review().length} 项，任务回执 ${receipts()} 项${hiddenCount() ? '，另有 ' + hiddenCount() + ' 项已隐藏' : ''}`} data-hint={total() ? '运行提醒' : '恢复已隐藏的提醒'}>
+      data-review={review().length > 0} hidden={!available() && !sheet()}>
+      <summary aria-label={status()} data-hint={incomplete() ? '尚未同步完整' : total() ? '运行提醒' : research().available ? '查看科研动态' : '恢复已隐藏的提醒'}>
         <StudioGlyph name="bell" size={17}/>
-        <Show when={total() > 0}><span aria-hidden="true">{total() > 99 ? '99+' : total()}</span></Show>
+        <Show when={total() > 0 || incomplete()}><span aria-hidden="true">{incomplete() ? '…' : total() > 99 ? '99+' : total()}</span></Show>
       </summary>
       <div class="studio-notices-menu" role="region" aria-label="运行提醒">
+        <Show when={sheet() && !available()}><p class="mobile-no-notices">暂无新通知</p></Show>
         <div class="notice-kinds" role="group" aria-label="提醒分类">
           <For each={categories}>{tab =>
-            <button type="button" class="notice-kind" data-kind={tab.key} aria-pressed={active() === tab.key}
-              disabled={!hasItems(tab.key)} onClick={() => choose(tab.key)}>{tab.label}<span>{tab.count() || (hasItems(tab.key) ? '已隐藏' : 0)}</span></button>
+            <button type="button" class="notice-kind" data-kind={tab.key} hidden={tab.key==='research'&&!research().available} aria-pressed={active() === tab.key}
+              disabled={!hasItems(tab.key)} onClick={() => choose(tab.key)}>{tab.label}<span>{tab.key === 'review' && incomplete() ? (tab.count() ? tab.count() + '+' : '…') : tab.count() || (tab.key!=='research' && hasItems(tab.key) ? '已隐藏' : 0)}</span></button>
           }</For>
           <button type="button" class="notice-close" aria-label="关闭运行提醒" onClick={() => {
             close(); noticeMenu.querySelector('summary')?.focus();
           }}><StudioGlyph name="close" size={16}/></button>
         </div>
-        <Show when={open() && active() !== 'receipts' && current().length && active()} keyed>{_kind =>
-          <NoticeList label={props.workspace ? '当前工作区' : '当前账号'} items={current()} keyOf={noticeKey}
-            searchText={n => [n.reason, n.title, n.externalId, n.runtimeId].join(' ')}>
+        <Show when={incomplete()}><p class="notice-empty" role="status">尚未同步完整，仅列出已获取的事项。</p></Show>
+        <Show when={open() && active() !== 'receipts' && active() !== 'research' && current().length && active()} keyed>{_kind =>
+          <NoticeList label={active() === 'review' ? '当前账号 · 已授权工作区' : '当前工作区'} items={current()} keyOf={noticeKey}
+            searchText={n => [n.workspaceLabel, n.workspaceId, n.reason, n.title, n.externalId, n.runtimeId].join(' ')}>
             {n => <div class="notice-line">
-              <button type="button" class="notice-link" data-hint={[n.reason,n.title].filter(Boolean).join(' · ')}
-                onClick={() => { close(); props.onNoticeSelect(n); }}>
+              <button type="button" class="notice-link" data-hint={[n.workspaceLabel || n.workspaceId,n.reason,n.title,n.externalId].filter(Boolean).join(' · ')}
+                onClick={e => {
+                  if (n.inspect) { choose('research'); n.inspect(e.currentTarget); return; }
+                  close(); props.onNoticeSelect(n);
+                }}>
                 <StudioGlyph name={n.page} size={17}/>
-                <span class="notice-title">{n.reason || n.title}</span>
-                <small>{n.reason ? n.externalId : n.kind==='review' ? (n.page==='review' ? '审核' : '提案') : n.kind==='workflow' ? '流程' : '任务'}</small>
+                <span class="notice-title">{n.reason || n.title}
+                  <Show when={n.kind === 'review' && (n.workspaceLabel || n.workspaceId)}>
+                    <small class="block">{n.workspaceLabel || n.workspaceId}</small>
+                  </Show>
+                </span>
+                <small>{n.progress || (n.action === 'permission' ? '授权' : n.action === 'question' ? '回答' :
+                  n.reason ? n.externalId : n.kind==='review' ? (n.page==='review' ? '审核' : '提案') : n.kind==='workflow' ? '流程' : '任务')}</small>
               </button>
-              <button type="button" class="notice-hide" aria-label={'隐藏提醒：'+n.title} data-hint="仅隐藏提醒，不改变任务状态"
+              <Show when={n.kind !== 'review'}><button type="button" class="notice-hide" aria-label={'隐藏提醒：'+n.title} data-hint="仅隐藏提醒，不改变任务状态"
                 onClick={() => {
                   hideNotice(n);
                   noticeMenu.querySelector<HTMLButtonElement>('.notice-unhide')?.focus();
-                }}><StudioGlyph name="close" size={15}/></button>
+                }}><StudioGlyph name="close" size={15}/></button></Show>
             </div>}
           </NoticeList>}
         </Show>
-        {props.completionNotices?.(setReceipts, close, () => open() && active() === 'receipts')}
+        {props.completionNotices?.(setReceipts, close, () => open() && active() === 'receipts',
+          {summary:setResearch,isOpen:()=>open() && active()==='research'})}
         <Show when={active() !== 'receipts' && hiddenCount() > 0}>
           <button type="button" class="notice-unhide" onClick={() => {
             restoreNotices();
@@ -505,7 +541,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
             setInspectorPickerPinned(true); setInspectorPickerOpen(true);
             inspectorPicker?.querySelector<HTMLInputElement>('input')?.focus();
           }
-        }}><StudioGlyph name="layers"/><span>{props.inspectorTabs?.length || 0}</span></button>
+        }}><StudioGlyph name="layers"/><Show when={sizing.browserLayout?.phone()}>打开的标签页</Show><span>{props.inspectorTabs?.length || 0}</span></button>
       <Show when={inspectorPickerOpen()}>
         <div class="studio-open-tabs-anchor">
           <div id="studio-open-tabs-picker" class="studio-open-tabs-picker" role="group" aria-label="已打开的标签页">
@@ -567,7 +603,7 @@ export function createStudioControls(props: StudioShellProps, sizing: PanelSizin
     props.onNavigate(id);
   };
   const FeatureList = () => (
-    <nav class="studio-resource-nav" aria-label="功能导航"><details ref={featureGroup} open><summary>{activity()}<StudioGlyph name="down" size={14}/></summary>
+    <nav class="studio-resource-nav" aria-label="功能导航"><details ref={featureGroup} open={!sizing.browserLayout?.phone()}><summary>{activity()}<StudioGlyph name="down" size={14}/></summary>
       <Show when={pinned().length}>
         <div class="studio-pinned" role="group" aria-label="常用工具">
           <For each={pinned()}>{item =>

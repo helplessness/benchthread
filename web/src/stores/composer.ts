@@ -3,6 +3,7 @@ import { createSignal } from 'solid-js';
 import type { SessionExcerpt } from '../api/sessionExcerpt';
 import { desktopPrincipal, editorFor, forgetEditor } from './desktopDraft';
 import { generateId } from '../utils/id';
+import { desktopDraftText, isFindingFeedback, readDesktopDraft } from '../components/composer/findingDraft';
 
 export type AttachedFile = {
   id: string;
@@ -10,7 +11,9 @@ export type AttachedFile = {
   path?: string;
   displayPath?: string;
   selectionSummary?: string;
+  referenceTarget?: {workspace: string; hit: import('../api/globalSearch').SearchHit; experiment?:boolean};
   file?: File;
+  uploadSha256?: string;
   mode: 'path' | 'content';
   content?: string;
   siteRef?: import('../api/space').Entry['ref'];
@@ -30,7 +33,28 @@ export type FailedSubmission = ComposerDraft & { id: string; error: string };
 export type StagedGuidance = ComposerDraft & { id: string; targetTurn?: string; mode: 'steer' | 'queue' };
 type GuidanceSubmission = ComposerDraft & { id: string; mode: 'steer' | 'queue' };
 type ComposerPrediction = { messageId: string; text: string };
+export type ResearchChatAsset = {
+  asset_id: string;
+  pack_id?: string;
+  imported_at?: string;
+  title: string;
+  source_research_id?: string;
+};
+
+function researchAssets(raw: unknown): ResearchChatAsset[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(item => typeof item?.asset_id === 'string' && item.asset_id.trim()).slice(0, 3)
+    .map(item => ({
+      asset_id: item.asset_id.trim(),
+      pack_id: String(item.pack_id || '').trim() || undefined,
+      imported_at: String(item.imported_at || '').trim() || undefined,
+      title: String(item.title || '').trim() || '导入研究资料',
+      source_research_id: String(item.source_research_id || '').trim() || undefined,
+    }));
+}
+
 type Entry = ComposerDraft & {
+  researchSelection?: { workspace: string; assets: ResearchChatAsset[] };
   sendRevision?: number;
   failed?: FailedSubmission;
   guidance?: GuidanceSubmission;
@@ -125,7 +149,7 @@ function sanitizeStagedGuidance(items: unknown, key: string): StagedGuidance[] {
 
 export const composerDrafts = {
   // Installed Web drafts live only in this document. On the local desktop
-  // text is autosaved, but files and pending instructions are transient.
+  // text (including authored review notes) is autosaved. Files remain transient.
   setPendingFiles,
   track(session: string, workspace: string, generation: number | undefined) {
     if (!session || !workspace || !generation || !Number.isSafeInteger(generation) || generation < 1) return;
@@ -163,6 +187,8 @@ export const composerDrafts = {
       const value = JSON.parse(workspaceStorage().getItem(prefix + key) || '{}');
       return {
         text: typeof value.text === 'string' ? value.text : '',
+        researchSelection: typeof value.researchSelection?.workspace === 'string' && Array.isArray(value.researchSelection.assets)
+          ? { workspace: value.researchSelection.workspace, assets: researchAssets(value.researchSelection.assets) } : undefined,
         roundRef: value.roundRef && ['experiment_id','run_id','research_id'].every(k => typeof value.roundRef[k] === 'string') ? value.roundRef : undefined,
         selectedSkills: Array.isArray(value.selectedSkills) ? value.selectedSkills.filter((name: unknown) => typeof name === 'string').slice(0, 8) : [],
         files: sanitizeFiles(value.files, key),
@@ -179,9 +205,31 @@ export const composerDrafts = {
       };
     } catch { return { text: '', files: [], structureRefs: [] }; }
   },
+  // A list refresh may still carry the previous server selection. An explicit
+  // removal (including the last chip) is a draft change just like an addition.
+  selectedResearch(key: string, workspace: string, saved: unknown) {
+    const draft = this.get(key).researchSelection;
+    return draft?.workspace === workspace ? draft.assets : researchAssets(saved);
+  },
+  syncResearch(key: string, workspace: string, saved: unknown) {
+    const draft = this.get(key).researchSelection;
+    if (draft?.workspace !== workspace || !Array.isArray(saved)) return;
+    const current = researchAssets(saved);
+    if (current.length === draft.assets.length && current.every((item, i) =>
+      item.asset_id === draft.assets[i].asset_id && item.source_research_id === draft.assets[i].source_research_id)) {
+      this.update(key, { researchSelection: undefined });
+    }
+  },
   restoreText(key: string, text: string) {
     if (retired.has(key) || JSON.parse(key)[0] !== desktopPrincipal()) return;
     const value = { ...this.get(key), text };
+    const editor = editorFor(key);
+    if (editor && !editor.id) {
+      const draft = readDesktopDraft(text, editor.workspace, editor.session);
+      value.text = draft.text;
+      value.files = value.files.filter(file => !isFindingFeedback(file));
+      if (draft.file) value.files.push(draft.file);
+    }
     setEntries(previous => ({ ...previous, [key]: value }));
   },
   update(key: string, patch: Partial<Entry>): void {
@@ -189,12 +237,18 @@ export const composerDrafts = {
     if ((desktopPrincipal() || key.startsWith('["desktop/')) && JSON.parse(key)[0] !== desktopPrincipal()) return;
     const previous = this.get(key);
     const value = { ...previous, ...patch };
-    if (namedSite && ['text', 'files', 'roundRef', 'selectedSkills', 'structureRefs'].some(k => k in patch)) {
+    if (namedSite && ['text', 'files', 'roundRef', 'selectedSkills', 'structureRefs', 'researchSelection'].some(k => k in patch)) {
       value.sendRevision = (previous.sendRevision || 0) + 1;
     }
     setEntries(previous => ({ ...previous, [key]: value }));
     if (desktopPrincipal()) {
-      if (typeof patch.text === 'string') editorFor(key)?.edit(patch.text);
+      const editor = editorFor(key);
+      if (editor) {
+        const file = value.files.find(isFindingFeedback);
+        if (typeof patch.text === 'string' || file !== previous.files.find(isFindingFeedback)) {
+          editor.edit(editor.id ? value.text : desktopDraftText(value.text, file, editor.workspace, editor.session));
+        }
+      }
       return;
     }
     try {

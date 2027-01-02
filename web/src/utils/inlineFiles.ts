@@ -62,17 +62,18 @@ export function publishedFileAliases(tools: readonly ToolCall[]) {
   return aliases;
 }
 
-export const getInlineFileUrl = (path: string, workspaceId = '', managedPaths = false) => {
+export const getInlineFileUrl = (path: string, workspaceId = '', managedPaths = false, sideSessionId?: string) => {
   const search = new URLSearchParams({ path: normalizeInlineFilePath(path, managedPaths) });
+  if (sideSessionId) search.set('side_session_id', sideSessionId);
   const normalizedWorkspaceId = String(workspaceId || '').trim();
   if (normalizedWorkspaceId) search.set('workspace_id', normalizedWorkspaceId);
   return `/api/files/inline?${search.toString()}`;
 };
 
-export const toInlineHref = (value: string, workspaceId = '', managedPaths = false) => {
+export const toInlineHref = (value: string, workspaceId = '', managedPaths = false, sideSessionId?: string) => {
   const text = String(value || '').trim();
   if (!isLocalFileRef(text)) return text;
-  const url = getInlineFileUrl(text, workspaceId, managedPaths);
+  const url = getInlineFileUrl(text, workspaceId, managedPaths, sideSessionId);
   return isZipFile(text) ? url.replace('/api/files/inline?', '/api/files/download?') : url;
 };
 
@@ -90,6 +91,39 @@ export const toInlineImageMarkdown = (path: string, alt = '图片') => {
   if (!isImageFileRef(target)) return '';
   return `![${escapeMarkdownImageAlt(alt)}](${markdownImageTarget(target)})`;
 };
+
+/** Only lift composer-generated attachments out of the collapsible message.
+ * Keep the stored Markdown intact for editing, copying and replay. */
+export function splitImageAttachments(content: string) {
+  const images: { name: string; path: string }[] = [];
+  if (!content.includes('### File: ') || !content.includes('![')) return { text: content, images };
+  const lines = content.split(/\r?\n/);
+  const body: string[] = [];
+  let fence = '';
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (marker) {
+      if (!fence) fence = marker;
+      else if (marker.startsWith(fence) && line.trim() === marker) fence = '';
+    }
+    if (!fence && line.startsWith('### File: ') && (!i || !lines[i - 1]) && lines[i + 1] === '' && !lines[i + 3]) {
+      const name = line.slice('### File: '.length);
+      const prefix = `![${escapeMarkdownImageAlt(name)}](`;
+      const md = lines[i + 2] || '';
+      if (md.startsWith(prefix) && md.endsWith(')')) {
+        const path = md.slice(prefix.length, -1).replace(/^<(.*)>$/, '$1');
+        if (md === toInlineImageMarkdown(path, name)) {
+          images.push({ name, path });
+          i += 3;
+          continue;
+        }
+      }
+    }
+    body.push(line);
+  }
+  return { text: images.length ? body.join('\n').trimEnd() : content, images };
+}
 
 const standaloneImagePath = (line: string) => {
   let candidate = String(line || '').trim();

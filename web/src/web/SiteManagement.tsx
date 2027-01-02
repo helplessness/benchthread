@@ -3,7 +3,10 @@ import { Portal } from 'solid-js/web';
 import { createTenant, listTenantMembers, removeTenantMember, renameTenant, setTenantEnabled,
   updateTenantMemberRole, type TenantMember } from '../api/auth';
 import { confirmAction } from '../components/FeedbackDialog';
-import { capabilities, leavePage, siteRegistration, siteRequest, siteUser } from '../siteSession';
+import { deviceDate } from '../api/resourceCatalog';
+import { capabilities, externalIdentity, leavePage, siteRegistration, siteRequest, siteUser } from '../siteSession';
+import ExternalAccount from './ExternalAccount';
+import SiteResources from './SiteResources';
 import IntegrationAccess from './IntegrationAccess';
 import SharedReading from './SharedReading';
 import { JoinForm, Spaces, roleLabel } from './SiteAccess';
@@ -14,8 +17,9 @@ type Invite = { id: string; email: string; expires: number };
 export default function SiteManagement(props: { close: () => void }) {
   const user = siteUser()!;
   const tenant = user.tenant_id;
-  const owner = user.role === 'owner';
-  const manager = owner || user.role === 'admin';
+  const local = !externalIdentity()?.external_session;
+  const owner = local && user.role === 'owner';
+  const manager = local && (owner || user.role === 'admin');
   const invites = siteRegistration() === 'invite';
   const path = 'tenants/' + encodeURIComponent(tenant) + '/invitations';
   const [joining, setJoining] = createSignal(false);
@@ -28,7 +32,7 @@ export default function SiteManagement(props: { close: () => void }) {
   let dialog!: HTMLDialogElement;
 
   async function refresh() {
-    setDevices((await siteRequest<{devices: Device[]}>('devices')).devices.filter(d => d.active));
+    if (local) setDevices((await siteRequest<{devices: Device[]}>('devices')).devices.filter(d => d.active));
     if (manager) {
       setMembers(await listTenantMembers(tenant));
       if (invites) setPending((await siteRequest<{invitations: Invite[]}>(path)).invitations);
@@ -83,24 +87,30 @@ export default function SiteManagement(props: { close: () => void }) {
       <button disabled={busy()} onClick={props.close}>关闭</button></header>
     <p>{user.email} · {roleLabel(user.role)}</p>
     <Show when={error()}><p class="site-error" role="alert">{error()}</p></Show>
-    <Show when={joining()} fallback={<Spaces manage join={() => setJoining(true)} />}>
-      <JoinForm onCancel={() => setJoining(false)} />
+    <ExternalAccount disabled={busy()} />
+    <SiteResources disabled={busy()} />
+    <Show when={local} fallback={
+      <p class="site-subtle">当前授权仅限此空间。切换空间或管理本站成员，请先退出并用本站密码登录。</p>
+    }>
+      <Show when={joining()} fallback={<Spaces manage join={() => setJoining(true)} />}>
+        <JoinForm onCancel={() => setJoining(false)} />
+      </Show>
     </Show>
     <Show when={!capabilities()?.execution}><p class="site-subtle">
       本站未开放命令执行。{capabilities()?.compute ? '在会话中描述计算需求，到“远程计算”查看进度和结果。' : ''}
     </p></Show>
     <Show when={capabilities()?.wiki}><SharedReading /></Show>
-    <details class="site-block" open><summary>当前空间的桌面设备</summary>
-      <For each={devices()} fallback={<small>没有已授权的桌面设备。</small>}>{item =>
-        <div class="site-row"><span>设备 {item.id.slice(-8)}<small>{new Date(item.created * 1000).toLocaleString()}</small></span>
+    <Show when={local}><details class="site-block" open><summary>当前空间的桌面设备</summary>
+      <For each={devices()} fallback={<small>没有已授权的桌面设备。</small>}>{(item, index) =>
+        <div class="site-row"><span>桌面端 {index() + 1}<small>{deviceDate(item.created)} 登录</small></span>
           <button disabled={busy()} onClick={async () => {
-            if (await confirmAction('这台设备将无法继续访问本站。', { title: '撤销设备授权', confirmLabel: '撤销' })) {
+            if (await confirmAction('桌面端 ' + (index() + 1) + '（' + deviceDate(item.created) + ' 登录）将无法继续访问本站。', { title: '撤销设备授权', confirmLabel: '撤销' })) {
               void run(() => siteRequest('devices/' + item.id, undefined, 'DELETE'));
             }
           }}>撤销设备</button></div>}
       </For>
-    </details>
-    <Show when={capabilities()?.compute}><IntegrationAccess/></Show>
+    </details></Show>
+    <Show when={local && capabilities()?.compute}><IntegrationAccess/></Show>
     <Show when={manager && invites}><details class="site-block">
       <summary>邀请成员</summary>
       {memberForm(true)}

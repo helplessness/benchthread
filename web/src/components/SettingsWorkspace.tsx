@@ -1,6 +1,8 @@
 import { capabilities, namedSite, pageAvailable, siteUser } from '../siteSession';
 import { siteTargets, siteDirectTools, type DirectTool, type Target } from '../api/compute';
 import { inputTypes } from '../api/computeFiles';
+import { resourceSummary } from '../api/resourceCatalog';
+import SiteResources from '../web/SiteResources';
 import { SettingsFormDialog, confirmAction } from './FeedbackDialog';
 import { verificationStageLabels, verificationStageStatus, verificationEffectiveLabel, type VerificationSettings } from '../utils/verificationSettings';
 import { For, Index, Show, createEffect, createSignal, onCleanup, onMount } from 'solid-js';
@@ -25,17 +27,24 @@ import { agentDisplayLabel } from './composer/executionLabels';
 import { canvasPreference, type CanvasStyle } from '../api/canvas';
 import WebModelSettings from './WebModelSettings';
 import FeishuSettings from './FeishuSettings';
+import ResearchSettings from './ResearchSettings';
 import WebSearchSettings from './WebSearchSettings';
+import WebStorageSettings from './StorageSettings';
 import AccountSecuritySettings from './AccountSecuritySettings';
 import { listTenantMembers, type AuthUser, type TenantMember } from '../api/auth';
 import PersonalArtifactBinding from './PersonalArtifactBinding';
 
 import { availableSettingsSections, settingsGroups, type SettingsSection } from '../utils/settingsSections';
 
+import { SettingsIcon } from './SettingsIcon';
+import './SettingsDesign.css';
+
 type HeaderRow = { name: string; value: string };
 
 export default function SettingsWorkspace(props: {
   initialSection?: SettingsSection;
+  onOpenTasks?:()=>void;
+  onOpenResearch?:()=>void;
   section?: SettingsSection;
   onSectionChange?: (section: SettingsSection) => void;
   workspaceId?: string;
@@ -45,25 +54,52 @@ export default function SettingsWorkspace(props: {
   const platform = useClientPlatform();
   const desktop = platform.surface === 'desktop';
   const ModelSettings = platform.ModelSettings;
+  const StorageSettings = platform.StorageSettings || WebStorageSettings;
+  const MobileSettings = platform.MobileSettings;
   const InternetContentSettings = platform.InternetContentSettings;
   const [localSection, setLocalSection] = createSignal<SettingsSection>(props.initialSection || 'mcp');
   const siteAdmin = () => Boolean(namedSite && siteUser()?.site_admin && (capabilities()?.site_mcp || capabilities()?.site_direct));
   const ordinaryMcp = () => !namedSite || Boolean(siteUser()?.site_admin && capabilities()?.execution);
   const manageMcp = () => siteAdmin() || ordinaryMcp();
-  const permitted = (key: SettingsSection) => !namedSite || (key === 'mcp' ? pageAvailable(key) :
-    !['feishu', 'rsi'].includes(key) &&
+  const permitted = (key: SettingsSection) => key === 'mobile' ? Boolean(!namedSite && MobileSettings) : !namedSite || (key === 'mcp' ? pageAvailable(key) :
+    !['feishu', 'rsi', 'research'].includes(key) &&
     (siteUser()?.site_admin || !['websearch', 'desktop', 'internet-content'].includes(key))
   );
   const section = () => permitted(props.section ?? localSection()) ? (props.section ?? localSection()) : 'general';
   const setSection = (next: SettingsSection) => {
+    if (next === 'models') setModelPanel('sources');
     if (props.onSectionChange) props.onSectionChange(next);
     else setLocalSection(next);
   };
   const [query, setQuery] = createSignal('');
   let providers: HTMLDetailsElement | undefined;
+  const [modelPanel, setModelPanel] = createSignal<'sources'|'services'|'execution'>('sources');
+  const modelTabs = [['sources','模型来源'],['services','我的模型'],['execution','执行设置']] as const;
+  let focusDecision = false;
+  const revealDecision = () => {
+    if (!focusDecision) return;
+    const target = content?.querySelector<HTMLElement>('[data-service-kind="decision"]');
+    if (!target) return;
+    focusDecision = false;
+    target.scrollIntoView({block:'center'});
+    target.querySelector('button')?.focus({preventScroll:true});
+  };
+  const modelsChanged = () => {
+    window.dispatchEvent(new Event('tcode:model-source-changed'));
+    announcePreferenceChange();
+    void getModels(sessionStore.currentSessionId() || undefined, props.workspaceId)
+      .then(data => { setModels(data.models); setSelectedModel(data.current_model); })
+      .catch(() => setStatus('模型列表刷新失败，请重新打开设置'));
+  };
   const showDecisions = () => {
     setQuery('');
     setSection('models');
+    if (ModelSettings) {
+      focusDecision = true;
+      setModelPanel('services');
+      queueMicrotask(revealDecision);
+      return;
+    }
     queueMicrotask(() => {
       if (!providers?.isConnected) return;
       providers.open = true;
@@ -323,7 +359,7 @@ export default function SettingsWorkspace(props: {
         setArtifactServices(entries);
         setDefaultArtifact(defaultId);
         setArtifactDraft(undefined);
-        savedStatus(`Artifact 配置已保存，重启${desktop ? '本地服务' : 'TCode 服务'}后生效；请先等待运行中的任务结束。`);
+        savedStatus(`Artifact 配置已保存，重启${desktop ? '本地服务' : 'BenchThread 服务'}后生效；请先等待运行中的任务结束。`);
       }
       else setStatus(String(data.detail || '保存失败'));
     } catch { setStatus('保存失败，请检查本地服务连接；当前编辑内容已保留。'); }
@@ -407,15 +443,7 @@ export default function SettingsWorkspace(props: {
     headers().filter(row => row.name || row.value), dynamicHeaders(), fileTransfer(), personalFiles(), personalToken(),
   ]);
   const [initialMcpState, setInitialMcpState] = createSignal('');
-  const isDesktopGnina = (value: string, allowShortName = false) => {
-    const key = value.trim().toLowerCase();
-    return desktop && (key === 'gnina-mcp' || (allowShortName && key === 'gnina'));
-  };
-  const gnina = () => isDesktopGnina(name(), editing() === '');
-  const updateServiceName = (value: string) => {
-    setName(value);
-    if (gnina()) { setInvocationMode('async'); setTransport('streamable-http'); setFileTransfer(null); }
-  };
+  const queueOnly = () => servers().some(server => server.name === editing() && server.job_protocol_only);
   const editServer = (server?: MCPConfigServer) => {
     setStatus('');
     if (!server) { resetEditor(); setInitialMcpState(mcpDraftState()); setEditing(''); return; }
@@ -427,12 +455,12 @@ export default function SettingsWorkspace(props: {
     setPersonalFiles(Boolean(server.personal_artifact)); setPersonalToken('');
     setEditing(server.name); setName(server.name); setUrl(server.url); setTransport(server.transport); setInvocationMode(server.invocation_mode); setEnabled(server.enabled);
     setConnectTimeout(server.connect_timeout); setTimeout(server.timeout); setExistingHeaders(server.header_names); setHeaders([]); setFileTransfer(server.file_transfer || null); setDynamicHeaders(server.dynamic_headers || {});
-    if (isDesktopGnina(server.name)) updateServiceName(server.name);
+    if (server.job_protocol_only) { setInvocationMode('async'); setTransport('streamable-http'); setFileTransfer(null); }
     setInitialMcpState(mcpDraftState());
   };
   const saveServer = async () => {
     if (busy()) return;
-    const serverName = editing() || (gnina() ? 'gnina-mcp' : name().trim());
+    const serverName = editing() || name().trim();
     if (!serverName || !url().trim()) { setStatus('请填写服务名称和地址'); return; }
     setBusy(true); setStatus(stationMcp() && editing() ? '正在保存…' : '正在保存并连接…');
     try {
@@ -451,7 +479,7 @@ export default function SettingsWorkspace(props: {
       if (desktop && personalFiles() && personalToken().trim()) secretHeaders.Authorization = 'Bearer ' + personalToken().trim();
       await saveMCPConfig(serverName, { url: url().trim(), transport: transport(), invocation_mode: invocationMode(), submit_via: 'job-protocol-mcp', enabled: enabled(), connect_timeout: connectTimeout(), timeout: timeout(), headers: secretHeaders, dynamic_headers: dynamicHeaders(), file_transfer: fileTransfer(), ...(!editing() ? { create_only: true } : {}), ...(desktop ? {personal_artifact: personalFiles()} : {}) }, props.workspaceId);
       const adapterRequired = fileTransfer()?.receiver === 'server_paths';
-      const statusText = gnina() ? 'Gnina 已保存。请测试异步接入，确认 Job Protocol 已登记此服务。'
+      const statusText = queueOnly() ? '服务已保存。请测试异步接入，确认 Job Protocol 已登记此服务。'
         : adapterRequired ? '配置已保存，但文件传输尚未接通：需要服务器适配器' : 'MCP 已保存，连接配置已重新加载（未提交计算）';
       resetEditor(); await loadMcp(); savedStatus(statusText);
     } catch (error) { setStatus(error instanceof Error ? error.message : '保存失败'); }
@@ -471,7 +499,7 @@ export default function SettingsWorkspace(props: {
   const selectRow = (label: string, detail: string, control: unknown, tipText = '') => <label class="settings-select-row"><span><b>{label}{tipText ? tip(tipText) : null}</b><small>{detail}</small></span>{control as any}</label>;
   const visibleSections = () => {
     const value = query().trim().toLowerCase();
-    const available = availableSettingsSections(Boolean(props.account), Boolean(props.workspaceId))
+    const available = availableSettingsSections(Boolean(props.account), Boolean(props.workspaceId), Boolean(MobileSettings))
       .filter(item => permitted(item.id))
       .map(item => item.id === 'account' && props.account?.desktop_default
         ? { ...item, label: '本机工作区', detail: '本机数据与当前系统用户' } : item);
@@ -526,18 +554,31 @@ export default function SettingsWorkspace(props: {
           {failed() ? '暂时无法读取工具，请重试。' : '正在读取工具…'}
         </p>}>
           <Show when={count() === 0}><p class="service-empty">当前账号暂无可用工具。</p></Show>
+          <Show when={targets()?.some(t => t.catalog) && (direct()?.length || targets()?.some(t => !t.catalog))}>
+            <h4 class="service-list-title">本站自带服务</h4>
+          </Show>
           <For each={direct()}>{tool =>
             <article class="service-row"><div class="service-summary">
               <h4>{tool.title}<small>{tool.files ? '直连 · 保存文件' : '直连'}</small></h4>
               <p>{tool.service}</p>
             </div></article>
           }</For>
-          <For each={targets()}>{target =>
+          <For each={targets()?.filter(t => !t.catalog)}>{target =>
             <article class="service-row"><div class="service-summary">
               <h4>{target.label}</h4>
               <Show when={inputTypes([target]).join('、')}>{types => <p>支持附件 {types()}</p>}</Show>
             </div></article>
           }</For>
+          <Show when={targets()?.some(t => t.catalog)}>
+            <h4 class="service-list-title">账号授权的计算服务</h4>
+            <For each={targets()?.filter(t => t.catalog)}>{target =>
+              <article class="service-row"><div class="service-summary">
+                <h4>{target.catalog!.label}</h4>
+                <p>{resourceSummary(target.catalog!)}</p>
+                <Show when={inputTypes([target]).join('、')}>{types => <p>支持附件 {types()}</p>}</Show>
+              </div></article>
+            }</For>
+          </Show>
         </Show>
       </section>
       <Show when={count()}><p class="settings-muted">在会话中描述需求，Agent 会选择工具。<Show when={targets()?.length}>异步任务进度可在「远程计算」查看。</Show></p></Show>
@@ -546,7 +587,6 @@ export default function SettingsWorkspace(props: {
 
   function McpServiceRow(props: { server: MCPConfigServer }) {
     const server = props.server;
-    const gninaService = isDesktopGnina(server.name);
     const [testing, setTesting] = createSignal(false);
     const [check, setCheck] = createSignal<{ ok: boolean; message: string }>();
     async function test() {
@@ -565,15 +605,15 @@ export default function SettingsWorkspace(props: {
     }
     return <article class="service-row" aria-label={server.name}>
       <div class="service-summary">
-        <h4>{gninaService ? 'Gnina' : server.name}<small>{server.enabled ? '已启用' : '已停用'}</small></h4>
+        <h4>{server.name}<small>{server.enabled ? '已启用' : '已停用'}</small></h4>
         <p>{server.managed_message || server.url}</p>
-        <small>{server.editable === false ? '平台托管' : gninaService && server.invocation_mode !== 'async' ? '需改为异步执行' : server.invocation_mode === 'direct' ? '直接调用' : server.invocation_mode === 'async' ? '异步任务 · Job Protocol' : '自动判断'}</small>
+        <small>{server.editable === false ? '平台托管' : server.job_protocol_only && server.invocation_mode !== 'async' ? '需改为异步执行' : server.invocation_mode === 'direct' ? '直接调用' : server.invocation_mode === 'async' ? '异步任务 · Job Protocol' : '自动判断'}</small>
         <Show when={server.site_async || server.site_direct}><p>{server.members?.includes('*') ? '本空间全部成员' : `已授权 ${server.members?.length ?? 0} 人`} · {server.tools?.map(tool => server.tool_policies?.[tool]?.paused ? tool + '（已暂停）' : tool).join('、')}</p></Show>
         <Show when={server.personal_artifact}><p>个人文件已绑定</p></Show>
         <Show when={server.file_transfer}><p>{server.file_transfer_status === 'adapter_required' ? '文件传输需要服务器适配器' : server.file_transfer_status === 'registered' ? '文件传输已注册，读取需授权' : server.file_transfer_status === 'disabled' ? '文件传输已停用' : '文件传输待启用，请编辑后保存'}</p></Show>
       </div>
       <div class="service-actions">
-        <button type="button" class="service-test" disabled={!canEdit() || !server.enabled || testing()} title={!server.enabled ? '启用服务后可测试连接' : gninaService ? '通过 Job Protocol 验证异步契约，不提交任务' : '验证 MCP 握手与工具发现'} onClick={()=>void test()}>{testing() ? '测试中…' : gninaService ? '测试异步接入' : '测试连接'}</button>
+        <button type="button" class="service-test" disabled={!canEdit() || !server.enabled || testing()} title={!server.enabled ? '启用服务后可测试连接' : server.job_protocol_only ? '通过 Job Protocol 验证异步契约，不提交任务' : '验证 MCP 握手与工具发现'} onClick={()=>void test()}>{testing() ? '测试中…' : server.job_protocol_only ? '测试异步接入' : '测试连接'}</button>
         <Show when={server.editable !== false && canEdit()}><button type="button" onClick={()=>editServer(server)}>编辑</button></Show>
       </div>
       <Show when={check()}>{result=><p class="service-result" data-state={result().ok ? 'connected' : 'failed'} role="status">{result().message}</p>}</Show>
@@ -582,6 +622,7 @@ export default function SettingsWorkspace(props: {
 
   return <div class="settings-workspace">
     <nav class="settings-nav" aria-label="设置分类">
+      <h1>设置</h1>
       <label class="settings-search">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
         <input ref={settingsSearch} type="search" value={query()} onInput={event=>setQuery(event.currentTarget.value)}
@@ -599,8 +640,7 @@ export default function SettingsWorkspace(props: {
             <h2>{group}</h2>
             <For each={visibleSections().filter(item=>item.group===group)}>{item=>
               <button type="button" aria-current={section()===item.id ? 'page' : undefined} onClick={()=>setSection(item.id)}>
-                {item.label}
-                <Show when={section()===item.id}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 4 4 10-10"/></svg></Show>
+                <SettingsIcon name={item.id}/><span>{item.id==='models' && !ModelSettings ? '模型与执行' : item.label}</span>
               </button>
             }</For>
           </div>
@@ -631,6 +671,7 @@ export default function SettingsWorkspace(props: {
       <Show when={section() === 'account' && props.account}>{user =>
         <AccountSecuritySettings user={user()} onPasswordSaved={() => props.onPasswordSaved?.()} />
       }</Show>
+      <Show when={section()==='storage'}><StorageSettings/></Show>
       <Show when={section()==='general'}>
         <div class="settings-page">
           <h2>常规</h2>
@@ -650,17 +691,33 @@ export default function SettingsWorkspace(props: {
             <div class="settings-section">
               <h3>聊天输入</h3>
               <section class="settings-group">
-                {toggle('显示下一条消息建议','普通聊天回复后，当前模型可生成一条建议。按 Tab 填入草稿。此开关立即生效。',composerPredictions(),saveComposerPredictions)}
+                {toggle('显示下一条消息建议','主会话和侧聊可随回复一起生成建议。输入框为空时，按 Tab 填入草稿，按 Esc 忽略。',composerPredictions(),saveComposerPredictions)}
               </section>
             </div>
           </Show>
         </div>
       </Show>
-      <Show when={section()==='notifications'}><div class="settings-page"><h2>通知</h2><div class="settings-section"><h3>任务提醒</h3><section class="settings-group"><Show when={desktop}>{toggle('系统通知','异步任务完成、失败或取消时发送桌面系统通知。',notify(),setNotify,false,'需要操作系统授予 TCode 通知权限，仅桌面端可用。')}</Show>{toggle('应用内提醒','在窗口右下角显示最多三条任务完成卡片。',inAppNotify(),setInAppNotify)}</section></div><button class="settings-save" onClick={saveNotifications}>保存更改</button></div></Show>
-      <Show when={section()==='models'}><div class="settings-page"><h2>模型与执行</h2>
+      <Show when={section()==='research'}><ResearchSettings workspaceId={props.workspaceId} desktop={desktop} onOpenTasks={props.onOpenTasks} onOpenResearch={props.onOpenResearch}/></Show>
+      <Show when={section()==='notifications'}><div class="settings-page"><h2>通知</h2><div class="settings-section"><h3>任务提醒</h3><section class="settings-group"><Show when={desktop}>{toggle('系统通知','异步任务完成、失败或取消时发送桌面系统通知。',notify(),setNotify,false,'需要操作系统授予 BenchThread 通知权限，仅桌面端可用。')}</Show>{toggle('应用内提醒','在窗口右下角显示最多三条任务完成卡片。',inAppNotify(),setInAppNotify)}</section></div><button class="settings-save" onClick={saveNotifications}>保存更改</button><Show when={permitted('research')}><button type="button" class="settings-save" onClick={() => setSection('research')}>设置科研动态提醒</button></Show></div></Show>
+      <Show when={section()==='models'}><div class="settings-page settings-models-page">
+        <h2>{ModelSettings ? '订阅与模型' : '模型与执行'}</h2>
+        <Show when={ModelSettings}>
+          <div class="settings-panes" role="group" aria-label="模型设置">
+            <For each={modelTabs}>{item=>
+              <button type="button" aria-pressed={modelPanel()===item[0]}
+                onClick={()=>{setModelPanel(item[0]);setStatus('');}}>{item[1]}</button>
+            }</For>
+          </div>
+          {ModelSettings && <Show when={modelPanel()!=='execution'}>
+            <ModelSettings panel={modelPanel()==='services'?'services':'sources'} onSources={()=>setModelPanel('sources')}
+              onServicesReady={revealDecision} onChanged={modelsChanged}/>
+          </Show>}
+        </Show>
+        <Show when={!ModelSettings || modelPanel()==='execution'}>
         <Show when={!namedSite} fallback={
           <section class="settings-section">
             <p>可用模型由本站管理员配置。不同空间的权限分别生效。</p>
+            <SiteResources compact />
             <ul><For each={models()} fallback={<li>暂无可用模型，请联系本站管理员。</li>}>{model =>
               <li>{modelDisplayLabel(model)}</li>
             }</For></ul>
@@ -687,8 +744,8 @@ export default function SettingsWorkspace(props: {
           <Show when={savedVerification() && (savedVerification()!.enabled !== resultVerification() || savedVerification()!.mode !== verificationMode())}><p class="settings-footnote">有未保存的更改，实际生效状态将在保存后更新。</p></Show>
           <Show when={savedVerification()?.effective?.policy}>{policy => <p class="settings-footnote">
             常规验证单次输出上限为 {policy().max_tokens} Token。Worker 审查最长 {policy().timeout} 秒，最多修订回答文字 {policy().repairs} 次，不重跑工具或改派。
-            <Show when={policy().deepseek_v4_source_review}>{limits =>
-              <>使用 DeepSeek V4 交叉核对多份材料或复算记录时，每次最多 {limits().max_tokens} Token，最长 {limits().timeout} 秒。</>
+            <Show when={policy().source_review}>{limits =>
+              <>使用共享推理预算的模型交叉核对多份材料或复算记录时，每次最多 {limits().max_tokens} Token，最长 {limits().timeout} 秒。</>
             }</Show>
             部署或任务限制可能进一步降低预算。
           </p>}</Show>
@@ -696,21 +753,18 @@ export default function SettingsWorkspace(props: {
         </section><p class="settings-footnote">三个档位均只提供参考，不阻塞继续使用。自动修复只利用已有结果，并受任务自身上限约束，不自动重跑计算。设置保存到当前账户，已发出的请求不会被中断。</p></div>
         <button class="settings-save" disabled={busy() || !resultVerificationReady()} onClick={()=>void saveExecution()}>保存更改</button>
         </Show>
-        <Show when={!namedSite || siteUser()?.site_admin}>
+        </Show>
+        <Show when={!ModelSettings && (!namedSite || siteUser()?.site_admin)}>
         <details ref={providers} class="settings-service-details settings-provider-details">
           <summary>管理模型供应商</summary>
-          {ModelSettings && <ModelSettings onChanged={()=>{void getModels(sessionStore.currentSessionId() || undefined, props.workspaceId).then(data=>{setModels(data.models);setSelectedModel(data.current_model);announcePreferenceChange();});}}/>}
-          <Show when={!desktop && (!namedSite || siteUser()?.site_admin)}><WebModelSettings onChanged={()=>{
-            void getModels(sessionStore.currentSessionId() || undefined, props.workspaceId)
-              .then(data => { setModels(data.models); setSelectedModel(data.current_model); announcePreferenceChange(); })
-              .catch(() => setStatus('模型列表刷新失败，请重新打开设置'));
-          }}/></Show>
+          <Show when={!desktop}><WebModelSettings onChanged={modelsChanged}/></Show>
         </details>
         </Show>
       </div></Show>
+      <Show when={section()==='mobile'}>{MobileSettings && <MobileSettings sessionId={sessionStore.currentSessionId() || undefined}/>}</Show>
       <Show when={section()==='feishu'}><FeishuSettings workspaceId={props.workspaceId}/></Show>
       <Show when={section()==='websearch'}><WebSearchSettings/></Show>
-      <Show when={section()==='internet-content'}>{InternetContentSettings ? <InternetContentSettings workspaceId={props.workspaceId}/> : <div class="settings-page"><h2>互联网渠道</h2><p>请在 TCode 桌面端管理渠道。</p></div>}</Show>
+      <Show when={section()==='internet-content'}>{InternetContentSettings ? <InternetContentSettings workspaceId={props.workspaceId}/> : <div class="settings-page"><h2>互联网渠道</h2><p>请在 BenchThread 桌面端管理渠道。</p></div>}</Show>
       <Show when={section()==='collaboration'}><div class="settings-page"><h2>协作与 Agent</h2><p>控制协作办公室的默认表现，以及多 Agent 任务的界面行为。</p>
         <div class="settings-section"><h3>协作办公室</h3><section class="settings-group">
           {toggle('默认播放办公室动画','进入协作办公室时播放人物与状态动画。',officeAnimations(),setOfficeAnimations,false,'只控制视觉动画，不会暂停 Agent 任务。')}
@@ -812,11 +866,11 @@ export default function SettingsWorkspace(props: {
               }</Show>
             </>
           }>
-          <div class="mcp-form-grid"><label>服务名称<input value={name()} disabled={Boolean(editing())} onInput={e=>updateServiceName(e.currentTarget.value)} placeholder="例如 literature-search"/></label><label>传输方式<select value={transport()} disabled={gnina()} onChange={e=>setTransport(e.currentTarget.value as 'streamable-http'|'sse')}><option value="streamable-http">Streamable HTTP</option><option value="sse">SSE</option></select></label></div>
+          <div class="mcp-form-grid"><label>服务名称<input value={name()} disabled={Boolean(editing())} onInput={e=>setName(e.currentTarget.value)} placeholder="例如 literature-search"/></label><label>传输方式<select value={transport()} disabled={queueOnly()} onChange={e=>setTransport(e.currentTarget.value as 'streamable-http'|'sse')}><option value="streamable-http">Streamable HTTP</option><option value="sse">SSE</option></select></label></div>
           <label>MCP 地址<input value={url()} onInput={e=>setUrl(e.currentTarget.value)} placeholder="https://mcp.example.com/mcp"/></label>
-          <label>调用方式<select value={invocationMode()} disabled={gnina()} onChange={e=>setInvocationMode(e.currentTarget.value as 'auto'|'direct'|'async')}><option value="auto">自动判断（遵循服务器策略）</option><option value="direct">直接调用</option><option value="async">异步执行（通过 Job Protocol）</option></select></label>
-          <Show when={gnina()}><p class="settings-muted">Gnina 仅通过 Job Protocol 执行。保存后请在列表里测试异步接入；测试不会提交计算。</p></Show>
-          <Show when={!gnina() && invocationMode()==='async'}><p class="settings-callout">自定义服务可在下方配置文件传输；读取和计算仍遵循现有授权。</p><MCPFileTransferEditor value={fileTransfer()} onChange={setFileTransfer} disabled={busy()} connection={() => ({name: name(), url: url(), transport: transport(), headers: Object.fromEntries(headers().filter(r => r.name.trim() && r.value).map(r => [r.name.trim(), r.value]))})}/></Show>
+          <label>调用方式<select value={invocationMode()} disabled={queueOnly()} onChange={e=>setInvocationMode(e.currentTarget.value as 'auto'|'direct'|'async')}><option value="auto">自动判断（遵循服务器策略）</option><option value="direct">直接调用</option><option value="async">异步执行（通过 Job Protocol）</option></select></label>
+          <Show when={queueOnly()}><p class="settings-muted">此服务仅通过 Job Protocol 执行。保存后请在列表里测试异步接入；测试不会提交计算。</p></Show>
+          <Show when={!queueOnly() && invocationMode()==='async'}><p class="settings-callout">自定义服务可在下方配置文件传输；读取和计算仍遵循现有授权。</p><MCPFileTransferEditor value={fileTransfer()} onChange={setFileTransfer} disabled={busy()} connection={() => ({name: name(), url: url(), transport: transport(), headers: Object.fromEntries(headers().filter(r => r.name.trim() && r.value).map(r => [r.name.trim(), r.value]))})}/></Show>
           <Show when={invocationMode() !== 'async' && fileTransfer()}><p role="alert">请先切回异步执行并关闭输入文件传输，再改为直接调用。</p></Show>
           <Show when={desktop}>
             {toggle('绑定个人文件', '仅在服务提供了个人文件令牌时开启；不会开放计算工具直连。', personalFiles(), value => { setPersonalFiles(value); setPersonalToken(''); }, busy())}
@@ -836,7 +890,7 @@ export default function SettingsWorkspace(props: {
           <h3 class="service-list-title">通过 MCP 绑定 <span>{boundFileServers().length}</span></h3>
           <section class="service-list" aria-label="通过 MCP 绑定的文件服务">
             <For each={boundFileServers()}>{server => <article class="service-row">
-              <div class="service-summary"><h4>{isDesktopGnina(server.name) ? 'Gnina' : server.name}<small>{server.enabled ? '已绑定' : 'MCP 已停用'}</small></h4></div>
+              <div class="service-summary"><h4>{server.name}<small>{server.enabled ? '已绑定' : 'MCP 已停用'}</small></h4></div>
               <Show when={canEdit() && server.editable !== false}><div class="service-actions"><button type="button" onClick={() => { setSection('mcp'); editServer(server); }}>管理绑定</button></div></Show>
             </article>}</For>
           </section>
@@ -898,7 +952,7 @@ export default function SettingsWorkspace(props: {
           </SettingsFormDialog>;
         }}</Show>
         </Show></div></Show>
-      <Show when={status()}><div class="settings-status" data-success={statusSuccess()} role="status"><Show when={statusSuccess()}><svg class="tcode-success-check" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m7 12 3 3 7-7"/></svg></Show>{status()}</div></Show>
+      <Show when={status() && section()!=='research'}><div class="settings-status" data-success={statusSuccess()} role="status"><Show when={statusSuccess()}><svg class="tcode-success-check" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m7 12 3 3 7-7"/></svg></Show>{status()}</div></Show>
     </main>
   </div>;
 }

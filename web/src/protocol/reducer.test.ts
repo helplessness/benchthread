@@ -72,6 +72,18 @@ describe('runtime v2 reducer', () => {
     expect(replayed).toBe(state);
     expect(state.messages['message-1'].content).toBe('你好');
     expect(state.needsSnapshot).toBe(false);
+    const update = (sequence: number, presentation: string, content: string) => ({
+      ...envelope(sequence, 'message.delta'),
+      type: 'message.delta' as const, message_id: delta.message_id, delta: content,
+      metadata: { tcode: { legacy: {
+        type: 'agent_event', kind: 'model_output', status: 'completed', message_id: delta.message_id,
+        presentation, content,
+      } } },
+    });
+    const classified = reduceRuntimeEvent(state, update(4, 'commentary', '你好'));
+    expect(classified.messages['message-1']).toMatchObject({ content: '你好', presentation: 'commentary' });
+    const withdrawn = reduceRuntimeEvent(classified, update(5, 'commentary', ''));
+    expect(withdrawn.messages['message-1'].content).toBe('');
   });
 
   it('marks sequence gaps for snapshot recovery', () => {

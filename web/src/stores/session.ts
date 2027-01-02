@@ -1,4 +1,5 @@
 import { workspaceStorage } from '../siteSession';
+import { contextReceipts, contextUsage, type ContextPhase, type ContextNotice } from '../utils/contextCompaction';
 import { batch, createSignal, createRoot, createEffect, untrack } from 'solid-js';
 import { browserLiveStore } from './browserLive';
 import { generateId } from '../utils/id';
@@ -49,9 +50,13 @@ export interface Message {
   verification?: MessageVerification;
   metadata?: {
     goal_completion?: { verified: boolean; elapsed_seconds?: number };
+    side_chat_source?: { session_id: string; title: string };
+    side_origin_id?: string;
+    side_chat_relay?: { state: 'sent' | 'saved' | 'failed'; guidance_id?: string; message_id?: string };
     wiki_execution?: { total: number; completed: number; failed: number; cancelled: number; proposal_id?: string };
     guidance?: {
       id?: string;
+      optimistic_queue?: boolean;
       sequence?: number;
       mode?: 'steer' | 'queue';
       target_turn_id?: string;
@@ -274,6 +279,7 @@ export interface Session {
 
 export interface FilePreviewRequest {
   path: string;
+  sideSessionId?: string;
   siteFile?: import('../api/sitePreview').SiteFileSource;
   key: number;
 }
@@ -314,6 +320,9 @@ export interface SubagentChatEntry {
 
 type SessionRuntimeState = {
   isRunning: boolean;
+  contextPhase?: ContextPhase;
+  contextNotice?: ContextNotice;
+  guidanceStatuses?: Record<string, string>;
   deliveryTurnRunning?: boolean;
   runningRevision?: number;
   status: string;
@@ -430,6 +439,8 @@ export function sanitizeVisibleMessages(
       if (isLegacySymphonyCompletionNotice(m)) return false;
       if (String(m?.content || '').startsWith('[SIDE CHAT CONTEXT IMPORT]')) return false;
       const role = String(m?.role || '').trim().toLowerCase();
+      if (m?.summary || m?.metadata?.internal || (role !== 'user' && /^\[(SESSION SUMMARY\]|COMPACTION MARKER)/.test(m?.content || ''))
+          || (/^(compaction|marker)-/.test(m?.id || '') && String(m?.content || '').startsWith('[COMPACTION MARKER'))) return false;
       if (role === 'assistant' && Boolean(m?.metadata?.superseded_by_guidance)) {
         return false;
       }
@@ -750,11 +761,42 @@ function createSessionStore() {
       isRunning: Boolean(value),
       runningRevision: (previous.runningRevision || 0) + Number(previous.isRunning !== value),
       ...(!value && {deliveryTurnRunning: false}),
+      ...(!value && previous.contextPhase !== 'manual' && {contextPhase: undefined}),
     });
     if (finished) setFinishedTurnVersion(version => version + 1);
     if (currentSessionId() === sessionId) {
       setIsRunningSignal(Boolean(value));
     }
+  };
+
+  const setContextPhase = (id: string, contextPhase?: ContextPhase) => patchSessionRuntime(id, {contextPhase});
+  const setContextNotice = (id: string, contextNotice?: ContextNotice) => patchSessionRuntime(id, {contextNotice});
+  const updateContext = (id: string, data: Record<string, any> | undefined, snapshot = false) => {
+    if (!data || !id) return;
+    setSessions(rows => {
+      const row = rows.find(item => item.session_id === id);
+      if (!row) return rows;
+      const old = row.metadata || {};
+      if ((snapshot || data.context_generation != null)
+          && (data.context_generation || 0) < (old.context_generation || 0)) return rows;
+      if (snapshot && data.harness && (data.harness.switch_version || 0) < (old.harness?.switch_version || 0)) return rows;
+      const usage = contextUsage(data.context_usage);
+      const receipts = contextReceipts(snapshot ? data.context_compactions
+        : [...contextReceipts(old.context_compactions), data.receipt]);
+      const metadata = {
+        ...old,
+        context_usage: usage || (snapshot ? undefined : old.context_usage),
+        context_compactions: receipts,
+        context_generation: data.context_generation ?? old.context_generation ?? 0,
+        ...(snapshot && {last_turn: data.last_turn}),
+      };
+      if (JSON.stringify(metadata.context_usage) === JSON.stringify(old.context_usage)
+          && JSON.stringify(receipts) === JSON.stringify(old.context_compactions || [])
+          && metadata.context_generation === (old.context_generation || 0)
+          && metadata.last_turn?.turn_id === old.last_turn?.turn_id
+          && metadata.last_turn?.extra?.code === old.last_turn?.extra?.code) return rows;
+      return rows.map(item => item === row ? {...row, metadata} : item);
+    });
   };
 
   const setSessionStatus = (sessionId: string, value: string) => {
@@ -796,6 +838,13 @@ function createSessionStore() {
 
   const getSessionRuntimeState = (sessionId: string): SessionRuntimeState =>
     getSessionRuntime(sessionId);
+
+  const setGuidanceStatuses = (sessionId: string, statuses: Record<string, string>) => {
+    const previous = untrack(() => getSessionRuntime(sessionId).guidanceStatuses);
+    if (JSON.stringify(previous || {}) !== JSON.stringify(statuses)) {
+      patchSessionRuntime(sessionId, {guidanceStatuses: statuses});
+    }
+  };
 
   const setIsRunning = (value: boolean) => {
     const sid = currentSessionId();
@@ -1301,6 +1350,7 @@ function createSessionStore() {
               ...(modelId ? { model: modelId } : {}),
               metadata: {
                 ...(session.metadata || {}),
+                ...('context_usage' in response && {context_usage: contextUsage(response.context_usage)}),
                 harness: {
                   ...(session.metadata?.harness || {}),
                   runtime_id: runtimeId,
@@ -1463,9 +1513,9 @@ function createSessionStore() {
     );
   };
 
-  const requestFilePreview = (path: string, siteFile?: FilePreviewRequest['siteFile']) => {
+  const requestFilePreview = (path: string, siteFile?: FilePreviewRequest['siteFile'], sideSessionId?: string) => {
     if (!path) return;
-    setFilePreviewRequest({ path, siteFile, key: Date.now() });
+    setFilePreviewRequest({ path, siteFile, sideSessionId, key: Date.now() });
   };
 
   const upsertSubagentState = (state: Partial<SubagentState> & { session_id: string }) => {
@@ -1605,6 +1655,9 @@ function createSessionStore() {
     isRunning,
     setIsRunning,
     setSessionIsRunning,
+    setContextPhase,
+    setContextNotice,
+    updateContext,
     setSessionDeliveryTurnRunning: (sessionId: string, value: boolean) => patchSessionRuntime(sessionId, {deliveryTurnRunning: value}),
     status,
     setStatus,
@@ -1620,6 +1673,7 @@ function createSessionStore() {
     setQuestionRequest,
     setSessionQuestionRequest,
     getSessionRuntimeState,
+    setGuidanceStatuses,
     setDesktopPermissionReady,
     questionHistory,
     addQuestionHistory,

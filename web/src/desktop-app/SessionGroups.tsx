@@ -8,6 +8,7 @@ import type { WorkspaceSessionDeletionPreview } from '../api/sessions';
 import { flat, projectKey, stationFolders } from './stationFolders';
 import { StudioGlyph } from '../components/StudioGlyph';
 import { loginAgain, type Connection } from './SiteConnections';
+import { benchAccount, officialName, officialStatus, membership, openBenchAccount, refreshAccount } from './benchThread';
 import { host, manage, request, usable, where, type ProjectRef, type Summary, type Workbench } from './workbench';
 
 type Source = { hub: Workbench };
@@ -47,7 +48,7 @@ function Station(props: Source & Filters & { id: string }) {
   const online = () => !!group().data && !group().recovery && site().status === 'online';
   const query = () => props.query.toLocaleLowerCase().trim();
   const filtered = () => !!query() || props.filter !== 'all';
-  const description = () => [where(site()), site().origin, site().subject?.email, site().subject?.tenant, group().error].filter(Boolean).join(' · ');
+  const description = () => site().cloud ? group().error || "云端任务可在其他设备继续，本机资料不会自动上传" : [where(site()), site().origin, site().subject?.email, site().subject?.tenant, group().error].filter(Boolean).join(' · ');
   const duplicate = () => h.groups().some(g => g.site.id !== props.id && where(g.site) === where(site()));
   const status = () => h.navigating() === props.id ? '打开中' : group().recovery ? '重连中'
     : busy() ? '连接中' : labels[site().status] || (group().error ? '重试' : '');
@@ -144,7 +145,10 @@ function Station(props: Source & Filters & { id: string }) {
     const s = site();
     wait(true);
     try {
-      if (s.status === 'reauth') {
+      if (s.cloud && s.status === 'reauth') {
+        await refreshAccount();
+        if (!membership()) openBenchAccount();
+      } else if (s.status === 'reauth') {
         if (!await loginAgain(s.id, s.origin)) manage();
       } else if (s.status === 'review') manage();
       else await h.reconnect(s.id);
@@ -286,8 +290,13 @@ export function SiteGroups(props: Source & Filters) {
     <For each={orderedSites(props.hub.groups().map(g => g.site))}>{id =>
       <Show when={props.hub.section(id)?.site.binding || id} keyed>{_binding => <Station {...props} id={id}/>}</Show>
     }</For>
+    <Show when={(membership() || benchAccount().offline) && !props.hub.groups().some(g => g.site.cloud)}>
+      <button class="wb-add-site bt-connection" type="button" onClick={manage} aria-label="查看官方服务连接">
+        <span>{officialName()}</span><span data-live={officialStatus() === '已连接'}>{officialStatus()}</span>
+      </button>
+    </Show>
     <button class="wb-add-site" type="button" aria-label="管理服务器" onClick={manage}>
-      <StudioGlyph name="new" size={15}/>{props.hub.groups().length ? '管理服务器' : '连接服务器'}
+      <StudioGlyph name="new" size={15}/>{props.hub.groups().length ? '管理服务器' : '连接工作区服务器'}
     </button>
   </>;
 }

@@ -1,0 +1,46 @@
+.rd .rf-area {
+  min-inline-size:0;
+  overflow-wrap:anywhere;
+  margin-block:12px;
+  font-variant-numeric:tabular-nums;
+}
+.rd .rf-status {
+  padding:10px 14px;
+  background:var(--rd-panel);
+  border-inline-start:2px solid var(--rd-accent);
+}
+.rd .rf-status .rd-line strong,.rd .rf-execute .rd-line strong {font-size:14px;font-weight:620;color:var(--rd-fg)}
+.rd .rf-status .rd-line small,.rd .rf-execute .rd-line small {color:var(--rd-accent)}
+.rd .rf-status table {width:100%;border-collapse:collapse;table-layout:fixed;font-size:13px}
+.rd .rf-status caption {text-align:start;color:var(--rd-muted);padding-block:4px}
+.rd .rf-status :is(th,td) {text-align:end;padding:6px 3px;border-block-end:1px solid var(--rd-edge)}
+.rd .rf-status th {font-weight:550}
+.rd .rf-status tr th:first-child {text-align:start}
+.rd .rf-status tfoot td {font-weight:620}
+.rd .rf-start {display:flex;align-items:center;flex-wrap:wrap;gap:5px 12px}
+.rd .rf-start p {flex:1 1 190px}
+.rd .rf-area .rf-terms {color:var(--rd-fg);font-weight:560}
+.rd .rf-area .rf-execute {margin-block:12px}
+.rd .rf-area :is(button,summary) {min-height:44px;white-space:normal;line-height:1.5;box-sizing:border-box}
+.rd .rf-area summary {padding-block:12px}
+.rd .rf-area .rd-actions {gap:6px}
+.rd .rf-log {margin:0;padding-inline-start:1.35rem;overflow-wrap:anywhere}
+.rd .rf-log li {padding-block:8px;border-block-start:1px solid var(--rd-edge)}
+.rd .rf-log time {color:var(--rd-muted)}
+.rd .rf-evidence {min-inline-size:0;line-height:1.55}
+.rd .rf-evidence summary {font-weight:550;color:var(--rd-accent)}
+.rd .rf-evidence h5 {font-size:13px;font-weight:620;margin:14px 0 6px}
+.rd .rf-evidence .rf-refs {margin:10px 0;flex-wrap:wrap}
+.rd .rf-evidence :is(button,summary):focus-visible {outline:2px solid var(--rd-accent);outline-offset:2px}
+.rd .rf-evidence button[aria-expanded="true"] {border-color:var(--rd-accent);color:var(--rd-accent)}
+.rd .rf-original {margin-block:10px;padding:10px 12px;border:1px solid var(--rd-edge);border-radius:8px}
+.rd .rf-original p {white-space:pre-wrap}
+.rd .rf-receipt ol {padding:0;margin:8px 0;list-style:none}
+.rd .rf-receipt li {display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px}
+.rd .rf-receipt time {color:var(--rd-muted)}
+@media (max-width:480px) {
+  .rd .rf-status,.rd .rf-area .rf-execute {padding-inline:10px}
+  .rd .rf-execute .rd-actions button {flex:1 1 84px}
+  .rd .rf-execute .rd-actions .rd-primary {flex-basis:100%}
+  .rd .rf-execute .rd-actions .rf-review {flex-basis:100px}
+}

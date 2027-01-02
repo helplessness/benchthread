@@ -1,4 +1,13 @@
 import type { Message } from '../stores/session';
+import type { DataTableContentBlock } from './contentBlocks';
+
+// Keep the canonical request (and its task ID) in the original conversation.
+// Only humanize a matching receipt when presenting it to the user.
+export function continuationLabel(text: string, tasks?: readonly {identifier: string}[]) {
+  const command = text.match(/^继续异步任务 ([A-Za-z0-9_-]+)。$/);
+  return command && tasks?.some(task => task.identifier === command[1])
+    ? '继续分析这次任务的结果' : text;
+}
 
 // Completion cards and final replies may arrive in either order, interleaved with
 // other tasks. Only the explicit async result identity establishes provenance.
@@ -20,6 +29,7 @@ export type AsyncResultSummaryView = {
   structured: boolean;
   chatText?: string;
   metrics?: string;
+  validated?: boolean;
   technicalDetails?: string;
   reportedOutputPath?: string;
 };
@@ -72,10 +82,16 @@ export const parseAsyncResultSummary = (value?: string): JsonRecord | null => {
   }
 };
 
+// Only complete JSON receipts count for statuses. Never lift a JSON
+// fragment out of prose or treat a success phrase as verification.
+const exactRecord = (raw: string): JsonRecord | null => {
+  try { return asRecord(JSON.parse(raw)); } catch { return null; }
+};
+
 const nestedRecord = (value: unknown): JsonRecord | null => {
   const record = asRecord(value);
   if (record) return record;
-  if (typeof value === 'string') return parseAsyncResultSummary(value);
+  if (typeof value === 'string') return exactRecord(value);
   return null;
 };
 
@@ -114,7 +130,8 @@ const unwrapResult = (value: JsonRecord): JsonRecord => {
       : undefined;
     const next = block ? nestedRecord(block.text) : null;
     if (!next) break;
-    current = { ...current, ...next, content: next.content };
+    // The envelope owns validation and errors, even if a text block disagrees.
+    current = { ...next, ...current, content: next.content };
   }
   return current;
 };
@@ -151,6 +168,27 @@ const labels = {sum: '合计', count: '数量', mean: '平均值', min: '最小�
 const displayableNumber = (value: unknown) =>
   Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value));
 
+// A clipped preview must never look like a complete measurement table.
+// Keep the original JSON available for units, settings and source precision.
+export function asyncMeasurementTable(text: string, id: string): DataTableContentBlock | undefined {
+  if (!text.startsWith('{') || text.length > 4096 || new TextEncoder().encode(text).length > 4096) return;
+  let rows: unknown;
+  try { rows = asRecord(JSON.parse(text))?.rows; } catch { return; }
+  if (!Array.isArray(rows) || !rows.length || rows.length > 100) return;
+  const keys = Object.keys(asRecord(rows[0]) || {});
+  if (!keys.length || keys.length > 16 || keys.some(key => !key.trim() || key.length > 64)) return;
+  for (const item of rows) {
+    const row = asRecord(item);
+    if (!row || Object.keys(row).length !== keys.length || !keys.every(key =>
+      Object.prototype.hasOwnProperty.call(row, key) && displayableNumber(row[key]))) return;
+  }
+  return {
+    type: 'data_table', schema: 'tcode.table.v1', id, title: '计算结果',
+    columns: keys.map(key => ({ key, title: key, type: 'number' })),
+    rows, total_rows: rows.length, primary_key: keys[0], fallback: text,
+  };
+}
+
 const numericSummary = (data: JsonRecord) => Object.entries(labels).flatMap(([key, label]) =>
   displayableNumber(data[key]) ? [label + ' ' + data[key]] : []
 ).slice(0, 4).join(' · ');
@@ -169,7 +207,7 @@ export const formatAsyncResultSummary = (
   const raw = String(value || fallback || '').trim();
   if (!raw) return { text: '', raw: '', structured: false };
 
-  const source = parseAsyncResultSummary(raw);
+  const source = exactRecord(raw);
   if (!source) {
     if (/^[\[{]/.test(raw)) {
       return { text: '摘要不完整，请查看任务详情。', raw, structured: false };
@@ -186,7 +224,8 @@ export const formatAsyncResultSummary = (
     return { text: metrics, chatText: metrics, metrics, raw, structured: true };
   }
 
-  const parsed = unwrapResult(source);
+  const envelope = unwrapResult(source);
+  const parsed = {...asRecord(envelope.structuredContent), ...envelope};
   const target = unwrapResult(firstRecord(parsed.target_result) || {});
   const structured = firstRecord(
     target.structuredContent,
@@ -206,16 +245,11 @@ export const formatAsyncResultSummary = (
   ) || {};
   const summary = firstRecord(parsed.summary) || {};
 
-  const resultCode = typeof structured.result_code === 'boolean'
-    ? structured.result_code
-    : typeof parsed.result_code === 'boolean'
-      ? parsed.result_code
-      : undefined;
-  const validated = typeof parsed.validated === 'boolean'
-    ? parsed.validated
-    : typeof structured.validated === 'boolean'
-      ? structured.validated
-      : resultCode;
+  const failed = [parsed, target, structured].some(part =>
+    part.isError || part.validated === false || part.result_code === false ||
+    ['failed', 'cancelled', 'canceled', 'error'].includes(part.status));
+  const validated = parsed.validated === false ? false
+    : !failed && parsed.validated === true ? true : undefined;
   const status = statusLabel(parsed.status || structured.status || target.status);
   const jobId = String(parsed.job_id || '').trim();
   const runId = String(parsed.run_id || structured.run_id || target.run_id || '').trim();
@@ -226,7 +260,7 @@ export const formatAsyncResultSummary = (
   const rejectedCount = Number(summary.rejected_count || 0);
   const outputPath = String(parsed.output_path || structured.output_path || '').trim();
 
-  const metrics = validatedMetrics(parsed, target);
+  const metrics = validated === true ? validatedMetrics(parsed, target) : '';
   const headline = [
     status ? `状态：${status}` : '',
     validated === true ? '结果校验通过' : validated === false ? '结果校验未通过' : '',
@@ -247,7 +281,7 @@ export const formatAsyncResultSummary = (
   ].filter(Boolean);
 
   return {
-    metrics,
+    metrics, validated,
     chatText: [headline, metrics, totalFiles > 0 ? `输出：${totalFiles} 个文件${totalSize ? ` · ${totalSize}` : ''}` : '',
       lines.find(line => line.startsWith('产物校验：'))].filter(Boolean).join('\n') || '结果详情已回传。',
     technicalDetails: [jobId && `Job：${jobId}`, runId && `Run：${runId}`,
@@ -281,20 +315,10 @@ type CompletionNoticeEvent = {
   error_summary?: string | null;
 };
 
-const softwareTasks: Record<string, [string, string]> = {
-  'gnina-mcp': ['GNINA', '分子对接'],
-  'boltz-mcp': ['Boltz', '结构预测'],
-  'ligandmpnn-mcp': ['LigandMPNN', '序列设计'],
-  'placer-mcp': ['PLACER', '结构建模'],
-  'plip-mcp': ['PLIP', '相互作用分析'],
-  'rfdiffusion-mcp': ['RFdiffusion', '蛋白质设计'],
-  'evolvepro-mcp': ['EvolvePro', '实验进化分析'],
-};
-
 // Used for search too. Reading a title must not parse an entire tool result.
 export function completionHeading(event: CompletionNoticeEvent, sessionTitle?: string) {
-  const [software, task] = softwareTasks[event.target_server || '']
-    || [event.target_server?.replace(/-mcp$/, '') || '', '后台任务'];
+  const software = compactText(event.target_server || '', 80);
+  const task = '后台任务';
   const meaningfulTitle = sessionTitle && !/^(new chat|新对话|新会话|当前任务)$/i.test(sessionTitle.trim())
     ? compactText(sessionTitle, 100) : '';
   // The presentation summary is intentionally separate from raw tool output.
@@ -306,12 +330,12 @@ export function completionHeading(event: CompletionNoticeEvent, sessionTitle?: s
 }
 
 export function completionStatus(event: CompletionNoticeEvent) {
-  const failure = event.status === 'failed' && parseAsyncResultSummary(event.error_summary || '');
+  const failure = event.status === 'failed' && exactRecord(event.error_summary || '');
   const localWaitTimeout = event.status === 'failed' && Boolean(failure && (
     failure.failure_kind === 'local_wait_timeout'
     || (failure.status === 'timed_out' && failure.job_id && failure.process_id)
   ));
-  const status = localWaitTimeout ? '本地等待超时' : event.status === 'failed' ? '失败' : event.status === 'cancelled' ? '已取消' : '已完成';
+  const status = localWaitTimeout ? '本地等待超时' : event.status === 'failed' ? '失败' : event.status === 'cancelled' ? '已取消' : event.status === 'completed' ? '已完成' : '状态待确认';
   return { localWaitTimeout, status, statusLabel: localWaitTimeout ? '超时' : status };
 }
 
@@ -328,13 +352,14 @@ export const formatAsyncCompletionNotice = (event: CompletionNoticeEvent, sessio
     ? (formatted.text && !formatted.structured ? formatted.text : '运行失败，请查看原会话中的错误详情。')
     : event.status === 'cancelled'
       ? '任务已取消，可打开原会话查看记录。'
-      : event.status === 'completed' && hasRemoteCatalogOnly(event.message || '')
+      : event.status !== 'completed' ? '请打开原会话核对任务状态。'
+      : hasRemoteCatalogOnly(event.message || '')
         ? '已登记远端文件清单，文件尚未自动下载到工作区。'
-      : event.status === 'completed' && formatted.metrics
+      : formatted.metrics
         ? formatted.metrics
-      : formatted.text.includes('结果校验未通过')
+      : formatted.validated === false
         ? '计算已结束，但返回产物校验未通过，请查看原会话。'
-        : formatted.text.includes('结果校验通过')
+        : formatted.validated === true
           ? '返回产物校验通过，可打开原会话查看结果。'
           : '计算已完成，可打开原会话查看结果与校验状态。';
   return {
@@ -344,5 +369,73 @@ export const formatAsyncCompletionNotice = (event: CompletionNoticeEvent, sessio
     summary: hideTargetId([meaningfulTitle || (!software && event.target_tool) || '', result].filter(Boolean).join('\n')),
     body: hideTargetId([`任务：${meaningfulTitle || task}`, software ? `软件：${software}` : '软件：未记录', result].join('\n')),
     details: hideTargetId(formatted.raw),
+  };
+};
+
+export type AsyncJobCompletionAlert = {
+  identifier: string;
+  status: 'completed' | 'failed' | 'cancelled' | 'unknown';
+  title: string;
+  state: string;
+  outputPath: string;
+  outputAbsPath: string;
+  returnedFiles: string[];
+  catalogOnly: boolean;
+  inlineResult: string;
+  summary: string;
+};
+
+const stripInlineCode = (value: string) =>
+  String(value || '').trim().replace(/^`+|`+$/g, '').trim();
+
+const pickMessageLineValue = (text: string, label: string) => {
+  const prefix = `${label}:`;
+  const line = text
+    .split(/\r?\n/)
+    .find((item) => item.trim().startsWith(prefix));
+  if (!line) return '';
+  return stripInlineCode(line.trim().slice(prefix.length));
+};
+
+const pickMessageBlockValue = (text: string, label: string) => {
+  const lines = String(text || '').split(/\r?\n/);
+  const prefix = `${label}:`;
+  const start = lines.findIndex((item) => item.trim().startsWith(prefix));
+  if (start < 0) return '';
+  const result = [lines[start].trim().slice(prefix.length).trim()];
+  for (const line of lines.slice(start + 1)) {
+    if (/^(?:下一步|结果目录|结果目录\(绝对路径\)|相关产物|失败原因):/.test(line.trim())) break;
+    result.push(line);
+  }
+  return stripInlineCode(result.join('\n').trim());
+};
+
+export const parseAsyncJobCompletionAlert = (content: string): AsyncJobCompletionAlert | null => {
+  const text = String(content || '').trim();
+  if (!text) return null;
+
+  const idMatch = text.match(/\[Symphony:([A-Za-z0-9_-]+)\]/);
+  if (!idMatch || !/异步任务已(?:完成|失败|取消)/.test(text)) return null;
+
+  const titleMatch = text.match(/^(.+?异步任务已(?:完成|失败|取消)。?)$/m);
+  const title = titleMatch?.[1]?.trim() || '异步任务状态更新';
+  const status: AsyncJobCompletionAlert['status'] =
+    title.includes('已失败') ? 'failed' :
+    title.includes('已取消') ? 'cancelled' :
+    title.includes('已完成') ? 'completed' :
+    'unknown';
+
+  return {
+    identifier: idMatch[1],
+    status,
+    // Keep a readable method on a scan receipt, never the opaque plugin ID.
+    title: hideTargetId(title.replace(/^plugin-[0-9a-f]{32}\.([\w-]{1,80})(?=\s+异步任务)/i, '$1')),
+    returnedFiles: status === 'completed' ? returnedFilePreview(text) : [],
+    catalogOnly: status === 'completed' && hasRemoteCatalogOnly(text),
+    inlineResult: status === 'completed' ? pickMessageLineValue(text, '已回传结构化结果') : '',
+    state: pickMessageLineValue(text, '任务状态'),
+    outputPath: pickMessageLineValue(text, '结果目录'),
+    outputAbsPath: pickMessageLineValue(text, '结果目录(绝对路径)'),
+    summary: pickMessageBlockValue(text, status === 'failed' ? '失败原因' : '结果摘要'),
   };
 };

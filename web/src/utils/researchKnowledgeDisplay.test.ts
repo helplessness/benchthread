@@ -3,6 +3,13 @@ import { describe, expect, it } from 'vitest';
 import { groupResearchKnowledgeIssues } from './researchKnowledgeDisplay';
 
 describe('research knowledge issue display', () => {
+  it('does not suggest repairing an unchanged imported package', () => {
+    const [issue] = groupResearchKnowledgeIssues([{ severity: 'error', code: 'overlay_has_no_shareable_experience', message: '' }]);
+    expect(issue.title).toContain('接续记录');
+    expect(issue.action).toContain('新的研究记录');
+    expect(issue.action).not.toContain('自动修复');
+  });
+
   it('groups repeated technical issues into one readable action', () => {
     const groups = groupResearchKnowledgeIssues([
       { severity: 'warning', code: 'knowledge_link_stale', message: '关联对象需要复核。', link_id: 'link-1' },

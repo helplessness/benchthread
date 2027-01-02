@@ -4,6 +4,7 @@ import {
   PostMessageTransport,
   buildAllowAttribute,
 } from '@modelcontextprotocol/ext-apps/app-bridge';
+import { createAppBridge } from '../utils/createAppBridge';
 import { sanitizeMessageContentBlocks, type McpAppContentBlock } from '../utils/contentBlocks';
 import { sessionStore } from '../stores/session';
 import { accessLost, watchSiteResult } from '../api/viewAccess';
@@ -206,33 +207,10 @@ export default function McpAppHost(props: McpAppHostProps) {
     connectedFrame = frame;
     connectedToken = hosted.resource_token;
     try {
-      bridge = new AppBridge(
-        null,
-        { name: 'TCode MCP Apps Host', version: '0.2.0' },
-        {
-          serverTools: {},
-          serverResources: {},
-          sandbox: {
-            csp: hosted.resourceMeta.csp,
-            permissions: hosted.resourceMeta.permissions,
-          },
-        },
-        {
-          hostContext: {
-            theme: 'light',
-            displayMode: 'inline',
-            availableDisplayModes: ['inline'],
-            locale: document.documentElement.lang || navigator.language || 'zh-CN',
-            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-            userAgent: 'TCode Web',
-            platform: 'web',
-            containerDimensions: {
-              maxHeight: 1200,
-              maxWidth: frame.clientWidth || 960,
-            },
-          },
-        },
-      );
+      bridge = createAppBridge(frame, {
+        csp: hosted.resourceMeta.csp,
+        permissions: hosted.resourceMeta.permissions,
+      });
       bridge.onsizechange = ({ height: requested }) => {
         if (Number.isFinite(requested)) {
           setHeight(Math.max(160, Math.min(Number(requested), 1200)));

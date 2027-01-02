@@ -88,10 +88,9 @@ export default function TeamWorkspace(props: TeamWorkspaceProps) {
   const pageVisible = createPageVisibleSignal();
 
   const teamId = () => teamOwnerId() || sessionStore.currentSessionId();
-  const isProteinTeam = () =>
-    getTeamCatalogEntryByAgentName(
-      teamOwnerAgentName() || sessionStore.currentSession()?.agent_name || '',
-    )?.key === 'protein';
+  const hasPeerScope = () => peerThreads().length > 0 ||
+    getTeamCatalogEntryByAgentName(teamOwnerAgentName() || sessionStore.currentSession()?.agent_name)
+      ?.workers?.some(worker => worker.enabled && worker.peer_whitelist?.length);
   const shouldPoll = () => peerThreads().some((thread) => String(thread.status || '').toLowerCase() === 'pending');
 
   createEffect(on([isActive, pageVisible, () => sessionStore.currentSessionId()], ([active, visible, id]) => {
@@ -143,6 +142,7 @@ export default function TeamWorkspace(props: TeamWorkspaceProps) {
         getTeamPeerThreads(id),
         getSubagents(id),
       ]);
+      if (id !== teamId()) return;
       setEvents(mergeCollaborationRecords(id, evs, subagents));
       setPeerSettings(peer);
       setPeerThreads(threads);
@@ -156,6 +156,10 @@ export default function TeamWorkspace(props: TeamWorkspaceProps) {
 
   createEffect(on([isActive, pageVisible, teamId], ([active, visible, id]) => {
     if (!active || !visible) return;
+    if (peerSettings()?.team_id !== id) {
+      setPeerSettings(null);
+      setPeerThreads([]);
+    }
     if (!id) {
       setEvents([]);
       setPeerThreads([]);
@@ -194,9 +198,9 @@ export default function TeamWorkspace(props: TeamWorkspaceProps) {
       </div>
 
       <Show when={error()}><p role="alert" class="px-4 py-2 text-xs text-[#ff7b72]">{error()}</p></Show>
-      <Show when={isProteinTeam() && peerSettings()}>
+      <Show when={hasPeerScope() && peerSettings()}>
         <div class="border-b border-[#2a3136] bg-[#10161a] px-4 py-3 text-[11px] text-[#8b949e]">
-          蛋白团队同伴通信:
+          团队同伴通信
           <span class={peerSettings()?.enabled ? 'text-[#3fb950] ml-1' : 'text-[#ff7b72] ml-1'}>
             {peerSettings()?.enabled ? '已开启' : '已关闭'}
           </span>
@@ -239,7 +243,7 @@ export default function TeamWorkspace(props: TeamWorkspaceProps) {
           </Show>
         </div>
 
-        <Show when={isProteinTeam()}>
+        <Show when={hasPeerScope()}>
           <div class="border-b border-[#2a3136]">
             <div class="bg-[#10161a] px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-[#ffc176]">
               正式协作轮次

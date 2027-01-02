@@ -16,6 +16,7 @@ export const tellShell = (event: Record<string, unknown>) => {
   if (installedOwner) window.parent.postMessage(event, installedOwner);
 };
 type Site = {
+  external_identity?: { issuer: string; linked: boolean; external_session: boolean; resources?: boolean; cloud_workspace?: boolean };
   site: true; display_name: string; registration: 'admin' | 'invite'; instance_id: string;
   user?: AuthUser; csrf_token: string; capabilities?: { execution: boolean; chat_guidance?: boolean; schedules: boolean; wiki: boolean; files?: boolean; compute?: boolean; site_mcp?: boolean; site_direct?: boolean };
 };
@@ -24,8 +25,10 @@ let current: Site | undefined;
 export const siteOrigin = () => installedOwner
   ? document.querySelector('meta[name="tcode-endpoint"]')?.getAttribute('content') || '' : location.origin;
 export const siteUser = () => current?.user;
-export const siteName = () => current?.display_name;
+export const siteName = () => cloudWorkspace() ? '官方云端' : current?.display_name;
 export const siteRegistration = () => current?.registration;
+export const cloudWorkspace = () => current?.external_identity?.cloud_workspace === true;
+export const externalIdentity = () => installedOwner && !cloudWorkspace() ? undefined : current?.external_identity;
 export const capabilities = () => current?.capabilities;
 // The server makes the final decision. Keep hidden services out of dashboard polling too.
 export function pageAvailable(page: string) {

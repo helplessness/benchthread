@@ -79,7 +79,15 @@ html.studio-theme .studio-chat-body:has(> [data-composer] :is(.local-compute, .l
   color: var(--tcode-primary-strong);
   background: color-mix(in srgb, currentColor 10%, transparent);
 }
-.site-model-details { display: grid; gap: 5px; max-height: 24dvh; overflow: auto; }
+dialog.site-model-details {
+  width: min(420px, calc(100vw - 32px)); max-height: 85dvh; margin: auto; overflow: auto;
+  border-radius: 16px; padding: 20px; color: var(--tcode-text); background: var(--tcode-surface);
+}
+dialog.site-model-details[open] { display: grid; gap: 14px; }
+dialog.site-model-details::backdrop { background: rgb(12 23 21 / .25); }
+.site-model-details .site-detail-row { justify-content: space-between; }
+.site-model-details label { padding-block: 4px; }
+.site-model-details strong { font-size: 16px; }
 .site-link, .site-delivery summary {
   color: var(--tcode-primary-strong);
   cursor: pointer;
@@ -101,6 +109,7 @@ html.studio-theme .studio-chat-body:has(> [data-composer] :is(.local-compute, .l
 }
 .site-review-summary { min-width: 0; max-height: 12dvh; overflow-y: auto; }
 .site-route strong { font-size: 14px; font-weight: 600; }
+.site-review-summary .site-recipient { display: block; }
 .site-route span, .site-recipient, .site-lookup {
   color: color-mix(in srgb, var(--tcode-text) 78%, var(--tcode-surface));
   font-size: 12px;

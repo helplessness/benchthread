@@ -6,11 +6,29 @@ import {
   isLocalFileRef,
   normalizeInlineFilePath,
   publishedFileAliases,
+  splitImageAttachments,
   toInlineImageMarkdown,
   toInlineHref,
 } from './inlineFiles';
 
 describe('inline workspace images', () => {
+  it('lifts only generated image blocks without changing code, other files or prose', () => {
+    const path = '/workspace/project-inputs/草图 (2)[v1].png';
+    const name = '草图 (2)[v1].png';
+    const block = '### File: ' + name + '\n\n' + toInlineImageMarkdown(path, name);
+    const note = '### File: notes.md\nPath: upload/notes.md';
+    const code = ['```md', '', block, '', '```'].join('\n');
+    const prose = '请继续\n\n![示例](other.png)\n\n' + code;
+    const content = [prose, block, note, block].join('\n\n');
+    expect(splitImageAttachments(content)).toEqual({
+      text: [prose, note].join('\n\n'), images: [{ name, path }, { name, path }],
+    });
+    expect(splitImageAttachments(block.replace(/\n/g, '\r\n'))).toEqual({ text: '', images: [{ name, path }] });
+    for (const example of [code, '### File: a.png\n\n![b.png](b.png)',
+      '### File: a.png\n\n![a.png](https://example.org/a.png)', '### File: a.png\n\n普通正文']) {
+      expect(splitImageAttachments(example)).toEqual({ text: example, images: [] });
+    }
+  });
   it('leaves extension hints and wildcard examples inert while actual files stay clickable', () => {
     for (const hint of ['.yaml', '.YML', '.sdf', '*.cif', 'reports/*.json']) {
       expect(isLocalFileRef(hint)).toBe(false);

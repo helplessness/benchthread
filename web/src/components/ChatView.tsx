@@ -1,8 +1,17 @@
-import { namedSite } from '../siteSession';
+import { mountHistory, rowReader } from '../api/rowSync';
+import TurnReview from './TurnReview';
+import { isPhoneWeb } from '../mobile/browserLayout';
+import { cloudWorkspace, namedSite } from '../siteSession';
+import { composerDrafts, composerKey } from '../stores/composer';
 import { createChatTurnRows } from '../utils/chatTurnRows';
+import type { SideChatActions } from '../utils/sideChat';
+import { ContextProgress, ContextReceipts } from './ContextCompaction';
+import { contextReceipts, receiptAnchors, type ContextReceipt } from '../utils/contextCompaction';
 import { BenchThreadMark, StudioGlyph } from './StudioGlyph';
 import { ModelCallDetails } from './ModelCallDetails';
 import ResearchActionCard from './ResearchActionCard';
+import WikiActionCard from './WikiActionCard';
+import { wikiActionReceipts } from '../utils/wikiAction';
 import {researchActionReceipts,researchActionDisplayKey} from '../utils/researchAction';
 import {hypothesisMapLinks} from '../api/hypothesisMap';
 import {HypothesisEvidenceSummary} from './HypothesisEvidenceMap';
@@ -14,11 +23,11 @@ import { researchLink, SessionPlaces, type SessionTab } from '../utils/sessionPl
 import { sessionWorkspaceId } from '../utils/sessionRuntimeNotices';
 import { unreadReplyId } from '../utils/sessionWorkspaces';
 import MessageItem, { ToolCallItem } from './MessageItem';
-import HumanReviewCard, { reviewReferences } from './HumanReviewCard';
+import HumanReviewCard, { reviewReferences, type ReviewReference } from './HumanReviewCard';
 import MarkdownContent from './MarkdownContent';
 import { getChatRuntimeStatus, getSession, getSymphonyLocalIssues, hasActiveChatSocket } from '../api/client';
 import { collectProcessTools, isSubmissionReceipt, processElapsedLabel, type PresentedChatTurn } from '../utils/chatPresentation';
-import { hasNewVisibleReceipt, initialStationHistory, mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
+import { followsCloudTurn, hasNewVisibleReceipt, initialStationHistory, mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
 import { chatPollDelayMs, createChatPoll } from '../utils/chatSocketLifecycle';
 import { followsChatBottom } from '../utils/scrollBoundary';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
@@ -30,16 +39,21 @@ import InteractionPanel from './composer/InteractionPanel';
 import ResearchSessionPanel, { type ResearchSessionTab } from './ResearchSessionPanel';
 import { ResearchChangesSummary } from './ResearchChangesPanel';
 import { researchChangesLinks } from '../api/researchChanges';
-import ArtifactDirectoryCard, { directoryFromTool, withoutDirectoryEcho } from './ArtifactDirectoryCard';
+import ArtifactDirectoryCard, { createDirectoryViews, directoryFromTool, withoutDirectoryEcho } from './ArtifactDirectoryCard';
 import { publishedFileAliases } from '../utils/inlineFiles';
 
-interface ChatViewProps {
+interface RelaySourceProps {
+  sideChats?: {session_id: string; parent_session_id?: string; title?: string}[];
+  openSideChat?: (id: string) => void;
+}
+interface ChatViewProps extends RelaySourceProps {
   workspaceLabel: string;
   places: SessionPlaceStore;
   turns: PresentedChatTurn[];
   onStartConversation?: () => void;
   onInitializeWorkspace?: () => void;
   activeTab?: 'task' | ResearchSessionTab;
+  workflowRuns?: import('../utils/researchReads').ReproductionRun[] | null;
   onResearchTabChange?: (tab: ResearchSessionTab) => void;
   searchFocus?: {sessionId: string; messageId?: string; key: number};
 }
@@ -50,6 +64,7 @@ export function MainProcessGroup(props: {
   hasFinalResult?: boolean;
   preferenceId: string;
   modelMessageId?: string;
+  sideSessionId?: string;
   allowSessionActions?: boolean;
   defaultToolsCollapsed?: boolean;
   includeOrphanOutputs?: boolean;
@@ -213,6 +228,7 @@ export function MainProcessGroup(props: {
                     <MarkdownContent
                       content={entry.content}
                       role="assistant"
+                      sideSessionId={props.sideSessionId}
                       allowSessionActions={props.allowSessionActions}
                       renderKey={`commentary:${entry.message.id}`}
                       class="min-w-0 flex-1 text-sm text-[#d7e5ec]"
@@ -230,48 +246,86 @@ export function MainProcessGroup(props: {
       </Show>
       <Show when={props.modelMessageId}>{id => <section class="process-model-calls">
         {sectionHeader('模型调用', () => !showCalls(), () => setShowCalls(value => !value))}
-        <Show when={showCalls()}><ModelCallDetails messageId={id()} running={props.running}/></Show>
+        <Show when={showCalls()}><ModelCallDetails messageId={id()} running={props.running} sessionId={props.sideSessionId}/></Show>
       </section>}</Show>
     </div>
   );
 }
 
-export function MainChatTurn(props: { turn: PresentedChatTurn; latestAssistantMessageId: string }) {
+export function MainChatTurn(props: RelaySourceProps & {
+  previous?: PresentedChatTurn;
+  turn: PresentedChatTurn; latestAssistantMessageId: string; receipts?: Map<string, ContextReceipt[]>;
+  expandedReceipts?: Set<string>;
+  directoryViews?: ReturnType<typeof createDirectoryViews>;
+  sideSessionId?: string;
+  side?: SideChatActions;
+}) {
+  const sessionId = () => props.sideSessionId ?? sessionStore.currentSessionId() ?? '';
+  const main = () => props.sideSessionId === undefined;
+  const sideOrigin = () => props.turn.result?.metadata?.side_origin_id || props.turn.user?.metadata?.side_origin_id;
+  const sourceSideId = () => props.sideSessionId || sideOrigin();
   const modelMessageId = () => {
+    if (sideOrigin()) return;
     const user = props.turn.user;
-    if (!user || user.presentation === 'async_hidden_prompt' || user.metadata?.guidance) return undefined;
+    if (!main() && (!props.side || user?.id.startsWith('local-side-user-'))) return;
+    if (!user || user.presentation === 'async_hidden_prompt' || user.metadata?.guidance || user.metadata?.side_chat_source) return undefined;
     const runtime = user.metadata?.source_runtime_id || props.turn.result?.metadata?.source_runtime_id;
     if (runtime && runtime !== 'tcode-native') return undefined;
     return String(user.metadata?.model_call_user_id || user.id || '') || undefined;
   };
   const stageResults = () => props.turn.processMessages.filter(message => message.metadata?.goal_stage_result === true);
-  const processMessages = () => props.turn.processMessages.filter(message => message.metadata?.goal_stage_result !== true);
+  // Acknowledge the change in the conversation, even after the action log
+  // folds. Keep tool receipts on that same message in the action log.
+  const relayReply = createMemo(() => props.turn.user?.metadata?.side_chat_source && props.turn.user.metadata.guidance
+    ? props.turn.processMessages.find(m => m.role === 'assistant' && m.presentation === 'commentary' &&
+      !m.metadata?.superseded_by_guidance && m.content.trim()) : undefined);
+  // The stream is public, but it is classified only when we know whether
+  // this step called a tool. Keep it readable outside both disclosures until
+  // then. A final candidate still has to pass the server's completion checks.
+  const liveReply = createMemo(() => {
+    if (!props.turn.running || props.turn.result) return;
+    const messages = props.turn.processMessages;
+    const message = messages[messages.length - 1];
+    if (message?.role === 'assistant' && !message.metadata?.goal_stage_result && message.content?.trim()
+      && (message.presentation === 'model_output' || message.presentation === 'final')) return message;
+  });
+  const processMessages = createMemo(() => props.turn.processMessages
+    .filter(message => message.metadata?.goal_stage_result !== true)
+    .map(message => message === relayReply() || (message.id && message.id === liveReply()?.id)
+      ? {...message, content: ''} : message));
   const turnTools = createMemo(() => collectProcessTools([
     ...props.turn.processMessages, ...(props.turn.result ? [props.turn.result] : []),
   ]).map(({tool}) => tool));
-  const directories = createMemo(() => turnTools().flatMap(tool => directoryFromTool(tool) || []));
+  const directoryReceipts = createMemo(() => turnTools().flatMap((tool, index) => {
+    const page = directoryFromTool(tool);
+    return page ? [{ page, id: JSON.stringify([props.turn.key, tool.call_id || index]) }] : [];
+  }));
+  const directories = createMemo(() => directoryReceipts().map(entry => entry.page));
+  const hasDirectories = createMemo(() => directoryReceipts().length > 0);
   const fileAliases = createMemo(() => publishedFileAliases(turnTools()));
-  const renderDirectories = () => <Index each={directories()}>{page =>
-    <ArtifactDirectoryCard page={page()} sessionId={sessionStore.currentSessionId() || ''} />
+  const renderDirectories = () => <Index each={directoryReceipts()}>{entry =>
+    <ArtifactDirectoryCard page={entry().page} receiptId={entry().id} views={props.directoryViews}
+      sessionId={sourceSideId() || sessionId()} isCurrent={props.side?.isCurrent} />
   }</Index>;
   const cleanDirectoryEcho = (message: Message) => {
     if (!directories().length || message.role !== 'assistant' || !message.content) return message;
     const content = withoutDirectoryEcho(message.content, directories());
     return content === message.content ? message : { ...message, content };
   };
-  const reviewCards = createMemo(() => reviewReferences(collectProcessTools([
-    ...props.turn.processMessages, ...(props.turn.result ? [props.turn.result] : []),
-  ]).map(entry => entry.tool)));
+  const reviewCards = createMemo<ReviewReference[]>(previous => reviewReferences(turnTools(), previous), []);
+  const wikiCards = createMemo(() => wikiActionReceipts(turnTools()));
   const actionCards=createMemo(()=>{
-    const current=researchActionReceipts(collectProcessTools([...props.turn.processMessages,...(props.turn.result?[props.turn.result]:[])]).map(entry=>entry.tool));
-    const latest=new Map(researchActionReceipts(collectProcessTools(sessionStore.messages()).map(entry=>entry.tool)).map(action=>[researchActionDisplayKey(action),action]));
+    const current=researchActionReceipts(turnTools());
+    if (!current.length) return current;
+    const history = main() ? sessionStore.messages() : props.side?.messages || [];
+    const latest=new Map(researchActionReceipts(collectProcessTools(history).map(entry=>entry.tool)).map(action=>[researchActionDisplayKey(action),action]));
     return current.map(action=>latest.get(researchActionDisplayKey(action))||action);
   });
-  const evidenceLinks=createMemo(()=>hypothesisMapLinks(collectProcessTools([...props.turn.processMessages,...(props.turn.result?[props.turn.result]:[])]).map(entry=>entry.tool)));
-  const changeLinks=createMemo(()=>researchChangesLinks(collectProcessTools([...props.turn.processMessages,...(props.turn.result?[props.turn.result]:[])]).map(entry=>entry.tool)));
+  const evidenceLinks=createMemo(()=>hypothesisMapLinks(turnTools()));
+  const changeLinks=createMemo(()=>researchChangesLinks(turnTools()));
   const topicPapers = createMemo(() => {
     const papers = new Map<string, {title: string; path?: string}>();
-    for (const {tool} of collectProcessTools([...props.turn.processMessages, ...(props.turn.result ? [props.turn.result] : [])])) {
+    for (const tool of turnTools()) {
       if (tool.tool_name !== 'paper_wiki_get_page' || tool.error || tool.state !== 'completed') continue;
       const sources = tool.metadata?.topic_sources;
       if (Array.isArray(sources)) for (const source of sources) {
@@ -280,40 +334,108 @@ export function MainChatTurn(props: { turn: PresentedChatTurn; latestAssistantMe
     }
     return [...papers.entries()];
   });
-  return <div class="flex flex-col gap-4" data-search-message-ids={[props.turn.user?.id, props.turn.result?.id, ...props.turn.processMessages.map(message=>message.id)].filter(Boolean).join(' ')}>
+  return <div class="flex min-w-0 flex-col gap-4" data-search-message-ids={main() ? [props.turn.user?.id, props.turn.result?.id, ...props.turn.processMessages.map(message=>message.id)].filter(Boolean).join(' ') : undefined}>
     <Show when={props.turn.user?.presentation !== 'async_hidden_prompt' ? props.turn.user : undefined}>
-      {message => <div class="main-chat-row main-chat-row--user">
-        <MessageItem message={message()} latestAssistantMessageId={props.latestAssistantMessageId}/>
+      {message => <><div class="main-chat-row main-chat-row--user" aria-label={main() ? undefined : '用户问题'}>
+        <Show when={message().metadata?.side_chat_source}>{source => {
+          const tab = () => props.sideChats?.find(item => item.session_id === source().session_id &&
+            item.parent_session_id === sessionStore.currentSessionId());
+          const sourceTitle = () => {
+            const title = tab()?.title || '';
+            const auto = title.match(/^侧边聊天\s*·\s*(.*)/);
+            const topic = auto ? auto[1].split(/[，。！？\n]/, 1)[0].trim() : title;
+            return topic && topic !== '侧边聊天' ? topic : source().title;
+          };
+          return <div class="side-relay-source">
+            <StudioGlyph name="chat" size={14}/><span>由 BenchThread 从</span>
+            <Show when={tab()} fallback={<span class="side-relay-title" title="来源侧聊已关闭">{source().title}</span>}>
+              <button type="button" class="side-relay-title" title={sourceTitle()} onClick={() => {
+                if (tab()) props.openSideChat?.(source().session_id);
+              }}>{sourceTitle()}</button>
+            </Show>
+            <span>发来</span>
+          </div>;
+        }}</Show>
+        <MessageItem message={message()} latestAssistantMessageId={props.latestAssistantMessageId}
+          side={props.side} allowSessionActions={main() && !message().metadata?.side_chat_source}/>
+      </div>
+        <ContextReceipts items={props.receipts?.get(message().id)} expanded={props.expandedReceipts} />
+      </>}
+    </Show>
+    <Show when={relayReply()}>{message =>
+      <div class="main-chat-row main-chat-row--agent" aria-label="主线程回应">
+        <MarkdownContent content={publicNarrationText(message().content, turnTools().map(t => t.tool_name))}
+          role="assistant" renderKey={`relay:${message().id}`}/>
       </div>}
     </Show>
     <Show when={modelMessageId() || processMessages().some(message => message.content?.trim() || message.tool_calls?.length || message.content_blocks?.length)}>
       <div class="main-chat-row main-chat-row--agent main-chat-row--process">
         <MainProcessGroup messages={processMessages().map(cleanDirectoryEcho)} running={props.turn.running}
-          hasFinalResult={Boolean(props.turn.result)} preferenceId={props.turn.key} modelMessageId={modelMessageId()}/>
+          hasFinalResult={Boolean(props.turn.result)} modelMessageId={modelMessageId()}
+          preferenceId={main() ? props.turn.key : `side:${props.sideSessionId}:${props.turn.key}`}
+          defaultToolsCollapsed={main() ? undefined : true} includeOrphanOutputs={!main()}
+          allowSessionActions={main() && !sideOrigin()} sideSessionId={sourceSideId()}/>
       </div>
     </Show>
     <For each={stageResults()}>{message => <div class="main-chat-row main-chat-row--agent">
       <MessageItem message={cleanDirectoryEcho(message)} latestAssistantMessageId={props.latestAssistantMessageId}
-        fileAliases={fileAliases()} />
+        fileAliases={fileAliases()} allowSessionActions={main()} side={props.side} resultSessionId={sourceSideId() || sessionId()}/>
     </div>}</For>
-    <Show when={props.turn.result}>
-      {message => <div class="main-chat-row main-chat-row--agent">
-        <MessageItem message={isSubmissionReceipt(props.turn) ? { ...message(), verification: undefined } : cleanDirectoryEcho(message())}
-          latestAssistantMessageId={props.latestAssistantMessageId}
-          fileAliases={fileAliases()}
-          renderResultContent={directories().length ? renderDirectories : undefined}/>
+    <Show when={liveReply()}>{message =>
+      <div class="main-chat-row main-chat-row--agent" aria-label="正在回复" aria-busy="true">
+        <MarkdownContent content={publicNarrationText(cleanDirectoryEcho(message()).content, turnTools().map(t => t.tool_name))}
+          role="assistant" renderKey={`stream:${message().id}`}/>
       </div>}
     </Show>
-    <Show when={!props.turn.result && directories().length > 0}>
+    <Show when={props.turn.result}>
+      {message => <><div class="main-chat-row main-chat-row--agent" aria-label={main() ? undefined : 'Agent 回复'}>
+        <MessageItem message={isSubmissionReceipt(props.turn) ? { ...message(), verification: undefined } : cleanDirectoryEcho(message())}
+          latestAssistantMessageId={props.latestAssistantMessageId}
+          resultSessionId={sourceSideId() || sessionId()}
+          allowSessionActions={main()} side={props.side}
+          running={props.turn.running}
+          fileAliases={fileAliases()}
+          renderResultContent={hasDirectories() ? renderDirectories : undefined}/>
+        <Show when={main() && !sideOrigin() && !props.turn.running && !namedSite && !isPhoneWeb()
+          && sessionId() && message().role === 'assistant'}>
+          <div class="mt-2">
+            <TurnReview session={sessionId()} workspace={sessionWorkspaceId(sessionStore.currentSession())}
+              turn={props.turn} previous={props.previous} links={changeLinks().filter(link=>link.workspace_id===sessionWorkspaceId(sessionStore.currentSession()))}
+              isolated={!!sessionStore.currentSession()?.metadata?.agent_workspace?.isolated}/>
+          </div>
+        </Show>
+      </div>
+        <ContextReceipts items={props.receipts?.get(message().id)} expanded={props.expandedReceipts} />
+        <Show when={message().metadata?.fork_point}>
+          <div class="chat-fork-point">{sideOrigin() ? '从侧聊分支，历史文件仍在原侧聊' : '分支从这里开始，原会话保持不变'}</div>
+        </Show>
+      </>}
+    </Show>
+    <Show when={!props.turn.result && hasDirectories()}>
       <div class="main-chat-row main-chat-row--agent">{renderDirectories()}</div>
     </Show>
-    <For each={reviewCards()}>{reference => <div class="main-chat-row main-chat-row--agent"><HumanReviewCard reference={reference} sessionId={sessionStore.currentSessionId() || ''}/></div>}</For>
-    <Show when={!props.turn.running}><For each={actionCards()}>{action=><div class="main-chat-row main-chat-row--agent"><ResearchActionCard action={action}/></div>}</For></Show>
-    <For each={evidenceLinks()}>{link=><div class="main-chat-row main-chat-row--agent"><HypothesisEvidenceSummary link={link}/></div>}</For>
-    <For each={changeLinks()}>{link=><div class="main-chat-row main-chat-row--agent"><ResearchChangesSummary link={link} /></div>}</For>
+    <Show when={!sideOrigin() && (main() || props.side)}>
+      <For each={reviewCards()}>{reference => <div class="main-chat-row main-chat-row--agent">
+        <HumanReviewCard reference={reference} sessionId={sessionId()} parentId={props.side?.parentId}/>
+      </div>}</For>
+      <Show when={!props.turn.running}>
+        <For each={wikiCards()}>{action => <div class="main-chat-row main-chat-row--agent">
+          <WikiActionCard action={action} side={props.side}/>
+        </div>}</For>
+        <For each={actionCards()}>{action => <div class="main-chat-row main-chat-row--agent">
+          <ResearchActionCard action={action} side={props.side}/>
+        </div>}</For>
+      </Show>
+      <For each={evidenceLinks()}>{link => <div class="main-chat-row main-chat-row--agent">
+        <HypothesisEvidenceSummary link={link}/>
+      </div>}</For>
+      <For each={changeLinks()}>{link => <div class="main-chat-row main-chat-row--agent">
+        <ResearchChangesSummary link={link}/>
+      </div>}</For>
+    </Show>
     <Show when={topicPapers().length}><div class="main-chat-row main-chat-row--agent flex flex-wrap items-center gap-2 text-sm">
       <span>查看来源原文</span><For each={topicPapers()}>{([docId, {title,path}]) =>
-        <button class="text-left underline underline-offset-2" onClick={() => path ? sessionStore.requestFilePreview(path) : window.dispatchEvent(
+        <button class="text-left underline underline-offset-2" onClick={() => path ? sessionStore.requestFilePreview(path, undefined, sourceSideId()) : window.dispatchEvent(
           new CustomEvent('tcode-preview-library-paper', {detail: {docId, title}}))}>{title}</button>
       }</For>
     </div></Show>
@@ -332,6 +454,19 @@ export default function ChatView(props: ChatViewProps) {
   const researchWorkspace = createMemo(() => sessionWorkspaceId(currentSession()));
   const pageVisible = createPageVisibleSignal();
   const presentedTurns = () => props.turns;
+  const receipts = createMemo(() => contextReceipts(currentSession()?.metadata?.context_compactions));
+  // Keep disclosures open when a live row is replaced with a persisted message ID.
+  const expandedReceipts = createMemo(() => {
+    sessionStore.currentSessionId();
+    return new Set<string>();
+  });
+  const directoryViews = createMemo(() => {
+    sessionStore.currentSessionId();
+    return createDirectoryViews();
+  });
+  const anchors = createMemo(() => receiptAnchors(presentedTurns(), receipts()));
+  const contextPhase = () => sessionStore.getSessionRuntimeState(sessionStore.currentSessionId() || '').contextPhase
+    || currentSession()?.metadata?.context_usage?.phase;
   const turnRows = createChatTurnRows(presentedTurns);
   const unreadReply = createMemo(() => unreadReplyId(currentSession()));
   createEffect(() => {
@@ -415,7 +550,10 @@ export default function ChatView(props: ChatViewProps) {
     if (!pane?.clientHeight || pendingPosition) return;
     const key = props.places.key(), tab = activeTab();
     const follow = tab === 'task' && followsChatBottom(pane, userScrolledUp() ? undefined : followedTop);
-    followedTop = undefined;
+    // A layout change may cause more than one scroll event before the next
+    // frame. Keep the target until a gesture or a real departure from the tail.
+    if (!follow) followedTop = undefined;
+    else if (!followsChatBottom(pane)) scheduleScrollAfterContentResize();
     setUserScrolledUp(!follow && tab === 'task');
     const saved: ReadingPosition | undefined = follow ? undefined : { top: pane.scrollTop };
     if (saved && tab === 'task') {
@@ -576,6 +714,8 @@ export default function ChatView(props: ChatViewProps) {
     let timer: number | undefined;
     let consecutiveFailures = 0;
     let hasActiveAsyncIssue = false;
+    const historyReader = namedSite ? undefined : rowReader('messages');
+    if (historyReader) onCleanup(mountHistory(sessionId, historyReader));
     let initialHistory = namedSite ? initialStationHistory(untrack(sessionStore.messages)) : undefined;
     const activity = namedSite ? new AbortController() : undefined;
     onCleanup(() => activity?.abort());
@@ -611,7 +751,7 @@ export default function ChatView(props: ChatViewProps) {
           Boolean(runtime.guidance_worker_active);
         const interruptGuidance = Boolean(runtime.pending_guidance_interrupt);
         // The status API separates chat ownership from detached descendants.
-        const running = Boolean(runtime.running);
+        const running = Boolean(runtime.running) && contextPhase() !== 'manual';
         const currentHistory = !!fresh && !running && !hasActiveAsyncIssue && !waitingNextStep &&
           !runtime.workflow_background_active && !runtime.child_session_active &&
           !localIssuesData?.unavailable && Array.isArray(localIssuesData?.issues) &&
@@ -660,13 +800,13 @@ export default function ChatView(props: ChatViewProps) {
           // A live socket does not guarantee receipt of an earlier question.
           pollSucceeded = Boolean(await readRuntime());
         }
-        if (!hasLiveSocket) {
+        if (!hasLiveSocket && sessionStore.getSessionRuntimeState(sessionId).contextPhase !== 'manual') {
           const runtimeSynced = await syncRuntimeStatus();
           if (!ownsSnapshot()) return;
           const currentMessages = sessionStore.messages();
           const receipt = takeReceipt();
           if (runtimeSynced?.currentHistory && !receipt) return;
-          const latest = await getSession(sessionId, { bustCache: receipt });
+          const latest = await getSession(sessionId, { bustCache: receipt, reader:historyReader });
           if (!ownsSnapshot() || currentMessages !== sessionStore.messages()) return;
           const snapshotSynced = Boolean(latest?.session_id === sessionId && Array.isArray(latest.messages));
           pollSucceeded = !!runtimeSynced || snapshotSynced;
@@ -677,9 +817,16 @@ export default function ChatView(props: ChatViewProps) {
             // The server commits the card and its claimable receipt together.
             // Adopt the revision only alongside the matching visible history.
             const metadata = latest.metadata;
-            if (namedSite && metadata?.chat_version && metadata.chat_history_confirmed !== false && ownsSnapshot() && hasNewVisibleReceipt(
-              sessionStore.currentSession()?.metadata?.async_completion_events, metadata.async_completion_events, stableNext,
-            )) {
+            sessionStore.updateContext(sessionId, metadata, true);
+            const receivedReply = namedSite && metadata?.chat_history_confirmed === true && cloudWorkspace()
+              && followsCloudTurn(currentMessages, latest.messages, stableNext);
+            const draft = receivedReply && composerDrafts.get(composerKey(sessionId));
+            const answered = draft && !draft.text && !draft.files.length && !draft.selectedSkills?.length
+              && !draft.roundRef && !draft.structureRefs?.length;
+            if (namedSite && metadata?.chat_version && metadata.chat_history_confirmed !== false && ownsSnapshot()
+              && (answered || hasNewVisibleReceipt(
+                sessionStore.currentSession()?.metadata?.async_completion_events, metadata.async_completion_events, stableNext,
+              ))) {
               sessionStore.setSessions(rows => rows.map(row => row.session_id === sessionId
                 ? { ...row, metadata: { ...row.metadata, chat_version: metadata.chat_version,
                     async_completion_events: metadata.async_completion_events } } : row));
@@ -701,6 +848,7 @@ export default function ChatView(props: ChatViewProps) {
       void poll(receipt);
     };
     const handleOnline = () => wake(false);
+    const phoneChanged = () => { if (ownsSnapshot()) wake(true); };
 
     // A second client can own the turn just as this tab starts sending.
     // Don't leave a running chat waiting on the previous 15-second idle timer.
@@ -710,20 +858,38 @@ export default function ChatView(props: ChatViewProps) {
       scheduleNextPoll();
     }, {defer: true}));
 
+    // Resuming a held message can start a background turn without opening
+    // a foreground socket. Refresh at the handoff and when delivery lands.
+    if (!namedSite) createEffect(on(
+      () => sessionStore.getSessionRuntimeState(sessionId).guidanceStatuses,
+      (next, previous) => {
+        if (!previous || !next || previous === next || !ownsSnapshot()) return;
+        if (Object.entries(next).some(([id, status]) =>
+          previous[id] && previous[id] !== status &&
+          (status === 'applied' || (previous[id] === 'paused' && ['pending', 'claimed', 'applying'].includes(status)))
+        )) wake(true);
+      },
+      { defer: true },
+    ));
+
     // Reuse the existing unread-notification poll. Only a new receipt for this
     // conversation wakes the idle view, without another timer or a page reload.
     createEffect(on(() => currentSession()?.async_completion_unread_count || 0, (count, previous) => {
       if (count > (previous ?? 0) && ownsSnapshot()) wake(true);
     }, {defer: true}));
 
-    // Refresh immediately so page reload or a newly visible tab recovers state.
-    void poll();
+    // The first poll reads contextPhase synchronously and writes back to the
+    // same runtime store after fetch. Only session/visibility should restart
+    // this effect. Later polls already run outside its dependency tracking.
+    void untrack(poll);
     window.addEventListener('online', handleOnline);
+    if (!namedSite) window.addEventListener('tcode:phone-change', phoneChanged);
 
     onCleanup(() => {
       disposed = true;
       if (timer !== undefined) window.clearTimeout(timer);
       window.removeEventListener('online', handleOnline);
+      window.removeEventListener('tcode:phone-change', phoneChanged);
     });
   });
 
@@ -746,7 +912,9 @@ export default function ChatView(props: ChatViewProps) {
               <ResearchSessionPanel
                 tab={activeTab() as ResearchSessionTab}
                 researchId={researchId()} reading={props.places.reading()}
+                followUp={props.places.followUp()} onFollowUp={props.places.openFollowUp}
                 workspaceId={researchWorkspace()}
+                workflowRuns={props.workflowRuns}
                 onNavigateTab={props.onResearchTabChange}
               />
             </div>
@@ -787,10 +955,12 @@ export default function ChatView(props: ChatViewProps) {
       >
         <div ref={setMessageListElement} class="main-chat-transcript mx-auto flex w-full max-w-6xl flex-col gap-4 py-2">
           <For each={turnRows.keys()}>
-            {(key) => {
+            {(key,index) => {
               const turn = turnRows.row(key);
               if (!turn) return null;
-              return <MainChatTurn turn={turn()} latestAssistantMessageId={latestAssistantMessageId()}/>;
+              return <MainChatTurn turn={turn()} previous={presentedTurns()[index()-1]} latestAssistantMessageId={latestAssistantMessageId()}
+                receipts={anchors()} expandedReceipts={expandedReceipts()} directoryViews={directoryViews()}
+                sideChats={props.sideChats} openSideChat={props.openSideChat}/>;
             }}
           </For>
           <InteractionPanel mode="questions" />
@@ -808,7 +978,7 @@ export default function ChatView(props: ChatViewProps) {
           </div>
         </div>
       </Show>
-      <Show when={sessionStore.isRunning() && !sessionStore.questionRequest() && !sessionStore.permissionRequest()}>
+      <Show when={(sessionStore.isRunning() || contextPhase()) && !sessionStore.questionRequest() && !sessionStore.permissionRequest()}>
         <div class="chat-running-dock sticky bottom-0 z-10 pb-3 pt-4" ref={element => {
           onMount(() => {
             const body = element.closest<HTMLElement>('.studio-chat-body');
@@ -826,6 +996,7 @@ export default function ChatView(props: ChatViewProps) {
           });
         }}>
           <div class="chat-running-card mx-auto flex max-w-6xl gap-3 rounded-2xl border border-[#38b46a]/28 bg-[#102017]/92 px-4 py-3 shadow-[0_18px_40px_rgba(0,0,0,0.26)] backdrop-blur">
+            <Show when={contextPhase()} fallback={<>
             <div class="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-[#38b46a]/14">
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="h-5 w-5 text-[#7ee787]">
                 <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/>
@@ -850,6 +1021,10 @@ export default function ChatView(props: ChatViewProps) {
                 {sessionStore.status() || '思考中...'}
               </div>
             </div>
+            </>}>{phase => <>
+              <ContextProgress phase={phase()} />
+              <Show when={userScrolledUp()}><div class="ml-auto"><JumpToLatestButton /></div></Show>
+            </>}</Show>
           </div>
         </div>
       </Show>

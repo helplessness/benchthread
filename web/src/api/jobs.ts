@@ -81,6 +81,7 @@ export type EffectiveConfigSnapshot = {
 };
 
 export type JobWorkspace = {
+  research_receipt?:Partial<Record<'approved_at'|'accepted_at'|'started_at'|'returned_at'|'settled_at',number>> & {outcome?:string};
   result_revision?: number;
   site_execution?: { attempt: number; revision: number; timeline: JobTimelineEntry[] };
   workspace_generation?: number;

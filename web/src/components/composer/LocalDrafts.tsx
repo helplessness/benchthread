@@ -2,6 +2,13 @@ import { For, Show, createEffect, createSignal, on, onCleanup } from 'solid-js';
 import './LocalDrafts.css';
 import { DesktopEditor } from '../../stores/desktopDraft';
 import { confirmAction } from '../FeedbackDialog';
+import { readDesktopDraft } from './findingDraft';
+
+function draftPreview(editor: DesktopEditor, raw = '') {
+  if (editor.id || !editor.session) return raw;
+  const { text, file } = readDesktopDraft(raw, editor.workspace, editor.session);
+  return file ? [text, file.name, file.selectionSummary].filter(Boolean).join('\n') : text;
+}
 
 export function SaveState(props: { editor: DesktopEditor }) {
   const editor = props.editor;
@@ -13,7 +20,7 @@ export function SaveState(props: { editor: DesktopEditor }) {
       </Show>
     }>
       <details><summary>{editor.notice()}</summary>
-        <p class="whitespace-pre-wrap break-words">{editor.snapshot()?.text}</p>
+        <p class="whitespace-pre-wrap break-words">{draftPreview(editor, editor.snapshot()?.text)}</p>
         <button type="button" onClick={async () => {
           if (await confirmAction('用已保存的本机文字替换当前编辑？')) editor.useSaved();
         }}>换回已保存的文字</button>
@@ -29,7 +36,7 @@ export function PendingDrafts(props: { editor: DesktopEditor; hidden?: string[] 
     <For each={editor.snapshot()?.pending.filter(p => !props.hidden?.includes(p.request_id))}>{item =>
       <details class="my-1 rounded-lg border p-2" style={{ 'border-color': 'var(--tcode-border)' }}>
         <summary class="cursor-pointer">发送待核实 · 仅保留原文，不会自动重发</summary>
-        <p class="my-2 max-h-24 overflow-auto whitespace-pre-wrap break-words">{item.text || '仅附件或引用，需重新选择'}</p>
+        <p class="my-2 max-h-24 overflow-auto whitespace-pre-wrap break-words">{draftPreview(editor, item.text) || '仅附件或引用，需重新选择'}</p>
         <div class="flex gap-3">
           <button type="button" onClick={async () => setHint(await editor.settle(item) ? '' : '尚未查到受理记录，请核对会话历史。')}>核对历史</button>
           <button type="button" onClick={async () => {

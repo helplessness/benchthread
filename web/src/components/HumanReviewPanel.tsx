@@ -1,9 +1,11 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { QueueDialog, QueueToolbar } from './PanelToolbar';
+import { reviewDecisions } from '../api/humanReview';
 import { confirmAction, showFeedback } from './FeedbackDialog';
 import {
   approveHumanReview,
   deleteHumanReview,
+  getSideChats,
   getSubagents,
   getSession,
   getHumanReviewConfig,
@@ -14,7 +16,7 @@ import {
 import { sessionStore } from '../stores/session';
 import { createPageVisibleSignal } from '../utils/pageVisibility';
 import JobWorkspacePanel from './JobWorkspacePanel';
-import { reviewPhase, reviewSummary } from './HumanReviewCard';
+import { computationDetails, fileReviewDetails, needsNewPreview, reviewPhase, reviewSummary, revisionOnly } from './HumanReviewCard';
 import { toolDisplayLabel } from '../utils/userFacingLabels';
 
 const RESUME_POLL_INTERVAL_MS = 1500;
@@ -73,7 +75,7 @@ const REVIEW_FLOW_COLUMNS: Array<{
 type HumanReviewPanelProps = {
   compact?: boolean;
   active?: boolean;
-  focusRequest?: {reviewId?: string; reviewIdentifier?: string};
+  focusRequest?: {pendingOnly?: boolean; reviewId?: string; reviewIdentifier?: string; sideSessionId?: string; parentId?: string};
 };
 
 function normalizeSessionMessages(messages: any[]) {
@@ -107,6 +109,7 @@ function reviewFlowStatus(review: HumanReviewItem): ReviewFlowStatus {
   if (status === 'pending_review') return 'todo';
   if (status === 'rejected' || status === 'cancelled' || status === 'canceled') return 'fail';
   if (resumeStatus === 'failed') return 'fail';
+  if (revisionOnly(review)) return 'done';
   if (resumeStatus === 'queued' || resumeStatus === 'running') return 'process';
   if (status === 'approved') return 'done';
   if (status === 'deleted') return 'fail';
@@ -162,7 +165,17 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
     );
 
   const reviewKey = (review: HumanReviewItem) => review.identifier || review.id || '';
-  const isGoalReview = (review: HumanReviewItem | null) => Boolean(review?.review_data?.goal_computation);
+  const isComputation = (review: HumanReviewItem | null) =>
+    Boolean(review?.review_data?.goal_computation || review?.review_data?.experiment_run
+      || review?.review_data?.trigger === 'routed_submission' || needsNewPreview(review));
+  const selectedFile = createMemo(() => fileReviewDetails(selectedReview()));
+  const approveLabel = () => {
+    if (submitting()) return '提交中...';
+    if (needsNewPreview(selectedReview())) return '请重新申请';
+    if (!overrideJson().trim() && (reviewFeedback().trim() || resumeInstruction().trim())) return '要求修改后重新审核';
+    if (isComputation(selectedReview())) return '批准本次计算';
+    return selectedFile()?.action ?? '通过并继续执行';
+  };
 
   const rebuildVisibleSessionIds = async (options: { includePersisted?: boolean } = {}) => {
     if (!isActive()) {
@@ -299,7 +312,9 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
   };
 
   const reviewSummaryRows = (review: HumanReviewItem) => {
-    if (isGoalReview(review)) return [{label:'状态', value:reviewPhase(review)}, ...reviewSummary(review)];
+    const file = fileReviewDetails(review);
+    if (file) return [{label:'状态', value:reviewPhase(review)}, ...file.rows];
+    if (isComputation(review)) return [{label:'状态', value:reviewPhase(review)}, ...reviewSummary(review)];
     const data = review.review_data || {};
     return [
       { label: '工具', value: `${review.tool_server}.${review.tool_name}` },
@@ -319,7 +334,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
     setSelectedReview(review);
     setReviewFeedback(String(review.comments || ''));
     setResumeInstruction(String(review.resume_instruction || ''));
-    if (!isGoalReview(review) && review.approved_tool_args_override && Object.keys(review.approved_tool_args_override).length > 0) {
+    if (!isComputation(review) && !fileReviewDetails(review) && review.approved_tool_args_override && Object.keys(review.approved_tool_args_override).length > 0) {
       setOverrideJson(JSON.stringify(review.approved_tool_args_override, null, 2));
     } else {
       setOverrideJson('');
@@ -464,9 +479,19 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
     await loadReviews();
   };
 
+  const decisionFailed = async (error: unknown, fallback: string) => {
+    const message = error instanceof Error ? error.message : fallback;
+    sessionStore.setStatus(message);
+    if (![403,404,409].includes((error as {status?:number})?.status || 0)) return;
+    closeReview();
+    void loadReviews();
+    reviewDecisions.dispatchEvent(new Event('stale'));
+    await showFeedback(message, {title:'审核未提交'});
+  };
+
   const approve = async () => {
     const current = selectedReview();
-    if (!current) return;
+    if (!current || needsNewPreview(current)) return;
 
     let parsedOverride: Record<string, any> | undefined;
     const rawOverride = overrideJson().trim();
@@ -490,6 +515,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
       const executesOverrideImmediately = Boolean(parsedOverride && Object.keys(parsedOverride).length > 0);
       const response = await approveHumanReview({
         issue_id: current.id,
+        expected_updated_at: current.updated_at,
         issue_identifier: current.identifier,
         comments: reviewFeedback().trim() || undefined,
         approved_tool_args_override: parsedOverride,
@@ -507,7 +533,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
       void waitForResumeCompletion(response.review || current);
     } catch (e) {
       console.error('Approve review failed:', e);
-      sessionStore.setStatus(e instanceof Error ? e.message : '审核通过失败');
+      await decisionFailed(e, '审核通过失败');
     } finally {
       setSubmitting(false);
     }
@@ -523,6 +549,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
     try {
       await rejectHumanReview({
         issue_id: current.id,
+        expected_updated_at: current.updated_at,
         issue_identifier: current.identifier,
         reason,
         comments: reviewFeedback().trim() || undefined,
@@ -534,7 +561,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
       await loadReviews();
     } catch (e) {
       console.error('Reject review failed:', e);
-      sessionStore.setStatus(e instanceof Error ? e.message : '审核驳回失败');
+      await decisionFailed(e, '审核驳回失败');
     } finally {
       setSubmitting(false);
     }
@@ -569,16 +596,28 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
   let focusSequence = 0;
   let handledFocusRequest: HumanReviewPanelProps['focusRequest'];
   onCleanup(() => { focusSequence++; });
-  const focusReview = async (detail: {reviewId?:string;reviewIdentifier?:string}) => {
+  const focusReview = async (detail: NonNullable<HumanReviewPanelProps['focusRequest']>) => {
     if (!isActive()) return;
-    const sequence = ++focusSequence;
+    const sideId = detail.sideSessionId;
     const sessionId = sessionStore.currentSessionId();
+    if (sideId && (!sessionId || detail.parentId !== sessionId)) return;
+    const sequence = ++focusSequence;
     setFocusError('');
     closeReview();
-    await rebuildVisibleSessionIds({ includePersisted: true });
     const hasTarget = Boolean(detail.reviewId?.trim() || detail.reviewIdentifier?.trim());
     let queue;
-    try { queue = hasTarget ? await getHumanReviewQueue('', 1, {...detail, sessionId: sessionId || undefined}) : null; }
+    try {
+      if (sideId && sessionId) {
+        const sides = await getSideChats(sessionId);
+        if (!sides.some(item => item.session_id === sideId && item.parent_session_id === sessionId)) throw Error('侧聊不可用');
+      } else {
+        await rebuildVisibleSessionIds({ includePersisted: true });
+      }
+      if (sequence !== focusSequence || !isActive() || sessionId !== sessionStore.currentSessionId()) return;
+      queue = hasTarget ? await getHumanReviewQueue(detail.pendingOnly ? 'pending_review' : '', 1, {
+        reviewId: detail.reviewId, reviewIdentifier: detail.reviewIdentifier, sessionId: sideId || sessionId || undefined,
+      }) : null;
+    }
     catch {
       if (sequence === focusSequence && sessionId === sessionStore.currentSessionId()) {
         setFocusError('审核详情加载失败，请重试；未执行任何批准操作。');
@@ -589,12 +628,13 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
     if (sequence !== focusSequence || !isActive() || sessionId !== sessionStore.currentSessionId()) return;
     handledFocusRequest = detail;
     const target = queue?.reviews[0];
-    if (target && isVisibleForCurrentScope(target)) {
+    if (target && (sideId || isVisibleForCurrentScope(target))) {
       setReviewPanelOpen(false);
       openReview(target);
     } else {
       openReviewPanel();
-      if (hasTarget) setFocusError('未找到对应审核项，可能已删除、当前不可见或暂时无法加载。请刷新后重试。');
+      if (hasTarget) setFocusError(detail.pendingOnly ? '审核已处理或不再可访问，请刷新后核对。'
+        : '未找到对应审核项，可能已删除、当前不可见或暂时无法加载。请刷新后重试。');
       void loadReviews({ includeConfig: true });
     }
   };
@@ -747,13 +787,13 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
                                     aria-expanded={expandedReviewKey() === reviewKey(review)}
                                   >
                                     <div class="flex items-start justify-between gap-2">
-                                      <span class="min-w-0 truncate text-[10px] text-[#7bd0ff]">{isGoalReview(review) ? '执行前审核' : '结果与操作审核'}</span>
+                                      <span class="min-w-0 truncate text-[10px] text-[#7bd0ff]">{fileReviewDetails(review) ? '文件访问审批' : isComputation(review) ? '执行前审核' : '结果与操作审核'}</span>
                                       <span class={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] ${column.badge}`}>
                                         {reviewFlowLabel(review)}
                                       </span>
                                     </div>
                                     <div class="mt-2 line-clamp-2 text-sm font-semibold leading-5 text-[#f1f5f8]">{toolDisplayLabel(review.tool_name)}</div>
-                                    <div class="mt-2 line-clamp-2 text-[11px] leading-4 text-[#9faeb7]">{review.reason || '需要人工确认'}</div>
+                                    <div class="mt-2 line-clamp-2 break-all text-[11px] leading-4 text-[#9faeb7]">{fileReviewDetails(review)?.path || review.reason || '需要人工确认'}</div>
                                     <div class="mt-3 flex items-center justify-between gap-2 text-[10px] text-[#6f7d87]">
                                       <Show when={reviewWorkspaceLabel(review) !== '-'}>
                                         <span class="truncate" title={reviewWorkspaceLabel(review)}>工作区：{reviewWorkspaceLabel(review)}</span>
@@ -784,14 +824,14 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
                                         </For>
                                       </div>
 
-                                      <div>
+                                      <Show when={!fileReviewDetails(review)}><div>
                                         <div class="mb-1.5 text-[10px] text-[#8b949e]">触发原因</div>
                                         <div class="tcode-scrollbar max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[#2a3136] bg-[#10161a] p-3 text-[11px] text-[#c9d1d9]">
                                           {review.reason || '需要人工确认'}
                                         </div>
                                       </div>
 
-                                      <Show when={!isGoalReview(review)}><div>
+                                      <Show when={!isComputation(review)}><div>
                                         <div class="mb-1.5 text-[10px] text-[#8b949e]">工具参数</div>
                                         <pre class="tcode-scrollbar max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[#2a3136] bg-[#0d1216] p-3 text-[11px] text-[#c9dfe7]">{JSON.stringify(review.tool_args || {}, null, 2)}</pre>
                                       </div>
@@ -805,7 +845,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
                                           void loadReviews();
                                         }}
                                       />
-                                      </Show>
+                                      </Show></Show>
 
                                       <div class="flex flex-wrap items-center gap-2 pt-1">
                                         <Show when={reviewFlowStatus(review) === 'todo'}>
@@ -836,30 +876,44 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
       </Show>
 
       <Show when={selectedReview() && isActive()}>
-        <QueueDialog label="人工审核详情" detail onClose={requestCloseReview}>
+        <QueueDialog label={selectedFile() ? '文件访问审批' : '人工审核详情'} detail onClose={requestCloseReview}>
             <div class="flex items-center justify-between border-b border-[#2a3136] bg-[#10161a] px-5 py-4">
               <div class="min-w-0">
-                <div class="truncate text-xs text-[#8b949e]">{isGoalReview(selectedReview()) ? '执行前审核 · 仅本次计算' : '人工审核详情'}</div>
+                <div class="truncate text-xs text-[#8b949e]">{selectedFile() ? '文件访问审批 · 仅本次生效' : isComputation(selectedReview()) ? '执行前审核 · 仅本次计算' : '人工审核详情'}</div>
                 <div class="truncate text-sm font-semibold text-[#e6edf3]">{toolDisplayLabel(selectedReview()?.tool_name)}</div>
               </div>
               <button class={neutralButtonClass} disabled={submitting()} onClick={requestCloseReview}>关闭</button>
             </div>
 
             <div class="tcode-scrollbar max-h-[calc(90vh-58px)] space-y-4 overflow-auto p-5">
-              <Show when={isGoalReview(selectedReview())}>
+              <Show when={selectedFile()}>{file => <section class="space-y-3">
+                <p role="status" class="text-xs text-[#7bd0ff]">{reviewPhase(selectedReview()!)}</p>
+                <dl class="divide-y divide-[#2a3136] rounded-lg border border-[#2a3136] bg-[#10161a] px-3">
+                  <For each={file().rows}>{row => <div class="grid gap-1 py-2.5 sm:grid-cols-[5rem_minmax(0,1fr)]">
+                    <dt class="text-xs leading-5 text-[#9faeb7]">{row.label}</dt>
+                    <dd class="break-all font-mono text-[13px] leading-5 text-[#e6edf3]"><bdi>{row.value}</bdi></dd>
+                  </div>}</For>
+                </dl>
+                <p class="text-xs leading-5 text-[#c9d1d9]">{file().scope}</p>
+              </section>}</Show>
+              <Show when={isComputation(selectedReview())}>
                 <p role="status" class="text-sm">{selectedReview() ? reviewPhase(selectedReview()!) : ''}</p>
-                <p class="text-sm">仅批准所列输入和参数的一次计算，不包含重跑或后续任务。时长与资源成本未确认；拒绝后不会提交该计算。</p>
+                <p class="text-sm">本次批准仅适用于一次计算。时长与资源成本未确认。请先核对目标和参数，无法核实时请拒绝并要求重新申请。</p>
                 <dl class="grid grid-cols-2 gap-2 text-sm"><For each={selectedReview() ? reviewSummary(selectedReview()!) : []}>{row => <><dt>{row.label}</dt><dd>{row.value}</dd></>}</For></dl>
                 <Show when={selectedReview()?.resume_status === 'failed'}><p role="alert" class="text-sm text-[#ffb6b0]">已批准，但提交或恢复失败；不代表计算成功，也不会自动重提。请保留本记录核查后再决定是否重新申请。</p></Show>
               </Show>
-              <div>
+              <Show when={!selectedFile()}><div>
                 <div class="mb-2 text-xs text-[#8b949e]">触发原因</div>
                 <div class="rounded-2xl border border-[#2a3136] bg-[#171c20] p-3 text-sm text-[#e6edf3] whitespace-pre-wrap break-words">
                   {selectedReview()?.reason || '需要人工确认'}
                 </div>
               </div>
 
-              <Show when={!isGoalReview(selectedReview())}><div>
+              <Show when={isComputation(selectedReview())}><div class="break-all text-xs">
+                计算目标　<bdi>{selectedReview()?.tool_server} / {selectedReview()?.tool_name}</bdi>
+                <pre class="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-all">{selectedReview() && computationDetails(selectedReview()!)}</pre>
+              </div></Show>
+              <Show when={!isComputation(selectedReview())}><div>
                 <div class="mb-2 text-xs text-[#8b949e]">工具参数</div>
                 <pre class="rounded-2xl border border-[#2a3136] bg-[#0d1216] p-4 text-xs text-[#c9dfe7] whitespace-pre-wrap break-words">{JSON.stringify(selectedReview()?.tool_args || {}, null, 2)}</pre>
               </div>
@@ -879,31 +933,37 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
                   void loadReviews();
                 }}
               />
-              </Show>
+              </Show></Show>
 
+              <Show when={!selectedFile() || selectedReview()?.status === 'pending_review' || reviewFeedback()}>
               <div>
-                <div class="mb-2 text-xs text-[#8b949e]">审核反馈</div>
+                <div class="mb-2 text-xs text-[#8b949e]">{selectedFile() ? '修改建议（可选）' : '审核反馈'}</div>
                 <textarea
                   class="textarea textarea-sm w-full bg-[#0f1418] border-[#2a3136] text-[#e6edf3]"
-                  rows={4}
+                  rows={selectedFile() ? 2 : 4}
+                  readOnly={selectedReview()?.status !== 'pending_review'}
                   value={reviewFeedback()}
                   onInput={(e) => setReviewFeedback(e.currentTarget.value)}
-                  placeholder="填写后原调用不会立即执行，代理将先按反馈修正；仅确认运行时请留空"
+                  placeholder={selectedFile() ? '填写后助手会先修改，再提交审批。直接批准请留空。' : '填写后原调用不会立即执行，代理将先按反馈修正。仅确认运行时请留空。'}
                 />
               </div>
+              </Show>
 
+              <Show when={!selectedFile() || resumeInstruction()}>
               <div>
                 <div class="mb-2 text-xs text-[#8b949e]">继续执行指令</div>
                 <textarea
                   class="textarea textarea-sm w-full bg-[#0f1418] border-[#2a3136] text-[#e6edf3]"
                   rows={3}
                   value={resumeInstruction()}
+                  readOnly={selectedReview()?.status !== 'pending_review'}
                   onInput={(e) => setResumeInstruction(e.currentTarget.value)}
                   placeholder="例如：先重跑第二步并使用更保守参数，再继续后续步骤"
                 />
               </div>
+              </Show>
 
-              <Show when={!isGoalReview(selectedReview())}><div>
+              <Show when={!isComputation(selectedReview()) && !selectedFile()}><div>
                 <div class="mb-2 text-xs text-[#8b949e]">参数覆盖（可选 JSON 对象）</div>
                 <textarea
                   class="textarea textarea-sm w-full bg-[#0f1418] border-[#2a3136] text-[#e6edf3] font-mono"
@@ -915,15 +975,16 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
               </div>
               </Show>
 
-              <div>
+              <Show when={!selectedFile() || selectedReview()?.status === 'pending_review' || rejectReason()}><div>
                 <div class="mb-2 text-xs text-[#8b949e]">驳回原因 (仅驳回时必填)</div>
                 <input
                   class="input input-sm w-full bg-[#0f1418] border-[#2a3136] text-[#e6edf3]"
                   value={rejectReason()}
+                  readOnly={selectedReview()?.status !== 'pending_review'}
                   onInput={(e) => setRejectReason(e.currentTarget.value)}
-                  placeholder="例如：参数风险过高，请先缩小搜索范围"
+                  placeholder={selectedFile() ? '请说明不允许本次访问的原因' : '例如先缩小搜索范围'}
                 />
-              </div>
+              </div></Show>
 
               <div class="flex items-center justify-end gap-2 border-t border-[#2a3136] pt-3">
                 <button
@@ -936,7 +997,7 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
                 >
                   {submitting() ? '提交中...' : '删除记录'}
                 </button>
-                <button
+                <Show when={!selectedFile() || selectedReview()?.status === 'pending_review'}><button
                   class={dangerButtonClass}
                   onClick={() => void reject()}
                   disabled={submitting() || selectedReview()?.status !== 'pending_review'}
@@ -946,10 +1007,10 @@ export default function HumanReviewPanel(props: HumanReviewPanelProps = {}) {
                 <button
                   class={successButtonClass}
                   onClick={() => void approve()}
-                  disabled={submitting() || selectedReview()?.status !== 'pending_review'}
+                  disabled={submitting() || selectedReview()?.status !== 'pending_review' || needsNewPreview(selectedReview())}
                 >
-                  {submitting() ? '提交中...' : isGoalReview(selectedReview()) ? (reviewFeedback().trim() || resumeInstruction().trim() ? '要求修改后重新审核' : '批准本次计算') : '通过并继续执行'}
-                </button>
+                  {approveLabel()}
+                </button></Show>
               </div>
             </div>
         </QueueDialog>

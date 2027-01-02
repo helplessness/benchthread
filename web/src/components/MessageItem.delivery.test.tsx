@@ -1,18 +1,70 @@
 import { renderToString } from 'solid-js/web';
 import { beforeEach, expect, it, vi } from 'vitest';
+import type { MessageVerification } from '../stores/session';
 
-const state = vi.hoisted(() => ({messages: [] as any[], counts: {} as Record<string, number>, running: false, turnRunning: false}));
-beforeEach(() => {state.messages = []; state.counts = {}; state.running = false; state.turnRunning = false;});
+const state = vi.hoisted(() => ({sessionId:'', messages: [] as any[], counts: {} as Record<string, number>, running: false, turnRunning: false}));
+beforeEach(() => {state.sessionId = ''; state.messages = []; state.counts = {}; state.running = false; state.turnRunning = false;});
 
 vi.mock('../stores/session', () => ({ sessionStore: {
-  currentSessionId: () => '', messages: () => state.messages, isRunning: () => state.running,
+  currentSessionId: () => state.sessionId, messages: () => state.messages, isRunning: () => state.running,
   currentSession: () => ({task_runtime:{active_counts:state.counts}}),
-  getSessionRuntimeState: () => ({deliveryTurnRunning:state.turnRunning}),
+  getSessionRuntimeState: () => ({deliveryTurnRunning:state.turnRunning, guidanceStatuses:{removed:'cancelled'}}),
   messageToolsCollapsePreference: () => undefined,
 } }));
 vi.mock('../api/client', () => ({hasActiveChatSocket: () => false}));
-vi.mock('./MarkdownContent', () => ({default: (props: any) => <p>{props.content}</p>}));
+vi.mock('./MarkdownContent', () => ({default: (props: any) => <p data-file-side={props.sideSessionId}>{props.content}</p>}));
 import MessageItem from './MessageItem';
+import { buildFinalMessage } from './composer/messagePayload';
+
+it('keeps sent images above the foldable text in history, including picture-only turns', () => {
+  const files = ['上传 a.png', 'sketch-2.png'].map(name => ({
+    id: name, name, mode: 'path' as const, path: 'upload/' + name,
+  }));
+  for (const prompt of ['', '请比较两幅图']) {
+    const message = { id: 'with-images', role: 'user' as const, content: buildFinalMessage(prompt, files, []) };
+    const html = renderToString(() => <MessageItem message={message}/>);
+    expect(html.match(/class="chat-image-tile"/g)).toHaveLength(2);
+    expect(html).not.toContain('### File:');
+    expect(html).toContain('path=upload%2Fsketch-2.png');
+    expect(message.content).toContain('### File: 上传 a.png');
+    if (prompt) {
+      expect(html.indexOf('sent-images')).toBeLessThan(html.indexOf('user-message-text'));
+      expect(html).toContain(prompt);
+    } else expect(html).not.toContain('user-message-text');
+  }
+});
+
+it('shows a cancelled request without presenting it as still queued', () => {
+  state.sessionId = 'current';
+  const html = renderToString(() => <MessageItem message={{id:'note',role:'user',content:'稍后再看',
+    metadata:{guidance:{mode:'queue',id:'removed'}}}}/>);
+  expect(html).toContain('已取消');
+  expect(html).toContain('排队消息');
+  expect(html).not.toContain('下一轮排队');
+});
+
+it('keeps the delivery mode visible on identical user messages, including restored messages', () => {
+  const render = (mode?: 'queue' | 'steer', applied_safe_point?: string) => renderToString(() =>
+    <MessageItem message={{id:'note',role:'user',content:'请补充测试',
+      metadata:mode ? {guidance:{mode,applied_safe_point}} : {}}}/>
+  );
+  expect(render()).not.toContain('data-guidance-message-status');
+  for (const mode of ['queue', 'steer'] as const) {
+    const sent = render(mode);
+    const restored = render(mode, mode === 'queue' ? 'after_recovery' : 'after_tool_result');
+    for (const html of [sent, restored]) {
+      expect(html).toContain(`data-guidance-mode="${mode}"`);
+      expect(html.match(/data-guidance-message-status/g)).toHaveLength(1);
+      expect(html).not.toMatch(/display:\s*none[^>]*class="message-speaker/);
+      expect(html).toContain(mode === 'queue' ? '排队' : '追加');
+      expect(html).not.toContain(mode === 'queue' ? '追加' : '排队');
+      expect(html).toContain('请补充测试');
+    }
+    expect(sent).toContain(mode === 'queue' ? '下一轮排队' : '本轮追加');
+    expect(restored).toContain(mode === 'queue' ? '已开始' : '已应用');
+    expect(restored).not.toContain('after_');
+  }
+});
 
 it('shows missing tool evidence without a verification score or a change to the answer', () => {
   const note = '本轮未找到 read 的调用记录，相关操作尚未核实。';
@@ -66,6 +118,35 @@ it('keeps incomplete jobs distinct and ignores inconsistent counts and stage upd
   expect(render(4)).toContain('已完成 1/4 · 1 项失败 · 1 项取消 · 1 项未确认完成');
   expect(render(2)).not.toContain('Wiki 任务执行情况');
   expect(render(4, true)).not.toContain('Wiki 任务执行情况');
+});
+
+it('folds complete measurement rows into a sortable table, leaving the original receipt available', () => {
+  const card = (text: string, receipt = text) => renderToString(() => <MessageItem message={{
+    id:'msg-async-continuation-LOCAL-run', role:'assistant', presentation:'async_completion',
+    content:'[Symphony:LOCAL-run]\nplugin-' + 'a'.repeat(32) + '.grid_scan 异步任务已完成。\n任务状态: Done\n已回传结构化结果: ' + receipt,
+    metadata:{tool_result_text:text, goal_receipt:'goal-1'},
+  }}/>);
+  const text = JSON.stringify({seed: 42, rows: [{T:2.1, Cv:0}, {Cv:1.823, T:2.2}]});
+  const html = card(text);
+  expect(html).toContain('查看计算数据');
+  expect(html).toContain('grid_scan');
+  expect(html).not.toContain('plugin-' + 'a'.repeat(32));
+  expect(html).toContain('结果已回传当前目标');
+  expect(html).not.toContain('>Done<');
+  expect(html).toContain('job-result-table');
+  expect(html).toContain('1.823');
+  expect(html).toContain('查看原始 JSON');
+  expect(html).toContain('查看目标进度');
+  expect(html).not.toContain('继续此任务');
+  expect(html).not.toContain('工具返回文本');
+  expect(html).not.toMatch(/<details[^>]* open/);
+  for (const bad of [text.slice(0, -1), '{"rows":[{"n":1},{"m":2}]}', '{"rows":[{"n":1e999}]}',
+    '{"rows":[{"n":9007199254740993}]}', '{"rows":[{"n":{"raw":1}}]}',
+    JSON.stringify({title:'大'.repeat(1500),rows:[{T:1}]})]) {
+    expect(card(bad)).not.toContain('job-result-table');
+    expect(card(bad)).toContain('工具返回文本');
+  }
+  expect(card(text, '部分结果')).not.toContain('job-result-table');
 });
 
 it('keeps the completion summary, shows short tool text literally and folds longer returns', () => {
@@ -184,6 +265,27 @@ it('folds optional actions and explanations into the advisory details', () => {
   expect(html).not.toContain('证明等级');
 });
 
+it('keeps unscored terminal results distinct from actual verification and required actions', () => {
+  const fallback = { verification_status: 'UNVERIFIED' as const, validator: 'terminal_fallback' as const,
+    confidence: .5, findings: [], user_confirmed: false, needs_user_confirmation: false };
+  const render = (value: MessageVerification) =>
+    renderToString(() => <MessageItem latestAssistantMessageId="answer"
+      message={{id:'answer', role:'assistant', content:'核对完成。', verification:value}}/>);
+  const simple = render(fallback);
+  expect(simple).toContain('结果未独立验证');
+  expect(simple).not.toMatch(/50%|综合评分|data-verification-score-toggle/);
+  expect(simple).toContain('核对完成。');
+  const required = render({...fallback, needs_user_confirmation:true});
+  expect(required).toContain('用户确认');
+  expect(required).toContain('未验证');
+  expect(required).not.toContain('50%');
+  const graded = render({...fallback, validator:'deterministic', verification_status:'PARTIAL',
+    criteria_total:2, criteria_passed:1});
+  expect(graded).toContain('50%');
+  expect(graded).toContain('综合评分');
+  expect(fallback.confidence).toBe(.5);
+});
+
 it('keeps required confirmation visible when the score details are collapsed', () => {
   const html = renderToString(() => <MessageItem latestAssistantMessageId="result"
     message={{id:'result',role:'assistant',content:'待确认',verification:{
@@ -196,7 +298,39 @@ it('keeps required confirmation visible when the score details are collapsed', (
   expect(html).not.toMatch(/<div[^>]*id="verification-actions-result"[^>]*\shidden/);
 });
 
-it('keeps side-chat messages copyable without offering actions against the main session', () => {
+it('uses side permissions and delivery state even when the parent is running', () => {
+  state.running = true;
+  state.sessionId = 'main';
+  state.messages = [{id:'parent', role:'assistant', content:'主会话'}];
+  const user = {id:'ask', role:'user' as const, content:'侧聊提问'};
+  const wiki_execution = {total:1, completed:1, failed:0, cancelled:0, proposal_id:'wiki-proposal-'+'b'.repeat(16)};
+  const answer = {id:'answer', role:'assistant' as const, content:'侧聊回复', verification, metadata:{wiki_execution}};
+  const side = {sessionId:'s', parentId:'main', messages:[user,answer], running:false,
+    isCurrent:() => true, submit:vi.fn(), refresh:vi.fn()};
+  const html = renderToString(() => <>
+    <MessageItem allowSessionActions={false} side={side} message={user} />
+    <MessageItem allowSessionActions={false} side={side} latestAssistantMessageId="answer" message={answer} />
+  </>);
+  for (const action of ['编辑消息', '收藏与整理', '从此回答分支到新聊天']) {
+    expect(html).toContain(`aria-label="${action}"`);
+  }
+  expect(html).toContain('接受当前结果并完成');
+  expect(html).toContain('查看提案');
+  expect(html).not.toContain('针对这条回复打开侧聊');
+});
+
+it('keeps historical files in the source side run without replaying its approvals in a fork', () => {
+  state.sessionId = 'branch';
+  const historical = renderToString(() => <MessageItem message={{id:'old', role:'assistant',content:'查看明细',
+    metadata:{side_origin_id:'old-side',wiki_execution:{total:1,completed:1,failed:0,cancelled:0}}}}/>);
+  expect(historical).toContain('data-file-side="old-side"');
+  expect(historical).toContain('收藏与整理');
+  expect(historical).not.toContain('查看待审核');
+  const next = renderToString(() => <MessageItem message={{id:'new', role:'assistant',content:'新文件'}}/>);
+  expect(next).not.toContain('data-file-side');
+});
+
+it('keeps read-only messages copyable without offering actions against the main session', () => {
   const html = renderToString(() => <>
     <MessageItem allowSessionActions={false} message={{id:'side-user', role:'user', content:'侧聊提问'}} />
     <MessageItem allowSessionActions={false} latestAssistantMessageId="side-assistant"

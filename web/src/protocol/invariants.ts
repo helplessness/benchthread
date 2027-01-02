@@ -31,7 +31,7 @@ export function isRuntimeEvent(value: unknown): value is RuntimeEvent {
 
 export function requireRuntimeEvent(value: unknown): RuntimeEvent {
   if (!isRuntimeEvent(value)) {
-    throw new ProtocolInvariantError('WebSocket frame is not a TCode Agent Events v2 envelope');
+    throw new ProtocolInvariantError('WebSocket frame is not a BenchThread Agent Events v2 envelope');
   }
   return value;
 }

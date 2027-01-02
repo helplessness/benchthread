@@ -147,6 +147,8 @@ export const sanitizeMessageContentBlocks = (value: unknown): MessageContentBloc
         && typeof item.title === 'string' && item.title.length > 0 && item.title.length <= 256) {
         const key = `page:${item.page_id}:${item.revision_id}`;
         if (!seen.has(key)) { seen.add(key); blocks.push({ type: 'intelligent_page', schema: 'tcode.intelligent-page.v1', page_id: item.page_id,
+          ...(item.inline_visualization === 'chart' || item.inline_visualization === 'model' || item.inline_visualization === 'visualize'
+            ? { inline_visualization: item.inline_visualization } : {}),
           revision_id: item.revision_id, session_id: item.session_id, title: item.title, fallback: `交互页面：${item.title}` }); }
       }
       continue;
@@ -174,7 +176,8 @@ export const sanitizeMessageContentBlocks = (value: unknown): MessageContentBloc
         const key = `compare:${item.run_id}:${item.result_digest}:${item.session_id}`;
         if (!seen.has(key)) { seen.add(key); blocks.push({ type: 'research_compare', schema: 'tcode.research-compare.v1',
           run_id: item.run_id, result_digest: item.result_digest, session_id: item.session_id,
-          title: '候选比较与证据核对', fallback: '候选比较：' + item.run_id }); }
+          title: typeof item.title === 'string' && item.title ? item.title.slice(0, 256) : '结果比较',
+          fallback: typeof item.fallback === 'string' ? item.fallback.slice(0, 512) : '结果比较 · ' + item.run_id }); }
       }
       continue;
     }

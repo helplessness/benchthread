@@ -27,11 +27,13 @@ export type ModelSection = Section & { type: 'model'; description: string; param
 export type PageSection =
   | ModelSection
   | (Section & { type: 'html'; html: string; css: string })
+  | (Section & { type: 'visualize'; html: string; css: string; script: string })
   | (Section & { type: 'card'; text: string; items: PageItem[] })
-  | (Section & { type: 'chart'; chart_type: 'bar' | 'line'; unit: string; description: string; points: Array<PageItem & { value: number }> })
+  | (Section & { type: 'chart'; chart_type: 'bar' | 'line' | 'scatter'; x_label?: string; unit: string; description: string; points: Array<PageItem & { value: number; x?: number | null }> })
   | (Section & { type: 'steps'; items: PageItem[] })
   | (Section & { type: 'button'; action: 'show' | 'ask'; target_id: string; prompt: string });
 export type PageData = {
+  inline_visualization?: 'chart' | 'model' | 'visualize';
   page_id: string; revision_id: string; current_revision_id: string; session_id: string;
   title: string; parent_revision_id: string | null;
   style: CanvasStyle; display_style: CanvasStyle;

@@ -31,6 +31,7 @@ export type ResearchCandidate = {
 
 export type ResearchProject = {
   research_id: string;
+  workspace_id?: string;
   title: string;
   description: string;
   status: 'active' | 'paused' | 'archived' | string;
@@ -41,6 +42,7 @@ export type ResearchProject = {
 };
 
 export type ResearchCenter = {
+  decision_mode?: string;
   current_project: ResearchProject | null;
   candidates: ResearchCandidate[];
   history: ResearchProject[];
@@ -423,6 +425,7 @@ export type ResearchExperiment = {
 
 export type ResearchContinuation = {
   continuation_id: string; research_id: string; status: string;
+  phase?:string; revision?:number; plan_revision?:number; generation?:number; current_decision_id?:string;
   max_runs: number; max_minutes: number; runs_started: number;
   max_tokens: number; max_tool_calls: number; max_failures: number;
   tokens_used: number; tool_calls_used: number; failures_used: number;
@@ -459,6 +462,7 @@ export type ResearchContinuationContext = {
 
 export type ResearchFinding = {
   finding_id: string;
+  review_advisory?: 'revise' | 'defer';
   research_id: string;
   episode_id: string;
   statement: string;
@@ -875,7 +879,8 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
     const response = await fetch(url, { ...init, signal: controller.signal });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
-      throw new Error(String(payload.detail || payload.message || `请求失败 (${response.status})`));
+      throw Object.assign(new Error(String(payload.detail || payload.message || `请求失败 (${response.status})`)),
+        {status:response.status});
     }
     return payload as T;
   } catch (error) {
@@ -1144,9 +1149,9 @@ export const setResearchHypothesisStatus = (hypothesisId: string, status: string
     workspaceId,
   );
 
-export const listResearchExperiments = (researchId: string, workspaceId?: string) =>
+export const listResearchExperiments = (researchId: string, workspaceId?: string, signal?:AbortSignal) =>
   requestJson<{ count: number; experiments: ResearchExperiment[] }>(
-    `/api/research/projects/${encodeURIComponent(researchId)}/experiments?${workspaceQuery(workspaceId)}`,
+    `/api/research/projects/${encodeURIComponent(researchId)}/experiments?${workspaceQuery(workspaceId)}`, {signal},
   );
 
 export type ExperimentInput = {relative_path?:string; sha256?:string; size?:number; name?:string; reference?:string};
@@ -1191,19 +1196,49 @@ export const updateResearchExperiment = (
   { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
 );
 
+export type ExperimentFacts = {
+  input_versions: string[]; parent_frozen: boolean | null; receipt: boolean;
+  sample_count?: number; label_version?: string; evidence?: string;
+  metric?: string; value?: string | number; unit?: string; definition?: string;
+};
+
+export type ExperimentComparison = {
+  left: ResearchExperiment; right: ResearchExperiment; same_hypothesis: boolean;
+  differences: Record<string, { left: unknown; right: unknown }>;
+  assessment?: {
+    status: 'comparable' | 'incompatible' | 'insufficient';
+    mismatches: string[]; missing: string[]; left: ExperimentFacts; right: ExperimentFacts;
+  };
+};
+
 export const compareResearchExperiments = (leftId: string, rightId: string, workspaceId?: string) =>
-  requestJson<{ left: ResearchExperiment; right: ResearchExperiment; same_hypothesis: boolean; differences: Record<string, { left: any; right: any }> }>(
+  requestJson<ExperimentComparison>(
     `/api/research/experiments/${encodeURIComponent(leftId)}/compare/${encodeURIComponent(rightId)}?${workspaceQuery(workspaceId)}`,
+    { cache: 'no-store' },
   );
 
 export const getResearchContinuation = (researchId: string, workspaceId?: string) =>
-  requestJson<{ continuation: ResearchContinuation | null }>(`/api/research/projects/${encodeURIComponent(researchId)}/continuation?${workspaceQuery(workspaceId)}`);
+  requestJson<{ continuation: ResearchContinuation | null;
+    capabilities?:{decision_mode:string; continuation:boolean; workflow_dispatch:false; consent_workflow?:boolean; research_methods?:boolean; research_handoff?:boolean; research_discovery?:boolean} }>(`/api/research/projects/${encodeURIComponent(researchId)}/continuation?${workspaceQuery(workspaceId)}`);
 export const startResearchContinuation = (researchId: string, maxRuns: number, maxMinutes: number, workspaceId?: string, limits: { max_tokens?: number; max_tool_calls?: number; max_failures?: number; max_cost_micros?: number } = {}) =>
   jsonPost<{ continuation: ResearchContinuation }>(`/api/research/projects/${encodeURIComponent(researchId)}/continuation/start`, { max_runs: maxRuns, max_minutes: maxMinutes, checkpoint_every: 1, ...limits }, workspaceId);
 export const controlResearchContinuation = (researchId: string, action: 'pause' | 'resume' | 'reconcile', workspaceId?: string) =>
   jsonPost<{ continuation: ResearchContinuation }>(`/api/research/projects/${encodeURIComponent(researchId)}/continuation/${action}`, {}, workspaceId);
-export const createResearchReproduction = (researchId: string, assetId: string, sourceExperimentId: string, workspaceId?: string, sessionId?: string) =>
-  jsonPost<{ hypothesis: ResearchHypothesis; experiment: ResearchExperiment; source: Record<string, any>; reproduction_ready: boolean; compatibility_issues: string[] }>(`/api/research/projects/${encodeURIComponent(researchId)}/reproductions`, { asset_id: assetId, source_experiment_id: sourceExperimentId, session_id: sessionId || '' }, workspaceId);
+type ReproductionTarget = { asset_id: string; source_experiment_id: string; session_id: string };
+export type ReproductionCheck = {
+  template_key: string;
+  workspace_verified: boolean;
+  reproduction_ready: boolean;
+  compatibility_issues: string[];
+  preview_token: string;
+};
+
+export const checkResearchReproduction = (researchId: string, target: ReproductionTarget, workspaceId: string) =>
+  jsonPost<ReproductionCheck>(`/api/research/projects/${encodeURIComponent(researchId)}/reproductions/preview`, target, workspaceId);
+export const createResearchReproduction = (researchId: string, target: ReproductionTarget, token: string, workspaceId: string) =>
+  jsonPost<{ hypothesis: ResearchHypothesis; experiment: ResearchExperiment; scheduled: boolean; replayed: boolean }>(
+    `/api/research/projects/${encodeURIComponent(researchId)}/reproductions`, { ...target, preview_token: token }, workspaceId,
+  );
 export const compareResearchReproduction = (experimentId: string, workspaceId?: string) =>
   requestJson<{ original: Record<string, any>; reproduction: ResearchExperiment; differences: Record<string, { original: any; reproduction: any }> }>(`/api/research/experiments/${encodeURIComponent(experimentId)}/reproduction-compare?${workspaceQuery(workspaceId)}`);
 

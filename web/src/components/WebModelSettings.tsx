@@ -1,5 +1,6 @@
 import { For, Show, createSignal, onMount } from 'solid-js';
 import { SettingsFormDialog } from './FeedbackDialog';
+import { GoSummary, type GoSelection } from './GoSubscription';
 import './WebModelSettings.css';
 import './ModelSettings.css';
 
@@ -10,6 +11,7 @@ type Service = {
   key_saved?: boolean; active?: boolean; results?: Record<string, Partial<Record<Capability, Result>>>;
 };
 type Settings = {
+  go?: GoSelection;
   services: Service[]; models: { ref: string; label: string; supports_images: boolean }[];
   default_chat: string; default_vision: string; overrides: { model: string; vision_model: string };
 };
@@ -126,12 +128,14 @@ export default function WebModelSettings(props: { onChanged: () => void }) {
   return <section class="model-settings settings-section web-model-settings" aria-labelledby="web-model-heading">
     <div class="model-service-heading">
       <h3 id="web-model-heading">聊天模型服务</h3>
-      <Show when={data() && !restricted()}><button type="button" class="btn" disabled={!!busy() || !!draft()} onClick={() => edit()}>添加聊天服务</button></Show>
+      <Show when={data() && !data()?.go && !restricted()}><button type="button" class="btn" disabled={!!busy() || !!draft()} onClick={() => edit()}>添加聊天服务</button></Show>
     </div>
-    <p class="model-service-description">配置实例默认模型。工作区和已有会话的选择仍优先。</p>
+    <Show when={data()?.go} fallback={<p class="model-service-description">配置实例默认模型。工作区和已有会话的选择仍优先。</p>}>
+      {selection => <><GoSummary value={selection()}/><p>由运行此实例的主机管理订阅。额度不足时暂停，不切换其他模型服务。</p></>}
+    </Show>
     <Show when={!draft() && (busy() || feedback())}><p class="model-settings-feedback" data-success={!failure() && !busy()} role="status">{busy() || feedback()}</p></Show>
     <Show when={!data() && !restricted() && !busy()}><button type="button" class="btn" onClick={() => void run('正在读取模型…', load)}>重新加载</button></Show>
-    <Show when={data() && !restricted()}>
+    <Show when={data() && !data()?.go && !restricted()}>
       <div class="web-model-defaults">
         <label>实例默认对话模型
           <select disabled={!!busy()} value={data()?.models.some(m => m.ref === data()?.overrides.model) ? data()?.overrides.model : ''} onChange={e => setDefault('model', e.currentTarget.value)}>

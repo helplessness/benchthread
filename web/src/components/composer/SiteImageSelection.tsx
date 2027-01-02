@@ -16,7 +16,7 @@ export function selectedPixels(a: Point, b: Point, bounds: Pick<DOMRect, 'left' 
 // Only the local file is used for pointing. The right-hand preview is
 // rebuilt from the exact metadata-free pixels in the approved request.
 export default function SiteImageSelection(props: {
-  path: string; workspace: string; box: Crop; image?: string; busy: boolean;
+  path: string; workspace: string; sideSessionId?: string; box: Crop; image?: string; busy: boolean;
   change: (box: Crop) => void; preview: () => void; rendered: (image: string) => void;
 }) {
   const [size, setSize] = createSignal<{ width: number; height: number }>();
@@ -47,7 +47,7 @@ export default function SiteImageSelection(props: {
   return <div class="site-crop" role="group" aria-label="仅发送图片选区">
     <div class="site-crop-source">
       <img alt="本机原图，拖动框选要发送的区域" draggable={false}
-        src={getInlineFileUrl(props.path, props.workspace, true)}
+        src={getInlineFileUrl(props.path, props.workspace, true, props.sideSessionId)}
         onLoad={e => setSize({ width: e.currentTarget.naturalWidth, height: e.currentTarget.naturalHeight })}
         onError={() => { setFailed(true); setSize(undefined); }}
         onPointerDown={drag} onPointerMove={drag} onPointerUp={drag}

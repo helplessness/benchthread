@@ -9,7 +9,7 @@ export interface VerificationSettings {
       max_tokens: number;
       timeout: number;
       repairs: number;
-      deepseek_v4_source_review?: { max_tokens: number; timeout: number };
+      source_review?: { max_tokens: number; timeout: number };
     };
   };
 }

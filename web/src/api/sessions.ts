@@ -1,4 +1,6 @@
+import type { RowReader } from './rowSync';
 import { sanitizeVisibleMessages, type Message } from '../stores/session';
+import type { CompactionResult, ContextUsage } from '../utils/contextCompaction';
 import { invalidateSessionGetCache, resetShortLivedGetCache, withShortLivedGetCache } from './cache';
 import type {
   AsyncCompletionEvent,
@@ -20,6 +22,7 @@ export type {
 } from './generated/protocol';
 
 export type SessionDetailView = Omit<SessionDetail, 'messages' | 'metadata'> & {
+  current_revision?: number;
   metadata?: Record<string, any>;
   messages: Message[];
 };
@@ -63,7 +66,7 @@ export async function predictNextMessage(sessionId: string, messageId: string, s
   return typeof data?.suggestion === 'string' ? data.suggestion : '';
 }
 
-export async function compactSession(sessionId: string): Promise<{ status: string; tokens_saved: number; original_tokens: number; compressed_tokens: number }> {
+export async function compactSession(sessionId: string): Promise<CompactionResult> {
   const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, { method: 'POST' });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '上下文压缩失败');
@@ -75,10 +78,15 @@ export async function compactSession(sessionId: string): Promise<{ status: strin
 export async function listAsyncCompletions(options: {
   sessionId?: string;
   unreadOnly?: boolean;
-} = {}): Promise<{ events: AsyncCompletionEvent[]; unread_count: number }> {
+  includeResearch?: boolean;
+  researchWorkspace?: string;
+} = {}): Promise<{ events: AsyncCompletionEvent[]; unread_count: number; phone_change?: number;
+  research?: { channel: string; revision: number; timezone: string; inbox_revision?: string } | null }> {
   const params = new URLSearchParams();
   if (options.sessionId) params.set('session_id', options.sessionId);
   if (options.unreadOnly) params.set('unread_only', 'true');
+  if (options.includeResearch) params.set('include_research', 'true');
+  if (options.includeResearch && options.researchWorkspace) params.set('research_workspace', options.researchWorkspace);
   const query = params.toString();
   const resp = await fetch(`${API_BASE}/api/async-completions${query ? `?${query}` : ''}`);
   if (!resp.ok) throw new Error(`Async completions request failed: ${resp.status}`);
@@ -86,6 +94,8 @@ export async function listAsyncCompletions(options: {
   return {
     events: Array.isArray(data?.events) ? data.events : [],
     unread_count: Number(data?.unread_count || 0),
+    ...(Number.isSafeInteger(data?.phone_change) ? { phone_change: data.phone_change } : {}),
+    ...(options.includeResearch ? {research: data?.research || null} : {}),
   };
 }
 
@@ -136,20 +146,25 @@ export async function markAsyncCompletionContinued(
 }
 
 
-type SessionListOptions = { archived?: boolean; signal?: AbortSignal };
+export type FindingSummary = { requests: import('./findingReviews').FindingRequest[]; complete: boolean };
+type SessionListOptions = { reader?: RowReader; archived?: boolean; signal?: AbortSignal };
 
 export async function getSessionList(
   options: SessionListOptions & { includeArchiveCounts?: boolean } = {},
-): Promise<{ sessions: SessionSummary[]; archiveCounts: Record<string, number> }> {
+): Promise<{ sessions: SessionSummary[]; archiveCounts: Record<string, number>; findings: FindingSummary }> {
   const params = new URLSearchParams();
   if (options.archived) params.set('archived', 'true');
   if (options.includeArchiveCounts) params.set('include_archive_counts', 'true');
   const query = params.toString();
-  const resp = await fetch(`${API_BASE}/api/sessions${query ? `?${query}` : ''}`, { signal: options.signal });
+  const url = `${API_BASE}/api/sessions${query ? `?${query}` : ''}`;
+  const read = await options.reader?.(url, options.signal);
+  const resp = read?.response ?? await fetch(url, { signal: options.signal });
   if (!resp.ok) throw new Error(`Sessions request failed: ${resp.status}`);
-  const data = await resp.json();
+  const data = read?.data ?? await resp.json();
   if (!Array.isArray(data.sessions)) throw new Error('会话列表不完整，请稍后重试。');
-  return { sessions: data.sessions, archiveCounts: data.archived_workspace_counts || {} };
+  return { sessions: data.sessions, archiveCounts: data.archived_workspace_counts || {},
+    findings: { requests: Array.isArray(data.finding_requests) ? data.finding_requests : [],
+      complete: data.finding_requests_complete !== false && (data.finding_requests == null || Array.isArray(data.finding_requests)) } };
 }
 
 export async function getSessions(options: SessionListOptions = {}): Promise<SessionSummary[]> {
@@ -194,19 +209,20 @@ export async function getUsageActivity(): Promise<UsageActivityDay[]> {
 
 export async function getSession(
   sessionId: string,
-  options: { includeToolMessages?: boolean; bustCache?: boolean; onUnavailable?: () => void; signal?: AbortSignal } = {},
+  options: { reader?: RowReader; includeToolMessages?: boolean; bustCache?: boolean; onUnavailable?: () => void; signal?: AbortSignal } = {},
 ): Promise<SessionDetailView | null> {
   try {
     const includeToolMessages = Boolean(options.includeToolMessages);
     const cacheKey = `session:${sessionId}:${includeToolMessages ? 'with-tools' : 'default'}`;
     const load = async () => {
       const url = `${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}`;
-      const resp = await (options.signal ? fetch(url, { signal: options.signal, priority: 'high' }) : fetch(url));
+      const read = await options.reader?.(url, options.signal);
+      const resp = read?.response ?? await (options.signal ? fetch(url, { signal: options.signal, priority: 'high' }) : fetch(url));
       if (!resp.ok) {
         if ([403, 404, 410].includes(resp.status)) options.onUnavailable?.();
         return null;
       }
-      const data = await resp.json();
+      const data = read?.data ?? await resp.json();
       return {
         ...data,
         messages: sanitizeVisibleMessages(data?.messages || [], { includeToolMessages }),
@@ -214,7 +230,7 @@ export async function getSession(
     };
     // An explicit refresh must not reuse an in-flight snapshot or the 800 ms cache.
     if (options.bustCache) invalidateSessionGetCache(sessionId);
-    if (options.onUnavailable || options.signal) return await load();
+    if (options.onUnavailable || options.signal || options.reader) return await load();
     return await withShortLivedGetCache(cacheKey, 800, load);
   } catch (error) {
     if (!options.signal?.aborted) console.error('Get session error:', error);
@@ -223,22 +239,27 @@ export async function getSession(
 }
 
 
-export async function rewindUserMessage(sessionId: string, messageId: string): Promise<void> {
+export async function rewindUserMessage(sessionId: string, messageId: string): Promise<{
+  context_generation: number; context_usage: ContextUsage | null;
+}> {
   const response = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/rewind`, { method: 'POST' });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.detail || '消息编辑失败');
+  invalidateSessionGetCache(sessionId);
+  return data;
 }
 
 export async function forkSession(
   sessionId: string,
   messageId: string,
+  parentSessionId?: string,
 ): Promise<SessionDetailView> {
   const resp = await fetch(
     `${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}/fork`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message_id: messageId }),
+      body: JSON.stringify({ message_id: messageId, parent_session_id: parentSessionId }),
     },
   );
   const data = await resp.json().catch(() => ({}));

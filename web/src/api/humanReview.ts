@@ -112,6 +112,7 @@ async function fetchReviewQueue<T>(search: URLSearchParams): Promise<{count: num
 }
 
 export async function approveHumanReview(payload: {
+  expected_updated_at?: string;
   issue_id?: string;
   issue_identifier?: string;
   comments?: string;
@@ -132,13 +133,14 @@ export async function approveHumanReview(payload: {
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.detail || '通过人工审核失败');
+    throw Object.assign(new Error(data.detail || '通过人工审核失败'), {status:resp.status});
   }
   publishDecision(data, 'approved');
   return data;
 }
 
 export async function rejectHumanReview(payload: {
+  expected_updated_at?: string;
   issue_id?: string;
   issue_identifier?: string;
   reason: string;
@@ -158,7 +160,7 @@ export async function rejectHumanReview(payload: {
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.detail || '驳回人工审核失败');
+    throw Object.assign(new Error(data.detail || '驳回人工审核失败'), {status:resp.status});
   }
   publishDecision(data, 'rejected');
   return data;

@@ -100,8 +100,9 @@ export async function getFileContent(path: string) {
   }
 }
 
-export function getInlineFileUrl(path: string, workdir?: string, workspaceId?: string): string {
+export function getInlineFileUrl(path: string, workdir?: string, workspaceId?: string, sideSessionId?: string): string {
   const search = new URLSearchParams({ path });
+  if (sideSessionId) search.set('side_session_id', sideSessionId);
   if (workspaceId) {
     search.set('workspace_id', workspaceId);
   }

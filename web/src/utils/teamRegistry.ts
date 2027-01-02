@@ -1,3 +1,5 @@
+import { createSignal } from 'solid-js';
+
 export type TeamWorkerCatalogEntry = {
   name: string;
   agent_name?: string;
@@ -38,96 +40,8 @@ export type TeamCatalogEntry = {
   available?: boolean;
 };
 
-const DEFAULT_TEAM_CATALOG: TeamCatalogEntry[] = [
-  {
-    key: 'paper',
-    display_name: '文献自动协作团队',
-    runtime_agent: 'paper_auto_coordinator',
-    visible_agent_name: 'paper_auto',
-    slug: 'paper',
-    source: 'paper-research-workflow',
-    delegation_reason: '识别到文献/PDF/综述类任务',
-    hidden_agent_names: ['paper_auto_coordinator'],
-    execution_agent_names: ['paper_auto_coordinator'],
-    bootstrap_agent_names: ['paper_auto', 'paper_auto_coordinator'],
-    team_mode_agent_names: ['paper_auto', 'paper_auto_coordinator'],
-    workflow_mode_agent_names: ['paper_auto', 'paper_auto_coordinator'],
-    forced_scheduler_agent_names: ['paper_auto', 'paper_auto_coordinator'],
-    mode_hint_visible: '文献自动模式：统一进入协作型研究团队，按任务需要自由组合解析、检索、阅读、归纳和复核。',
-    mode_hint_runtime: '文献自动模式：当前会话已进入协作型研究团队，会按任务需要动态调用检索、阅读、归纳、复核和通用助理。',
-    supports_memory: true,
-    supports_subagents: true,
-    worker_names: [
-      'paper_generalist',
-      'paper_library_manager',
-      'paper_library_retriever',
-      'paper_search',
-      'paper_reader',
-      'paper_synthesis',
-      'paper_review',
-    ],
-    resident_worker_names: ['paper_generalist'],
-    session_prefixes: ['research-'],
-    workers: [
-      { name: 'paper_generalist', role: '通用研究助理', enabled: true, visible: true, resident: true },
-      { name: 'paper_library_manager', role: '本地文献库管理员', enabled: true, visible: true },
-      { name: 'paper_library_retriever', role: '本地文献库检索师', enabled: true, visible: true },
-      { name: 'paper_search', role: '文献检索规划师', enabled: true, visible: true },
-      { name: 'paper_reader', role: '论文阅读师', enabled: true, visible: true },
-      { name: 'paper_synthesis', role: '综述归纳师', enabled: true, visible: true },
-      { name: 'paper_review', role: '研究复核师', enabled: true, visible: true },
-    ],
-    available: true,
-  },
-  {
-    key: 'protein',
-    display_name: '蛋白设计团队',
-    runtime_agent: 'protein_orchestrator',
-    visible_agent_name: 'protein_orchestrator',
-    slug: 'protein',
-    source: 'builtin',
-    delegation_reason: '识别到蛋白设计/结构/序列类任务',
-    hidden_agent_names: [],
-    execution_agent_names: ['protein_orchestrator'],
-    bootstrap_agent_names: ['protein_orchestrator'],
-    team_mode_agent_names: ['protein_orchestrator'],
-    workflow_mode_agent_names: ['protein_orchestrator'],
-    forced_scheduler_agent_names: ['protein_orchestrator'],
-    mode_hint_visible: '固定专家团队模式：自动使用预置蛋白设计专家协作，不需要手动建团队。',
-    mode_hint_runtime: '固定专家团队模式：自动使用预置蛋白设计专家协作，不需要手动建团队。',
-    supports_memory: true,
-    supports_subagents: true,
-    worker_names: [
-      'generalist',
-      'requirements',
-      'paper_generalist',
-      'design',
-      'structure',
-      'scoring',
-      'experiment',
-      'risk',
-      'verifier',
-      'report',
-    ],
-    resident_worker_names: ['generalist'],
-    session_prefixes: ['protein-'],
-    workers: [
-      { name: 'generalist', role: '蛋白通用执行主管', enabled: true, visible: true, resident: true },
-      { name: 'requirements', role: '蛋白质需求工程师', enabled: true, visible: true },
-      { name: 'paper_generalist', role: '文献证据抽取与入库助理', enabled: true, visible: true },
-      { name: 'design', role: '蛋白质序列设计师', enabled: true, visible: true },
-      { name: 'structure', role: '结构生物学工程师', enabled: true, visible: true },
-      { name: 'scoring', role: '蛋白质评分工程师', enabled: true, visible: true },
-      { name: 'experiment', role: '实验验证工程师', enabled: true, visible: true },
-      { name: 'risk', role: '生物安全风险评估师', enabled: true, visible: true },
-      { name: 'verifier', role: '独立复核师', enabled: true, visible: true },
-      { name: 'report', role: '技术报告师', enabled: true, visible: true },
-    ],
-    available: true,
-  },
-];
-
-let catalogEntries: TeamCatalogEntry[] = [...DEFAULT_TEAM_CATALOG];
+// A missing or empty workspace registry must never reactivate an uninstalled team.
+const [catalogEntries, setCatalogEntries] = createSignal<TeamCatalogEntry[]>([]);
 
 const MANAGER_AGENT_NAMES = new Set(['manager']);
 
@@ -209,26 +123,18 @@ function normalizeEntry(entry: TeamCatalogEntry): TeamCatalogEntry {
   };
 }
 
-function normalizedCatalog(): TeamCatalogEntry[] {
-  return catalogEntries.map(normalizeEntry);
-}
-
 export function hydrateTeamCatalog(entries?: TeamCatalogEntry[]) {
-  if (!Array.isArray(entries) || entries.length === 0) {
-    catalogEntries = [...DEFAULT_TEAM_CATALOG];
-    return;
-  }
-  catalogEntries = entries.map(normalizeEntry);
+  setCatalogEntries(Array.isArray(entries) ? entries.filter(e => e.available !== false).map(normalizeEntry) : []);
 }
 
 export function getTeamCatalogEntries(): TeamCatalogEntry[] {
-  return normalizedCatalog();
+  return catalogEntries().map(normalizeEntry);
 }
 
 export function getTeamCatalogEntryByAgentName(agentName?: string | null): TeamCatalogEntry | undefined {
   const raw = String(agentName || '').trim().toLowerCase();
   if (!raw) return undefined;
-  return normalizedCatalog().find((entry) => {
+  return catalogEntries().find((entry) => {
     const names = normalizeNames([
       entry.runtime_agent,
       entry.visible_agent_name,
@@ -256,7 +162,7 @@ export function resolveExecutionAgentName(
   const selected = String(selectedAgentName || '').trim();
   const current = String(currentAgentName || '').trim();
   if (!selected) return '';
-  const entry = normalizedCatalog().find((item) => item.visible_agent_name === selected);
+  const entry = catalogEntries().find((item) => item.visible_agent_name === selected);
   if (!entry) return selected;
   if ((entry.execution_agent_names || []).some((name) => name === current)) {
     return current;
@@ -267,7 +173,7 @@ export function resolveExecutionAgentName(
 export function isFrontendHiddenAgent(agentName?: string | null): boolean {
   const raw = String(agentName || '').trim().toLowerCase();
   if (!raw) return false;
-  return normalizedCatalog().some((entry) =>
+  return catalogEntries().some((entry) =>
     (entry.hidden_agent_names || []).some((name) => name.toLowerCase() === raw),
   );
 }
@@ -275,7 +181,7 @@ export function isFrontendHiddenAgent(agentName?: string | null): boolean {
 export function isFixedTeamBootstrapAgent(agentName?: string | null): boolean {
   const raw = String(agentName || '').trim().toLowerCase();
   if (!raw) return false;
-  return normalizedCatalog().some((entry) =>
+  return catalogEntries().some((entry) =>
     (entry.bootstrap_agent_names || []).some((name) => name.toLowerCase() === raw),
   );
 }
@@ -288,7 +194,7 @@ export function isTeamModeAgent(agentName?: string | null): boolean {
   const raw = String(agentName || '').trim().toLowerCase();
   if (!raw) return false;
   if (MANAGER_AGENT_NAMES.has(raw)) return true;
-  return normalizedCatalog().some((entry) =>
+  return catalogEntries().some((entry) =>
     (entry.team_mode_agent_names || []).some((name) => name.toLowerCase() === raw),
   );
 }
@@ -297,7 +203,7 @@ export function usesFixedScheduler(agentName?: string | null): boolean {
   const raw = String(agentName || '').trim().toLowerCase();
   if (!raw) return false;
   if (MANAGER_AGENT_NAMES.has(raw)) return true;
-  return normalizedCatalog().some((entry) =>
+  return catalogEntries().some((entry) =>
     (entry.forced_scheduler_agent_names || []).some((name) => name.toLowerCase() === raw),
   );
 }
@@ -306,7 +212,7 @@ export function isWorkflowModeAgent(agentName?: string | null): boolean {
   const raw = String(agentName || '').trim().toLowerCase();
   if (!raw) return false;
   if (MANAGER_AGENT_NAMES.has(raw)) return true;
-  return normalizedCatalog().some((entry) =>
+  return catalogEntries().some((entry) =>
     (entry.workflow_mode_agent_names || []).some((name) => name.toLowerCase() === raw),
   );
 }

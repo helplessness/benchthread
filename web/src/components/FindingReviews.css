@@ -40,3 +40,10 @@
 .feedback-dialog:has(.finding-editor) { width: min(620px, 100vw - 20px); }
 .feedback-dialog:has(.finding-editor) > header { padding-block: 15px 7px; }
 .feedback-dialog:has(.finding-editor) .feedback-dialog-actions { padding-top: 14px; margin-top: 12px; }
+.finding-editor .review-track {display:flex; align-items:center; gap:8px; cursor:pointer; margin-bottom:6px}
+.finding-follow-up blockquote {margin:6px 0; padding-left:10px; border-left:3px solid var(--tcode-primary)}
+.finding-follow-up .review-entry button {border:1px solid var(--tcode-border); padding:5px 12px; border-radius:7px; margin:6px 0}
+.finding-follow-up .review-entry button:enabled {color:var(--tcode-primary-strong,var(--tcode-primary))}
+.finding-follow-up .review-entry[data-pending=false] small {color:var(--tcode-text-muted)}
+.finding-follow-up .review-entry {scroll-margin-block:12px}
+.review-record-link {display:block;text-align:start;margin-block:.5rem;text-decoration:underline;text-underline-offset:.2em}

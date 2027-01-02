@@ -75,12 +75,12 @@ export default function InteractionPanel(props: { mode: 'permissions' | 'questio
             const label = toolDisplayLabel(request.tool_name, request.arguments);
             const report = createMemo(() => {
               const args = request.arguments;
-              if (request.tool_name !== 'write' || args?.site_suggestion !== true || Object.keys(args).length !== 6)
+              if (request.tool_name !== 'write' || (args?.site_suggestion !== true && args?.cloud_suggestion !== true) || Object.keys(args).length !== 6)
                 return;
               const { filePath, workspace, origin, model, content } = args;
               if (typeof filePath === 'string' && typeof workspace === 'string' && typeof origin === 'string'
                 && typeof model === 'string' && typeof content === 'string')
-                return { filePath, workspace, origin, model, content };
+                return { filePath, workspace, origin, model, content, cloud: args.cloud_suggestion === true };
             });
             const fields = () => approvalFields.flatMap(([key, label]) => {
               const value = request.arguments?.[key];
@@ -117,7 +117,7 @@ export default function InteractionPanel(props: { mode: 'permissions' | 'questio
                 >
                   允许一次
                 </button>
-                <Show when={!request.arguments?.sandbox_escalation && !request.arguments?.site_suggestion}><button
+                <Show when={!request.arguments?.sandbox_escalation && !request.arguments?.site_suggestion && !request.arguments?.cloud_suggestion}><button
                   type="button"
                   class="rounded-full border border-[#38bdf8]/28 bg-[#38bdf8]/12 px-4 py-2 text-xs font-semibold text-[#8ed5ff]"
                   onClick={() => handlePermission('always', key)}
@@ -135,10 +135,10 @@ export default function InteractionPanel(props: { mode: 'permissions' | 'questio
             </div>
             }>
               {file => (
-                <section class="permission-request site-report" aria-label="确认在本机新建报告">
+                <section class="permission-request site-report" aria-label={file.cloud ? "确认在云端新建报告" : "确认在本机新建报告"}>
                   <div class="site-report-title">
-                    <strong>在本机工作区 <bdi>{file.workspace}</bdi> 新建 <bdi>{file.filePath}</bdi>？</strong>
-                    <p>来自 <bdi>{file.model}</bdi> · <bdi>{file.origin}</bdi></p>
+                    <strong>{file.cloud ? '在官方云端' : <>在本机工作区 <bdi>{file.workspace}</bdi></>}新建 <bdi>{file.filePath}</bdi>？</strong>
+                    <p>来自 <bdi>{file.model}</bdi><Show when={!file.cloud}> · <bdi>{file.origin}</bdi></Show></p>
                   </div>
                   <pre class="site-report-content" aria-label="将要写入的正文" tabIndex={0}>{file.content}</pre>
                   <Show when={interactionErrors()[key]}>

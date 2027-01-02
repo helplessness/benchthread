@@ -12,6 +12,11 @@ export type ResearchKnowledgeIssueGroup = {
 };
 
 const issueCopy: Record<string, { title: string; description: string; action: string }> = {
+  overlay_has_no_shareable_experience: {
+    title: '还没有可再次分享的接续记录',
+    description: '已导入的原资料可以继续查阅。',
+    action: '在这份资料上形成新的研究记录后，再次导出即可。',
+  },
   knowledge_object_missing: {
     title: '来源对象不存在',
     description: '系统在当前工作区 中找不到已关联的论文、证据或 Wiki 内容。',

@@ -2,15 +2,27 @@
 <html lang="zh-CN" data-theme="light" class="studio-theme">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Tcode Agent</title>
-    <script type="module" crossorigin src="/assets/main-BYeZK8LG.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <link rel="icon" type="image/x-icon" sizes="16x16 32x32 48x48" href="/favicon.ico" />
+    <link rel="icon" type="image/svg+xml" sizes="any" href="/assets/brand-CuVvfHvn.svg" />
+    <title>BenchThread</title>
+    <style>
+      #root:not(:empty) + .web-startup { display: none; }
+      .web-startup { position: fixed; inset: 0; display: grid; place-items: center; background: #f7f8f7; }
+      @media (prefers-color-scheme: dark) { .web-startup { background: #17181c; } }
+    </style>
+    <script type="module" crossorigin src="/assets/main-B988nRs6.js"></script>
     <link rel="modulepreload" crossorigin href="/assets/modulepreload-polyfill-B5Qt9EMX.js">
+    <link rel="modulepreload" crossorigin href="/assets/MobileTabs-CAXkaemV.js">
     <link rel="modulepreload" crossorigin href="/assets/vite-runtime-ckwbz45p.js">
-    <link rel="modulepreload" crossorigin href="/assets/AppErrorBoundary-BrtnbmEe.js">
-    <link rel="stylesheet" crossorigin href="/assets/AppErrorBoundary-CroW6bAM.css">
+    <link rel="modulepreload" crossorigin href="/assets/AppErrorBoundary-COawSvl6.js">
+    <link rel="modulepreload" crossorigin href="/assets/SiteResources-PO3-5xdY.js">
+    <link rel="stylesheet" crossorigin href="/assets/MobileTabs-D8d7XjZr.css">
+    <link rel="stylesheet" crossorigin href="/assets/AppErrorBoundary-Dsy4RdwQ.css">
+    <link rel="stylesheet" crossorigin href="/assets/SiteResources-CvQwfKd9.css">
   </head>
   <body class="bg-[#0d1117] text-white">
     <div id="root"></div>
+    <div class="web-startup" role="status"><img src="/assets/brand-CuVvfHvn.svg" width="80" height="80" alt="正在加载 BenchThread" /></div>
   </body>
 </html>

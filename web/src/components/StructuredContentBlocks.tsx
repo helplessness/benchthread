@@ -1,6 +1,5 @@
 import { For, Index, Show, Suspense, createMemo, createSignal, lazy } from 'solid-js';
 import { preserveRows } from '../utils/preserveRows';
-import { sessionStore } from '../stores/session';
 import {
   getPresentedImageUrl,
   groupCanvasResults,
@@ -23,18 +22,22 @@ type StructuredContentBlocksProps = {
   blocks?: MessageContentBlock[];
   class?: string;
   allowSessionActions?: boolean;
+  sessionId?: string;
+  inlineVisualizations?: boolean;
 };
 
 export default function StructuredContentBlocks(props: StructuredContentBlocksProps) {
-  const canvases = createMemo(() => groupCanvasResults(props.blocks || []));
+  const bound = (block: { session_id: string }) =>
+    !props.inlineVisualizations || !props.sessionId || props.sessionId === block.session_id;
+  const canvases = createMemo(() => groupCanvasResults(props.blocks || []).filter(group => bound(group[0])));
   // Replayed messages may contain fresh objects for the same immutable results.
   // Keep active readers and unsaved inputs, never across sessions or versions.
   const pages = createMemo<PageContentBlock[]>(previous => preserveRows(
-    previous, (props.blocks || []).filter(b => b.type === 'intelligent_page'),
+    previous, (props.blocks || []).filter(b => b.type === 'intelligent_page').filter(bound),
     b => JSON.stringify([b.session_id, b.page_id, b.revision_id]),
   ), []);
   const comparisons = createMemo<Comparison[]>(previous => preserveRows(
-    previous, (props.blocks || []).filter(b => b.type === 'research_compare'),
+    previous, (props.blocks || []).filter(b => b.type === 'research_compare').filter(bound),
     b => JSON.stringify([b.session_id, b.run_id, b.result_digest]),
   ), []);
   const smartCount = () => pages().length + comparisons().length + canvases().length;
@@ -55,10 +58,6 @@ export default function StructuredContentBlocks(props: StructuredContentBlocksPr
   const dataTables = createMemo(() =>
     (Array.isArray(props.blocks) ? props.blocks : []).filter((block) => block.type === 'data_table')
   );
-  const [failedAssets, setFailedAssets] = createSignal<Set<string>>(new Set());
-  const markFailed = (assetId: string) => {
-    setFailedAssets((current) => new Set([...current, assetId]));
-  };
 
   return (
     <Show when={
@@ -70,21 +69,21 @@ export default function StructuredContentBlocks(props: StructuredContentBlocksPr
     }>
       <div class={`space-y-3 ${props.class || ''}`.trim()}>
         <Show when={smartCount() > 0}>
-          <div class="smart-results" role="group" aria-label="交互内容" data-expanded={showAll()}>
-            <For each={pages()}>{block => <SmartResult kind="page" title={block.title}>
-              <IntelligentPageBlock block={block} allowSessionActions={props.allowSessionActions} />
+          <div class={props.inlineVisualizations ? "inline-results" : "smart-results"} role="group" aria-label="交互内容" data-expanded={props.inlineVisualizations || showAll()}>
+            <For each={pages()}>{block => <SmartResult inline={props.inlineVisualizations} variant={block.inline_visualization || "page"} kind="page" title={block.title}>
+              <IntelligentPageBlock inline={props.inlineVisualizations} sessionId={props.sessionId} block={block} allowSessionActions={props.allowSessionActions} />
             </SmartResult>}</For>
-            <For each={comparisons()}>{block => <SmartResult kind="comparison" title={block.title}>
+            <For each={comparisons()}>{block => <SmartResult inline={props.inlineVisualizations} kind="comparison" title={block.title}>
               <ResearchCompareBlock block={block} allowSessionActions={props.allowSessionActions} />
             </SmartResult>}</For>
             <Index each={canvases()}>{group =>
               <Show when={JSON.stringify([group()[0]!.session_id, group()[0]!.title])} keyed>{_key =>
-                <SmartResult kind="diagram" title={group()[0]!.title} count={group().length}>
+                <SmartResult inline={props.inlineVisualizations} kind="diagram" title={group()[0]!.title} count={group().length}>
                   <CanvasResults blocks={group()} allowSessionActions={props.allowSessionActions} />
                 </SmartResult>}
               </Show>}
             </Index>
-            <Show when={smartCount() > 3}>
+            <Show when={!props.inlineVisualizations && smartCount() > 3}>
               <button type="button" class="smart-results-more" aria-expanded={showAll()} onClick={() => setShowAll(v => !v)}>
                 {showAll() ? '收起更多内容' : `另有 ${smartCount() - 3} 项，展开查看`}
               </button>
@@ -106,34 +105,16 @@ export default function StructuredContentBlocks(props: StructuredContentBlocksPr
         </For>
         <For each={images()}>
           {(block) => (
-            <figure class="overflow-hidden rounded-2xl border border-[#2a3136] bg-[#0f1418]">
-              <Show
-                when={!failedAssets().has(block.asset_id)}
-                fallback={
-                  <div class="px-4 py-3 text-sm text-[#ffb6b0]">
-                    图片资源当前不可用：{block.caption || block.alt || block.path}
-                  </div>
-                }
-              >
-                <button
-                  type="button"
-                  class="block w-full cursor-zoom-in bg-[#0b1013] text-left"
-                  title={`打开图片文件：${block.path}`}
-                  onClick={() => sessionStore.requestFilePreview(block.path)}
-                  disabled={props.allowSessionActions === false}
-                >
-                  <ZoomableImage
-                    class="mx-auto block max-h-[72vh] max-w-full object-contain"
-                    src={getPresentedImageUrl(block)}
-                    alt={block.alt || block.caption || '图片'}
-                    downloadName={block.path}
-                    loading="lazy"
-                    onError={() => markFailed(block.asset_id)}
-                  />
-                </button>
-              </Show>
+            <figure class="chat-result-figure">
+              <ZoomableImage
+                class="chat-result-image"
+                src={getPresentedImageUrl(block)}
+                alt={block.alt || block.caption || '图片'}
+                downloadName={block.path}
+                loading="lazy"
+              />
               <Show when={block.caption}>
-                <figcaption class="border-t border-[#2a3136] px-4 py-2.5 text-xs leading-relaxed text-[#9faeb7]">
+                <figcaption>
                   {block.caption}
                 </figcaption>
               </Show>

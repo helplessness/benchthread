@@ -2,11 +2,19 @@
 <html lang="zh-CN" data-theme="light" class="studio-theme">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Tcode Agent</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <link rel="icon" type="image/x-icon" sizes="16x16 32x32 48x48" href="/favicon.ico" />
+    <link rel="icon" type="image/svg+xml" sizes="any" href="/src/brand.svg" />
+    <title>BenchThread</title>
+    <style>
+      #root:not(:empty) + .web-startup { display: none; }
+      .web-startup { position: fixed; inset: 0; display: grid; place-items: center; background: #f7f8f7; }
+      @media (prefers-color-scheme: dark) { .web-startup { background: #17181c; } }
+    </style>
   </head>
   <body class="bg-[#0d1117] text-white">
     <div id="root"></div>
+    <div class="web-startup" role="status"><img src="/src/brand.svg" width="80" height="80" alt="正在加载 BenchThread" /></div>
     <script type="module" src="/src/index.tsx"></script>
   </body>
 </html>

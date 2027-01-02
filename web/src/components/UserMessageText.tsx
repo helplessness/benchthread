@@ -1,7 +1,7 @@
 import { createEffect, createSignal, createUniqueId, onCleanup, onMount, Show, type JSX } from 'solid-js';
 
 /** Visual clipping only: the original message remains available to copy/edit. */
-export default function UserMessageText(props: { enabled: boolean; contentKey: string; children: JSX.Element }) {
+export default function UserMessageText(props: { enabled: boolean; compact?: boolean; contentKey: string; children: JSX.Element }) {
   if (!props.enabled) return props.children;
   const [expanded, setExpanded] = createSignal(false);
   const [long, setLong] = createSignal(false);
@@ -10,7 +10,7 @@ export default function UserMessageText(props: { enabled: boolean; contentKey: s
   let content!: HTMLDivElement;
   const measure = () => {
     const sample = content.querySelector('p, pre, li') || content;
-    const limit = Math.round((parseFloat(getComputedStyle(sample).lineHeight) || 24) * 8);
+    const limit = Math.round((parseFloat(getComputedStyle(sample).lineHeight) || 24) * (props.compact ? 3 : 8));
     viewport.style.setProperty('--user-message-preview-height', `${limit}px`);
     setLong(content.getBoundingClientRect().height > limit + 1);
   };
@@ -37,7 +37,7 @@ export default function UserMessageText(props: { enabled: boolean; contentKey: s
       <div ref={content}>{props.children}</div>
     </div>
     <Show when={long()}><button type="button" class="user-message-expand" aria-expanded={expanded()} aria-controls={id} onClick={toggle}>
-      {expanded() ? '收起' : '展开全文'}
+      {expanded() ? '收起' : props.compact ? '显示更多' : '展开全文'}
       <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style={{transform:expanded()?'rotate(180deg)':undefined}}><path d="m6 9 6 6 6-6"/></svg>
     </button></Show>
   </div>;

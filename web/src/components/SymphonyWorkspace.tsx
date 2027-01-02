@@ -94,6 +94,14 @@ export function awaitingStationReview(issue?: SymphonyLocalIssue) {
   return !!stationProgress(issue?.workspace, issue?.state)?.review;
 }
 
+export function queueWarning(issue: SymphonyLocalIssue) {
+  if (issue.queue_warning === 'local_executor_not_configured')
+    return '本机无法领取此任务。请核对运行目录下的 config/mcp_exec_only.json 和执行范围，或确认由其他执行器领取。无需重复提交。';
+  if (issue.queue_warning === 'web_bridge_unavailable')
+    return '内置 Bridge 已退出，任务仍在排队。请检查 Web 服务日志，无需重复提交。';
+  return '';
+}
+
 export const issueStateLabel = (state?: string, issue?: SymphonyLocalIssue) => {
   const progress = stationProgress(issue?.workspace, state || issue?.state);
   if (progress) return progress.label;
@@ -255,6 +263,7 @@ export default function SymphonyWorkspace(props: {
   const hint = (issue: SymphonyLocalIssue) => {
     const row = remote().get(issue);
     if (row?.unresolved) return '请回原站核实接管状态';
+    if (!row && issue.queue_warning) return queueWarning(issue);
     const proof = issue.workspace?.handoff;
     if (!proof || proof.stop_origin || issue.workspace?.cancellation?.state === 'pending') return '';
     const started = row ? props.overview?.verifiedAt?.(row.source) : verified().get(issue);
@@ -1188,7 +1197,11 @@ export default function SymphonyWorkspace(props: {
 
                         <Show when={!progress()}>
                           <div class="mt-2 text-[10px] text-[#7f8b93]">
-                            {issue.workspace?.cancellation?.state === 'pending' ? '已请求取消，等待执行端确认。' : awaitingStationReview(issue) ? '请核对本站任务状态，无需重复提交。' : isUnresolvedSubmission(issue) ? '尚未确认远端是否接单，请勿重复提交。打开原任务核对。' : issueKanbanStatus(issue) === 'todo' ? '等待执行器领取任务' : '任务正在后台执行'}
+                            {issue.workspace?.cancellation?.state === 'pending' ? '已请求取消，等待执行端确认。'
+                              : awaitingStationReview(issue) ? '请核对本站任务状态，无需重复提交。'
+                              : isUnresolvedSubmission(issue) ? '尚未确认远端是否接单，请勿重复提交。打开原任务核对。'
+                              : issueKanbanStatus(issue) === 'todo' ? queueWarning(issue) || '等待执行器领取任务'
+                              : '任务正在后台执行'}
                           </div>
                         </Show>
                       </button>

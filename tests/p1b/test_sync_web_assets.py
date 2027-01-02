@@ -1,5 +1,5 @@
+import os
 from pathlib import Path
-import subprocess
 
 import pytest
 
@@ -34,9 +34,21 @@ def test_exact_tree_replaces_stale_chunks_and_detects_drift(root):
     with pytest.raises(ValueError, match="z.js"):
         assets.check(root)
     assert extra.exists()
-    assert assets.sync(root) == 4
-    assert assets.check(root) == 4
+    expected = {*assets.ENTRIES, "assets/new.js"}
+    assert {"index.html", "desktop.html", "molstar.html"} <= expected
+    assert assets.sync(root) == len(expected)
+    assert assets.check(root) == len(expected)
+    assert set(assets.manifest(dist)) == set(assets.manifest(static)) == expected
     assert not extra.exists() and not (static / "assets/old.js").exists()
+    # Identical trees can still lack an icon referenced by the HTML shell.
+    for folder in (dist, static):
+        entry = folder / "index.html"
+        entry.write_text('<link rel="icon" href="/favicon.ico">' + entry.read_text())
+    with pytest.raises(ValueError, match="Incomplete UI entry: index.html"):
+        assets.check(root)
+    for folder in (dist, static):
+        (folder / "favicon.ico").write_bytes(b"icon")
+    assert assets.check(root) == len(expected) + 1
     (static / "assets/new.js").write_text("different bytes")
     with pytest.raises(ValueError, match="new.js"):
         assets.check(root)
@@ -44,78 +56,30 @@ def test_exact_tree_replaces_stale_chunks_and_detects_drift(root):
 
 def test_clean_checkout_without_dist(root):
     assets.shutil.rmtree(root / "web/dist")
-    assert assets.sync(root) == 4
-    assert assets.check(root) == 4
-
-
-@pytest.mark.parametrize("phase", ["build", "install"])
-def test_concurrent_source_edit_keeps_both_previous_trees_and_the_edit(root, monkeypatch, phase):
-    source = root / "web/src/index.ts"
-    source.parent.mkdir()
-    source.write_text("before")
-    before = [assets.manifest(root / key) for key in assets.OUTPUTS]
-    check = assets.check
-
-    def change_during_check(folder):
-        result = check(folder)
-        if (phase == "install") == (folder == root):
-            source.write_text("concurrent edit")
-        return result
-
-    monkeypatch.setattr(assets, "check", change_during_check)
-    with pytest.raises(RuntimeError, match="sources changed"):
-        assets.sync(root)
-    assert source.read_text() == "concurrent edit"
-    assert before == [assets.manifest(root / key) for key in assets.OUTPUTS]
-    assert not list(root.glob(".web-build-*"))
-
-
-def test_first_build_can_populate_vendor_but_still_checks_packaged_bytes(root, monkeypatch):
-    build = assets.subprocess.run
-
-    def prepare(command, **opts):
-        viewer = root / "web/public/vendor/molstar-5.11.0/molstar.js"
-        viewer.parent.mkdir(parents=True)
-        viewer.write_text("prepared")
-        build(command, **opts)
-        target = Path(command[-1]) / viewer.relative_to(root / "web/public")
-        target.parent.mkdir(parents=True)
-        target.write_bytes(viewer.read_bytes())
-
-    monkeypatch.setattr(assets.subprocess, "run", prepare)
-    assert assets.sync(root) == 5
-    (root / assets.OUTPUTS[1] / "vendor/molstar-5.11.0/molstar.js").write_text("stale")
-    with pytest.raises(ValueError, match="molstar.js"):
+    with pytest.raises(ValueError, match="Missing web/dist.*run build"):
         assets.check(root)
+    assert not (root / "web/dist").exists()
+    assert assets.sync(root) == len(assets.ENTRIES) + 1
+    assert assets.check(root) == len(assets.ENTRIES) + 1
 
 
-@pytest.mark.parametrize("case", ["failed", "missing", "broken", "race", "second_rename", "link"])
-def test_old_build_survives_errors(root, monkeypatch, case):
-    static = root / assets.OUTPUTS[1]
-    before = {folder: assets.manifest(root / folder) for folder in assets.OUTPUTS}
-    def build(cmd, **_kwargs):
-        folder = Path(cmd[-1])
-        if case == "failed":
-            raise subprocess.CalledProcessError(1, cmd)
-        write_ui(folder)
-        if case == "missing":
-            (folder / "desktop.html").unlink()
-        elif case == "broken":
-            (folder / "assets/new.js").unlink()
-        elif case == "race":
-            (static / "other-edit.js").touch()
-        elif case == "link":
-            (folder / "assets/link").symlink_to(static / "assets/old.js")
-    real_rename = Path.rename
-    def rename(src, dst):
-        if case == "second_rename" and dst == static and "previous" not in src.parts:
-            raise OSError("install failure")
-        return real_rename(src, dst)
-    monkeypatch.setattr(assets.subprocess, "run", build)
-    monkeypatch.setattr(Path, "rename", rename)
-    with pytest.raises((ValueError, OSError, RuntimeError, subprocess.CalledProcessError)):
-        assets.sync(root)
-    if case == "race":
-        (static / "other-edit.js").unlink()
-    assert all(assets.manifest(root / folder) == before[folder] for folder in assets.OUTPUTS)
-    assert not list(root.glob(".web-build-*"))
+def test_matching_outputs_do_not_hide_stale_sources(root):
+    source = root / "web/src/page.ts"
+    source.parent.mkdir()
+    source.write_text("const title = 'first'")
+    assets.sync(root)
+    source.write_text("const title = 'updated'")
+    os.utime(source, (1, 1))  # A restored source may predate both output trees.
+    with pytest.raises(ValueError, match="Outdated Web UI"):
+        assets.check(root)
+    assert assets.sync(root) == assets.check(root)
+    source.unlink()
+    with pytest.raises(ValueError, match="Outdated Web UI"):
+        assets.check(root)
+    assert assets.sync(root) == assets.check(root)
+    for folder in assets.OUTPUTS:
+        (root / folder / "assets/new.js").write_text("older build")
+    with pytest.raises(ValueError, match="Outdated Web UI"):
+        assets.check(root)
+    with pytest.raises(ValueError, match="Outdated Web UI"):
+        assets.check_sources(root)

@@ -1,0 +1,22 @@
+.resource-directory {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.resource-directory summary { cursor: pointer; font-weight: 600; }
+.resource-directory > * + * { display: block; margin-block-start: 12px; }
+.resource-directory .resource-pair {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.resource-directory .resource-line { border-block-start: 1px solid var(--tcode-border); padding-block-start: 10px; }
+.resource-directory a { color: var(--tcode-primary-strong); text-underline-offset: 3px; }
+.resource-directory .resource-owner { color: var(--tcode-primary-strong); }
+.resource-directory small { display: block; font-size: 12px; color: var(--tcode-text-muted); }
+.resource-directory .resource-state { text-align: end; margin-inline-start: auto; }
+.resource-directory .resource-pair > * { min-width: 0; }

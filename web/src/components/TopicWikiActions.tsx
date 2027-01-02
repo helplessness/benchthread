@@ -19,23 +19,37 @@ export default function TopicWikiActions(props: {project: string; workspace: str
     const data = await listWikiPages({workspaceId:props.workspace, pageType:'paper',status:'canonical',offset:papers().length,limit:30});
     if (alive) {setPapers([...papers(), ...data.pages]);setTotal(data.total);}
   };
+  const [available, setAvailable] = createSignal<boolean>();
   const [progressError, setProgressError] = createSignal(false);
   const observe = async () => {
     clearTimeout(timer);
     setProgressError(false);
     try {
       const {job: latest} = await getTopicWikiJob(props.project, props.workspace);
-      if (!alive || !latest) return;
+      if (!alive) return;
+      setAvailable(true);
+      if (!latest) return;
       if (Array.isArray(latest.payload.page_ids)) setIds(latest.payload.page_ids.filter((id): id is string=>typeof id==='string'));
       setJob(latest);
       if (['queued','running'].includes(latest.status)) timer=setTimeout(()=>void observe(),1500);
       if (latest.status==='failed') requestId='';
-    } catch { if (alive) {setProgressError(true);setMessage('进度暂时无法读取，请刷新进度；不需要重新提交。');} }
+    } catch (error) {
+      if (!alive) return;
+      // A disabled optional Wiki has no pending progress to retry on a new project.
+      if (!job() && error instanceof Error && (error as Error & {status?:number}).status===400
+          && error.message.startsWith('Paper Wiki is disabled')) {
+        setAvailable(false);
+        return;
+      }
+      setAvailable(true);
+      setProgressError(true);
+      setMessage('进度暂时无法读取，请刷新进度。不需要重新提交。');
+    }
   };
   onMount(()=>void action(observe));
   const running = () => ['queued','running'].includes(job()?.status || '');
   const button = 'rounded-lg border px-3 py-2 text-xs disabled:opacity-50';
-  return <section aria-label="课题知识" class="mt-3 space-y-2">
+  return <Show when={available()}><section aria-label="课题知识" class="mt-3 space-y-2">
     <div class="flex flex-wrap gap-2"><button class={button} disabled={busy()} aria-expanded={open()} onClick={()=>{
       setOpen(!open()); if(open()&&!papers().length) void action(load);
     }}>整理论文为课题知识</button>
@@ -68,5 +82,5 @@ export default function TopicWikiActions(props: {project: string; workspace: str
     </div>}</Show>
     <Show when={progressError()}><button class={button} onClick={()=>void action(observe)}>刷新进度</button></Show>
     <Show when={message()}><p role="status" class="text-sm">{message()}</p></Show>
-  </section>;
+  </section></Show>;
 }

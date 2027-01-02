@@ -55,4 +55,5 @@
 .goal-mode-section h3 { margin-bottom:6px; }
 .goal-mode-section summary { cursor:pointer; }
 .goal-mode-notice { padding:10px 12px; border-left:2px solid var(--tcode-primary); background:var(--tcode-bg); border-radius:4px; overflow-wrap:anywhere; }
+.goal-mode-notice.goal-mode-check { border-left-color:var(--tcode-accent); }
 @media(max-width:600px) { .goal-mode-overlay .research-dialog { margin:auto; max-height:calc(100dvh - 24px); } .goal-mode-status { padding:3px 5px; font-size:10px; } }

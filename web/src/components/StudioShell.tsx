@@ -14,6 +14,9 @@ import './WorkbenchSidebars.css';
 import DesktopServices from './DesktopServices';
 import { useClientPlatform } from '../clientPlatform';
 import type { JSX } from 'solid-js';
+import { createBrowserLayout, mobileBack, PhoneLayoutContext } from '../mobile/browserLayout';
+import { MobileTabs, type MobileTab } from '../mobile/MobileTabs';
+import '../mobile/browser.css';
 
 function NavigationDivider(props: {value: number; onChange: (value: number) => void; onSave: () => void}) {
   let drag: {start: number; share: number; before: number; height: number; pointerId: number} | undefined;
@@ -72,9 +75,11 @@ export default function StudioShell(props: StudioShellProps & {
   onThemeChange?: (theme: 'light' | 'dark') => void;
 }) {
   const desktop = useClientPlatform().surface === 'desktop';
+  const mobile = createBrowserLayout(!desktop && !installedOwner);
   const pages = studioNavigationPages.filter(page => pageAvailable(page.id));
   const groups = [...new Set(pages.map(page => page.group))].filter(group => group !== '设置');
   const ui = createStudioControls(props, {
+    browserLayout: mobile,
     storagePrefix: desktop ? 'tcode-desktop-layout-v1' : 'tcode-studio-layout-v1',
     treeShare: .16,
     railWidth: installedOwner ? 0 : 64,
@@ -87,8 +92,48 @@ export default function StudioShell(props: StudioShellProps & {
     if (signal && ui.hidden('tree')) ui.toggle('tree');
   }));
   const compactNav = () => ui.hidden('tree') || ui.narrow();
-  return <ui.Frame>
+  const childOpen = () => !ui.hidden('tree') || !ui.hidden('inspector');
+  function returnToChat() {
+    mobile.close();
+    if (!ui.hidden('tree')) ui.toggle('tree');
+    if (!ui.hidden('inspector')) ui.toggle('inspector');
+  }
+  function select(tab: MobileTab) {
+    if (tab === 'tasks') { props.onPhoneTasks?.(); return; }
+    if (tab === 'chat') { returnToChat(); return; }
+    if (childOpen()) returnToChat();
+    mobile.setPanel(tab);
+  }
+  createEffect(on(childOpen, open => { if (open && mobile.phone()) mobile.close(); }, {defer:true}));
+  createEffect(on(() => [props.identity, props.workspace, props.page, props.sidebarCloseRequest, props.inspectorRequest],
+    mobile.close, {defer:true}));
+  mobileBack(() => mobile.phone() && (childOpen() || mobile.panel() !== 'chat'), returnToChat);
+  const phoneTitle = () => mobile.panel() === 'me' ? '我的' : mobile.panel() === 'notices' ? '通知'
+    : mobile.panel() === 'more' ? '会话工具' : !ui.hidden('tree') ? '会话列表'
+      : !ui.hidden('inspector') ? props.inspectorTitle || '详情' : props.workspace ? props.sessionTitle : '新会话';
+  return <PhoneLayoutContext.Provider value={mobile}><ui.Frame>
+    <Show when={mobile.phone() && !ui.settingsMode()}>
+      <div class="mobile-head">
+        <Show when={childOpen() || mobile.panel() !== 'chat'} fallback={
+          <button aria-label="会话列表" onClick={() => ui.toggle('tree')}><StudioGlyph name="menu" size={23}/></button>}>
+          <button aria-label="返回会话" onClick={returnToChat}><StudioGlyph name="back" size={22}/></button>
+        </Show>
+        <button class="mobile-heading" aria-label={phoneTitle() + '，查看连接来源'} onClick={() => select('me')}>
+          <strong>{phoneTitle()}</strong>
+          <small role="status"><Show when={mobile.offline()}>网络已断开 · </Show>
+            {[siteName() || location.host, props.workspaceLabel || props.workspace].filter(Boolean).join(' · ')}</small>
+        </button>
+        <Show when={mobile.panel() === 'chat' && !childOpen()} fallback={<div/>}>
+          <button aria-label="会话工具" onClick={() => mobile.setPanel('more')}><StudioGlyph name="more" size={23}/></button>
+        </Show>
+      </div>
+    </Show>
     <header class="studio-topbar" hidden={ui.settingsMode()}>
+      <Show when={mobile.phone() && mobile.panel() === 'me'}>
+        <div class="mobile-origin"><StudioGlyph name="server" size={22}/>
+          <div><b>{siteName() || '当前站点'}</b><small>{siteOrigin()}</small></div>
+        </div>
+      </Show>
       <div class="studio-identity">
         <ui.Brand/>
         <Show when={!compactNav()}>{props.taskReminder}</Show>
@@ -108,23 +153,23 @@ export default function StudioShell(props: StudioShellProps & {
       <div class="studio-tools" hidden={props.remoteActive} data-testid="app-topbar-actions">
         <ui.Notices/>
         {props.nativeTools}
-        <Show when={!installedOwner}><DesktopServices onOpenSettings={props.onOpenServiceSettings}/></Show>
-        <ui.FocusButton/><ui.OpenedTabs/>
+        <Show when={!installedOwner}><DesktopServices onOpenSettings={props.onOpenServiceSettings} phone={mobile.phone()}/></Show>
+        <Show when={!mobile.phone()}><ui.FocusButton/></Show><ui.OpenedTabs/>
         <Show when={!props.remoteActive && (props.onOpenTaskBoard || installedOwner)}>
           <TaskBoardButton onOpen={props.onOpenTaskBoard}/>
         </Show>
         <button class="studio-right-toggle" type="button" aria-controls="studio-inspector" aria-expanded={!ui.hidden('inspector')}
           aria-label={ui.hidden('inspector') ? '展开右侧面板' : '收起右侧面板'}
           data-hint="" onClick={() => ui.toggle('inspector')}>
-          <StudioGlyph name="right"/>
+          <StudioGlyph name="right"/><Show when={mobile.phone()}>查看详情面板</Show>
         </button>
       </div>
       <div class="studio-profile" hidden={!!installedOwner}>
         {props.actions}
         <button type="button" onClick={ui.toggleTheme} aria-pressed={ui.dark()} aria-label="深色模式" data-hint={ui.dark() ? '切换到浅色模式' : '切换到深色模式'}>
-          <StudioGlyph name={ui.dark() ? 'sun' : 'moon'}/>
+          <StudioGlyph name={ui.dark() ? 'sun' : 'moon'}/><Show when={mobile.phone()}>{ui.dark() ? '切换到浅色模式' : '切换到深色模式'}</Show>
         </button>
-        <button type="button" aria-label="设置" data-hint="" onClick={() => props.remoteActive ? props.remotePages?.open('settings') : props.onNavigate('settings')}><StudioGlyph name="设置"/></button>
+        <button type="button" aria-label="设置" data-hint="" onClick={() => props.remoteActive ? props.remotePages?.open('settings') : props.onNavigate('settings')}><StudioGlyph name="设置"/><Show when={mobile.phone()}>设置</Show></button>
       </div>
     </header>
     <nav class="studio-rail" aria-label="活动导航" hidden={ui.hidden('rail')}>
@@ -156,7 +201,7 @@ export default function StudioShell(props: StudioShellProps & {
       <div class="studio-sessions">{props.sidebar}</div>
     </aside>
     {props.remote?.body}
-    <section class="studio-work" hidden={props.remoteActive || ui.narrow() && (!ui.hidden('tree') || !ui.hidden('inspector'))}>
+    <section class="studio-work" hidden={props.remoteActive || ui.narrow() && childOpen() || mobile.panel() !== 'chat'}>
       <ui.WorkTabs/>
       <main id="studio-main" tabindex="-1" aria-label={ui.activeTitle()}>{props.children}</main>
     </section>
@@ -170,6 +215,10 @@ export default function StudioShell(props: StudioShellProps & {
     </aside>
     <WorkbenchHint/>
     {ui.divider('tree')}{ui.divider('inspector')}
+    <Show when={mobile.phone() && !mobile.keyboard() && !ui.settingsMode() && !childOpen()}>
+      <MobileTabs current={mobile.panel() === 'me' ? 'me' : mobile.panel() === 'notices' ? 'notices' : 'chat'}
+        select={select} canShow={tab => tab !== 'tasks' || !!props.onPhoneTasks} notices={mobile.notifications()}/>
+    </Show>
     <footer class="studio-status sr-only" hidden={ui.focused() || ui.settingsMode()}><span>{props.sessionTitle}</span><span>{props.status}</span><span>{desktop ? '本机工作区' : '当前账号工作区'}</span></footer>
-  </ui.Frame>;
+  </ui.Frame></PhoneLayoutContext.Provider>;
 }

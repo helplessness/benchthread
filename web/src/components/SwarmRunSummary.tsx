@@ -1,5 +1,7 @@
 import { Show } from 'solid-js';
 
+const designer = (value: unknown) => value === 'opencode_go' ? 'OpenCode Go' : value === 'codex_chatgpt' ? 'Codex' : '本机模型';
+
 type Metadata = Record<string, any>;
 const schedulerLabels = new Map([
   ['supervisor', '监督式'], ['chain', '链式'], ['swarm', '群体'], ['auto_swarm_builder', '自动群体构建'],
@@ -83,7 +85,13 @@ export default function SwarmRunSummary(props: { metadata?: Metadata }) {
       <div class="flex flex-wrap items-baseline gap-x-3">
         <strong class="font-medium text-[var(--tcode-text)]">{selected()}{actual() !== selected() ? ` → ${actual()}` : ''}</strong>
         <Show when={data().team_designer === 'swarms_auto_swarm_builder' && data().team_executor === 'swarm'}>
-          <span>Swarms 设计分工 · TCode 蜂群按权限执行</span>
+          <span>Swarms 设计分工 · BenchThread 蜂群按权限执行</span>
+        </Show>
+        <Show when={['opencode_go', 'codex_chatgpt', 'local_model'].includes(String(data().team_designer)) && data().team_executor === 'swarm'}>
+          <span>{designer(data().team_designer)} 设计分工 · BenchThread 蜂群按权限执行</span>
+        </Show>
+        <Show when={['opencode_go', 'codex_chatgpt', 'local_model'].includes(String(data().engine))}>
+          <span>{designer(data().engine)} 设计分工 · 成员仅分析给定文字</span>
         </Show>
         <Show when={total() !== null}>
           <span>{isSwarm() ? '蜂群实际参与' : '实际参与'}：{total()} 个成员{isSwarm() && total() === 1 ? '（单成员执行，未发生多成员协作）' : ''}</span>

@@ -1,9 +1,9 @@
 import { For, Show, lazy, untrack, createEffect, createMemo, createResource, createSignal, createUniqueId, on, onCleanup, onMount } from 'solid-js';
 import { canvasRequest, type CanvasData, type CanvasHistory, type CanvasOperation, type SpatialReport } from '../api/canvas';
-import { useSmartViewer } from './SmartResult';
+import { createResultView, ResultButtons, ResultExport, useSmartViewer } from './SmartResult';
 import { addSmartReference } from '../stores/composer';
 import { sessionStore } from '../stores/session';
-import { canvasFrame } from '../utils/canvasFrame';
+import { canvasFrame, portraitRatio } from '../utils/canvasFrame';
 import { passVerticalScrollToParent } from '../utils/scrollBoundary';
 import { canvasSelectionRequest } from '../utils/canvasSelection';
 import { canvasPosition, canvasTranslation } from '../utils/canvasPosition';
@@ -25,7 +25,8 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
   const [solidShare,setSolidShare]=createSignal(0);
   const [solidTarget,setSolidTarget]=createSignal('');
   let solidRaf=0;
-  const [folded, setCollapsed] = createSignal(false);
+  const view = createResultView();
+  const { collapsed: folded, setCollapsed } = view;
   const collapsed = () => folded() || !!viewer && !viewer.open();
   const [zoom, setZoom] = createSignal(1);
   const contentId = createUniqueId();
@@ -69,7 +70,14 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
   let toolsMenu: HTMLDivElement | undefined;
   const [data, { mutate, refetch }] = createResource(
     () => JSON.stringify([props.block.canvas_id, props.block.session_id,revision() === 'latest' ? '' : revision() || props.block.revision_id]),
-    key => {const [id,session,revision]=JSON.parse(key);return canvasRequest<CanvasData>(id, session, '', undefined, revision);},
+    async key => {
+      const [id, session, revision] = JSON.parse(key);
+      const result = await canvasRequest<CanvasData>(id, session, '', undefined, revision);
+      if (view.inline && (result.canvas_id !== id || result.session_id !== session || (revision && result.revision_id !== revision))) {
+        throw Error('图解与请求的会话或版本不符');
+      }
+      return result;
+    },
   );
   const value = () => data.error ? undefined : data.latest;
   const [history, { refetch: refetchHistory }] = createResource(
@@ -95,7 +103,7 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
   });
   const solidScene=()=>value()?.parts.find(p=>p.solid_scene)?.solid_scene;
   const solidExpansionReady=()=>!solidScene()||assembly()===solidScene()?.id||!!solidScene()?.assemblies.find(g=>g.id===assembly())?.pieces.every(p=>p.explode);
-  createEffect(()=>{if(!solidScene())setSolidMode(false);});
+  createEffect(on(solidScene, scene => setSolidMode(!!scene && view.inline)));
   createEffect(()=>{
     const state=timeline(),expanded=expandedComponent(),scene=solidScene();
     if(!scene)return;
@@ -121,7 +129,7 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
     const current = value();
     if (!current || solidScene()) return undefined;
     const nonce = crypto.randomUUID();
-    return { nonce, html: canvasFrame(current.source, current.parts.map(p => p.element_id), nonce, style(),
+    return { nonce, ratio: portraitRatio(current.source), html: canvasFrame(current.source, current.parts.map(p => p.element_id), nonce, style(),
       Object.fromEntries(current.parts.map(p => [p.element_id, p.label])),
       Object.fromEntries(current.parts.filter(p=>p.explode).map(p=>[p.element_id,p.explode!])),
       current.parts.some(p=>p.illustration==='isometric')) };
@@ -135,7 +143,7 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
     && value()?.revision_id === value()?.current_revision_id;
   const highlight = () => frame?.contentWindow?.postMessage({
     type: 'tcode-canvas-highlight', nonce: drawing()?.nonce, element_id: selected(), focus_id:focus(), expanded_id:solidScene()?'':expandedComponent(),
-    active:!collapsed()&&!solidScene(), reduced_motion:document.documentElement.dataset.reduceMotion==='true',
+    active:view.active()&&!collapsed()&&!solidScene(), reduced_motion:document.documentElement.dataset.reduceMotion==='true',
     timeline:solidScene()?null:timeline(),
   }, '*');
   const updateViewport = () => frame?.contentWindow?.postMessage({
@@ -248,6 +256,7 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
     const reference = canvasSelectionRequest(canvasId, current.revision_id, target, '', selection.selection_id);
     addSmartReference(sessionId, input, `图解选区 · ${title}`, reference);
     viewer?.toChat();
+    if (view.inline) { view.exit(); window.dispatchEvent(new CustomEvent('tcode-focus-composer')); }
     setNotice('选区和要求已加入当前会话输入框，发送后由 Agent 处理。');
     } catch (reason) { setError(reason instanceof Error ? reason.message : '选区保存失败'); }
     finally { setBusy(false); }
@@ -260,11 +269,15 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
     if (next) choose(next.element_id,true);
   };
 
-  return <section class="intelligent-canvas" data-style={style()} data-mode={mode()} data-collapsed={collapsed()} aria-label={`交互画布：${props.block.title}`}>
+  return <section ref={view.ref} class="intelligent-canvas" data-style={style()} data-mode={mode()} data-collapsed={collapsed()} aria-label={`交互画布：${props.block.title}`}>
     <header class="intelligent-canvas-header">
       <div><span class="intelligent-canvas-eyebrow">交互图解</span><h3>{props.block.title}</h3></div>
       <Show when={!viewer} fallback={<button type="button" onClick={viewer?.close}>返回对话</button>}>
-        <button type="button" aria-expanded={!collapsed()} aria-controls={contentId} onClick={() => setCollapsed(value => !value)}>{collapsed() ? '展开图解' : '收起图解'}</button>
+        <Show when={view.inline} fallback={
+          <button type="button" aria-expanded={!collapsed()} aria-controls={contentId} onClick={() => setCollapsed(value => !value)}>{collapsed() ? '展开图解' : '收起图解'}</button>
+        }>
+          <div class="intelligent-canvas-toolbar"><ResultButtons view={view} contentId={contentId} label="图解"/></div>
+        </Show>
       </Show>
     </header>
     <div class="intelligent-canvas-content" id={contentId} hidden={collapsed()}>
@@ -280,7 +293,7 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
           <button type="button" aria-pressed={mode() === 'edit'} disabled={props.allowSessionActions === false} onClick={() => { setMode('edit'); showSelection(); }}>编辑</button>
         </div></div>
         <Show when={solidScene()}><div class="intelligent-canvas-control-group"><span>视图</span><div class="intelligent-canvas-modes" aria-label="图形视图"><button type="button" aria-pressed={!solidMode()} onClick={()=>setSolidMode(false)}>图解</button><button type="button" aria-pressed={solidMode()} onClick={()=>setSolidMode(true)}>三维</button></div></div></Show>
-        <Show when={value() && history.latest && !history.error}><label class="intelligent-canvas-version">版本<select aria-label="版本记录" value={value()?.revision_id} disabled={busy()||history.loading} onChange={e=>setRevision(e.currentTarget.value)}>
+        <Show when={value() && !history.error && history.latest}><label class="intelligent-canvas-version">版本<select aria-label="版本记录" value={value()?.revision_id} disabled={busy()||history.loading} onChange={e=>setRevision(e.currentTarget.value)}>
           <Show when={!history.latest?.items.some(item=>item.revision_id===value()?.revision_id)}><option value={value()?.revision_id}>正在查看的版本</option></Show>
           <For each={history.latest?.items}>{item=><option value={item.revision_id}>{item.revision_id===history.latest?.current_revision_id?'当前 · ':''}{new Date(item.created).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})} · {item.actor==='agent'?'生成':'修改'}</option>}</For>
         </select></label></Show>
@@ -288,6 +301,9 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
         <Show when={value()?.revision_id!==value()?.current_revision_id}><button type="button" disabled={busy()} onClick={() => { setRevision('latest'); void refetch(); }}>回到最新</button></Show>
 
       <div class="intelligent-canvas-more"><button type="button" popovertarget={toolsId} aria-expanded={toolsOpen()} aria-controls={toolsId} style={`anchor-name:${toolsAnchor}`}>更多工具</button><div ref={toolsMenu} id={toolsId} popover="auto" class="intelligent-canvas-secondary" style={`position-anchor:${toolsAnchor}`} on:wheel={passVerticalScrollToParent} onToggle={event=>setToolsOpen(event.currentTarget.matches(':popover-open'))}>        <a href={`/api/intelligent-ui/v1/canvases/${encodeURIComponent(props.block.canvas_id)}/export?${new URLSearchParams({ session_id: props.block.session_id, revision_id: value()?.revision_id || props.block.revision_id })}`} download="canvas.svg">{solidScene()?'导出结构 SVG（静态参考）':'导出 SVG'}</a>
+          <Show when={view.inline && props.allowSessionActions !== false}>
+            <ResultExport title={current().title} data={{title: current().title, source: current().source, parts: current().parts}}/>
+          </Show>
           <Show when={solidScene()}><details class="canvas-spatial intelligent-canvas-aux"><summary>装配与拆解路径检查{spatial()?` · ${spatial()!.initial_count+spatial()!.motion_count}项待核对`:''}</summary>
             <button type="button" disabled={checking()} onClick={()=>void checkSpatial()}>{checking()?'正在检查…':'检查并建议方向'}</button>
             <Show when={spatial()}>{report=><><p role="status">{report().status==='no_risk_detected'?'已检查项目未发现风险。':`需要核对：装配状态 ${report().initial_count} 项、拆解路径 ${report().motion_count} 项可能相交。轴孔配合见下方。`}</p>
@@ -321,7 +337,7 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
               <For each={current().elements}>{item => <option value={item.element_id} selected={selected() === item.element_id}>{current().parts.find(p => p.element_id === item.element_id)?.label || `图形元素 · ${item.text||current().elements.indexOf(item)+1}`}</option>}</For>
             </select></label>
           </details>
-          <Show when={research.latest?.enabled}>
+          <Show when={!research.error && research.latest?.enabled}>
             <details class="intelligent-canvas-aux" onToggle={e => { if (e.currentTarget.open) void refetchResearch(); }}><summary>关联研究课题</summary>
               <label>研究课题<select value={researchId()} onChange={e => setResearchId(e.currentTarget.value)}>
                 <option value="" selected={!researchId()}>请选择课题</option>
@@ -381,7 +397,7 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
         </div>
       </Show>
       <Show when={timelinePart()} keyed>{target=><CanvasTimeline part={target} style={style()} revision={current().revision_id}
-        active={!collapsed()&&mode()==='explore'} resetToken={timelineReset()} canEdit={canEdit()}
+        active={view.active()&&!collapsed()&&mode()==='explore'} resetToken={timelineReset()} canEdit={canEdit()}
         frame={()=>frame} nonce={()=>drawing()?.nonce||''}
         onFrame={state=>{setTimeline(state);if(state){setExpandedComponent('');const focus=state.focus?.[0]||state.id;setFocus(focus);setSelected(focus);}}}
         capture={solidScene()?async(animation)=>{const view=solidView();if(!view)throw Error('空间渲染尚未就绪，无法导出带遮挡的动画，请等待或重试。');return view.capture(animation);}:undefined}
@@ -399,7 +415,9 @@ export default function CanvasBlock(props: { block: CanvasContentBlock; alternat
             <button type="button" onClick={() => setZoom(1)}>适应窗口</button>
           </div>
           <Show when={solidScene()} keyed>{scene=><SolidSceneViewer fixed={!solidMode()} scene={scene} share={solidShare()} target={solidTarget()||scene.id} selected={timeline()?.focus||selected()} onSelect={choose} ready={setSolidView}/>}</Show>
-          <Show when={!solidScene()}><iframe ref={frame} title={props.block.title} sandbox="allow-scripts" srcdoc={drawing()?.html} onLoad={() => { setAppliedComponent('');updateViewport(); highlight(); }} /></Show>
+          <Show when={!solidScene()}><iframe ref={frame} title={props.block.title} sandbox="allow-scripts"
+            classList={{ 'portrait-diagram': !!drawing()?.ratio }} style={{ 'aspect-ratio': drawing()?.ratio }}
+            srcdoc={drawing()?.html} onLoad={() => { setAppliedComponent('');updateViewport(); highlight(); }} /></Show>
           <Show when={current().parts.length}>
             <nav class="intelligent-canvas-parts" aria-label="部件导航">
               <For each={visibleParts()}>{item=><button type="button" aria-pressed={selected()===item.element_id} onClick={()=>choose(item.element_id,true)}>{item.label}</button>}</For>

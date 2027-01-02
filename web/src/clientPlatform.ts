@@ -43,12 +43,21 @@ export interface ClientPlatform {
   }>;
   resolveFileLocation?: (workspaceId: string, path: string) => Promise<{ path: string }>;
   copyText?: (text: string) => Promise<{ success: boolean }>;
+  copyImage?: (png: Uint8Array) => Promise<void>;
   onDownloadResult?: (callback: (result: DownloadResult) => void) => () => void;
   connectBrowserTabs?: ConnectBrowserTabs;
   BrowserPanel?: Component<BrowserLivePanelProps>;
-  ModelSettings?: Component<{ onChanged: () => void }>;
+  ModelSettings?: Component<{ onChanged: () => void; panel?: 'sources' | 'services'; onSources?: () => void; onServicesReady?: () => void }>;
+  StorageSettings?: Component;
+  MobileSettings?: Component<{ sessionId?: string }>;
   InternetContentSettings?: Component<{ workspaceId?: string }>;
   connectNotifications?: ConnectNotifications;
+  researchNotifications?: {
+    permission?:(request:boolean)=>Promise<import('./api/researchControl').NativeAccess>;
+    notify: (event:{id:string;purpose:string})=>Promise<import('./api/researchControl').PopupReceipt>;
+    dismiss: (id:string)=>void;
+    subscribe: (open:(id:string)=>void)=>()=>void;
+  };
 }
 
 export const webPlatform: ClientPlatform = {

@@ -1,9 +1,9 @@
-import { createMemo, createSignal, For, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, on, Show } from 'solid-js';
 import { respondQuestion } from '../api/client';
 import type { QuestionRequest } from '../stores/session';
 import { normalizeQuestionOptions, questionAnswerValue, recommendedQuestionOption, workflowQuestionSummary } from '../utils/questionPresentation';
 
-type QuestionCardProps = { request: QuestionRequest; onAnswer?: (answer: string) => Promise<void>; notice?: string; compact?: boolean };
+type QuestionCardProps = { request: QuestionRequest; focus?: {id:string}; onAnswer?: (answer: string) => Promise<void>; notice?: string; compact?: boolean };
 type BatchQuestionItem = {
   id: string;
   question: string;
@@ -30,6 +30,10 @@ function BatchQuestionCard(props: QuestionCardProps & { items: BatchQuestionItem
   const page = () => Math.max(0, props.items.findIndex(item => item.id === currentId()));
   let body: HTMLDivElement | undefined;
   const goTo = (index: number) => { setCurrentId(props.items[index]?.id || ''); if (body) body.scrollTop = 0; };
+  createEffect(on(() => props.focus, target => {
+    const index = target ? props.items.findIndex(item => item.id === target.id) : -1;
+    if (index >= 0) goTo(index);
+  }));
   const [selected, setSelected] = createSignal<Record<string, string[]>>({});
   const [custom, setCustom] = createSignal<Record<string, string>>({});
   const [customActive, setCustomActive] = createSignal<Record<string, boolean>>({});

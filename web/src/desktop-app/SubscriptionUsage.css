@@ -1,0 +1,103 @@
+.bt-usage {
+  --set-body:var(--bench-text);
+  --set-muted:var(--bench-muted);
+  --set-bg:var(--bench-panel);
+  --set-fill:var(--bench-accent);
+  --set-hair:var(--bench-line);
+  display:flex;
+  align-items:center;
+  min-width:0;
+  gap:3px;
+  margin-inline-start:4px;
+  font-variant-numeric:tabular-nums;
+}
+.bt-usage-list {display:flex;gap:3px;align-items:center}
+/* The arrows stay in place on a shorter final page. */
+.bt-usage-list[data-paged=true] {display:grid;grid-template-columns:repeat(3,55px)}
+.bt-usage button {
+  display:inline-flex;align-items:center;justify-content:center;
+  color:var(--bench-muted);background:none;border:0;border-radius:7px;
+  padding:0;cursor:pointer;
+}
+.bt-usage button:focus-visible {outline:2px solid var(--bench-accent);outline-offset:1px}
+.bt-usage .bt-usage-toggle {height:32px;gap:5px;padding-inline:6px;flex:none}
+.bt-usage nav {
+  display:flex;flex-wrap:nowrap;align-items:center;gap:1px;padding:0 0 0 3px;
+  color:var(--bench-muted);font-size:11px;line-height:1;white-space:nowrap;
+}
+.bt-usage nav::before {content:"";width:1px;height:14px;background:var(--bench-line);margin-right:2px}
+.bt-usage nav span {order:1;min-width:24px;text-align:center}
+.bt-usage nav button {width:26px;height:30px;min-height:0;flex:none;font-size:18px;line-height:1}
+.bt-usage nav button:last-child {order:2}
+.bt-usage nav button:disabled {opacity:.36;cursor:default}
+.bt-usage-toggle[aria-current=true] {background:color-mix(in srgb,var(--bench-accent) 7%,transparent)}
+.bt-usage button:is(:hover,[aria-expanded=true]):enabled {background:var(--bench-active);color:var(--bench-accent)}
+.bt-usage .source-mark {font-size:10px;font-weight:620}
+.bt-usage-toggle:not([aria-current]) .bt-usage-track:not([data-low=true]) i {background:var(--bench-subtle)}
+.bt-usage-body header > div > span {font-size:11px;margin-left:7px;color:var(--bench-accent)}
+.bt-usage-toggle .source-mark {width:19px;height:19px;border:0;border-radius:5px}
+.bt-usage-toggle .source-mark svg {width:15px;height:15px}
+.bt-usage-gauge {display:grid;gap:3px;width:19px;color:var(--bench-muted);font-size:12px;line-height:1}
+.bt-usage-gauge b {font-size:11px;color:var(--bench-warn);font-weight:650}
+.bt-usage-track {display:block;border-radius:2px;height:2px;background:var(--bench-line)}
+.bt-usage-track i {display:block;min-width:1px;height:100%;background:var(--bench-accent);border-radius:2px}
+.bt-usage-track[data-low=true] i {background:var(--bench-warn)}
+.bt-usage-dialog {
+  position:fixed;inset:auto;margin:0;padding:0;width:min(338px,calc(100vw - 16px));
+  border:1px solid var(--bench-line);border-radius:14px;background:var(--bench-bg);color:var(--bench-text);
+  box-shadow:var(--bench-shadow),0 9px 30px #0d312410;overflow-y:auto;overscroll-behavior:contain;
+  font-size:13px;line-height:1.5;white-space:normal;overflow-wrap:anywhere;text-align:left;
+}
+.bt-usage-dialog::backdrop {background:transparent}
+.bt-usage-body {padding:16px 17px 10px}
+.bt-usage-body header,.bt-usage-body footer,.bt-usage-title,.bt-usage-asof {
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+}
+.bt-usage-body header>div {flex:1;min-width:0}
+.bt-usage-body header .source-mark {width:33px;height:33px;border-radius:9px}
+.bt-usage-body header .source-mark svg {width:20px;height:20px}
+.bt-usage-body header strong {font-weight:600;font-size:14px}
+.bt-usage-body header small {display:block;font-size:12px;color:var(--bench-muted)}
+.bt-usage-body header button {width:28px;height:28px;margin-right:-5px;flex:none}
+.bt-usage-title {border-top:1px solid var(--bench-line);margin:14px 0 11px;padding-top:13px}
+.bt-usage-title strong {font-weight:590}
+.bt-usage-title span,.bt-usage-asof {font-size:11px;color:var(--bench-muted)}
+.bt-usage-body .source-quotas {display:grid;grid-template-columns:1fr;margin:0;gap:14px}
+.bt-usage-body .source-quota {display:grid;grid-template-columns:1fr auto;align-items:baseline;gap:6px 8px;font-size:12px}
+.bt-usage-body .source-quota>div:first-child {display:flex;gap:7px;align-items:baseline;justify-content:start;color:var(--bench-muted)}
+.bt-usage-body .source-quota strong {font-size:13px;color:var(--bench-text);font-weight:590}
+.bt-usage-body .source-quota[data-low=true] strong {color:var(--bench-warn)}
+.bt-usage-body .source-quota small {font-size:11px;color:var(--bench-muted);grid-column:1/-1}
+.bt-usage-body .source-quota small:first-of-type {grid-column:2;grid-row:1;white-space:nowrap}
+.bt-usage-body .source-track {height:5px;grid-column:1/-1}
+.bt-usage-asof {flex-wrap:wrap;margin-top:15px;gap:3px 8px}
+.bt-usage-warning {font-size:12px;color:var(--bench-warn);margin:10px 0 0}
+.bt-usage-body footer {border-top:1px solid var(--bench-line);margin-top:11px;padding-top:8px}
+.bt-usage-body footer button {color:var(--bench-accent);font-size:12px;font-weight:550;padding:6px 8px;margin:0 -6px}
+.bt-usage-body footer button:nth-child(2) {background:var(--bench-active);margin-right:0;padding-inline:10px}
+.bt-usage-body button:disabled {opacity:.6;cursor:wait}
+@container composer (max-width:620px) {
+  .bt-usage {gap:2px;margin-inline-start:0}
+  .bt-usage-list {gap:2px}
+  .bt-usage-list[data-paged=true] {grid-template-columns:repeat(3,47px)}
+  .bt-usage nav {padding:0;gap:0}
+  .bt-usage nav button {width:24px}
+  .bt-usage .bt-usage-toggle {gap:4px;padding-inline:4px}
+  .bt-usage-gauge {width:16px}
+}
+@container composer (max-width:570px) {
+  .bt-usage .bt-usage-toggle {padding:0 5px;position:relative}
+  .bt-usage-toggle[data-attention=true]::after {
+    content:"";width:6px;height:6px;position:absolute;top:4px;right:2px;
+    background:var(--bench-warn);border-radius:50%;box-shadow:0 0 0 1px var(--bench-bg)
+  }
+  .bt-usage-gauge {display:none}
+  .bt-usage-list[data-paged=true] {grid-template-columns:repeat(3,29px)}
+}
+@container composer (max-width:495px) {
+  .composer-toolbar:has(.bt-usage) {flex-wrap:wrap}
+  .composer-toolbar:has(.bt-usage) .composer-tools-left {flex:1 0 auto;max-width:100%;flex-wrap:wrap}
+}
+@media(max-width:350px) {
+  .bt-usage-body .source-quota small:first-of-type {grid-column:1/-1;grid-row:auto}
+}

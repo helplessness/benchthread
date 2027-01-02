@@ -1,0 +1,111 @@
+.phone-settings {
+  --pair-fg: var(--bench-text, var(--tcode-text));
+  --pair-muted: var(--bench-muted, var(--tcode-text-muted));
+  --pair-accent: var(--bench-accent, var(--tcode-primary-strong));
+  --pair-line: var(--bench-line, var(--tcode-border));
+  color: var(--pair-fg);
+}
+.phone-settings .pair-block {
+  border: 1px solid var(--pair-line); border-radius: 14px; padding: 18px; margin: 22px 0;
+  display: flex; flex-direction: column; gap: 16px;
+}
+.phone-settings .pair-heading, .phone-settings .pair-row, .phone-settings .pair-request {
+  display: flex; flex-wrap: wrap; gap: 14px; align-items: center;
+}
+.phone-settings .pair-heading>div, .phone-settings .pair-request>div { flex: 1 1 155px; min-width: 0 }
+.phone-settings .pair-heading>svg { color: var(--pair-accent) }
+.phone-settings .pair-heading strong { font-size: 15px }
+.phone-settings small { display: block; color: var(--pair-muted); overflow-wrap: anywhere; font-size: 13px; line-height: 1.6 }
+.phone-settings .pair-heading small { margin-top: 3px; user-select: text }
+.phone-settings .pair-row { align-items: end }
+.phone-settings summary { cursor: pointer; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; color: var(--pair-accent) }
+.phone-settings .pair-address { background: var(--bench-active, var(--tcode-surface)); border-radius: 9px; padding: 10px 12px }
+.phone-settings .pair-address > :not(summary) { margin-top: 12px }
+.phone-settings .pair-help { margin-top: 6px }
+.phone-settings .pair-help small { margin-top: 4px }
+.phone-settings label { display: grid; gap: 6px; font-size: 13px; color: var(--pair-fg); min-width: 0 }
+.phone-settings label:first-child { flex: 1 1 160px }
+.phone-settings label.pair-check { display: flex; align-items: center; gap: 8px }
+.phone-settings .pair-check input { accent-color: var(--pair-accent); width: 16px; height: 16px }
+.phone-settings :is(input:not([type=checkbox]),select) {
+  min-width: 0; max-width: 100%; padding: 8px 10px; height: 38px;
+  border: 1px solid var(--pair-line); background: var(--bench-bg, var(--tcode-bg)); color: inherit;
+  border-radius: 8px; font: inherit; text-overflow: ellipsis;
+}
+.phone-settings input[type=number] { width: 104px }
+.phone-settings :is(.pair-primary,.pair-link) {
+  line-height: 1.4; cursor: pointer; min-height: 36px; text-align: left; border-radius: 8px;
+  border: 0; background: transparent;
+  padding: 8px 12px; font-size: 13px; font-weight: 550; color: var(--pair-accent);
+}
+.phone-settings .pair-primary { background: #10664e; color: white; width: fit-content }
+.phone-settings .pair-primary:hover { background: #0b5742 }
+.phone-settings .pair-link:hover { background: var(--bench-active, var(--tcode-surface)) }
+.phone-settings button:disabled { opacity: .52; cursor: default }
+.phone-settings .pair-request { padding-top: 16px; border-top: 1px solid var(--pair-line) }
+.phone-settings .pair-request img { display: block; border: 1px solid var(--pair-line); border-radius: 10px; background: white }
+.phone-settings .pair-code { font-size: 28px; color: var(--pair-accent); font-variant-numeric: tabular-nums; letter-spacing: .16em; line-height: 1.6 }
+.phone-settings .pair-device { padding: 12px 0; border-bottom: 1px solid var(--pair-line) }
+.phone-settings .pair-error { color: var(--tcode-danger, #b04229); font-size: 14px; overflow-wrap:anywhere }
+.phone-settings .pair-elapsed { display:inline-block; margin-left:8px; font-size:12px; color:var(--pair-muted); font-variant-numeric:tabular-nums }
+.phone-settings .pair-wait small { margin-top:6px }
+.phone-settings .pair-rights {
+  display: flex; flex-wrap: wrap; gap: 3px; padding: 3px; align-self: start;
+  border: 1px solid var(--pair-line); border-radius: 10px;
+}
+.phone-settings .pair-rights button {
+  border: 0; font: inherit; font-size: 13px; color: var(--pair-fg); background: none;
+  border-radius: 7px; min-height: 34px; padding: 5px 11px; cursor: pointer;
+}
+.phone-settings .pair-rights [aria-pressed=true] { background: #10664e; color: white; opacity: 1 }
+.phone-settings .pair-modes {
+  display: flex; gap: 22px; margin-top: 14px;
+  border-bottom: 1px solid var(--pair-line);
+}
+.phone-settings .pair-modes button {
+  border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--pair-muted);
+  font: inherit; font-size: 14px; display: inline-flex; gap: 7px; align-items: center;
+  background: transparent; min-height: 42px; padding: 0 3px; cursor: pointer;
+}
+.phone-settings .pair-modes button[aria-pressed=true] {
+  color: var(--pair-accent); border-color: currentColor; font-weight: 600; opacity: 1;
+}
+.phone-settings .pair-modes i {
+  border-radius: 50%; width: 6px; height: 6px; background: var(--pair-accent);
+}
+.phone-settings .pair-block { margin-top: 16px; gap: 14px }
+.phone-settings .pair-scope {
+  display: flex; align-items: center; gap: 10px; color: var(--pair-muted); font-size: 13px;
+}
+.phone-settings .pair-scope span { overflow-wrap: anywhere }
+.phone-settings .pair-scope b { font-weight: 550; color: var(--pair-accent); flex: none }
+.phone-settings .pair-request img { max-width: 100%; height: auto; aspect-ratio: 1 }
+.phone-settings .pair-request .pair-link { padding-inline: 0 }
+.phone-settings .pair-request small { margin-top: 4px }
+.phone-settings .pair-disclosure { border-top: 1px solid var(--pair-line); padding-top: 12px }
+.phone-settings progress { display: block; margin-top: 10px; height: 6px; width: 100%; accent-color: var(--pair-accent) }
+.phone-settings :is(button,select,summary):focus-visible { outline: 2px solid var(--pair-accent); outline-offset: 2px }
+
+
+.phone-settings .pair-range { display: flex; gap: 16px; flex-wrap: wrap; align-items: end }
+.phone-settings .pair-range label:first-child { flex: 0 1 200px }
+.phone-settings .pair-range small { padding: 7px 0 }
+.phone-settings .pair-extra { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center }
+.phone-settings .pair-extra label.pair-check { flex: 0 0 auto; cursor: pointer }
+.phone-settings .pair-extra small { width: 100% }
+.phone-settings .phone-directory {
+  display: grid; gap: 8px; min-width: 0; grid-template-columns: minmax(0,1fr);
+  border-bottom: 1px solid var(--pair-line); padding-bottom: 14px;
+}
+.phone-settings .directory-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px }
+.phone-settings .directory-line label { display:flex; flex:0 1 auto; flex-wrap:wrap; align-items:center; gap:10px }
+.phone-settings .directory-line select { width: 192px; max-width: 100%; }
+.phone-settings .directory-line select:has(option[value="official"]) { width: 17em }
+.phone-settings .directory-line .pair-link { margin-inline-start: auto }
+.phone-settings .directory-advanced { padding-top: 2px }
+.phone-settings .directory-advanced[open] { padding-bottom: 4px }
+.phone-settings .directory-advanced > * { margin-top: 6px }
+.phone-settings .directory-advanced code, .phone-settings .directory-origin { user-select:text; overflow-wrap:anywhere }
+.phone-settings .directory-edit { justify-self:start; padding: 0; min-height: 26px }
+.phone-settings .directory-success { color: var(--pair-accent) }
+.phone-settings .phone-directory :is(input,select):focus-visible { outline: 2px solid var(--pair-accent); outline-offset: 1px }

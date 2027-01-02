@@ -10,6 +10,38 @@ const message = (id: string, role: Message['role'], content: string): Message =>
 });
 
 describe('chat presentation', () => {
+  it('streams a tool-free image answer in place without finishing the turn or exposing other drafts', () => {
+    const user = message('u', 'user', '请读图');
+    const draft = {...message('a', 'assistant', '图中有'), presentation: 'image_answer'};
+    const [live] = presentChatTurns([user, draft], true);
+    expect(live.running).toBe(true);
+    expect(live.result?.content).toBe('图中有');
+    expect(live.processMessages).toHaveLength(0);
+    const tool = {tool_name:'look_at', arguments:{}, state:'completed' as const, call_id:'inspect'};
+    const [saving] = presentChatTurns([user, {...draft, tool_calls:[tool]}], true);
+    expect(saving.result?.id).toBe(draft.id);
+    expect(saving.processMessages[0].tool_calls).toEqual([tool]);
+    expect(presentChatTurns([user, {...draft, presentation: 'model_output'}], true)[0].result).toBeUndefined();
+    expect(presentChatTurns([user, draft, message('b', 'assistant', '')], true)[0].result).toBeUndefined();
+    expect(presentChatTurns([user, {...draft, presentation: 'final'}], false)[0].result?.id).toBe('a');
+  });
+
+  it('shows relay messages inline without duplicating the run or its earlier tool receipts', () => {
+    const call = (call_id: string) => ({tool_name:'read', call_id, arguments:{}, state:'completed' as const});
+    const source = {side_chat_source: {session_id:'side', title:'更正'}};
+    const turns = presentChatTurns([
+      {...message('optimistic','user','查模板'), metadata:{model_call_user_id:'canonical'}},
+      {...message('a','assistant',''), tool_calls:[call('a')]},
+      {...message('relay','user','换模板'), metadata:{...source, guidance:{target_turn_id:'turn-canonical'}}},
+      {...message('result','assistant','新结果'), tool_calls:[call('a'), call('c')]},
+      {...message('saved','user','空闲留言'), metadata:source},
+    ], false);
+    expect(turns.map(turn=>turn.user?.id)).toEqual(['optimistic', 'relay', 'saved']);
+    expect(turns.flatMap(turn=>turn.processMessages.flatMap(m=>m.tool_calls?.map(c=>c.call_id) || []))).toEqual(['a','c']);
+    expect(chatRunDirectory(turns, '', 'all')).toMatchObject([{id:'optimistic',status:'completed'}]);
+    expect(chatRunDirectory(turns, '换模板 新结果', 'all')).toHaveLength(1);
+  });
+
   it('uses the terminal state of each turn even if the assistant sent a generic reply', () => {
     const turns = presentChatTurns([
       message('first', 'user', '查资料'),

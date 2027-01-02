@@ -9,6 +9,8 @@ import QuestionPager from './QuestionPager';
 import { getSession } from '../api/client';
 import { sessionStore } from '../stores/session';
 import { mergeAndStabilizeVisibleMessages } from '../utils/messageSnapshots';
+import { chatPollDelayMs } from '../utils/chatSocketLifecycle';
+import { createPageVisibleSignal } from '../utils/pageVisibility';
 import ResearchDialog from './ResearchDialog';
 import { goalAnswerNotice, goalBudgetClock, goalBudgetExhausted, goalControlNotice, goalExtensionHint, externalRuntimeNotice } from '../utils/runBudget';
 import './GoalModePanel.css';
@@ -127,6 +129,7 @@ export default function GoalModePanel(props: {
   let generation = 0;
   let updateRevision = 0;
   let readFailed = false;
+  const pageVisible = createPageVisibleSignal();
   const contextKey = createMemo(() => JSON.stringify([props.sessionId, props.workspaceId, props.identityKey]));
   createEffect(() => {
     const [sid, workspace] = JSON.parse(contextKey()) as [string | undefined, string];
@@ -179,16 +182,30 @@ export default function GoalModePanel(props: {
         }
       } catch (err) { if (current === generation && revision === updateRevision && !controller.signal.aborted) { readFailed = true; setError(err instanceof Error ? err.message : '目标状态读取失败'); } }
     };
-    let inflight = false;
+    let inflight = false, failures = 0, nextRead = 0, lastRevision = updateRevision;
     const refresh = async () => {
-      if ((!goal() && loaded()) || inflight) return;
+      if ((!goal() && loaded()) || inflight || busy() || !sid || !workspace) return;
       inflight = true;
+      lastRevision = updateRevision;
       try { await poll(); } finally { inflight = false; }
+      if (controller.signal.aborted || lastRevision !== updateRevision) return;
+      failures = readFailed ? failures + 1 : 0;
+      const state = goal();
+      const active = !state || needsPauseForChat(state) || state.display_status === 'submission_unknown';
+      nextRead = active && !failures ? 0 : Date.now() + chatPollDelayMs(active, failures);
     };
-    void untrack(refresh);
-    const timer = setInterval(refresh, 2000);
-    window.addEventListener('focus', refresh);
-    onCleanup(() => { clearInterval(timer); window.removeEventListener('focus', refresh); controller.abort(); });
+    // Visibility changes suspend only the view. The server continues watching
+    // the jobs, and the current goal and any unsent edits stay in place.
+    createEffect(() => {
+      if (!pageVisible()) return;
+      void untrack(refresh);
+      const timer = setInterval(() => {
+        if (lastRevision !== updateRevision || Date.now() >= nextRead) void refresh();
+      }, 2000);
+      window.addEventListener('focus', refresh);
+      onCleanup(() => { clearInterval(timer); window.removeEventListener('focus', refresh); });
+    });
+    onCleanup(() => controller.abort());
   });
   onCleanup(() => { generation += 1; props.onSubmitReady?.(undefined); props.onStatus?.(''); });
   const reflectStatus = (state: GoalState, updateSources = false) => {
@@ -324,7 +341,7 @@ export default function GoalModePanel(props: {
   };
   window.addEventListener('tcode-open-goal-details', openReceipt);
   onCleanup(() => window.removeEventListener('tcode-open-goal-details', openReceipt));
-  const tip = () => !props.sessionId ? '先创建或选择一个会话' : !props.native ? '当前仅支持 TCode 原生 Agent' : '开启后在聊天框描述目标，后续消息会作为指导。切回普通聊天会保留目标，正在推进时需先确认暂停。';
+  const tip = () => !props.sessionId ? '先创建或选择一个会话' : !props.native ? '当前仅支持 BenchThread 原生 Agent' : '开启后在聊天框描述目标，后续消息会作为指导。切回普通聊天会保留目标，正在推进时需先确认暂停。';
   const control = () => <div class="flex items-center gap-1.5 text-xs" style={{ color: 'var(--tcode-text)' }}>
     <Show when={goal() || error()}><button type="button" onClick={() => setDetails(true)} aria-label="查看目标状态" aria-haspopup="dialog" class="goal-mode-status" data-status={goal()?.status} data-unverified={goal()?.status === 'completed' && !goal()?.completion_verified} data-attention={Boolean(error() || ['needs_input','blocked','waiting_data','budget_exhausted'].includes(goal()?.status || ''))}>
       <span class="goal-mode-status-dot" aria-hidden="true" />
@@ -344,7 +361,7 @@ export default function GoalModePanel(props: {
       </span>
     </label>
     <button type="button" aria-label="目标模式设置" aria-haspopup="dialog" disabled={busy()} onClick={openSettings} class="min-h-8 rounded-full border px-2.5">设置</button>
-    <Show when={active() && goal()?.auto_approve_reviews}><span class="text-xs" title="工具 review 自动通过；安全与预算限制仍有效">自动审核</span></Show>
+    <Show when={active() && goal()?.auto_approve_reviews}><span class="text-xs" title="仅对当前目标生效，文件和命令仍按原权限处理">自动审核</span></Show>
     <button ref={tipTrigger} type="button" aria-label="目标模式说明" aria-describedby={tipId} class="goal-mode-help"
       onMouseEnter={showTip} onMouseLeave={leaveTip} on:focus={showTip} on:blur={() => setTipPosition(null)} onClick={showTip}>
       <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5 5-2Z"/></svg>
@@ -406,8 +423,8 @@ export default function GoalModePanel(props: {
       <fieldset class="space-y-2 rounded border p-3" style={{'border-color':'var(--tcode-border)'}}>
         <legend>{active() ? '当前目标的工具审核' : '下一个目标的工具审核'}</legend>
         <label class="flex min-h-10 cursor-pointer items-center justify-between gap-4"><span>自动通过工具人工审核</span><input type="checkbox" role="switch" aria-label="自动通过工具人工审核" checked={draftAutoReviews()} onChange={e => setDraftAutoReviews(e.currentTarget.checked)} /></label>
-        <p class="text-xs">默认逐项确认。开启后，Agent 可自动通过人工审核，可能消耗远程资源。仅对一个目标生效，安全检查、明确拒绝和暂停停止仍有效。</p>
-        <Show when={draftAutoReviews()}><label class="flex items-center gap-2">自动计算提交上限 <input aria-label="自动计算提交上限" type="number" required min="1" max="100" value={draftAutoLimit()} onInput={e => setDraftAutoLimit(e.currentTarget.valueAsNumber)} class="w-20 rounded border p-1" /></label><p class="text-xs">每项申请仅执行一次。达到上限后新计算转为人工审核，不会无限重跑。</p></Show>
+        <p class="text-xs">默认逐项确认。开启后，本目标可在上限内自动提交计算，可能消耗远程资源。文件和命令仍按原权限处理。</p>
+        <Show when={draftAutoReviews()}><label class="flex items-center gap-2">自动计算提交上限 <input aria-label="自动计算提交上限" type="number" required min="1" max="100" value={draftAutoLimit()} onInput={e => setDraftAutoLimit(e.currentTarget.valueAsNumber)} class="w-20 rounded border p-1" /></label><p class="text-xs">每项申请仅执行一次。结果回传后自动继续，达到上限后新计算需人工审核。读取大文件时仍可能需要你批准。</p></Show>
       </fieldset>
       <Show when={settingsStale()}><p role="alert">目标已变化，为了避免沿用旧审核设置，请重新打开设置。</p></Show>
       <button disabled={busy() || settingsStale()} class="btn-primary rounded px-3 py-2">保存设置</button>
@@ -415,6 +432,8 @@ export default function GoalModePanel(props: {
     </form></Show>
     <Show when={!editing() ? goal() : null}>{g => {
       const exhausted = () => goalBudgetExhausted(g(),now());
+      const checking = () => (g().external_runtime?.unconfirmed ?? 0) > 0;
+      const jobCount = () => g().external_runtime?.jobs?.length ?? 0;
       const waitingAnswer = () => g().status === 'needs_input' && g().waiting_questions && g().questions?.some(q => q.status === 'pending');
       const hint = () => goalExtensionHint(g(), extraRounds(), extraMinutes(), now());
       const canExtend = () => !busy() && !dataDraft() && !hint() && (extraRounds() > 0 || extraMinutes() > 0);
@@ -427,7 +446,11 @@ export default function GoalModePanel(props: {
         <p title={g().objective}>{g().experiment?.title || g().objective.split('\n')[0]}</p>
         <div class="goal-mode-metrics">
           <div><span>执行轮次</span><strong>{g().rounds_used} <small>/ {g().max_rounds}</small></strong></div>
-          <div><span>MCP 作业</span><strong>{g().external_runtime?.jobs?.length ?? 0} <small>项</small></strong></div>
+          <div><span>MCP 作业</span><strong>
+            <Show when={checking() && !jobCount()} fallback={<>{g().external_runtime?.source === 'unavailable' && !jobCount() ? '—' : jobCount()} <small>项</small></>}>
+              {g().external_runtime?.unconfirmed} <small>项待核对</small>
+            </Show>
+          </strong></div>
           <div><span>实验数据</span><strong>{g().batches?.length || 0} <small>批</small></strong></div>
         </div>
       </header>
@@ -449,7 +472,7 @@ export default function GoalModePanel(props: {
           </div>
         </div>
       </Show>
-      <p class="goal-mode-notice" role="status">{goalControlNotice(g())}</p>
+      <p class="goal-mode-notice" classList={{'goal-mode-check': checking() || g().external_runtime?.source === 'unavailable'}} role="status">{goalControlNotice(g(), now())}</p>
       <Show when={g().verification_gaps?.length}><section class="goal-mode-section">
         <h3>上次验收待核对</h3>
         <ul class="goal-mode-gaps"><For each={g().verification_gaps}>{gap => <li>{gap}</li>}</For></ul>
@@ -466,10 +489,10 @@ export default function GoalModePanel(props: {
         </p>}
       </Show>
       <Show when={active()}>
-        <Show when={g().review_wait_started_at != null || ['ready','running','waiting_external','recovering'].includes(g().status)}>
+        <Show when={g().review_wait_started_at != null || g().display_status === 'submission_unknown' || ['ready','running','waiting_external','recovering'].includes(g().status)}>
           <button type="button" disabled={busy()} onClick={() => action('pause')} class="rounded border px-3 py-1">暂停目标</button>
         </Show>
-        <Show when={g().review_wait_started_at == null && ['paused','needs_input','blocked','budget_exhausted','waiting_data'].includes(g().status)}>
+        <Show when={!checking() && g().review_wait_started_at == null && ['paused','needs_input','blocked','budget_exhausted','waiting_data'].includes(g().status)}>
           <Show when={waitingAnswer()}>
             <button type="button" disabled={busy()} class="btn-primary px-3" onClick={close}>返回回答问题</button>
           </Show>
@@ -532,7 +555,7 @@ export default function GoalModePanel(props: {
         </details>
       </Show>
       <Show when={g().next_step}><section class="goal-mode-section"><h3>下一步</h3><p>{g().next_step}</p></section></Show>
-      <Show when={g().reason && g().reason !== goalControlNotice(g()) && g().status !== 'waiting_data'}><p class="goal-mode-notice">{g().reason}</p></Show>
+      <Show when={!checking() && g().reason && g().reason !== goalControlNotice(g(), now()) && !['waiting_data','waiting_external'].includes(g().status)}><p class="goal-mode-notice">{g().reason}</p></Show>
       <section class="goal-mode-section"><h3>完成条件</h3><p class="whitespace-pre-wrap">{g().criteria}</p></section>
       <details class="goal-mode-section"><summary>时间与作业记录</summary><p class="mt-2">
         {g().review_wait_started_at == null && g().mcp_wait_started_at == null && g().data_wait_started_at == null ? `时间上限：${new Date(g().deadline * 1000).toLocaleString()}` : `剩余执行时间：${minutesLeft(g())} 分钟（等待期间不计时）`}

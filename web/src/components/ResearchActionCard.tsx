@@ -10,6 +10,7 @@ import {
 } from '../api/research';
 import { sendMessage } from '../api/client';
 import { sessionStore } from '../stores/session';
+import type { SideChatActions } from '../utils/sideChat';
 import {
   researchSourceCategoryLabel,
   type ResearchActionPayload,
@@ -23,7 +24,7 @@ const formatBytes = (value?: number) => {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 };
 
-export default function ResearchActionCard(props: { action: ResearchActionPayload }) {
+export default function ResearchActionCard(props: { action: ResearchActionPayload; side?: SideChatActions }) {
   const [busy, setBusy] = createSignal(false);
   const [cancelled, setCancelled] = createSignal(false);
   const [notice, setNotice] = createSignal('');
@@ -81,7 +82,12 @@ export default function ResearchActionCard(props: { action: ResearchActionPayloa
 
   const submitNaturalDecision = async (decision: 'confirm' | 'cancel') => {
     const actionId = String(props.action.action_id || '').trim();
-    if (!actionId || busy()) return false;
+    if (busy()) return true;
+    if (props.side && (!actionId || !props.side.isCurrent() || props.side.running)) {
+      setError(!actionId ? '此旧操作未关联侧聊，请在侧聊中重新发起。' : '请在当前侧聊回复结束后重试。');
+      return true;
+    }
+    if (!actionId) return false;
     setBusy(true);
     setError('');
     setNotice('');
@@ -90,7 +96,9 @@ export default function ResearchActionCard(props: { action: ResearchActionPayloa
       const visible = decision === 'confirm'
         ? `确认执行“${title}”这项研究操作`
         : `取消“${title}”这项研究操作`;
-      await sendMessage(`${visible}\n<!-- tcode-research-action:${actionId} -->`);
+      const text = `${visible}\n<!-- tcode-research-action:${actionId} -->`;
+      if (props.side) await props.side.submit(text);
+      else await sendMessage(text);
       setNotice(decision === 'confirm' ? '已发送确认，服务端正在复核后执行。' : '已发送取消。');
       return true;
     } catch (reason) {

@@ -1,0 +1,32 @@
+.go-auxiliary,.go-fields {
+  --aux-text:var(--set-body,var(--bench-text));
+  --aux-muted:var(--set-muted,var(--bench-muted));
+  --aux-border:var(--set-hair,var(--bench-line));
+  --aux-ink:var(--set-accent,var(--bench-accent));
+  min-width:0;
+  font-size:12px;
+  color:var(--aux-text);
+  line-height:1.5;
+}
+.go-auxiliary {margin-top:9px;border-top:1px solid var(--aux-border);padding-top:8px}
+.go-aux-header,.go-note,.go-aux-actions {display:flex;align-items:center;gap:4px 16px;flex-wrap:wrap}
+.go-aux-header span {min-width:0;overflow-wrap:anywhere;color:var(--aux-muted)}
+.go-aux-header b {color:var(--aux-text);font-weight:550;margin-inline-start:3px}
+.go-aux-header button,.go-note button {margin-inline-start:auto}
+.go-fields {margin-top:8px}
+.go-pair {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(154px,100%),1fr));gap:10px}
+.go-pair label {display:grid;gap:5px;min-width:0;font-size:12px}
+.go-pair select {width:100%;min-width:0;max-width:100%;text-overflow:ellipsis;font:inherit}
+.go-note {margin-top:5px;min-height:26px}
+.go-note small {color:var(--aux-muted);font-size:12px}
+.go-aux-actions {justify-content:flex-end;gap:6px;margin-top:6px}
+.bt-sub-menu .go-auxiliary {margin:7px 4px 0;border-bottom:1px solid var(--bench-line);padding:8px 0}
+.bt-sub-menu .go-auxiliary button {font-size:12px;min-height:26px;padding:3px 0;color:var(--bench-accent)}
+.bt-sub-menu .go-auxiliary button:hover:enabled {text-decoration:underline}
+.bt-sub-menu .go-auxiliary button:disabled {opacity:.55;cursor:not-allowed}
+.bt-sub-menu .go-aux-actions button {padding:5px 12px;border-radius:7px;color:var(--bench-text)}
+.bt-sub-menu .go-aux-actions .source-primary {background:var(--bench-accent);color:var(--bench-bg)}
+.bt-sub-menu .go-pair select {background:var(--bench-bg);color:var(--bench-text);border:1px solid var(--bench-line);border-radius:7px;padding:5px 6px}
+.bt-sub-menu .go-auxiliary:has(.go-fields) ~ .bt-sub-options {max-height:min(136px,18vh)}
+html.studio-theme .source-consent .go-fields button.source-link {border:none;background:transparent;color:var(--aux-ink);padding:2px 0;box-shadow:none}
+.source-consent .go-fields {margin-top:0}

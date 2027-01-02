@@ -15,6 +15,12 @@ export type RuntimeNotice = {
   externalId: string;
   reviewId?: string;
   revision?: string;
+  workspaceId?: string;
+  workspaceLabel?: string;
+  action?: 'permission' | 'question' | 'finding' | 'research';
+  finding?: import('../api/findingReviews').FindingRequest;
+  progress?: string;
+  inspect?: (target: HTMLButtonElement) => void;
 };
 
 export function pendingQuestionSessions(
@@ -66,11 +72,11 @@ export function activeRuntimeNotices(
   const notices: RuntimeNotice[] = [];
   const seen = new Set<string>();
   const issueIds = new Set((issues || []).map(issue => String(issue.identifier || issue.id)));
-  const sessionIds = new Set(sessions.filter(session => {
+  const sessionScopes = new Map(sessions.filter(session => {
     return !workspaceId || sessionWorkspaceId(session) === workspaceId;
-  }).map(session => session.session_id));
+  }).map(session => [session.session_id, sessionWorkspaceId(session)]));
   for (const session of sessions) {
-    if (!sessionIds.has(session.session_id)) continue;
+    if (!sessionScopes.has(session.session_id)) continue;
     for (const item of session.task_runtime?.items || []) {
       const status = String(item.status || '').toLowerCase();
       if (workflowRuns && item.runtime_kind === 'workflow_run') continue;
@@ -85,13 +91,15 @@ export function activeRuntimeNotices(
             : item.runtime_kind === 'mcp_job' && ['running', 'waiting_external'].includes(status)
               ? 'async'
               : null;
-      if (!kind || seen.has(item.runtime_id)) continue;
-      seen.add(item.runtime_id);
+      const key = JSON.stringify([sessionWorkspaceId(session), item.runtime_id]);
+      if (!kind || seen.has(key)) continue;
+      seen.add(key);
       notices.push({
         kind,
         page: item.runtime_kind === 'workflow_run' ? 'workflow' : item.runtime_kind === 'human_review' ? 'review' : 'jobs',
         sessionId: session.session_id,
         runtimeId: item.runtime_id,
+        workspaceId: sessionWorkspaceId(session),
         title: taskRuntimeItemTitle(item),
         externalId: String(item.external_id || ''),
         reviewId: typeof item.metadata?.id === 'string' ? item.metadata.id : undefined,
@@ -99,7 +107,7 @@ export function activeRuntimeNotices(
     }
   }
   for (const run of workflowRuns || []) {
-    if (!sessionIds.has(run.session_id)) continue;
+    if (!sessionScopes.has(run.session_id)) continue;
     const status = String(run.status || '').toLowerCase();
     if (['completed', 'failed', 'error', 'cancelled', 'canceled', 'terminated'].includes(status)) continue;
     const needsReview = status === 'review_pending' || (run.proposals || []).some(proposal => proposal.status === 'pending');
@@ -112,14 +120,17 @@ export function activeRuntimeNotices(
   for (const review of reviews || []) {
     if (review.status !== 'pending_review') continue;
     const owner = String(review.review_data?.session_id || '');
-    const sessionId = sessionIds.has(owner) ? owner : String(review.review_data?.parent_session_id || '');
-    if (!sessionIds.has(sessionId)) continue;
-    const id = String(review.identifier || review.id);
-    if (seen.has(`review:${id}`)) continue;
-    seen.add(`review:${id}`);
+    const sessionId = sessionScopes.has(owner) ? owner : String(review.review_data?.parent_session_id || '');
+    if (!sessionScopes.has(sessionId)) continue;
+    const id = String(review.identifier || review.id || '');
+    const scope = String(review.review_data?.workspace_id || sessionScopes.get(sessionId) || '');
+    if (!id || scope !== sessionScopes.get(sessionId)) continue;
+    const key = JSON.stringify(['review', scope, review.id || id]);
+    if (seen.has(key)) continue;
+    seen.add(key);
     notices.push({ kind: 'review', page: 'review', sessionId, runtimeId: `review:${id}`,
       title: `${id} · ${review.tool_server}.${review.tool_name}`, reason: review.reason?.trim(),
-      externalId: id, reviewId: review.id });
+      externalId: id, reviewId: review.id, ...(scope && {workspaceId:scope}) });
   }
   for (const issue of issues || []) {
     const state = String(issue.state || '').toLowerCase();
@@ -131,7 +142,7 @@ export function activeRuntimeNotices(
     const id = String(issue.identifier || issue.id);
     if (notices.some(notice => notice.page === 'jobs' && notice.externalId === id)) continue;
     const sessionId = String(issue.workspace?.session_id || issue.workspace?.parent_session_id || '');
-    notices.push({ kind: 'async', page: 'jobs', sessionId: sessionIds.has(sessionId) ? sessionId : '', runtimeId: `issue:${id}`, title: issue.title || id, externalId: id });
+    notices.push({ kind: 'async', page: 'jobs', sessionId: sessionScopes.has(sessionId) ? sessionId : '', runtimeId: `issue:${id}`, title: issue.title || id, externalId: id });
   }
   return notices.sort((left, right) => ['review', 'workflow', 'async'].indexOf(left.kind) - ['review', 'workflow', 'async'].indexOf(right.kind));
 }

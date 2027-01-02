@@ -1,3 +1,5 @@
+import ResourceList from './ResourceList';
+import ResourcePackages from './ResourcePackages';
 import { StudioGlyph } from './StudioGlyph';
 import { For, Show, createMemo, createSignal, onMount } from 'solid-js';
 import {
@@ -238,6 +240,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
         </div>
       </header>
 
+      <ResourcePackages kind="skill" workspaceId={props.workspaceId} refresh={loadCatalog}/>
       <Show when={installOpen()}><SkillInstallForm workspaceId={props.workspaceId} onClose={() => setInstallOpen(false)}
         onInstalled={async name => { await loadCatalog(); await openSkill(name); setView('all'); }} /></Show>
 
@@ -252,7 +255,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
         <aside aria-label="选择 Agent" class="skill-agent-column min-h-0 overflow-y-auto border-r border-[#2a3136] bg-[#11171b] p-4">
           <div class="mb-3 px-2 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#6f7d87]">Agent 视图</div>
           <div class="space-y-1.5">
-            <For each={agents()}>
+            <ResourceList label="Agent 视图" selected={agent=>agent.name===selectedAgent()} each={agents()}>
               {(agent) => (
                 <button
                   type="button"
@@ -276,7 +279,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
                   </div>
                 </button>
               )}
-            </For>
+            </ResourceList>
           </div>
         </aside>
 
@@ -328,7 +331,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
                 }
               >
                 <div class="space-y-2">
-                  <For each={filteredSkills()}>
+                  <ResourceList label="可用技能" filter={JSON.stringify([selectedAgent(),view(),query()])} each={filteredSkills()}>
                     {(skill) => {
                       const enabled = () => stateFor(skill).enabled;
                       return (
@@ -364,7 +367,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
                         </div>
                       );
                     }}
-                  </For>
+                  </ResourceList>
                 </div>
               </Show>
             </Show>
@@ -455,7 +458,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
                           <div class="mt-1 break-all font-mono text-[11px] text-[#6f7d87]">{item().location}</div>
                         </div>
                         <div class="divide-y divide-[#252d32]">
-                          <For each={item().files}>
+                          <ResourceList label="技能文件" filter={selectedSkill()} each={item().files}>
                             {(file) => (
                               <div class="flex items-center justify-between gap-4 px-6 py-4">
                                 <div class="min-w-0">
@@ -468,7 +471,7 @@ export default function SkillLibrary(props: SkillLibraryProps) {
                                 <span class="shrink-0 text-[10px] text-[#65737c]">{formatFileSize(file.size)}</span>
                               </div>
                             )}
-                          </For>
+                          </ResourceList>
                         </div>
                       </section>
                     </Show>

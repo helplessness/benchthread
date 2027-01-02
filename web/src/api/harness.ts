@@ -1,4 +1,5 @@
 import { invalidateSessionGetCache } from './cache';
+import type { ContextUsage } from '../utils/contextCompaction';
 
 export interface HarnessSwitchRequest {
   target_runtime_id: string;
@@ -22,6 +23,7 @@ export interface HarnessSwitchNoticeValue {
 }
 
 export interface HarnessSwitchResponse {
+  context_usage?: ContextUsage | null;
   session_id: string;
   previous_runtime_id: string;
   current_runtime_id: string;

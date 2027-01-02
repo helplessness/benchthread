@@ -38,17 +38,33 @@ export function goalAnswerNotice(goal: GoalState, now = Date.now() / 1000): stri
 }
 
 export function goalControlNotice(goal: GoalState, now = Date.now() / 1000): string {
+  if (goal.display_status === 'submission_unknown')
+    return '审批已记录。系统会核对原作业，确认前暂停推进，不会重新提交。';
+  if (goal.external_runtime?.source === 'unavailable' && ['ready','waiting_external','recovering'].includes(goal.status))
+    return '暂时无法读取作业记录，系统会自动重试。已提交的作业可能仍在运行，请勿重复提交。';
   if (goal.status === 'waiting_data') return (goalBudgetExhausted(goal,now) ? '可以先保存数据，继续前需增加预算。' : '已停表。') +
     '收到计算结果或到达预期日期都不会自动继续，数据到齐后由你确认。';
   if (['needs_input', 'blocked'].includes(goal.status) && goal.review_wait_started_at == null && !goal.waiting_questions && goal.reason) return goal.reason;
   if (goal.status === 'completed' && !goal.completion_verified)
     return goal.validation?.validator === 'disabled' ? '本次已关闭结果验收，答复未经独立核对。' : '本次目标已结束，没有可确认的验收通过记录。';
+  if (goal.status === 'completed') {
+    const runtime = goal.external_runtime;
+    if (runtime?.source === 'unavailable') return '目标已通过验收。暂时无法读取作业记录，请稍后核对。';
+    if (runtime?.active || runtime?.collecting || runtime?.unconfirmed || runtime?.jobs?.some(job =>
+      job.status !== 'completed' || !job.validated || job.pending_receipt || job.sync_error))
+      return '目标已通过验收。仍有作业状态或回执需要核对，请查看原作业。';
+    return runtime?.jobs?.length
+      ? `目标已通过验收，${runtime.jobs.length} 项计算的回执均已核验。可在聊天中查看结果。`
+      : '目标已通过验收。可在聊天中查看结果。';
+  }
   if (goal.status === 'paused') return '本地目标推进已暂停，禁止该目标新提交计算；暂停不会取消已提交的远端作业。';
-  if (['stopped', 'completed'].includes(goal.status)) return '本地目标已结束，禁止该目标新提交计算；已提交的远端作业需要单独确认或取消。';
+  if (goal.status === 'stopped') return '目标已停止，不会再提交计算。仍在运行的远端作业需要单独确认或取消。';
   if (goal.status === 'budget_exhausted' || goal.deadline <= goalBudgetClock(goal, now) || goal.rounds_used > goal.max_rounds) return '目标预算已耗尽，禁止该目标新提交计算。增加预算后才可继续。远端已有作业不会因此取消。';
   if (goal.review_wait_started_at != null) return '等待人工审核，不扣执行时间。通过后会自动安排恢复；已提交的远端作业不受影响。';
   if (goal.rounds_used >= goal.max_rounds) return '轮次已用满。当前轮内已授权但尚未提交的计算需要预留一轮处理结果，请增加轮次后继续。';
-  if (goal.status === 'waiting_external' && goal.external_runtime?.jobs?.some(job => job.sync_error || job.pending_receipt))
+  if (goal.status === 'waiting_external' && goal.external_runtime?.jobs?.some(job => job.sync_error))
+    return '部分结果尚未同步。请核对下方异常作业，无需重复提交。';
+  if (goal.status === 'waiting_external' && goal.external_runtime?.jobs?.some(job => job.pending_receipt))
     return '作业已受理，回执尚未同步。请在原作业核对进度和取回状态，无需重复提交。';
   if (goal.status === 'waiting_external' && goal.mcp_wait_started_at != null)
     return '已预留一轮处理计算结果。' + (goal.questions?.some(q => q.status === 'pending')

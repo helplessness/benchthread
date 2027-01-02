@@ -1,5 +1,16 @@
 import type { FindingReview, ReviewSnapshot, ReviewSource } from '../api/findingReviews';
 
+export function currentReviewAdvice(history: FindingReview[][], revision: number) {
+  const latest = history.map(items => items[0]).filter(item => item?.finding_revision === revision);
+  if (latest.some(item => item.decision === 'revise')) return 'revise';
+  if (latest.some(item => item.decision === 'defer')) return 'defer';
+}
+
+export function reviewAdviceLabel(advice?: 'revise' | 'defer') {
+  return advice === 'revise' ? '建议修订 · 原结论未改写'
+    : advice === 'defer' ? '暂缓判断 · 原结论未改写' : '';
+}
+
 export function reviewState(review: FindingReview, revision: number, source?: ReviewSource) {
   if (!source) return '来源不可用';
   if (source.status !== 'active') return source.notice || '来源已失效';

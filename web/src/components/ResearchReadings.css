@@ -1,0 +1,13 @@
+.rd-values,.rd-previous {min-width:0;max-width:100%;font-size:13px;font-variant-numeric:tabular-nums}
+.rd-values .rd-range {display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.rd-values .rd-range button {padding:4px 8px;margin-inline-start:4px}
+.rd-values ol {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,100px),1fr));gap:5px;margin:8px 0;padding:0;list-style:decimal inside}
+.rd-values li {min-width:0;overflow-wrap:anywhere}
+.rd-values li::marker {font-size:11px;color:var(--rd-muted,var(--tcode-text-muted))}
+.rd-correction {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.rd-previous .goal-table-consent {margin:7px 0}
+.rd-manual {min-width:0}
+.rd-manual .rd-readings {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 10px}
+.rd-manual .rd-readings+button {margin:4px 8px 4px 0}
+.rd-manual .rd-readings label {min-width:0}
+.rd-manual small {display:inline-block}

@@ -19,6 +19,15 @@ describe('evidence display helpers', () => {
       .toBe(`任务号 exec-${id} 和 tcode-job-${id}，来源资料 / 研究包`);
   });
 
+  it('正文用对比表末八位区分 A、B 实验，保留普通内部标识的隐藏规则', () => {
+    const a = 'exp-6e9b5d666233788beea54965cf888db1';
+    const b = 'exp-c21e3757c918d5accd46242b9eedae91';
+    expect(userFacingEvidenceText(`A（${a}）和 B（${b}），${a.slice(4)}`))
+      .toBe('A（实验 cf888db1）和 B（实验 9eedae91），来源资料');
+    expect(internalEvidenceTokenLabel(b)).toBe('实验 9eedae91');
+    expect(userFacingEvidenceText(`[evidence:${a}]`)).toBe(`[evidence:${a}]`);
+  });
+
   it('正文隐藏内部标识但保留引用标记和科学标识', () => {
     const content = '研究包 pack-7f99205c100d48d39c4c884a466afafc，paper_library_get_record 已完成。[evidence:ev-123456abcdef] PMID:19004819 DOI:10.1074/jbc.M807718200 A123V';
     const displayed = userFacingEvidenceText(content);

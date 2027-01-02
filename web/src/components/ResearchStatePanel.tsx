@@ -1,4 +1,5 @@
 import { namedSite } from '../siteSession';
+import { reviewAdviceLabel } from '../utils/findingReviews';
 import { researchStatusLabel, userFacingTitle, toolDisplayLabel, researchAgentLabel } from '../utils/userFacingLabels';
 import { confirmAction } from './FeedbackDialog';
 import { For, Show, createEffect, createMemo, createResource, createSignal, on, onMount, onCleanup } from 'solid-js';
@@ -32,6 +33,7 @@ import {
 } from '../api/research';
 import ResearchArtifactGroupCard from './ResearchArtifactGroupCard';
 import ResearchMap from './ResearchMap';
+import ResearchHistory from './ResearchHistory';
 import MarkdownContent from './MarkdownContent';
 import { readableResearchMarkdown } from '../utils/researchMarkdown';
 import ResearchChangesPanel from './ResearchChangesPanel';
@@ -49,6 +51,8 @@ type Props = {
   projects: ResearchProject[];
   initialResearchId?: string;
   initialProvenanceOpen?: boolean;
+  showQuestions?: boolean;
+  openNewQuestion?: (id: string) => boolean;
   view?: 'overview' | 'assets' | 'review' | 'advanced';
   onShare?: (project: ResearchProject) => void;
   onEvidenceMap?: (project: ResearchProject) => void;
@@ -128,7 +132,7 @@ const activityFallbackSummary = (activity: ResearchActivity) => {
 };
 
 const findingLabels: Record<string, string> = {
-  active: '当前有效',
+  active: '当前版本',
   disputed: '存在争议',
   superseded: '已被取代',
   retracted: '已撤回',
@@ -234,6 +238,7 @@ export default function ResearchStatePanel(props: Props) {
       return ['围绕上述未决事项补充证据或验证结果。'];
     }
     if (!findings().some((item) => ['active', 'context_limited'].includes(item.status))) {
+      if (props.showQuestions) return ['有新线索时，打开「问题与判断」添加材料。'];
       return ['从已有进展中提炼一条可验证的研究结论。'];
     }
     return ['继续补充证据，并在结论发生变化时记录修正或冲突。'];
@@ -306,7 +311,8 @@ export default function ResearchStatePanel(props: Props) {
           || props.projects[0]?.research_id
           || '';
       setResearchId(next);
-      setModuleTab(undefined); setMapView(false); setAllProgress(false); setConflictHistory(false); setKnowledgePage(1);
+      setModuleTab(next && props.openNewQuestion?.(next) ? 'continuation' : undefined);
+      setMapView(false); setAllProgress(false); setConflictHistory(false); setKnowledgePage(1);
       setNotice('');
       setContinuationPreview(null);
       void load(next);
@@ -490,11 +496,14 @@ export default function ResearchStatePanel(props: Props) {
               </For>
             </select></Show>
             <Show when={(!props.view || props.view === 'overview') && selectedProject()?.status !== 'archived'}><button type="button" class="h-9 rounded-lg border px-3 text-xs" onClick={() => window.dispatchEvent(new CustomEvent('tcode-continue-research', { detail: { researchId: researchId(), workspaceId: workspaceId(), title: selectedProject()?.title } }))}>继续研究</button></Show>
+            <Show when={props.showQuestions && selectedProject()?.status === 'active'}>
+              <button type="button" class="h-9 rounded-lg border border-[#303539] px-3 text-xs" onClick={() => setModuleTab('continuation')}>问题与判断</button>
+            </Show>
             <Show when={props.onShare && selectedProject()}><button disabled={namedSite} type="button" class="h-9 rounded-lg border border-[#303539] px-3 text-xs" onClick={() => props.onShare?.(selectedProject()!)}>分享研究包</button></Show>
             <details ref={moreMenu} class="research-more" onKeyDown={event=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation();event.currentTarget.open=false;event.currentTarget.querySelector('summary')?.focus();}}}><summary>课题更多</summary><div class="research-more-actions" role="group" aria-label="课题更多操作" onClick={event=>{if((event.target as HTMLElement).closest('button:not(:disabled)')){moreMenu!.open=false;moreMenu!.querySelector('summary')?.focus();}}}>
               <button type="button" disabled={selectedProject()?.status === 'archived'} onClick={() => setModuleTab('hypotheses')}>提出研究假说</button>
               <button type="button" disabled={selectedProject()?.status === 'archived'} onClick={() => setModuleTab('experiments')}>创建首个实验 / 查看历史</button>
-              <button type="button" onClick={() => setModuleTab('continuation')}>持续研究设置</button>
+              <Show when={!props.showQuestions}><button type="button" onClick={() => setModuleTab('continuation')}>持续研究设置</button></Show>
             <button
               class="h-9 rounded-lg border border-[#38bdf8]/35 bg-[#38bdf8]/10 px-3 text-xs font-semibold text-[#8ed5ff] disabled:opacity-50"
               disabled={namedSite || !researchId() || selectedProject()?.status === 'archived' || Boolean(busy())}
@@ -561,6 +570,10 @@ export default function ResearchStatePanel(props: Props) {
                   {(item) => <span class="text-[10px] text-[#71808a]">更新于 {formatTime(item.generated_at)}</span>}
                 </Show>
               </div>
+              <Show when={props.showQuestions && selectedProject()?.status === 'active' && !moduleTab()}>
+                <ResearchHistory project={researchId()} ws={workspaceId()} title={selectedProject()?.title}
+                  onTracked={()=>setModuleTab('continuation')}/>
+              </Show>
               <div class="research-overview-body mt-4 space-y-3 text-xs leading-6 text-[#bdc8d1]">
                 <div class="rounded-lg border border-[#29333a] bg-[#151b20] p-3">
                   <div class="text-[10px] font-semibold tracking-wider text-[#7bd0ff]">研究目标</div>
@@ -580,7 +593,7 @@ export default function ResearchStatePanel(props: Props) {
                   <div class="rounded-lg bg-[#171e23] p-3">
                     <div class="text-[10px] font-semibold tracking-wider text-[#c5a3ff]">仍需弄清</div>
                     <For each={readableQuestions()}>{(value) => <div class="mt-1">• {value}</div>}</For>
-                    <Show when={readableQuestions().length === 0}><div class="mt-1 text-[#71808a]">{unavailable().includes('检查点') ? '检查点暂不可用。' : '暂时没有明确的未决问题'}</div></Show>
+                    <Show when={readableQuestions().length === 0}><div class="mt-1 text-[#71808a]">{unavailable().includes('检查点') ? '检查点暂不可用。' : props.showQuestions ? '已跟踪的问题可在「问题与判断」中查看。' : '暂时没有明确的未决问题'}</div></Show>
                   </div>
                   <div class="rounded-lg bg-[#171e23] p-3">
                     <div class="text-[10px] font-semibold tracking-wider text-[#ffc176]">建议下一步</div>
@@ -918,7 +931,7 @@ export default function ResearchStatePanel(props: Props) {
                   {(finding) => (
                     <article class="rounded-lg border border-[#29333a] bg-[#151b20] p-3">
                       <div class="flex flex-wrap items-center gap-2">
-                        <span class="rounded-full border border-[#3e484f] px-2 py-0.5 text-[10px] text-[#9faeb7]">{findingLabels[finding.status] || researchStatusLabel(finding.status)}</span>
+                        <span class="rounded-full border border-[#3e484f] px-2 py-0.5 text-[10px] text-[#9faeb7]">{reviewAdviceLabel(finding.review_advisory) || findingLabels[finding.status] || researchStatusLabel(finding.status)}</span>
                         <details class="text-[10px] text-[#596873]"><summary class="cursor-pointer">来源与版本</summary><div class="mt-1 font-mono">{researchStatusLabel(finding.provenance,'来源类型未说明')} · 第 {finding.current_revision} 版</div></details>
                       </div>
                       <p class="mt-2 text-xs leading-5 text-[#d7dee4]">{finding.statement}</p>
@@ -935,8 +948,8 @@ export default function ResearchStatePanel(props: Props) {
         </div>
       </Show>
       </div>
-      <Show when={moduleTab()}>{active => <ResearchDialog title={active() === 'hypotheses' ? '研究假说' : active() === 'experiments' ? '实验与分支' : '持续研究设置'} onClose={() => {setModuleTab(undefined); void refreshModules();}}>
-        <ResearchSessionPanel tab={active()} researchId={researchId()} workspaceId={workspaceId()} readOnly={selectedProject()?.status === 'archived'} onNavigateTab={setModuleTab} onChanged={() => {void refreshModules();}} onOpenStructure={() => setModuleTab(undefined)} />
+      <Show when={moduleTab()}>{active => <ResearchDialog title={active() === 'hypotheses' ? '研究假说' : active() === 'experiments' ? '实验与分支' : props.showQuestions ? '问题与判断' : '持续研究设置'} onClose={() => {setModuleTab(undefined); void refreshModules();}}>
+        <ResearchSessionPanel questionsDialog={props.showQuestions} tab={active()} researchId={researchId()} workspaceId={workspaceId()} readOnly={selectedProject()?.status === 'archived'} onNavigateTab={setModuleTab} onChanged={() => {void refreshModules();}} onOpenStructure={() => setModuleTab(undefined)} />
       </ResearchDialog>}</Show>
       <Show when={evidenceAction()}>{action => <ResearchDialog title={action().kind === 'create' ? '记录研究结论' : action().kind === 'challenge' ? '用新记录挑战结论' : action().kind === 'resolve' ? '核对并解决冲突' : '重新打开冲突'} busy={Boolean(busy())} onClose={() => setEvidenceAction(undefined)}>
         <p class="text-sm">选择作为依据的研究记录，并说明你的判断。系统会保留准确来源，原有记录不会被覆盖。</p>

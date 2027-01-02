@@ -268,6 +268,12 @@ export class DesktopEditor {
         || await this.settle(item)) return;
     }
   }
+  // A slow side turn may commit its first message after confirmSide's last
+  // poll. A reply is a cue to check the same proof, never proof by itself.
+  async checkSideReply(requestId: string) {
+    const item = this.snapshot()?.pending.find(p => p.kind === 'side' && p.request_id === requestId);
+    if (item) await this.settle(item);
+  }
   async settle(item: Pending, action: 'confirm' | 'unsent' | 'discard' = 'confirm') {
     return this.enqueue(async () => {
       if (this.uncertain) await this.resolve();
@@ -280,7 +286,9 @@ export class DesktopEditor {
         this.restore(this.text);
         this.feedback[1]('未发送，已保留本机原稿');
       }
-      return true;
+      // The reservation may have been accepted while the editor rechecked
+      // it. Only a restored receipt permits retracting the local chat echo.
+      return action !== 'unsent' || next.decision?.result === 'restored';
     }).catch(() => false);
   }
 }

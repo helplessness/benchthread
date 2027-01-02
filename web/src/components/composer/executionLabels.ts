@@ -1,3 +1,5 @@
+import { getTeamCatalogEntryByAgentName } from '../../utils/teamRegistry';
+
 export const reasoningEffortOptions: Array<'minimal' | 'low' | 'medium' | 'high'> = ['minimal', 'low', 'medium', 'high'];
 export const reasoningEffortLabel = (effort: string) => {
   const labels: Record<string, string> = {
@@ -13,8 +15,6 @@ export const agentDisplayLabel = (agentName: string) => {
     build: '构建模式',
     plan: '计划模式',
     manager: '团队编排',
-    paper_auto: '文献自动协作',
-    protein_orchestrator: '蛋白设计团队',
   };
-  return labels[agentName] || agentName;
+  return labels[agentName] || getTeamCatalogEntryByAgentName(agentName)?.display_name || agentName;
 };

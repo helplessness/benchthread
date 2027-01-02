@@ -1,4 +1,6 @@
 import { preserveRows } from '../utils/preserveRows';
+import ResearchNotices, {type ResearchTab} from './ResearchNotices';
+import type {Hint} from '../utils/researchDelivery';
 import NoticeList from './NoticeList';
 import { StudioGlyph } from './StudioGlyph';
 import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
@@ -14,7 +16,10 @@ import { completionHeading, completionStatus, formatAsyncCompletionNotice, hideT
 import { useClientPlatform } from '../clientPlatform';
 import { composerIdentity } from '../stores/composer';
 
-export default function AsyncCompletionNotifications(props: { onCount: (n: number) => void; onOpen: () => void; isOpen: boolean }) {
+export default function AsyncCompletionNotifications(props: { onCount: (n: number) => void; onOpen: () => void; isOpen: boolean; research?:ResearchTab; workspaceId?:string }) {
+  const [hint,setHint] = createSignal<Hint|null>();
+  let lastResearch = 0;
+  const refreshResearch = () => {lastResearch=0;};
   const { connectNotifications } = useClientPlatform();
   const [events, setEvents] = createSignal<AsyncCompletionEvent[]>([]);
   const [selectedId, setSelectedId] = createSignal('');
@@ -29,6 +34,7 @@ export default function AsyncCompletionNotifications(props: { onCount: (n: numbe
   let polling = false;
   let disposed = false;
   let notificationRevision = 0;
+  let phoneChange = 0;
   const identity = composerIdentity();
   const isCurrent = () => !disposed && composerIdentity() === identity;
   const titles = createMemo(() => new Map(sessionStore.sessions().map(session => [session.session_id, session.title])));
@@ -45,8 +51,22 @@ export default function AsyncCompletionNotifications(props: { onCount: (n: numbe
     polling = true;
     const revision = notificationRevision;
     try {
-      const result = await listAsyncCompletions({ unreadOnly: true });
+      const includeResearch = !!props.research && Date.now()-lastResearch >= (document.hidden ? 30000 : 15000);
+      const workspace=props.workspaceId;
+      const result = await listAsyncCompletions({unreadOnly:true,includeResearch,researchWorkspace:workspace});
       if (!isCurrent() || revision !== notificationRevision) return;
+      if (result.phone_change && result.phone_change !== phoneChange) {
+        phoneChange = result.phone_change;
+        window.dispatchEvent(new Event('tcode:phone-change'));
+      }
+      if (includeResearch && workspace===props.workspaceId) {
+        lastResearch=Date.now();
+        const changed=hint()?.inbox_revision!==result.research?.inbox_revision;
+        setHint(result.research || null);
+        if(changed && workspace) window.dispatchEvent(new CustomEvent('tcode:research-progress',{
+          detail:{identity,workspace},
+        }));
+      }
       const unread = Array.isArray(result.events) ? result.events : [];
       // Preserve focus and expanded technical details across background polls.
       setEvents(previous => preserveRows(previous,unread));
@@ -191,7 +211,10 @@ export default function AsyncCompletionNotifications(props: { onCount: (n: numbe
     if (selectedId() && !selected()) backToList();
   });
 
-  return <Show when={props.isOpen && enabledEvents().length > 0}>
+  return <>
+    <Show when={props.research}>{tab=><ResearchNotices tab={tab()} workspace={props.workspaceId} hint={hint()}
+      refresh={refreshResearch} close={props.onOpen}/>}</Show>
+    <Show when={props.isOpen && enabledEvents().length > 0}>
     <div class="studio-completions" role="group" aria-label="异步任务回执" onKeyDown={e => {
       if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || !(selected() || confirmAll())) return;
       e.preventDefault(); e.stopPropagation();
@@ -265,5 +288,5 @@ export default function AsyncCompletionNotifications(props: { onCount: (n: numbe
         </article>;
       }}</Show>
     </div>
-  </Show>;
+  </Show></>;
 }

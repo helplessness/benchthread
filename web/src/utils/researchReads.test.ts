@@ -1,6 +1,20 @@
 import {expect, it, vi} from 'vitest';
-import {confirmResearchReproduction, readResearchSections} from './researchReads';
+import {confirmResearchReproduction, pendingReproduction, readResearchSections} from './researchReads';
 import {latestScopedRead} from './latestScopedRead';
+
+it('tracks a reproduction only until its own result freezes', () => {
+  const keys = { experiment_id:'mine', research_id:'study', source_asset_id:'source', source_experiment_id:'original' };
+  const item = { ...keys, workflow_run_id:'flow', frozen_at:'' };
+  const run = { run_id:'flow', status:'running', metadata:{ ...keys, workspace_id:'lab' } };
+  expect(pendingReproduction(item, [run], 'lab')).toEqual({ status:'running', terminal:false });
+  for (const status of ['completed','cancelled','failed']) {
+    expect(pendingReproduction(item, [{...run,status}], 'lab')?.terminal).toBe(true);
+  }
+  expect(pendingReproduction({...item, frozen_at:'date'}, [run], 'lab')).toBeUndefined();
+  expect(pendingReproduction({...item, source_asset_id:'other'}, [run], 'lab')).toBeUndefined();
+  expect(pendingReproduction(item, [run], 'elsewhere')).toBeUndefined();
+  expect(pendingReproduction(item, null, 'lab')).toBeUndefined();
+});
 
 it('keeps a successful experiment list when hypotheses fail, including a genuinely empty list', async () => {
   for (const experiments of [[], ['experiment B']]) {
@@ -29,6 +43,18 @@ it('does not replace B with a late failure from A even if the owner key is reuse
 it.each([[false,true,0],[true,false,0],[true,true,1]] as const)(
   'reproduction confirmed=%s same project=%s submits %s times', async (confirmed,current,count) => {
     const submit = vi.fn(async () => {});
-    await confirmResearchReproduction(async () => confirmed, () => current, submit);
+    const ask = vi.fn(async () => confirmed);
+    await confirmResearchReproduction(ask, () => current, submit);
+    expect(ask).toHaveBeenCalledTimes(current ? 1 : 0);
     expect(submit).toHaveBeenCalledTimes(count);
+});
+
+it('invalidates an open reproduction confirmation even when the user returns to the same session', async () => {
+  const reads = latestScopedRead(() => 'original');
+  const submit = vi.fn(async () => {});
+  await confirmResearchReproduction(async () => {
+    reads.invalidate();
+    return true;
+  }, reads.begin(), submit);
+  expect(submit).not.toHaveBeenCalled();
 });

@@ -32,6 +32,7 @@ export interface PageContentBlock {
   session_id: string;
   title: string;
   fallback: string;
+  inline_visualization?: "chart" | "model" | "visualize" | null;
 }
 
 export interface TokenUsage {
@@ -175,7 +176,7 @@ export interface SessionSummary {
   usage: TokenUsage;
   task_runtime: SessionTaskRuntimeSummary;
   goal_terminal_status?: "completed" | "completed_unverified" | "blocked" | null;
-  goal_status?: "ready" | "running" | "waiting_external" | "waiting_data" | "waiting_review" | "waiting_answer" | "verification_failed" | "verification_unavailable" | "stalled" | "needs_input" | "paused" | "stopped" | "budget_exhausted" | "recovering" | null;
+  goal_status?: "ready" | "running" | "waiting_external" | "waiting_data" | "waiting_review" | "waiting_answer" | "submission_unknown" | "verification_failed" | "verification_unavailable" | "stalled" | "needs_input" | "paused" | "stopped" | "budget_exhausted" | "recovering" | null;
   is_archived?: boolean;
   archived_at?: number | null;
   mode?: string;
@@ -235,6 +236,8 @@ export interface SessionUsageSummary {
   by_agent: Record<string, TokenUsage>;
   sessions: Array<SessionUsageNode>;
   verification_accounting?: Record<string, unknown>;
+  go_subscription_only?: boolean;
+  subscription_source?: string;
 }
 
 export interface AsyncCompletionEvent {

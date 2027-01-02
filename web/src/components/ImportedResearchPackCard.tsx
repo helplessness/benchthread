@@ -5,7 +5,7 @@ import ResearchRecordDetails from './ResearchRecordDetails';
 import HypothesisEvidenceMap from './HypothesisEvidenceMap';
 import { readableSourceLabel } from '../utils/evidenceDisplay';
 import { researchSourceTypeLabel } from '../utils/researchKnowledgeDisplay';
-import { For, Show, createEffect, on, createMemo, createSignal } from 'solid-js';
+import { For, Show, createEffect, on, createMemo, createSignal, onCleanup } from 'solid-js';
 
 import {
   getResearchPackReadObject,
@@ -24,6 +24,9 @@ import {
   researchPackConflictState,
 } from '../utils/researchPackUi';
 import MarkdownContent from './MarkdownContent';
+import ResearchDialog from './ResearchDialog';
+import './ResearchStudy.css';
+import {composerIdentity} from '../stores/composer';
 import {readableResearchExcerpt,researchIndexTitle} from '../utils/researchMarkdown';
 import CanvasBlock from './CanvasBlock';
 import { packCanvasRequest, type CanvasData } from '../api/canvas';
@@ -38,7 +41,7 @@ type Props = {
   workspaceId?: string;
   onUseInChat: (asset: ResearchPackAsset, detail: ResearchPackAssetDetail | null) => void;
   onReexport: (asset: ResearchPackAsset) => void;
-  onReproduce?: (asset: ResearchPackAsset, experimentId: string, title: string) => Promise<void>;
+  onReproduce?: (asset: ResearchPackAsset, experimentId: string, title: string) => Promise<{message: string; open?: () => void} | undefined>;
   onOpen?: (asset: ResearchPackAsset) => void;
 };
 
@@ -50,7 +53,57 @@ const formatTime = (value?: string) => {
 const sumCounts = (counts?: Record<string, number>) => Object.values(counts || {})
   .reduce((total, value) => total + Math.max(0, Number(value || 0)), 0);
 
+function StudyCopy(props:Props) {
+  const [opened,setOpened]=createSignal(false);
+  const [copy,setCopy]=createSignal<{body:string;count:number;title:string;current:string;next:string;limit:string}>();
+  const [error,setError]=createSignal('');
+  let seq=0,trigger!:HTMLButtonElement;
+  const close=()=>{
+    ++seq;setOpened(false);setCopy();setError('');
+    queueMicrotask(()=>{if(trigger?.isConnected)trigger.focus({preventScroll:true});});
+  };
+  onCleanup(()=>{++seq;});
+  async function read(){
+    const n=++seq,key=composerIdentity(),a=props.asset;
+    setOpened(true);
+    try{
+      const result=await getResearchPackReadObject(a.asset_id,'study_report',a.source_digest,props.workspaceId);
+      if(n!==seq || composerIdentity()!==key || a.asset_id!==props.asset.asset_id)return;
+      const payload=result.item?.payload, first=payload?.chapters?.[0];
+      if(result.immutable!==true || result.automatic_execution_allowed!==false
+        || typeof result.study_text!=='string' || payload?.source!==a.source_digest
+        || !first || !Array.isArray(payload.chapters) || !Array.isArray(first.limitations)
+        || ![first.name,first.current,first.next_step,...first.limitations].every(x=>typeof x==='string'))throw new Error();
+      setCopy({body:result.study_text,count:payload.chapters.length,title:first.name,
+        current:first.current,next:first.next_step,limit:first.limitations[0]||''});
+    }catch{if(n===seq)setError('这份报告不可用，请重新核对来源。');}
+  }
+  return <article class="rd rf-copy">
+    <h3>{props.asset.title}</h3>
+    <small>只读副本 · {formatTime(props.asset.manifest.created_at)}</small>
+    <button ref={trigger} type="button" onClick={()=>void read()}>查看只读报告</button>
+    <Show when={opened()}><ResearchDialog title="只读专题报告" onClose={close}>
+      <div class="rd rf-study"><Show when={copy()} fallback={<p role="status">{error()||'正在核对副本…'}</p>}>{data=><>
+        <small>{data().count} 个问题 · 未独立复跑</small>
+        <h3>{data().title}</h3>
+        <strong>{data().current}</strong>
+        <Show when={data().next}><p>{data().next}</p></Show>
+        <Show when={data().limit}><p class="rf-limit">{data().limit}</p></Show>
+        <details class="rf-share"><summary>查看完整副本与引用</summary>
+          <pre>{data().body}</pre>
+        </details>
+      </>}</Show></div>
+    </ResearchDialog></Show>
+  </article>;
+}
+
 export default function ImportedResearchPackCard(props: Props) {
+  return <Show when={props.asset.manifest?.study_report} fallback={<OrdinaryPackCard {...props}/>}>
+    <Show keyed when={props.asset.asset_id}><StudyCopy {...props}/></Show>
+  </Show>;
+}
+
+function OrdinaryPackCard(props: Props) {
   const [detail, setDetail] = createSignal<ResearchPackAssetDetail | null>(null);
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal('');
@@ -63,8 +116,12 @@ export default function ImportedResearchPackCard(props: Props) {
   const [indexRebuilding, setIndexRebuilding] = createSignal(false);
   const {items:sourceExperiments,state:experimentState,cursor:experimentCursor,load:loadExperiments,reset:resetExperiments} =
     sourceExperimentPages(cursor => listResearchPackReadObjects(props.asset.asset_id, {object_type:'experiment', limit:100, cursor}, props.workspaceId));
-  createEffect(on(() => JSON.stringify([props.workspaceId, props.asset.asset_id]), resetExperiments));
   const [reproducing, setReproducing] = createSignal('');
+  const [reproductionNote, setReproductionNote] = createSignal<{ id: string; message: string; failed: boolean; open?: () => void }>();
+  createEffect(on(() => JSON.stringify([props.workspaceId, props.asset.asset_id]), resetExperiments));
+  createEffect(on(() => [props.workspaceId, props.asset.asset_id, sessionStore.currentSessionId()], () => {
+    setReproductionNote(undefined);
+  }));
   const [canvases, setCanvases] = createSignal<Array<{ object_id: string; title: string; available: boolean }>>([]);
   const [openedCanvas, setOpenedCanvas] = createSignal<CanvasContentBlock>();
   const [canvasBusy, setCanvasBusy] = createSignal(false);
@@ -224,15 +281,21 @@ export default function ImportedResearchPackCard(props: Props) {
   };
   const reproduce = async (id: string, title: string) => {
     if (!props.onReproduce || reproducing()) return;
-    setReproducing(id); setError('');
-    try { await props.onReproduce(props.asset, id, title); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : '创建复现实验失败'); }
-    finally { setReproducing(''); }
+    setReproducing(id);
+    setReproductionNote(undefined);
+    try {
+      const result = await props.onReproduce(props.asset, id, title);
+      if (result) setReproductionNote({ id, ...result, failed: false });
+    } catch (reason) {
+      setReproductionNote({ id, message: reason instanceof Error ? reason.message : '请稍后重新检查复现条件。', failed: true });
+    } finally {
+      setReproducing('');
+    }
   };
 
   if (props.onOpen) return <article class="rounded-xl border border-[#2f3940] bg-[#11171b] p-4">
     <h3 class="text-sm font-semibold">{userFacingTitle(props.asset.title, '研究资料包')}</h3>
-    <p class="mt-2 text-xs">第 {generation()} 次交接 · {conflict().label}</p>
+    <p class="mt-2 text-xs">第 {generation()} 次交接 · {conflict().label} · 导入于 {formatTime(props.asset.imported_at)}</p>
     <p class="mt-2 line-clamp-2 text-xs">{String(props.asset.summary?.summary || props.asset.summary?.description || '研究资料包')}</p>
     <button type="button" class="mt-3 rounded-lg border border-[#30383e] px-3 py-2 text-xs" onClick={() => props.onOpen?.(props.asset)}>打开资料与交接</button>
   </article>;
@@ -324,7 +387,37 @@ export default function ImportedResearchPackCard(props: Props) {
         <Show when={experimentState() === 'loading'}><p role="status">正在读取来源实验…</p></Show>
         <Show when={experimentState() === 'error'}><p role="alert">来源实验暂时无法读取。 <button type="button" onClick={() => void loadExperiments()}>重试</button></p></Show>
         <Show when={experimentState() === 'ready' && !sourceExperiments().length}><p>资料包中没有可复现的实验。</p></Show>
-        <div class="research-scroll-content mt-3 space-y-2"><Show when={sourceExperiments().length}><For each={sourceExperiments()}>{(item) => <div class="flex items-center justify-between gap-3 rounded-lg border border-[#293238] bg-[#11171b] p-3"><div><div class="text-xs font-semibold text-[#bdc8d1]">{readableSourceLabel(item.title, '来源实验')}</div><div class="mt-1 text-[10px] text-[#71808a]">{researchStatusLabel(item.status)} · {researchStatusLabel(item.decision,'判断未说明')}</div></div><button class="rounded-md border border-[#c4a7ff]/30 px-2.5 py-1 text-xs text-[#d8c8ff] disabled:opacity-50" disabled={namedSite || !props.onReproduce || reproducing() === item.experiment_id} onClick={() => void reproduce(String(item.experiment_id), readableSourceLabel(item.title, '来源实验'))}>{reproducing() === item.experiment_id ? '处理中…' : '创建并尝试启动复现…'}</button></div>}</For></Show></div>
+        <div class="research-scroll-content mt-3 space-y-2">
+          <For each={sourceExperiments()}>{item => {
+            const id = String(item.experiment_id);
+            const title = readableSourceLabel(item.title, '来源实验');
+            return <div class="flex items-center justify-between gap-3 rounded-lg border border-[#293238] bg-[#11171b] p-3">
+              <div class="min-w-0 break-words">
+                <div class="text-xs font-semibold text-[#bdc8d1]">{title}</div>
+                <div class="mt-1 text-[11px] text-[#9faeb7]">
+                  来源实验{researchStatusLabel(item.status)}{item.decision ? ' · ' + researchStatusLabel(item.decision) : ''}
+                </div>
+                <Show when={typeof item.result_summary === 'string' && item.result_summary.trim()}>
+                  <p class="mt-1 line-clamp-2 text-xs">{item.result_summary}</p>
+                </Show>
+                <Show when={reproductionNote()?.id === id}>
+                  <div role="status" class="mt-1 text-xs" classList={{ 'text-[#ffc176]': reproductionNote()?.failed, 'text-[#8ed5ff]': !reproductionNote()?.failed }}>
+                    {reproductionNote()?.message}
+                  </div>
+                </Show>
+              </div>
+              <button type="button" class="shrink-0 rounded-md border border-[#c4a7ff]/30 px-2.5 py-1 text-xs text-[#d8c8ff] disabled:opacity-50"
+                disabled={namedSite || !props.onReproduce || Boolean(reproducing())} onClick={() => {
+                  const note = reproductionNote();
+                  if (note?.id === id && note.open) note.open();
+                  else void reproduce(id, title);
+                }}>
+                {reproducing() === id ? '检查中…' : reproductionNote()?.id === id && reproductionNote()?.open
+                  ? '查看复现实验' : '检查复现条件'}
+              </button>
+            </div>;
+          }}</For>
+        </div>
         <Show when={experimentState() === 'ready' && experimentCursor()}><button type="button" onClick={() => void loadExperiments()}>加载更多来源实验</button></Show>
       </details>
 

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>BenchThread · 汇流</title>
+  <rect x="24" y="24" width="976" height="976" rx="218" fill="#6648D9"/>
+  <g transform="translate(512 544) scale(.76)" fill="#F4EFFF">
+    <path id="strand" d="M-268-182Q-234-297-173-391C-94-529 94-529 173-391C233-288 271-170 255-72C241 22 171 103 86 119L84-87C83-231-131-325-268-182Z"/>
+    <use href="#strand" transform="rotate(120)"/>
+    <use href="#strand" transform="rotate(240)"/>
+  </g>
+</svg>

@@ -9,6 +9,7 @@ import { decodeSiteText, memberPreviewLabel } from '../api/sitePreview';
 import SitePdfPreview from './SitePdfPreview';
 import { noteResultSaved, openFileView, sameSiteObject, siteFileLabel } from '../api/computeFiles';
 import StructurePreview from './StructurePreview';
+import FilePageBar, { directoryParams, filePage, manifestPage } from './FilePageBar';
 import './SiteFiles.css';
 
 type Panel = {
@@ -57,10 +58,14 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
   const station = props.station;
   const client = fileSession(props.workspace, station, props.desktop);
   const [space, setSpace] = createSignal<Space>();
-  const [page, setPage] = createSignal<Page>();
+  const [page, setPage] = createSignal<Page & { offset?: number }>();
   const [bundle, setBundle] = createSignal<Receipt>();
+  const [memberOffset, setMemberOffset] = createSignal(0);
+  const members = createMemo(() => manifestPage(bundle()?.manifest.files || [], memberOffset()));
   const [requested, setRequested] = createSignal(props.stopped ? undefined : props.result);
-  const [folder, setFolder] = createSignal<{ path: string; items: Item[]; root_labels?: Record<string, string> }>();
+  const [folder, setFolder] = createSignal<ReturnType<typeof filePage<Item>> & {
+    path: string; root_labels?: Record<string, string>;
+  }>();
   const [review, setReview] = createSignal<Review>();
   const [preview, setPreview] = createSignal<{path: string; text: string; pdf?: Blob; sha256: string; ref: Entry['ref']}>();
   const [ticket, setTicket] = createSignal<Ticket>();
@@ -117,6 +122,7 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
     const view = await openFileView(client, requested());
     setSpace(view.space);
     setPage(view.page);
+    setMemberOffset(0);
     setBundle(view.bundle);
   }
   onMount(() => void run(async () => {
@@ -131,12 +137,14 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
     setNotice('');
     setSent(0);
   }
-  async function browse(path = '') {
-    const params = new URLSearchParams({ workspace_id: props.workspace, path });
+  async function browse(path = '', offset = 0, prefix = '') {
+    const params = directoryParams(path, offset, prefix);
+    params.set('workspace_id', props.workspace);
     const res = await fetch('/api/files?' + params, { signal: client.signal });
     if (!res.ok) throw Error('本机目录暂不可用，请重新选择');
     const data = await res.json();
-    setFolder({ ...data, items: data.items.filter((i: Item) => !i.name.startsWith('.')) });
+    const visible = data.items.filter((i: Item) => !i.name.startsWith('.'));
+    setFolder({ path, root_labels: data.root_labels, ...filePage<Item>(visible, offset, prefix, data.next_offset) });
     panel.scrollTop = 0;
   }
   const exceedsLimit = (choice: Review) => choice.action !== 'delete'
@@ -186,6 +194,7 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
     if (remove) {
       await prepare({ action: 'delete', ref: info.ref, source: info.name, label: info.name, size: info.size });
     } else if (info.ref.kind === 'artifact_bundle' && !bundle()) {
+      setMemberOffset(0);
       setBundle(info);
       panel.scrollTop = 0;
     } else {
@@ -295,7 +304,17 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
                   <button type="button" aria-label="刷新个人文件" class="bench-action" disabled={busy()}
                     onClick={() => start(refresh)}><StudioGlyph name="refresh" size={15}/>{error() && !page() ? '重新加载列表' : ''}</button>
                 </div>
-                <Show when={page() && !page()!.entries.length}><p class="sf-note">暂无个人文件</p></Show>
+                <Show when={page()}>{current =>
+                  <FilePageBar label="个人文件分页" busy={busy()} offset={current().offset ?? 0}
+                    next={current().next} count={current().entries.length} change={offset => start(async () => {
+                      const result = await client.list(offset);
+                      setPage({ ...result, offset });
+                      panel.scrollTop = 0;
+                    })}/>
+                }</Show>
+                <Show when={page() && !page()!.entries.length}>
+                  <p class="sf-note">{page()?.offset || page()?.next ? '本页没有可见文件' : '暂无个人文件'}</p>
+                </Show>
                 <For each={page()?.entries}>{entry =>
                   <div class="sf-row">
                     <div class="sf-name"><bdi title={entry.name}>{siteFileLabel(entry.name, entry.ref.kind)}</bdi>
@@ -314,13 +333,6 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
                     </Show>
                   </div>
                 }</For>
-                <Show when={page()?.next != null}>
-                  <button class="sf-quiet" disabled={busy()} onClick={() => start(async () => {
-                    const prior = page()!;
-                    const next = await client.list(prior.next!);
-                    setPage({ ...next, entries: prior.entries.concat(next.entries) });
-                  })}>加载更多</button>
-                </Show>
               </Show>
             }>{info => <>
               <div class="sf-line sf-tools"><button type="button" class="bench-action" disabled={busy()} onClick={() => {
@@ -335,17 +347,19 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
               }}>{requested() ? '全部文件' : '返回'}</button>
                 <strong title={info().name}>{siteFileLabel(info().name, info().ref.kind)}</strong><small>{info().count} 项</small>
               </div>
-              <For each={info().manifest.files}>{(file, index) =>
+              <FilePageBar label="文件清单分页" busy={busy()} offset={memberOffset()} next={members().next}
+                count={members().items.length} change={offset => { setMemberOffset(offset); panel.scrollTop = 0; }}/>
+              <For each={members().items}>{({ file, member }) =>
                 <div class="sf-row">
                   <div class="sf-name">{file.relative_path}
-                    <small>{size(file.size)}{info().copies?.[index()] === 'delivered' ? ' · 已保存过'
-                      : info().copies?.[index()] === 'interrupted' ? ' · 上次未完成' : ''}</small>
+                    <small>{size(file.size)}{info().copies?.[member] === 'delivered' ? ' · 已保存过'
+                      : info().copies?.[member] === 'interrupted' ? ' · 上次未完成' : ''}</small>
                   </div>
                   <Show when={previewLabel(file.relative_path, file.size)}>
-                    <button class="bench-action" disabled={busy()} onClick={() => start(() => showPreview(info(), index()))}>{previewLabel(file.relative_path, file.size)}</button>
+                    <button class="bench-action" disabled={busy()} onClick={() => start(() => showPreview(info(), member))}>{previewLabel(file.relative_path, file.size)}</button>
                   </Show>
                   <Show when={canSave()} fallback={<small>仅清单</small>}>
-                    <button class="bench-action" disabled={busy()} onClick={() => start(() => pick(info(), index()))}>{saveLabel}</button>
+                    <button class="bench-action" disabled={busy()} onClick={() => start(() => pick(info(), member))}>{saveLabel}</button>
                   </Show>
                 </div>
               }</For>
@@ -359,7 +373,12 @@ function SpaceBrowser(props: Pick<Panel, 'workspace' | 'desktop' | 'result' | 'e
               })}>上一级</button></Show>
               <strong>本机 · {namedRoot(local().path) || props.workspace}</strong>
             </div>
-            <Show when={!local().items.length}><p class="sf-note">这个目录里没有可选文件</p></Show>
+            <FilePageBar label="本机文件分页" busy={busy()} offset={local().offset} next={local().next}
+              count={local().items.length} prefix={local().prefix}
+              change={(offset, prefix) => start(() => browse(local().path, offset, prefix))}/>
+            <Show when={!local().items.length}><p class="sf-note">
+              {local().offset ? '本页没有可选文件' : local().prefix ? '没有匹配的文件或目录' : '这个目录里没有可选文件'}
+            </p></Show>
             <For each={local().items}>{item =>
               <button class="sf-row sf-pick" disabled={busy()} onClick={() => start(() => item.type === 'directory'
                 ? browse(item.path) : prepare({ action: 'upload', file: item.path, label: item.name.normalize('NFC'),

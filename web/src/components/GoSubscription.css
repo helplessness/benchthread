@@ -1,0 +1,6 @@
+.go-summary, .go-pending { overflow-wrap: anywhere; }
+.go-summary { font-size: 13px; line-height: 1.6; margin-block: 10px 14px; }
+.go-summary p { margin-block: 4px; }
+.go-pending { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-block:12px; font-size:13px; }
+.go-pending p { flex-basis:100%; }
+.go-pending button { min-height: 44px; }

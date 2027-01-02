@@ -42,11 +42,15 @@ import { readSideChatSelection, saveSideChatSelection, sideChatDraftKey } from '
 import { activeRuntimeNotices, sessionWorkspaceId, taskRuntimeSessionOutcomeBadge, type RuntimeNotice } from './utils/sessionRuntimeNotices';
 import { workspaceDisplayLabel } from './utils/sessionWorkspaces';
 import { reviewDecisions } from './api/humanReview';
+import { getChatRuntimeStatus, hasActiveChatSocket } from './api/chat';
+import { actionNotices } from './utils/actionNotices';
+import type { FindingSummary } from './api/sessions';
 import type { StructureRequest } from './components/StructureWorkspace';
 import { sessionStore, toVisibleAgentName } from './stores/session';
 import type { SearchHit } from './api/globalSearch';
-import { bootstrapSession, getPendingReviewNotices, getSession, getSessions, getSymphonyLocalIssues, getTeamCatalog, listScheduledNotifications, listWorkflowRuns, type AuthUser, type ReviewNoticeItem, type KanbanCard, type MCPServerStatus, type SymphonyLocalIssue, type WorkflowRun } from './api/client';
-import { getTeamCatalogEntryByAgentName, hydrateTeamCatalog, isFixedTeamBootstrapAgent, usesFixedScheduler } from './utils/teamRegistry';
+import { getPendingReviewNotices, getSession, getSessions, getSymphonyLocalIssues, getTeamCatalog, listScheduledNotifications, listWorkflowRuns, type AuthUser, type ReviewNoticeItem, type KanbanCard, type MCPServerStatus, type SymphonyLocalIssue, type WorkflowRun } from './api/client';
+import { agentDisplayLabel } from './components/composer/executionLabels';
+import { hydrateTeamCatalog, usesFixedScheduler } from './utils/teamRegistry';
 import { dismissDetailsOnOutsideClick } from './utils/dismissDetails';
 import { installButtonFeedback } from './utils/buttonFeedback';
 import TaskLifecycleStrip from './components/TaskLifecycleStrip';
@@ -71,6 +75,7 @@ const SessionList = lazy(() => import('./components/SessionList'));
 const AsyncCompletionNotifications = lazy(() => import('./components/AsyncCompletionNotifications'));
 const CommandPalette = lazy(() => import('./components/CommandPalette'));
 const FileBrowser = lazy(() => import('./components/FileBrowser'));
+const ChangesWorkspace = lazy(() => import('./components/changes/ChangesWorkspace'));
 const CollaborationPanel = lazy(() => import('./components/CollaborationPanel'));
 const SideChatWorkspace = lazy(() => import('./components/SideChatWorkspace'));
 const SymphonyWorkspace = lazy(() => import('./components/SymphonyWorkspace'));
@@ -105,11 +110,11 @@ type AppProps = {
   user: AuthUser;
   accountMenu: JSX.Element;
   openSettings?: (section?: SettingsSection) => void;
-  SettingsWindow?: Component<{workspaceId?: string}>;
+  SettingsWindow?: Component<{workspaceId?: string; onOpenTasks?:()=>void}>;
 };
 
 export default function App(props: AppProps) {
-  const { surface, connectBrowserTabs } = useClientPlatform();
+  const { surface, connectBrowserTabs, MobileSettings } = useClientPlatform();
   const isDesktop = surface === 'desktop';
   onMount(() => onCleanup(installButtonFeedback()));
   const StudioShell = props.Shell;
@@ -145,9 +150,9 @@ export default function App(props: AppProps) {
   const [inspectorCloseRequest, setInspectorCloseRequest] = createSignal(0);
   const [inspectorVisible, setInspectorVisible] = createSignal(true);
   const [citationRequest, setCitationRequest] = createSignal<{ ref: CitationRef; key: number; scope: string }>();
-  const [answerToSave, setAnswerToSave] = createSignal<{text:string; ids:string[]; workspace:string}>();
+  const [answerToSave, setAnswerToSave] = createSignal<{text:string; ids:string[]; workspace:string; sideSessionId?:string}>();
   let citationTrigger: HTMLElement | null = null;
-  const previewView = (path: string, source?: import('./api/sitePreview').SiteFileSource): CompanionView =>
+  const previewView = (path: string, source?: import('./api/sitePreview').SiteFileSource | {sideSessionId: string}): CompanionView =>
     `preview:${encodeURIComponent(path)}${source ? '#' + encodeURIComponent(JSON.stringify(source)) : ''}`;
   const paperPreviewView = (id: string, title: string): CompanionView => `paper:${encodeURIComponent(JSON.stringify({id,title}))}`;
   const isPreviewView = (view: CompanionView) => view.startsWith('preview:');
@@ -156,7 +161,7 @@ export default function App(props: AppProps) {
   const companionPage = (view: CompanionView) => view.slice('page:'.length) as StudioPage;
   const previewPath = (view: CompanionView) => isPreviewView(view) ? decodeURIComponent(view.slice('preview:'.length).split('#')[0]) : '';
   const previewSource = (view: CompanionView) => {
-    if (!namedSite || !view.includes('#')) return;
+    if (!view.includes('#')) return;
     try { return JSON.parse(decodeURIComponent(view.split('#')[1])); } catch { return; }
   };
   const previewPaper = (view: CompanionView): {id:string;title:string} => {
@@ -173,7 +178,7 @@ export default function App(props: AppProps) {
       return title && title !== '侧边聊天' ? title : `侧聊 ${Math.max(1, sideChats().findIndex(item=>item.session_id===view.slice(9)) + 1)}`;
     }
     if (view === 'assets') return '文件';
-    if (view === 'changes') return '任务改动';
+    if (view === 'changes') return '改动审阅';
     if (view === 'structure') return '三维结构';
     if (view === 'evidence') return '来源证据';
     if (isPageView(view)) return studioPages.find(item => item.id === companionPage(view))?.label || '功能';
@@ -360,8 +365,18 @@ export default function App(props: AppProps) {
   const [workflowAlertRuns, setWorkflowAlertRuns] = createSignal<WorkflowRun[] | null>(null);
   const [reviewAlerts, setReviewAlerts] = createSignal<ReviewNoticeItem[] | null>(null);
   const [resolvedReviews, setResolvedReviews] = createSignal(new Set<string>());
+  const [findingAlerts, setFindingAlerts] = createSignal<FindingSummary>();
+  const [incompleteAlerts, setIncompleteAlerts] = createSignal(false);
+  const [offline, setOffline] = createSignal(!navigator.onLine);
+  onMount(() => {
+    const update = () => setOffline(!navigator.onLine);
+    window.addEventListener('offline', update);
+    window.addEventListener('online', update);
+    onCleanup(() => { window.removeEventListener('offline', update); window.removeEventListener('online', update); });
+  });
+  const reviewKey = (workdir:string | undefined, id:string) => JSON.stringify([workdir || '', id]);
   const stillPending = (notice: RuntimeNotice) => notice.page !== 'review'
-    || !resolvedReviews().has(notice.reviewId || notice.externalId);
+    || !resolvedReviews().has(reviewKey(notice.workspaceId, notice.reviewId || notice.externalId));
   const [asyncIssueAlerts, setAsyncIssueAlerts] = createSignal<SymphonyLocalIssue[] | null>(null);
   const [alertScope, setAlertScope] = createSignal('');
   const [restoredPanelKey, setRestoredPanelKey] = createSignal('');
@@ -430,7 +445,7 @@ export default function App(props: AppProps) {
   let workspaceInitGeneration = 0;
   let workspaceInitAbort: AbortController | null = null;
   const currentUser = () => props.user;
-  const [reviewRequest,setReviewRequest] = createSignal<{reviewId?:string;reviewIdentifier?:string}>();
+  const [reviewRequest,setReviewRequest] = createSignal<{pendingOnly?:boolean;reviewId?:string;reviewIdentifier?:string;sideSessionId?:string;parentId?:string}>();
   const [workflowRequest,setWorkflowRequest] = createSignal<{sessionId?:string;runId?:string;templateKey?:string;draftId?:string}>();
   const [proteinRunRequest, setProteinRunRequest] = createSignal<{runId: string; key: number}>();
   const [searchMessageFocus, setSearchMessageFocus] = createSignal<{sessionId: string; messageId?: string; key: number}>();
@@ -531,6 +546,7 @@ export default function App(props: AppProps) {
     if (teamsResult.status === 'fulfilled') {
       hydrateTeamCatalog(teamsResult.value);
     } else {
+      hydrateTeamCatalog([]);
       console.error('Failed to load team catalog:', teamsResult.reason);
     }
   };
@@ -619,13 +635,10 @@ export default function App(props: AppProps) {
       // Restore the current session's messages
       const currentSession = sessions.find(s => s.session_id === currentSessionId);
       if (currentSession) {
-        if (getTeamCatalogEntryByAgentName(currentSession.agent_name || '')?.key === 'protein') {
-          // 启动页默认回到 build，避免每次打开页面都自动恢复 protein 团队与子 agent。
-          sessionStore.setSelectedAgentName('build');
-          sessionStore.setSelectedSchedulerMode(getEffectiveSchedulerMode('build', 'supervisor'));
-          await runStage('正在加载工作区能力…', 15_000, loadStatus);
-          return;
-        }
+        // Opening history is read-only. Start workers on an explicit action, not on app startup.
+        await runStage('正在加载工作区能力…', 15_000, loadStatus);
+        if (generation !== workspaceInitGeneration || controller.signal.aborted ||
+            currentSessionId !== sessionStore.currentSessionId()) return;
         sessionStore.setMessages(currentSession.messages);
         const restoredAgentName = currentSession.agent_name || '';
         const visibleRestoredAgentName = toVisibleAgentName(restoredAgentName);
@@ -635,24 +648,7 @@ export default function App(props: AppProps) {
         sessionStore.setSelectedSchedulerMode(
           getEffectiveSchedulerMode(visibleRestoredAgentName || restoredAgentName, currentSession.scheduler_mode)
         );
-        if (restoredAgentName && isFixedTeamBootstrapAgent(restoredAgentName)
-            && (currentSession.metadata?.harness?.runtime_id || 'tcode-native') === 'tcode-native') {
-          void (async () => {
-            try {
-              const resp = await bootstrapSession(restoredAgentName, currentSession.session_id);
-              if (disposed) return;
-              sessionStore.updateSessionAgent(
-                currentSession.session_id,
-                resp.agent_name || restoredAgentName,
-              );
-              sessionStore.refreshSubagents();
-            } catch (e) {
-              if (disposed) return;
-              console.error('Failed to bootstrap fixed team on app restore:', e);
-              sessionStore.setStatus('固定团队初始化失败');
-            }
-          })();
-        }
+        return;
       } else {
         // Current session not found, switch to first available
         if (sessions.length > 0) {
@@ -828,11 +824,11 @@ export default function App(props: AppProps) {
   };
   const prefillComposer = async (text: string, prepare?: () => void, append = false) => {
     const currentKey = () => composerKey(sessionStore.currentSessionId());
-    const key = currentKey();
+    const key = currentKey(), workspace = currentWorkspaceId();
     const addition = text.trim();
     if (addition && composerDrafts.get(key).text && !append) {
       if (!await confirmAction('输入框里已有未发送的文字。把这段请求追加到草稿末尾吗？不会自动发送。', { title: '保留现有草稿', confirmLabel: '追加到草稿' })) return;
-      if (currentKey() !== key) return;
+      if (currentKey() !== key || currentWorkspaceId() !== workspace) return;
     }
     navigate('console');
     prepare?.();
@@ -853,7 +849,7 @@ export default function App(props: AppProps) {
       if (req?.path) {
         // Reuse the same file tab for the upload chip and its workspace listing.
         const path = req.siteFile ? req.path : normalizeInlineFilePath(req.path, isDesktop);
-        openCompanion(previewView(path, req.siteFile));
+        openCompanion(previewView(path, req.sideSessionId ? {sideSessionId: req.sideSessionId} : req.siteFile));
         setMainSection('console');
       }
     },
@@ -875,6 +871,13 @@ export default function App(props: AppProps) {
         }).catch(() => showFeedback('请从本站项目列表打开新会话。'));
       },
       'tcode-open-goal-result': event => focusJob((event as CustomEvent).detail),
+      'tcode-open-goal-jobs': event => {
+        const scope = (event as CustomEvent).detail;
+        if (!pageAvailable('jobs') || !scope || scope.sessionId !== sessionStore.currentSessionId() ||
+            scope.workspaceId !== currentWorkspaceId()) return;
+        clearJobFocus();
+        navigate('jobs');
+      },
       'tcode-open-research-center': () => navigate('research'),
       [excerptEvent]: event => {
         const source = (event as CustomEvent<ExcerptPreview>).detail;
@@ -884,6 +887,12 @@ export default function App(props: AppProps) {
       },
       'tcode-open-research-session': openResearchSession,
       'tcode-continue-research': openResearchSession,
+      'tcode-open-finding-follow-up': event => {
+        const {session, reviewId} = (event as CustomEvent).detail || {};
+        if (session !== sessionStore.currentSessionId() || !places.project()) return;
+        if (!reviewId) { places.openFollowUp(''); showConversation(); return; }
+        places.openFollowUp(reviewId); setMergedMainActive(true);
+      },
       hashchange: () => { if (window.location.hash.startsWith('#/')) navigate(studioPageFromHash(window.location.hash)); },
       'tcode-open-team-workspace': () => {navigate('subagents');setCollaborationTab('office');},
       'tcode-preview-library-file': event => {
@@ -917,14 +926,14 @@ export default function App(props: AppProps) {
         if (!pageAvailable('sidechat')) return;
         const detail = (event as CustomEvent).detail || {};
         const parent = String(detail.parentSessionId || '');
-        if (parent && sessionStore.sessions().some(s=>s.session_id===parent)) sessionStore.switchSession(parent);
+        if (detail.pending) return;
+        if (parent && parent !== sessionStore.currentSessionId() && sessionStore.sessions().some(s=>s.session_id===parent)) {
+          sessionStore.switchSession(parent);
+        }
         if (detail.discussion) {
           setActiveDiscussionSessionId(String(detail.sessionId || '')); setDiscussionOpen(true);
           navigate('subagents'); setCollaborationTab('discussion'); return;
         }
-        // The main composer creates its own tab; do not create a second one
-        // while its request is pending.
-        if (detail.pending) { setInspectorRequest(value=>value+1); return; }
         if (detail.sessionId) {
           saveSideChatSelection(parent || sessionStore.currentSessionId() || '', String(detail.sessionId));
           openCompanion(`sidechat:${String(detail.sessionId)}`);
@@ -940,8 +949,18 @@ export default function App(props: AppProps) {
       },
       'tcode-use-research-pack-in-chat': event => {
         const detail = (event as CustomEvent).detail || {};
-        void prefillComposer(`请基于导入研究资料「${detail.title || '导入研究资料'}」继续研究：`, () => {
-          window.dispatchEvent(new CustomEvent('tcode-set-research-context', {detail}));
+        const asset_id = String(detail.assetId || '').trim();
+        const title = String(detail.title || '').trim() || '导入研究资料';
+        const workspace = currentWorkspaceId();
+        if (!asset_id || !workspace || workspace !== detail.workspaceId) return;
+        void prefillComposer(`请先查阅所选研究资料「${title}」。`, () => {
+          const key = composerKey(sessionStore.currentSessionId());
+          const saved = currentSession()?.metadata?.research_context?.assets;
+          const current = composerDrafts.selectedResearch(key, workspace, saved);
+          const selected = { asset_id, title, pack_id: detail.packId, imported_at: detail.importedAt };
+          composerDrafts.update(key, { researchSelection: {
+            workspace, assets: [selected, ...current.filter(item => item.asset_id !== asset_id)].slice(0, 3),
+          } });
         });
       },
       'tcode-open-hypothesis-map': async event => {
@@ -981,8 +1000,6 @@ export default function App(props: AppProps) {
       'tcode-use-wiki-in-chat': event => {
         const detail = (event as CustomEvent).detail || {};
         void prefillComposer(detail.text || '', () => {
-          sessionStore.setSelectedAgentName('paper_auto');
-          sessionStore.setSelectedSchedulerMode(getEffectiveSchedulerMode('paper_auto','supervisor'));
           window.dispatchEvent(new CustomEvent('tcode-set-wiki-context',{detail}));
         });
       },
@@ -994,7 +1011,7 @@ export default function App(props: AppProps) {
         const detail = (event as CustomEvent<ResearchFocus>).detail || {};
         if (detail.workspace && detail.workspace !== currentWorkspaceId()) return;
         if (typeof detail.saveText==='string') {
-          setAnswerToSave({text:detail.saveText, ids:detail.answerIds || [], workspace:currentWorkspaceId() || ''});
+          setAnswerToSave({text:detail.saveText, ids:detail.answerIds || [], workspace:currentWorkspaceId() || '', sideSessionId:detail.sideSessionId});
           return;
         }
         setWikiFocus({...detail, workspace:currentWorkspaceId() || ''});
@@ -1086,6 +1103,7 @@ export default function App(props: AppProps) {
     ...(researchNavigation()?.continuation || researchSessionTab() === 'continuation' ? [{id: 'continuation', label: '持续研究'}] : []),
   ] : []);
   const currentWorkspaceId = createMemo(() => sessionWorkspaceId(currentSession()));
+  createEffect(on(identity, () => setFindingAlerts(undefined), {defer:true}));
   createEffect(on(() => `${identity()}:${currentWorkspaceId()}`, () => {
     setWebTaskBoard(false);
     setShowCommandPalette(false); setSearchRecordFocus(); setProteinRunRequest(); setSearchMessageFocus(); setSearchSkill('');
@@ -1094,6 +1112,7 @@ export default function App(props: AppProps) {
     const workspace = currentWorkspaceId();
     setWorkflowAlertRuns(null); setReviewAlerts(null); setAsyncIssueAlerts(null);
     setResolvedReviews(new Set<string>());
+    setIncompleteAlerts(false);
     setAlertScope(`${identity()}:${workspace}`);
     if (!currentUser() || !workspace) return;
     const alerts = namedSite ? new AbortController() : undefined;
@@ -1104,7 +1123,9 @@ export default function App(props: AppProps) {
     const onDecision = (event: Event) => {
       const review = (event as CustomEvent<ReviewNoticeItem>).detail;
       decisionRevision++;
-      setResolvedReviews(prev => new Set([...prev, review.id, review.identifier || review.id]));
+      const scope = review.review_data?.workspace_id || sessionWorkspaceId(sessionStore.sessions().find(s =>
+        s.session_id === review.review_data?.session_id || s.session_id === review.review_data?.parent_session_id));
+      setResolvedReviews(prev => new Set([...prev, reviewKey(scope, review.id), reviewKey(scope, review.identifier || review.id)]));
     };
     reviewDecisions.addEventListener('resolved', onDecision);
     onCleanup(() => reviewDecisions.removeEventListener('resolved', onDecision));
@@ -1119,6 +1140,8 @@ export default function App(props: AppProps) {
           getSymphonyLocalIssues(500, '', { workspaceId: workspace, activity: namedSite, signal: alerts?.signal }),
         ]);
         if (disposed) return;
+        setIncompleteAlerts(results[0].status === 'rejected' || results[1].status === 'rejected' ||
+          (results[1].status === 'fulfilled' && 'total' in results[1].value && results[1].value.total > results[1].value.reviews.length));
         if (results[0].status === 'fulfilled') setWorkflowAlertRuns(results[0].value.runs);
         if (results[1].status === 'fulfilled') {
           setReviewAlerts(results[1].value.reviews);
@@ -1127,6 +1150,8 @@ export default function App(props: AppProps) {
         if (results[2].status === 'fulfilled') setAsyncIssueAlerts(results[2].value.issues);
       } finally { loading = false; }
     };
+    reviewDecisions.addEventListener('stale', refresh);
+    onCleanup(() => reviewDecisions.removeEventListener('stale', refresh));
     void refresh();
     const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 10000);
     onCleanup(() => { disposed = true; window.clearInterval(timer); });
@@ -1159,16 +1184,59 @@ export default function App(props: AppProps) {
     const otherSessions = sessionStore.sessions().filter(s => sessionWorkspaceId(s) !== workspace);
     const reviews = alertScope() === `${identity()}:${workspace}` ? reviewAlerts() : null;
     return [...runtimeNotices(), ...activeRuntimeNotices(otherSessions, '', null, reviews)]
-      .filter(n => n.kind === 'review' && (n.reviewId || n.externalId) && stillPending(n));
+      .filter(n => n.kind === 'review' && stillPending(n));
   });
-  const openRuntimeNotice = (notice: RuntimeNotice) => {
-    if (notice.sessionId && notice.sessionId !== sessionStore.currentSessionId()) {
-      void navigation.open(notice.sessionId);
+  const actions = createMemo(() => actionNotices(sessionStore.sessions(), sidebarReviews(), findingAlerts()?.requests || [],
+    sessionStore.getSessionRuntimeState, id => sessionStore.currentSessionId() === id || hasActiveChatSocket(id),
+    sessionStore.questionHistory()));
+  const bellNotices = createMemo(() => [
+    ...actions().map(n => ({...n, workspaceLabel: workspaceLabel(n.workspaceId!)})),
+    ...runtimeNotices().filter(n => n.kind !== 'review').map(n => ({...n, workspaceId:currentWorkspaceId()})),
+  ]);
+  const openRuntimeNotice = async (notice: RuntimeNotice) => {
+    const id = notice.sessionId, owner = identity();
+    const current = () => !disposed && owner === identity() && sessionStore.currentSessionId() === id;
+    try {
+      if (id) {
+        const expected = sessionStore.sessions().find(s => s.session_id === id);
+        if (!expected || notice.workspaceId && sessionWorkspaceId(expected) !== notice.workspaceId) {
+          throw new Error('此事项已不在当前工作区，请刷新后重试。');
+        }
+        if (!await navigation.open(id, {expected}) || !current()) return;
+      }
+      if (notice.finding) {
+        if (!current() || researchLink(currentSession()) !== notice.finding.research_id) return;
+        places.openFollowUp(notice.finding.review_id); setMergedMainActive(true); return;
+      }
+      if (notice.action === 'permission' || notice.action === 'question') {
+        const status = await getChatRuntimeStatus(id);
+        if (!current()) return;
+        const valid = notice.action === 'permission' ? status?.pending_permission_id === notice.externalId
+          && sessionStore.getSessionRuntimeState(id).permissionRequest?.request_id === notice.externalId
+          : [status?.question_request, ...(status?.question_requests || [])].some(q => q?.request_id === notice.externalId);
+        if (!status || !valid) {
+          window.dispatchEvent(new Event('tcode-finding-review-changed'));
+          throw new Error(status ? '该请求已处理或发生变化，请核对最新待办。' : '暂时无法核实该请求，请稍后重试。');
+        }
+        setResearchSessionTab('task'); setMergedMainActive(true);
+        requestAnimationFrame(() => {
+          if (!current()) return;
+          const question = notice.action === 'question';
+          const target = document.querySelector('.studio-chat ' + (question ? '.question-pager' : '.permission-request'));
+          if (question) target?.dispatchEvent(new CustomEvent('tcode-focus-question', {detail:notice.externalId}));
+          target?.scrollIntoView({block:'nearest'});
+        });
+        return;
+      }
+    } catch (error) {
+      if (!disposed && owner === identity()) void showFeedback(error instanceof Error ? error.message : '无法确认待办，请刷新后重试。');
+      return;
     }
     if (notice.page === 'workflow' || notice.page === 'runtime-workflow') {
       setWorkflowRequest({ sessionId: notice.sessionId, runId: notice.externalId });
     } else if (notice.page === 'review') {
-      setReviewRequest({ reviewId: notice.reviewId, reviewIdentifier: notice.externalId });
+      setReviewRequest({ pendingOnly:true, reviewId: notice.reviewId,
+        reviewIdentifier: notice.externalId !== notice.reviewId ? notice.externalId : undefined });
     }
     navigate(notice.page);
   };
@@ -1197,7 +1265,7 @@ export default function App(props: AppProps) {
       return firstLine.slice(0, 78);
     }
     if (session?.workdir_name) return workspaceLabel(currentWorkspaceId());
-    return '欢迎来到 Tcode 编排工作台';
+    return '欢迎使用 BenchThread';
   });
   const currentGoalLabel = createMemo(() => {
     const session = currentSession();
@@ -1269,13 +1337,7 @@ export default function App(props: AppProps) {
   const currentAgentLabel = createMemo(() => {
     const agentName = currentSession()?.agent_name || sessionStore.selectedAgentName();
     const visibleName = toVisibleAgentName(agentName) || agentName || 'build';
-    const labels: Record<string, string> = {
-      build: '构建模式',
-      manager: '团队编排',
-      paper_auto: '文献自动协作',
-      protein_orchestrator: '蛋白设计团队',
-    };
-    return labels[visibleName] || visibleName;
+    return agentDisplayLabel(visibleName);
   });
   const currentSessionIsArchived = createMemo(() => Boolean(currentSession()?.is_archived));
   const openConsole = () => {
@@ -1288,7 +1350,7 @@ export default function App(props: AppProps) {
   const openSessionLauncher = () => setSessionLauncherRequest(previous=>previous+1);
   const commandItems = createMemo(() => [
     ...studioPages.filter(page => pageAvailable(page.id)).map(item => ({id:`page:${item.id}`,label:`打开${item.label}`,detail:item.group,run:()=>navigate(item.id)})),
-    ...availableSettingsSections(isDesktop || Boolean(currentUser()?.password_mode), Boolean(currentWorkspaceId()))
+    ...availableSettingsSections(isDesktop || Boolean(currentUser()?.password_mode), Boolean(currentWorkspaceId()), Boolean(MobileSettings && !namedSite))
       .map(({id, label, detail, group}) => ({
         id: `settings:${id}`, label: `设置：${label}`, detail, keywords: `settings ${id} ${group}`, run: () => navigate('settings', id),
       })),
@@ -1306,7 +1368,7 @@ export default function App(props: AppProps) {
     {id:'branch',label:'起草实验分支请求',detail:'填入聊天草稿，不会立即创建分支',keywords:'创建实验分支 branch compare',run:()=>void prefillComposer('请从当前任务创建一个实验分支，保留原始输入，使用独立输出目录和运行记录，并先询问需要修改的参数。')},
   ]);
   let searchNavigationVersion = 0;
-  const openSearchHit = async (hit: SearchHit) => {
+  const openSearchHit = async (hit: SearchHit, referenceWorkspace?:string) => {
     const version = ++searchNavigationVersion, revision = navigation.revision();
     const scope = `${identity()}:${currentWorkspaceId()}`;
     try {
@@ -1314,6 +1376,12 @@ export default function App(props: AppProps) {
         const detail = await getSession(hit.sessionId || hit.id, {bustCache: true});
         if (!detail || version !== searchNavigationVersion || scope !== `${identity()}:${currentWorkspaceId()}`) return;
         if (navigation.revision() !== revision) return;
+        if (referenceWorkspace && (detail.is_archived || detail.parent_id ||
+          (detail.workspace_id || detail.workdir_name) !== referenceWorkspace ||
+          (hit.kind==='message' && !detail.messages.some(message=>message.id===hit.id)))) {
+          await showFeedback('来源已变化，请重新搜索引用');
+          return;
+        }
         navigation.invalidate();
         sessionStore.upsertSession(sessionFromDetail(detail));
         sessionStore.switchSession(detail.session_id);
@@ -1355,11 +1423,14 @@ export default function App(props: AppProps) {
         }>
         <StudioShell pluginNavigation={<For each={pluginPanels()}>{panel => <button aria-label={panel.title} onClick={() => openCompanion(panelView(panel))}><StudioGlyph name="plugins" size={16}/>{panel.title}</button>}</For>} page={mainSection()} onNavigate={navigate}
           onOpenTaskBoard={!isDesktop && namedSite && !installedOwner && pageAvailable('jobs') ? () => setWebTaskBoard(true) : undefined}
+          onPhoneTasks={!isDesktop && !installedOwner && pageAvailable('jobs') ? () => setWebTaskBoard(true) : undefined}
           mergedMainActive={mergedMainActive()} onMergedChange={setWorkspaceMerged} splitRequest={splitRequest()}
-          identity={`${currentUser()?.user_id}:${currentUser()?.tenant_id}`}
+          identity={siteScope() || identity()}
           workspace={currentWorkspaceId()} workspaceLabel={workspaceLabel(currentWorkspaceId())} sessionTitle={currentSessionTitle()} status={currentStatusLabel()}
-          notices={runtimeNotices()} onNoticeSelect={openRuntimeNotice}
-          completionNotices={(onCount, close, isOpen) => <Suspense><AsyncCompletionNotifications onCount={onCount} onOpen={close} isOpen={isOpen()}/></Suspense>}
+          notices={bellNotices()} onNoticeSelect={openRuntimeNotice}
+          noticesIncomplete={offline() || incompleteAlerts() || findingAlerts()?.complete === false}
+          completionNotices={(onCount, close, isOpen, research) => <Suspense><AsyncCompletionNotifications onCount={onCount} onOpen={close}
+            isOpen={isOpen()} research={research} workspaceId={currentWorkspaceId()}/></Suspense>}
           noticeCounts={noticeCounts()}
           contextTabs={researchContextTabs()}
           activeContextTab={researchSessionTab()}
@@ -1432,7 +1503,9 @@ export default function App(props: AppProps) {
           actions={props.accountMenu}
           sidebar={<Suspense fallback={<LazyPanelFallback label="正在加载会话列表..." />}>
             <SessionList embedded forgetWorkspace={forgetWorkspace} navigation={navigation} stationCommand={stationCommand?.()} onSelect={() => setSidebarCloseRequest(value => value + 1)} width={280} workspaceLabel={workspaceLabel} workdirs={workdirs} refreshDirectory={refreshDirectory} openCreateRequest={sessionLauncherRequest()}
-              reviewNotices={sidebarReviews()} onOpenReview={openRuntimeNotice}
+              reviewNotices={actions().filter(n => n.kind === 'review' && n.action !== 'question' && n.action !== 'permission')}
+              onOpenReview={openRuntimeNotice} onFindings={snapshot => setFindingAlerts(last => snapshot ||
+                {requests:last?.requests || [], complete:false})}
               onOpenInteraction={(id, kind) => {
                 setResearchSessionTab('task');
                 setMergedMainActive(true);
@@ -1493,10 +1566,24 @@ export default function App(props: AppProps) {
                 navigate('console');window.dispatchEvent(new CustomEvent('tcode-focus-composer'));
               }}/></Suspense></div>
             <WorkspaceSlot active={companionView()==='assets'}><Suspense fallback={<LazyPanelFallback/>}><FileBrowser identityScope={identity()} mode="files" workdir={currentSession()?.workdir} workspaceId={currentWorkspaceId()} workspaceLabel={workspaceLabel(currentWorkspaceId())} onOpenDetail={path=>sessionStore.requestFilePreview(path)}/></Suspense></WorkspaceSlot>
-            <WorkspaceSlot active={companionView()==='changes'}><Suspense fallback={<LazyPanelFallback/>}><FileBrowser identityScope={identity()} mode="changes" workdir={currentSession()?.workdir} workspaceId={currentWorkspaceId()} onPreview={path=>sessionStore.requestFilePreview(path)} onQuote={text=>{const key=composerKey(sessionStore.currentSessionId());composerDrafts.update(key,{text:[composerDrafts.get(key).text,text].filter(Boolean).join('\n\n')});navigate('console');window.dispatchEvent(new CustomEvent('tcode-focus-composer'));}}/></Suspense></WorkspaceSlot>
+            <WorkspaceSlot active={companionView()==='changes'}><Suspense fallback={<LazyPanelFallback/>}>
+              <ChangesWorkspace identity={companionStorageKey()} workspaceId={currentWorkspaceId()}
+                sessionId={sessionStore.currentSessionId() || ''} isolated={!!currentSession()?.metadata?.agent_workspace?.isolated}
+                active={inspectorVisible() && companionView()==='changes' && !(workspaceMerged() && mergedMainActive())}
+                onPreview={path=>sessionStore.requestFilePreview(path)} onQuote={text=>{
+                  const key=composerKey(sessionStore.currentSessionId());
+                  composerDrafts.update(key,{text:[composerDrafts.get(key).text,text].filter(Boolean).join('\n\n')});
+                  navigate('console');
+                  if (workspaceMerged()) setMergedMainActive(true);
+                  window.dispatchEvent(new CustomEvent('tcode-focus-composer'));
+                }}/>
+            </Suspense></WorkspaceSlot>
             <WorkspaceSlot active={companionView()==='evidence'}><Suspense fallback={<LazyPanelFallback label="正在加载来源证据…"/>}><EvidencePanel active={companionView()==='evidence'} reading={places.reading()} request={citationRequest()?.scope === places.key() ? citationRequest() : undefined} workspaceId={currentWorkspaceId()} sessionId={sessionStore.currentSessionId() || ''} onClose={closeCitation}/></Suspense></WorkspaceSlot>
             <For each={companionTabs().filter(isPreviewView)}>{tab =>
-              <WorkspaceSlot active={companionView()===tab}><Suspense fallback={<LazyPanelFallback label="正在加载文件预览…"/>}><FilePreviewPanel reading={places.reading()} path={previewPath(tab)} siteFile={previewSource(tab)} workdir={currentSession()?.workdir} workspaceId={currentWorkspaceId()}/></Suspense></WorkspaceSlot>
+              <WorkspaceSlot active={companionView()===tab}><Suspense fallback={<LazyPanelFallback label="正在加载文件预览…"/>}>
+                <FilePreviewPanel reading={places.reading()} path={previewPath(tab)} siteFile={namedSite ? previewSource(tab) : undefined}
+                  sideSessionId={previewSource(tab)?.sideSessionId} workdir={currentSession()?.workdir} workspaceId={currentWorkspaceId()}/>
+              </Suspense></WorkspaceSlot>
             }</For>
             <For each={companionTabs().filter(isPaperPreviewView)}>{tab => {
               const paper=()=>previewPaper(tab);
@@ -1518,7 +1605,17 @@ export default function App(props: AppProps) {
                 <WorkspaceSlot active={companionView()===tab && page()==='kanban'}><Suspense fallback={<LazyPanelFallback/>}><KanbanWorkspace onOpenHumanReview={openKanbanHumanReview}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='scheduled'}><Suspense fallback={<LazyPanelFallback/>}><ScheduledTasksWorkspace currentUser={currentUser()!} sourceSessionId={sessionStore.currentSessionId() || undefined} workspaceId={currentWorkspaceId() || undefined} workdir={currentSession()?.workdir} focusRequest={searchRecordFocus()?.kind==='scheduled'?searchRecordFocus():undefined}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='protein-runs'}><Suspense fallback={<LazyPanelFallback/>}><ProteinRunsWorkspace workspaceId={currentWorkspaceId() || undefined} active={companionView()===tab} focusRequest={proteinRunRequest()}/></Suspense></WorkspaceSlot>
-                <WorkspaceSlot active={companionView()===tab && page()==='research'}><Suspense fallback={<LazyPanelFallback/>}><ResearchWorkspace workspaceId={currentWorkspaceId() || undefined} active={companionView()===tab} focusRequest={searchRecordFocus()?.kind==='research'?searchRecordFocus():undefined}/></Suspense></WorkspaceSlot>
+                <WorkspaceSlot active={companionView()===tab && page()==='research'}><Suspense fallback={<LazyPanelFallback/>}><ResearchWorkspace workspaceId={currentWorkspaceId() || undefined} active={companionView()===tab}
+                  onShowExperiments={id => {
+                    places.reading().focusExperiment = id;
+                    navigate('console');
+                    if (researchSessionTab() === 'experiments') {
+                      window.dispatchEvent(new CustomEvent('tcode-experiment-recorded', {
+                        detail: { workspaceId: currentWorkspaceId(), researchId: researchLink(currentSession()) }
+                      }));
+                    } else setResearchSessionTab('experiments');
+                    setMergedMainActive(true);
+                  }} focusRequest={searchRecordFocus()?.kind==='research'?searchRecordFocus():undefined}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='library'}><Suspense fallback={<LazyPanelFallback/>}><ResourceLibraryWorkspace workspaceId={currentWorkspaceId() || undefined} active={companionView()===tab}/></Suspense></WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && (page()==='wiki'||page()==='evidence-library')}>
                   <Suspense fallback={<LazyPanelFallback/>}>
@@ -1529,13 +1626,14 @@ export default function App(props: AppProps) {
                   </Suspense>
                 </WorkspaceSlot>
                 <WorkspaceSlot active={companionView()===tab && page()==='ontology'}><Suspense fallback={<LazyPanelFallback/>}><OntologyWorkspace workspaceId={currentWorkspaceId() || undefined} currentModelRef={sessionStore.currentSession()?.model || undefined}/></Suspense></WorkspaceSlot>
-                <WorkspaceSlot active={companionView()===tab && page()==='plugins'}><Suspense fallback={<LazyPanelFallback/>}><PluginPanel embedded width={360} workdir={currentSession()?.workdir}/></Suspense></WorkspaceSlot>
+                <WorkspaceSlot active={companionView()===tab && page()==='plugins'}><Suspense fallback={<LazyPanelFallback/>}><PluginPanel embedded width={360} workspaceId={currentWorkspaceId()} workdir={currentSession()?.workdir}/></Suspense></WorkspaceSlot>
               </>;
             }}</For>
             <For each={companionTabs().filter(isSideChatView)}>{tab =>
               <WorkspaceSlot active={companionView()===tab}><Suspense fallback={<LazyPanelFallback/>}><SideChatWorkspace
-                embedded sideOnly active={inspectorVisible() && companionView()===tab}
-                selectedSessionId={tab.slice(9)}
+                sideOnly active={inspectorVisible() && companionView()===tab}
+                selectedSessionId={tab.slice(9)} onNewChat={() => createSideChat()}
+                onOpenSkills={openSkillCenter} onOpenModelSettings={() => navigate('settings', 'models')}
                 onDeleted={()=>{setSideChats(current=>current.filter(item=>item.session_id!==tab.slice(9)));removeCompanion(tab);}}
               /></Suspense></WorkspaceSlot>
             }</For>
@@ -1560,13 +1658,22 @@ export default function App(props: AppProps) {
                       <Suspense fallback={<LazyPanelFallback label="正在加载对话..." />}>
                         <ChatView
                           turns={chatTurns()} places={places} workspaceLabel={workspaceLabel(currentWorkspaceId())}
+                          openSideChat={id => openCompanion(`sidechat:${id}`)}
+                          sideChats={sideChats()}
                           onStartConversation={handleStartConversation}
                           onInitializeWorkspace={openSessionLauncher}
                           activeTab={researchSessionTab()}
+                          workflowRuns={alertScope() === `${identity()}:${currentWorkspaceId()}` ? workflowAlertRuns() : null}
                           onResearchTabChange={setResearchSessionTab}
                           searchFocus={searchMessageFocus()}
                         />
-                        <MessageInput onOpenSkills={openSkillCenter} onOpenModelSettings={() => navigate('settings', 'models')} />
+                        <MessageInput onOpenReference={({workspace,hit,experiment})=>{
+                          if (!workspace || workspace!==currentWorkspaceId() || !hit ||
+                            !['message','session','research','paper','wiki','job'].includes(hit.kind)) return;
+                          if (experiment && hit.kind==='research' && researchLink(currentSession())===hit.id)
+                            setResearchSessionTab('experiments');
+                          else void openSearchHit(hit,workspace);
+                        }} onOpenSkills={openSkillCenter} onOpenModelSettings={() => navigate('settings', 'models')} />
                       </Suspense>
                     </div>
                   </section>
@@ -1574,11 +1681,11 @@ export default function App(props: AppProps) {
         <Show when={webTaskBoard()}>
           <Suspense><SymphonyWorkspace jobsOnly onBoardClose={() => setWebTaskBoard(false)}/></Suspense>
         </Show>
-        {SettingsWindow && <SettingsWindow workspaceId={currentWorkspaceId() || undefined}/>}
+        {SettingsWindow && <SettingsWindow workspaceId={currentWorkspaceId() || undefined} onOpenTasks={pageAvailable('scheduled') ? ()=>navigate('scheduled') : undefined}/>}
         <Show when={answerToSave()} keyed>{draft =>
           <Suspense fallback={<LazyPanelFallback/>}>
             <WikiSaveAnswerDialog workspaceId={draft.workspace} statement={draft.text}
-              ids={draft.ids} onClose={()=>setAnswerToSave(undefined)}/>
+              ids={draft.ids} sideSessionId={draft.sideSessionId} onClose={()=>setAnswerToSave(undefined)}/>
           </Suspense>
         }</Show>
         <Show when={showHistoryModal()}><Suspense fallback={<LazyPanelFallback/>}><ArchivedSessionsModal onClose={()=>setShowHistoryModal(false)}/></Suspense></Show>

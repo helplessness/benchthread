@@ -86,6 +86,30 @@ it('preserves newer same-text edits across delayed confirmation and a separately
   expect(restored.mock.calls).toEqual([[frame.text],['']]);
 });
 
+it('rechecks a late side reply using the original pending proof and never resends', async () => {
+  const side = {...reservation, pending: [{...pending, kind:'side'}]};
+  const editor = await start(() => response(side), () => response({detail:'receipt_unknown'}, 409),
+    () => response({...side, pending:[], decision:{revision:3, result:'accepted'}}));
+  const ticket = await editor.prepare('side', frame.text, 'client', () => true);
+  expect(await editor.settle(ticket)).toBe(false);
+  await editor.checkSideReply('different');
+  expect(editor.snapshot()?.pending).toEqual(side.pending);
+  await editor.checkSideReply('client');
+  expect(editor.snapshot()?.pending).toEqual([]);
+  expect(calls.map(item => item.action)).toEqual([undefined, 'prepare', 'confirm', 'confirm']);
+  expect(calls[calls.length - 1]).toMatchObject({expected_revision:2, request_id:'client', kind:'side'});
+});
+
+it.each(['restored','accepted','receipt_unknown'])('permits removal of an unsent chat only on a restored receipt (%s)', async result => {
+  const editor = await start(() => response(reservation), () => result === 'receipt_unknown'
+    ? response({detail:result},409)
+    : response({...frame, text:result === 'restored' ? frame.text : '', revision:4, pending:[], decision:{revision:4,result}}));
+  const ticket = await editor.prepare('chat',frame.text,'client',()=>true);
+  expect(await editor.settle(ticket,'unsent')).toBe(result === 'restored');
+  expect(restored.mock.calls).toEqual(result === 'restored' ? [[frame.text],[''],[frame.text]] : [[frame.text],['']]);
+  expect(calls.map(item => item.action)).toEqual([undefined,'prepare','unsent']);
+});
+
 it('preserves pending text until exact confirmation and does not guess delivery on error', async () => {
   const editor = await start(() => response(reservation), () => response({detail:'receipt_unknown'},409));
   const ticket = await editor.prepare('chat',frame.text,'client',()=>true);

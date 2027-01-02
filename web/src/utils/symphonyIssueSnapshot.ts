@@ -61,6 +61,7 @@ export const issueListSignature = (items: SymphonyLocalIssue[]) => JSON.stringif
     title: issue.title,
     state: issue.state,
     tracker_status: issue.tracker_status,
+    queue_warning: issue.queue_warning,
     updated_at: issue.updated_at,
     result_summary: issue.result_summary,
     error_summary: issue.error_summary,

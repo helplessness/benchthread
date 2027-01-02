@@ -1,0 +1,22 @@
+.mobile-tabs {
+  flex: none; display: flex; align-items: stretch; background: var(--bench-bg, #fff);
+  border-top: 1px solid var(--bench-line, #e4ebe7); padding: 4px max(8px, env(safe-area-inset-right))
+  max(5px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+}
+.mobile-tabs button {
+  border: 0; background: none; border-radius: 12px; font: inherit; padding: 6px 0 3px;
+  font-size: 12px; line-height: 1.35; color: var(--bench-muted, #60716c); flex: 1;
+  min-width: 44px; min-height: 48px; display: grid; justify-items: center; align-content: center; gap: 3px;
+}
+.mobile-tabs button[aria-current=page] { color: var(--bench-accent, #0a684e); font-weight: 650 }
+.mobile-tabs button span { position: relative; display: grid; place-items: center; width: 42px; height: 26px; border-radius: 50px }
+.mobile-tabs button[aria-current=page] span { background: var(--bench-active, #e1f1ea) }
+.mobile-tabs button i {
+  position: absolute; top: 1px; right: 6px; width: 8px; height: 8px;
+  border-radius: 50%; background: #c16a2a; box-shadow: 0 0 0 2px var(--bench-bg, #fff);
+}
+@media (orientation: landscape) and (max-height: 540px) {
+  .mobile-tabs { padding-top: 0; padding-bottom: env(safe-area-inset-bottom) }
+  .mobile-tabs button { display: flex; align-items: center; justify-content: center; min-height: 44px; padding: 0 }
+  .mobile-tabs button span { width: 34px }
+}

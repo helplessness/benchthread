@@ -1,0 +1,29 @@
+.rd.rh-review:not(:empty) {margin-block:8px}
+.rd.rh-review:focus {outline:none}
+.rd.rh-review:focus-visible,.rd.rh-review h3:focus-visible {outline:2px solid var(--rd-accent);outline-offset:3px}
+.rd.rh-review button.rh-link {background:none;color:var(--rd-accent);border-color:transparent;padding-inline:1px}
+.rd.rh-review summary small {margin-inline-start:6px;font-weight:400}
+.rd.rh-review .rh-progress {color:var(--rd-muted);padding-inline-start:12px;border-inline-start:1px solid var(--rd-edge)}
+.rd.rh-review .rh-progress>small {display:block;margin-block:4px;line-height:1.6}
+.rd.rh-review .rh-lead {padding:12px 14px;background:var(--rd-panel);border-inline-start:3px solid var(--rd-accent)}
+.rd.rh-review .rh-lead>small {color:var(--rd-accent);font-weight:590}
+.rd.rh-review .rh-lead button {margin-top:4px}
+.rd.rh-review .rh-detail {padding-block:6px 12px}
+.rd.rh-review :is(.rh-detail,.rh-lead) :is(button,summary) {min-height:44px;box-sizing:border-box;white-space:normal}
+.rd.rh-review .rh-detail summary {padding-block:11px}
+.rd.rh-review .rh-min {margin-block:10px;color:var(--rd-fg)}
+.rd.rh-review .rh-min strong {color:var(--rd-accent);font-weight:570}
+.rd.rh-review .rh-row {display:flex;text-align:left;justify-content:space-between;align-items:baseline;width:100%;padding:8px 2px;gap:12px;background:none;border:none;border-top:1px solid var(--rd-line);border-radius:0}
+.rd.rh-review .rh-row small {flex:none}
+.rd.rh-review .rh-cite {margin-block:8px}
+.rd.rh-review .rh-cite button {font-size:12px;text-align:left}
+.rd.rh-review blockquote {padding:8px 12px;margin:8px 0 4px;white-space:pre-wrap;max-height:16em;overflow:auto;background:var(--rd-panel);border-inline-start:2px solid var(--rd-edge)}
+.rd .rh-scope .rh-source {display:flex;align-items:center;justify-content:space-between;gap:8px}
+.rd .rh-scope .rh-source select {width:auto}
+.rd .rh-scope small {display:block}
+@container (max-width:350px) {
+  .rd .rh-scope .rh-source {display:grid;grid-template-columns:1fr;gap:2px}
+  .rd.rh-review .rh-lead {padding:9px 10px}
+  .rd.rh-review .rd-actions {gap:6px}
+  .rd.rh-review summary small {display:block;margin-inline-start:0}
+}

@@ -58,13 +58,13 @@ export function ComposerTextArea(props: {
       <span aria-hidden="true" class="pointer-events-none absolute right-1 top-1.5 text-xs text-[var(--tcode-text-muted)]">{hint()}</span>
     </Show>
     <span id={hintId} class="sr-only" role="status">
-      {suggestion() ? `建议：${suggestion()}。按 Tab 采纳，按 Esc 忽略。` : hint()}
+      {suggestion() ? `建议：${suggestion()} 按 Tab 采纳，按 Esc 忽略。` : hint()}
     </span>
   </>;
 }
 
-export function ComposerAttachmentButton(props: { open: boolean; onClick: () => void; disabled?: boolean; controls?: string; label?: string }) {
-  const label = () => props.open ? '收起上传区域' : (props.label || '添加附件');
+export function ComposerAttachmentButton(props: { open: boolean; onClick: () => void; disabled?: boolean; controls?: string }) {
+  const label = () => props.open ? '收起上传区域' : '添加附件';
   return <button type="button" onClick={props.onClick} disabled={props.disabled} aria-controls={props.controls}
     class="composer-upload-toggle inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[#3e484f] bg-[#171c20] text-[#bdc8d1] transition-colors hover:border-[#7bd0ff]/35 hover:text-[#8ed5ff] disabled:opacity-50"
     title={label()} aria-label={label()} aria-expanded={props.open}>

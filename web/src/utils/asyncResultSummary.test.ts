@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { asyncFinalForIssue, localJobJson } from './asyncResultSummary';
+import { asyncFinalForIssue, continuationLabel, localJobJson } from './asyncResultSummary';
+
+it('labels only a continuation with a matching task, without rewriting free text', () => {
+  const rows = [{identifier: 'RUN-219'}];
+  expect(continuationLabel('继续异步任务 RUN-219。', rows)).toBe('继续分析这次任务的结果');
+  for (const text of ['继续异步任务 RUN-220。', '继续异步任务 RUN-219。请解释。', '普通提问']) {
+    expect(continuationLabel(text, rows)).toBe(text);
+  }
+});
 
 it('reads completed local JSON from its exact job, including an older clipped board preview', () => {
   const target = {parts: Array(550).fill(0), values: [false, [], null, 0], score: 34};
@@ -151,8 +159,8 @@ describe('async result summary', () => {
     const notice = formatAsyncCompletionNotice({
       status: 'completed', target_server: 'gnina-mcp', result_summary: raw,
     }, '受体与 PQQ 对接');
-    expect(notice.title).toBe('GNINA 分子对接已完成');
-    expect(notice.body).toContain('任务：受体与 PQQ 对接\n软件：GNINA');
+    expect(notice.title).toBe('gnina-mcp 后台任务已完成');
+    expect(notice.body).toContain('任务：受体与 PQQ 对接\n软件：gnina-mcp');
     expect(notice.body).toContain('返回产物校验通过');
     expect(notice.body).not.toContain('job-gnina');
     expect(notice.details).toBe(raw);
@@ -172,10 +180,26 @@ describe('async result summary', () => {
     expect(formatAsyncCompletionNotice({status:'cancelled'})).toMatchObject({rowTitle:'后台任务',statusLabel:'已取消'});
   });
 
+  it('never infers validation from prose, a tool result code or a conflicting envelope', () => {
+    for (const raw of ['结果校验通过', '结果校验未通过', 'note: {"validated":true}',
+      '{"result_code":true}', '{"run_id":"结果校验通过"}',
+      '{"validated":true,"target_result":{"isError":true}}',
+      '{"content":[{"type":"text","text":"prefix {\\"validated\\":true}"}]}']) {
+      const summary = formatAsyncCompletionNotice({status:'completed', target_server:'my-index', result_summary:raw});
+      expect(summary.body).not.toMatch(/产物校验(未)?通过/);
+      expect(summary.details).toBe(raw);
+    }
+    const notice = formatAsyncCompletionNotice({status:'pending', target_server:'my-index', result_summary:'{"validated":true}'});
+    expect(notice.title).not.toContain('已完成');
+    expect(notice.body).not.toContain('通过');
+    expect(formatAsyncResultSummary('{"structuredContent":{"validated":true}}').validated).toBe(true);
+    expect(formatAsyncResultSummary(JSON.stringify({validated:false, content:[{type:'text', text:'{"validated":true}'}]})).validated).toBe(false);
+  });
+
   it('does not leak truncated JSON or invent validation success', () => {
     const raw = '{"content":[{"type":"text","text":"{\\"job_id\\":\\"job_gnina-mcp_1';
     const notice = formatAsyncCompletionNotice({status: 'completed', target_server: 'gnina-mcp', result_summary: raw}, 'New Chat');
-    expect(notice.body).toContain('任务：分子对接');
+    expect(notice.body).toContain('任务：后台任务');
     expect(notice.body).not.toContain('校验通过');
     expect(notice.body).not.toContain('job_id');
     expect(formatAsyncResultSummary(raw).text).not.toContain('content');
@@ -184,7 +208,7 @@ describe('async result summary', () => {
 
   it('keeps failure, cancellation and validation failure distinct', () => {
     expect(formatAsyncCompletionNotice({status: 'failed', target_server: 'gnina-mcp', result_summary: '{"validated":true}', error_summary: '受体文件缺失'}).body).toContain('受体文件缺失');
-    expect(formatAsyncCompletionNotice({status: 'cancelled', target_server: 'gnina-mcp'}).title).toBe('GNINA 分子对接已取消');
+    expect(formatAsyncCompletionNotice({status: 'cancelled', target_server: 'gnina-mcp'}).title).toBe('gnina-mcp 后台任务已取消');
     expect(formatAsyncCompletionNotice({status: 'completed', result_summary: '{"validated":false}'}).body).toContain('产物校验未通过');
     expect(formatAsyncCompletionNotice({status: 'completed'}).body).toContain('软件：未记录');
   });

@@ -16,3 +16,13 @@
 .experiment-sides > div { padding:10px; background:var(--tcode-bg); min-width:0; max-height:250px; overflow:auto; }
 .experiment-sides p { white-space:pre-wrap; margin-block:5px; }
 .experiment-comparison-record + .experiment-comparison-record { border-top:1px solid var(--tcode-border); margin-top:10px; padding-top:8px; }
+.experiment-assessment { margin-top:16px; color:var(--tcode-text); font-size:13px; line-height:1.55; overflow-wrap:anywhere; }
+.experiment-assessment-note { padding:10px 14px; background:var(--tcode-bg); border-inline-start:3px solid var(--tcode-text-muted); }
+.experiment-assessment-note[data-state="comparable"] { border-color:var(--tcode-primary); }
+.experiment-assessment-note strong { font-size:14px; }
+.experiment-assessment-note p { margin-top:3px; color:var(--tcode-text-muted); }
+.experiment-assessment table { table-layout:fixed; width:100%; border-collapse:collapse; margin-top:8px; }
+.experiment-assessment th,.experiment-assessment td { text-align:left; vertical-align:top; border-bottom:1px solid var(--tcode-border); padding:7px 8px; }
+.experiment-assessment th:first-child { width:20%; padding-inline-start:0; padding-inline-end:4px; color:var(--tcode-text-muted); font-weight:500; }
+.experiment-assessment th code { display:block; font-size:11px; font-weight:400; color:var(--tcode-text-muted); }
+.experiment-assessment tbody tr:first-child td { font-size:16px; font-weight:600; font-variant-numeric:tabular-nums; }

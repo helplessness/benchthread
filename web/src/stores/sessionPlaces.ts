@@ -9,6 +9,8 @@ export type SessionReading = {
   lists?: Partial<Record<SessionTab, { top: number; version: string }>>;
   batch?: BatchLocation;
   comparison?: [string, string];
+  compared?: boolean;
+  focusExperiment?: string;
 };
 
 // Session state is deliberately local to this app instance. The same project
@@ -42,9 +44,30 @@ export function createSessionPlaces(identity: () => string) {
     const last = recent().find(item => item !== key() && liveKeys().has(item));
     return last ? sessionStore.sessions().find(item => keyFor(item) === last) : undefined;
   });
+  // Keep only the opaque review ID in this window. The server rechecks the
+  // owner, project, source version and row on every open, including reload.
+  const followUpKey = (scope: string) => 'tcode.finding-follow-up:' + scope;
+  const [focus, setFocus] = createSignal<{scope:string; id:string}>();
+  const selectedReview = (scope: string) => {
+    if (!scope) return '';
+    if (focus()?.scope === scope) return focus()!.id;
+    try { return sessionStorage.getItem(followUpKey(scope)) || ''; } catch { return ''; }
+  };
+  const followUp = createMemo(() => selectedReview(key()));
+  const openFollowUp = (id:string) => {
+    const scope = key();
+    if (!scope || !project()) return;
+    try {
+      if (id) sessionStorage.setItem(followUpKey(scope), id);
+      else sessionStorage.removeItem(followUpKey(scope));
+    } catch { /* in-memory location still works */ }
+    tabs.remember(scope, 'findings');
+    setFocus({scope, id});
+    setTabVersion(n => n + 1);
+  };
   const tabFor = (session?: Session | null): SessionTab => {
     tabVersion();
-    return tabs.get(keyFor(session)) || 'task';
+    return tabs.get(keyFor(session)) || (selectedReview(keyFor(session)) ? 'findings' : 'task');
   };
   const tab = createMemo(() => tabFor(current()));
   const select = (value: SessionTab) => {
@@ -52,7 +75,7 @@ export function createSessionPlaces(identity: () => string) {
     tabs.remember(key(), value);
     setTabVersion(n => n + 1);
   };
-  return { key, keyFor, liveKeys, reading, project, related, previous, tabFor, tab, select };
+  return { key, keyFor, liveKeys, reading, project, related, previous, tabFor, tab, select, followUp, openFollowUp };
 }
 
 export type SessionPlaceStore = ReturnType<typeof createSessionPlaces>;

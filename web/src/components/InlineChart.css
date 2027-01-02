@@ -1,0 +1,134 @@
+/* The message surface supplies the same color tokens as the conversation. */
+.inline-visualization.intelligent-page {
+  --chart-1: var(--bench-accent, var(--tcode-accent));
+  --chart-2: #4366be;
+  --chart-3: #ad5727;
+  --chart-4: #8750a4;
+  --page-accent: var(--chart-1);
+  width: 100%;
+  min-width: 0;
+  border-radius: 14px;
+  overflow-wrap: anywhere;
+}
+.studio-shell[data-tone="dark"] .inline-visualization {
+  --chart-2: #98b6ff;
+  --chart-3: #ffb47f;
+  --chart-4: #d3a6f6;
+}
+.inline-visualization.intelligent-page:popover-open {
+  width: min(1100px, calc(100% - 32px));
+  height: fit-content;
+  max-height: calc(100dvh - 48px);
+  background: var(--tcode-surface);
+}
+.inline-visualization.intelligent-page:not(:popover-open) > .intelligent-canvas-header,
+.inline-visualization.intelligent-page:popover-open > .intelligent-canvas-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 12px 14px 8px 18px;
+  border-bottom: 0;
+}
+.inline-visualization.intelligent-page > .intelligent-canvas-header h3 {
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-wrap: balance;
+  margin: 0;
+  white-space: normal;
+}
+.inline-visualization .intelligent-canvas-toolbar { gap: 2px }
+.inline-visualization .intelligent-canvas-toolbar button {
+  color: var(--tcode-text-muted);
+  border: 0;
+  min-width: 34px;
+  padding: 6px;
+}
+.inline-visualization.intelligent-page .intelligent-page-description,
+.inline-visualization .inline-chart-description,
+.inline-visualization .inline-chart-note {
+  white-space: pre-wrap;
+  color: var(--tcode-text-muted);
+  font-size: 13px;
+  line-height: 1.55;
+  margin: 0;
+}
+.inline-visualization.intelligent-page .intelligent-page-description { padding: 0 18px 6px }
+.inline-visualization .inline-chart-description { margin: 0 0 8px }
+.inline-visualization .inline-chart-note { margin: 4px 0 8px }
+.inline-visualization .intelligent-page-sections { padding: 0 18px 12px }
+.inline-visualization .intelligent-page-sections .intelligent-page-model { padding: 0; border: 0; background: transparent }
+.inline-chart {
+  margin: 0 18px;
+  min-width: 0;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.inline-chart-readout { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 4px }
+.inline-chart-label { margin-right: 4px; font-weight: 550 }
+.inline-chart-key { width: 9px; height: 9px; flex: none; border-radius: 50% }
+.inline-chart-value:nth-child(3) .inline-chart-key { border-radius: 2px }
+.inline-chart-value:nth-child(4) .inline-chart-key { border-radius: 0; transform: rotate(45deg) scale(.85) }
+.inline-chart-value:nth-child(5) .inline-chart-key { border-radius: 0; clip-path: polygon(50% 0, 100% 100%, 0 100%) }
+.inline-chart-readout .inline-chart-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  color: var(--tcode-text-muted);
+  font-size: 13px;
+  min-height: 32px;
+}
+.inline-chart .inline-chart-value strong { font-weight: 600; color: var(--tcode-text) }
+.inline-chart button.inline-chart-value { padding: 3px 9px }
+.inline-chart button.inline-chart-value[aria-pressed=true] { outline: none; border-color: var(--bench-edge, var(--tcode-border)) }
+.inline-chart button.inline-chart-value[aria-pressed=false] { text-decoration: line-through; border-color: transparent }
+.inline-chart button.inline-chart-value[aria-pressed=false] .inline-chart-key { opacity: .3 }
+.inline-chart button.inline-chart-value:disabled { opacity: 1; cursor: default }
+.inline-chart button.inline-chart-value:focus-visible,
+.inline-chart .inline-chart-plot:has(input:focus-visible) {
+  outline: 2px solid var(--page-accent);
+  outline-offset: 2px;
+}
+.inline-chart-plot { position: relative; color: var(--tcode-text-muted); margin-top: 8px; border-radius: 4px }
+.inline-chart-plot svg { display: block; overflow: visible; width: 100% }
+.inline-chart-plot text { font-size: 11px; fill: currentColor }
+.inline-chart-plot text[data-current=true] { fill: var(--tcode-text); font-weight: 600 }
+/* Use a native range for touch, keyboard and screen readers. The active
+   data mark in the SVG is its thumb, aligned with the first and last point. */
+.inline-visualization .inline-chart-plot input[type=range] {
+  appearance: none;
+  position: absolute;
+  inset-block: 0;
+  height: 100%;
+  opacity: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  cursor: crosshair;
+  touch-action: pan-y;
+  direction: ltr;
+}
+.inline-chart-plot input::-webkit-slider-thumb { appearance: none; width: var(--chart-thumb); height: 100% }
+.inline-chart-plot input::-moz-range-thumb { width: var(--chart-thumb); height: 100%; border: 0 }
+.inline-chart-plot[data-scatter=true] { cursor: crosshair }
+.inline-chart-plot[data-scatter=true] input[type=range] { pointer-events: none }
+.intelligent-page .intelligent-page-section.intelligent-page-visualize { padding: 0; background: transparent; border: 0; overflow: hidden }
+.intelligent-page-visualize .visualize-page > [role=alert] { padding: 8px 12px }
+.inline-chart .inline-chart-data { margin: 2px 0 6px; border-top: 1px solid var(--tcode-border) }
+.inline-chart .inline-chart-data summary { color: var(--tcode-text-muted); padding: 4px 0; min-height: 36px; font-size: 12px }
+.inline-chart-data tr[data-current=true] { background: var(--bench-active, var(--tcode-surface-muted)) }
+.inline-chart-data :is(td,th):not(:first-child) { text-align: end; white-space: nowrap }
+.inline-chart-data th:first-child { min-width: 72px }
+.inline-chart-data th button { border: 0; padding: 2px 4px; text-align: start; min-height: 28px }
+@container (max-width: 440px) {
+  .inline-chart { margin-inline: 12px }
+  .inline-visualization.intelligent-page:not(:popover-open) > .intelligent-canvas-header { padding: 8px 8px 6px 12px }
+  .inline-visualization.intelligent-page .intelligent-page-description { padding-inline: 12px }
+  .inline-chart-label:not(:only-child) { flex-basis: 100% }
+}
+@media (pointer: coarse) {
+  .inline-visualization.intelligent-page :is(button,summary) { min-height: 44px; min-width: 44px }
+}

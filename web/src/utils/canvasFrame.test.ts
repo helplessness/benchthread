@@ -2,6 +2,15 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { expect,it } from 'vitest';
 import { explosionPortion } from './canvasAnimation';
+import { portraitRatio } from './canvasFrame';
+
+it('uses only numeric portrait geometry to give long diagrams enough space', () => {
+  expect(portraitRatio('<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 -2 506 688"></svg>')).toBe('506 / 688');
+  for (const value of ['0 0 800 400', '0 0 0 600', '0 0 200 Infinity', '0 0 300 500;color:red']) {
+    expect(portraitRatio(`<svg viewBox="${value}"></svg>`)).toBeUndefined();
+  }
+  expect(portraitRatio('<svg><g viewBox="0 0 2 3"></g></svg>')).toBeUndefined();
+});
 
 // Execute the real fixed bridge against a small SVG DOM mock, without opening a
 // browser or allowing generated SVG to execute code.

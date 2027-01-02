@@ -59,7 +59,7 @@ export default function InternetContentSettings(props: { workspaceId?: string })
         if (method === 'PUT') setStatus('已保存，对后续读取生效。');
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : '无法连接 TCode 后端。');
+      setError(e instanceof Error ? e.message : '无法连接 BenchThread 后端。');
       setFailedPath(path);
     } finally {
       setBusy('');

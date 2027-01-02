@@ -11,6 +11,7 @@ export type GoalSources = {
 export type SubmitGoal = (text: string, sources?: GoalSources) => Promise<boolean>;
 export type GoalJob = {
   identifier: string; server?: string; tool?: string; status: string; phase?: string;
+  accepted?: boolean; dispatched?: boolean; recovered?: boolean;
   created_at?: number | null; updated_at?: number | null; heartbeat_at?: number | null;
   received_at?: number | null; validated?: boolean; artifacts?: number; sync_error?: boolean; pending_receipt?: boolean;
 };
@@ -86,7 +87,7 @@ export type GoalState = {
   questions?: GoalQuestion[];
   received_result_identifier?: string | null;
   auto_approve_reviews?: boolean; max_auto_computations?: number; auto_approved_review_ids?: string[];
-  external_runtime?: { source: 'local_snapshot' | 'unavailable'; active?: number; collecting?: number; observed_at?: number | null; jobs?: GoalJob[] };
+  external_runtime?: { source: 'local_snapshot' | 'unavailable'; active?: number; collecting?: number; unconfirmed?: number; observed_at?: number | null; jobs?: GoalJob[] };
 };
 
 function errorText(detail: unknown, fallback: string): string {

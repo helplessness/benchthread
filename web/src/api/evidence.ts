@@ -26,6 +26,7 @@ export function evidenceCheckLabel(report: EvidenceDoctor) {
     counts.info && counts.info + ' 条信息'].filter(Boolean).join(' · ');
 }
 export type CitationRecord = {
+  side_session_id?: string;
   state: 'available' | 'missing' | 'withdrawn' | 'disabled' | 'forbidden' | 'historical';
   evidence_id?: string; title?: string; content?: string; quote?: string; kind?: string; status?: string;
   source_id?: string; source_path?: string; locator?: unknown; citations?: unknown[];
@@ -47,8 +48,10 @@ export async function resolveCitation(ref: CitationRef, workspaceId: string, ses
   return payload as CitationRecord;
 }
 
-export function evidenceImageUrl(evidenceId: string, imageIndex: number, workspaceId: string) {
-  return `/api/evidence/${encodeURIComponent(evidenceId)}/images/${imageIndex}?${new URLSearchParams({ workdir_name: workspaceId })}`;
+export function evidenceImageUrl(evidenceId: string, imageIndex: number, workspaceId: string, sideSessionId?: string) {
+  const query = new URLSearchParams({ workdir_name: workspaceId });
+  if (sideSessionId) query.set('side_session_id', sideSessionId);
+  return `/api/evidence/${encodeURIComponent(evidenceId)}/images/${imageIndex}?${query}`;
 }
 
 export async function evidenceMaintenance(workspaceId: string, signal: AbortSignal, action?: { rebuild: boolean; verify_assets: boolean }): Promise<EvidenceMaintenance> {

@@ -371,7 +371,7 @@ export default function DesktopBrowserPanel(props: BrowserLivePanelProps) {
               <p role="status">需要登录 {item().title || '目标网站'}，当前读取已暂停。</p>
               <Show when={!loginDeferred()} fallback={<button type="button" onClick={() => setLoginDeferred(false)}>处理登录请求</button>}>
                 <p>请在浏览器内本人登录，交还后会验证原页面能否访问。请勿在聊天中发送凭据。</p>
-                <Show when={browser?.browserControl} fallback={<p>请前往 TCode 桌面端处理登录请求。</p>}>
+                <Show when={browser?.browserControl} fallback={<p>请前往 BenchThread 桌面端处理登录请求。</p>}>
                   <button type="button" disabled={loginBusy()} onClick={() => void loginDecision('takeover')}>接管或继续登录</button>{' · '}
                   <button type="button" disabled={loginBusy()} onClick={() => setLoginDeferred(true)}>稍后处理</button>{' · '}
                   <button type="button" disabled={loginBusy()} onClick={() => void loginDecision('cancel_login')}>取消本次读取</button>

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Message } from '../stores/session';
 import {
+  followsCloudTurn,
   hasNewVisibleReceipt,
   matchesReceiptHistory,
   markStationHistory,
@@ -12,6 +13,17 @@ import {
 } from './messageSnapshots';
 
 describe('messageSnapshots', () => {
+  it('accepts only the visible answer to the already displayed cloud question', () => {
+    const before: Message[] = [{id:'u', role:'user', content:'question'}];
+    const answered: Message[] = [...before, {id:'a',role:'assistant',content:'reply'}];
+    expect(followsCloudTurn(before, answered, answered)).toBe(true);
+    expect(followsCloudTurn(before, answered, before)).toBe(false);
+    expect(followsCloudTurn([{...before[0],content:'edited'}], answered, answered)).toBe(false);
+    expect(followsCloudTurn(before, answered, [...before,{...answered[1],content:'partial'}])).toBe(false);
+    const other = [...answered, ...before];
+    expect(followsCloudTurn(before, other, other)).toBe(false);
+    expect(followsCloudTurn(before, before, before)).toBe(false);
+  });
   it('coalesces only the opening poll, never another snapshot or an unseen job', async () => {
     const messages: Message[] = [{role:'assistant', id:'msg-async-continuation-exec-1',
       content:'done', presentation:'async_completion'}];

@@ -124,11 +124,15 @@ export default function SubagentsWorkspace(props: SubagentsWorkspaceProps) {
     return names;
   };
 
-  const allTeamSessionPrefixes = () =>
+  const teamSessionPrefixes = createMemo(() =>
     getTeamCatalogEntries()
-      .flatMap((entry) => entry.session_prefixes || [])
-      .map((prefix) => String(prefix || '').trim().toLowerCase())
-      .filter(Boolean);
+      .flatMap((entry) => (entry.session_prefixes || []).map((prefix) => ({
+        prefix: prefix.trim().toLowerCase(),
+        key: entry.key.toLowerCase(),
+      })))
+      .filter((item) => item.prefix)
+      .sort((a, b) => b.prefix.length - a.prefix.length)
+  );
 
   const allTeamWorkerNames = () => {
     const names = new Set<string>();
@@ -157,10 +161,7 @@ export default function SubagentsWorkspace(props: SubagentsWorkspaceProps) {
     const agentName = String(item.agent_name || '').trim().toLowerCase();
     const workerName = String(item.worker_name || '').trim().toLowerCase();
     const agentTeamKey = getTeamCatalogEntryByAgentName(agentName)?.key || '';
-    const currentPrefixes = (teamEntry?.session_prefixes || [])
-      .map((prefix) => String(prefix || '').trim().toLowerCase())
-      .filter(Boolean);
-    const allPrefixes = allTeamSessionPrefixes();
+    const matchedTeam = teamSessionPrefixes().find(({ prefix }) => sessionId.startsWith(prefix));
     const workerNames = workerNamesForTeam(teamEntry);
     const knownWorkerNames = allTeamWorkerNames();
     const workerAgentName = agentName.startsWith('worker_')
@@ -170,12 +171,12 @@ export default function SubagentsWorkspace(props: SubagentsWorkspaceProps) {
       (Boolean(workerName) && knownWorkerNames.has(workerName)) ||
       (Boolean(workerAgentName) && knownWorkerNames.has(workerAgentName)) ||
       (Boolean(agentName) && knownWorkerNames.has(agentName)) ||
-      allPrefixes.some((prefix) => sessionId.startsWith(prefix));
+      Boolean(matchedTeam);
 
     if (!teamKey) return !looksLikeFixedWorker;
     if (agentTeamKey && agentTeamKey !== teamKey) return false;
     if (!looksLikeFixedWorker) return true;
-    if (currentPrefixes.some((prefix) => sessionId.startsWith(prefix))) return true;
+    if (matchedTeam) return matchedTeam.key === teamKey;
     if (workerName) return workerNames.has(workerName);
     if (workerAgentName) {
       return workerNames.has(workerAgentName);

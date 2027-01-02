@@ -64,7 +64,7 @@ export async function canvasRequest<T>(canvasId: string, sessionId: string, suff
     method: body ? 'POST' : 'GET', credentials: 'same-origin',
     headers: { Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}),
-  }).catch(()=>{throw new Error('无法连接本地服务，请确认TCode正在运行，然后重新加载画布。');});
+  }).catch(()=>{throw new Error('无法连接本地服务，请确认 BenchThread 正在运行，然后重新加载画布。');});
   const result = await response.json();
   if (response.status===429) throw new Error(`画布读取过于频繁，请在${Math.min(60,Math.max(1,Number(response.headers.get('Retry-After'))||60))}秒后重新加载画布；已保存数据不会丢失。`);
   if (!response.ok) {

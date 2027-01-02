@@ -18,6 +18,12 @@ export default function DesktopApp() {
   onCleanup(() => { void receipts.then(dispose => dispose?.()); });
   const { openSettings, SettingsWindow } = createSettingsWindow(() => session.user() || undefined, session.passwordSaved);
 
+  // A preview deep link only opens the page. It conveys no account, choice or authorization.
+  if (typeof window !== 'undefined' && window.location.search === '?settings=models') {
+    openSettings('models');
+    window.history.replaceState(window.history.state, '', window.location.pathname);
+  }
+
   return <ClientPlatformContext.Provider value={desktopPlatform}><Show when={!session.checking() && ready()} fallback={<AppLoading label="正在打开本机工作区…"/>}>
     <Show when={session.user()?.desktop_default && session.scope()} keyed fallback={
       <div role="alert" class="settings-page">
