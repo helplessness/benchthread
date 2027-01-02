@@ -366,8 +366,9 @@ class ProcessRuntime:
         session_ids: list[str] | tuple[str, ...] | set[str],
         *,
         owner: Optional[dict[str, str]] = None,
+        require_terminal: bool = False,
     ) -> list[str]:
-        """Remove terminal process records after their sessions are deleted."""
+        """Remove process records, optionally failing if any became active."""
         selected = {
             str(session_id or "").strip()
             for session_id in session_ids
@@ -389,6 +390,8 @@ class ProcessRuntime:
                 if str(managed.session_id or "").strip() in selected
                 and cls._matches_owner(managed, owner_without_session)
             )
+            if require_terminal and any(cls._processes[key].status not in TERMINAL_STATUSES for key in removed):
+                raise RuntimeError("会话仍有运行中的进程")
             for process_id in removed:
                 cls._processes.pop(process_id, None)
             if removed:

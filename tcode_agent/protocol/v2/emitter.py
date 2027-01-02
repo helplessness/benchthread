@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
 import uuid
@@ -38,6 +39,7 @@ class RuntimeEventReplayBuffer:
             lambda: deque(maxlen=self.max_events_per_session)
         )
         self._sequences: dict[str, int] = {}
+        self._scopes: dict[str, tuple] = {}
 
     def next_sequence(self, session_id: str) -> int:
         with self._lock:
@@ -45,9 +47,14 @@ class RuntimeEventReplayBuffer:
             self._sequences[session_id] = value
             return value
 
-    def append(self, event: RuntimeEventValue) -> None:
+    def append(self, event: RuntimeEventValue, scope: tuple = ()) -> None:
         payload = event.model_dump(mode="json", by_alias=True)
         with self._lock:
+            if self._scopes.get(event.session_id) != scope:
+                # Session identifiers may survive a rewind or be used again
+                # after deletion. Never replay across that boundary.
+                self._events[event.session_id].clear()
+                self._scopes[event.session_id] = scope
             self._events[event.session_id].append(payload)
             self._sequences[event.session_id] = max(
                 self._sequences.get(event.session_id, 0), event.sequence
@@ -72,13 +79,22 @@ class RuntimeEventReplayBuffer:
         after_sequence: int,
         *,
         limit: int = 2_048,
+        scope: tuple | None = None,
+        after_event_id: str = "",
+        stream_id: str = "",
     ) -> ReplayWindow:
         normalized_after = max(0, int(after_sequence))
         normalized_limit = max(1, min(int(limit), self.max_events_per_session))
         with self._lock:
             buffered = list(self._events.get(session_id) or ())
             latest = self._sequences.get(session_id, 0)
+            changed = scope is not None and scope != self._scopes.get(session_id, ())
         oldest = int(buffered[0].get("sequence", 0) or 0) if buffered else latest
+        if changed or (stream_id and stream_id != PROCESS_STREAM_ID) or (
+            after_event_id and not any(row["sequence"] == normalized_after and row["event_id"] == after_event_id
+                                       for row in buffered)
+        ):
+            return ReplayWindow((), oldest, latest, True)
         gap = bool(buffered and normalized_after < oldest - 1)
         selected = tuple(
             dict(item)
@@ -96,6 +112,7 @@ class RuntimeEventReplayBuffer:
         with self._lock:
             self._events.clear()
             self._sequences.clear()
+            self._scopes.clear()
 
 
 def _default_buffer_size() -> int:
@@ -121,6 +138,7 @@ class RuntimeEventEmitter:
         owner: dict[str, Any] | None = None,
         workdir: str | None = None,
         persist: bool = True,
+        history_key: tuple = (),
     ) -> None:
         self.session_id = str(session_id or "").strip()
         self.run_id = str(run_id or "").strip()
@@ -129,6 +147,7 @@ class RuntimeEventEmitter:
         self.sink = sink
         self.replay = replay
         self.owner = dict(owner or {})
+        self.replay_scope = tuple(self.owner.get(k, "") for k in ("tenant_id", "user_id", "workspace_id")) + history_key
         self.workdir = str(workdir or "").strip() or None
         self.persist = bool(persist)
         # sequence 由共享 replay registry 全局分配；另一 socket（例如只读回放）
@@ -177,7 +196,7 @@ class RuntimeEventEmitter:
             except Exception:
                 self.replay.release_sequence(self.session_id, sequence)
                 raise
-            self.replay.append(event)
+            self.replay.append(event, self.replay_scope)
             if self.persist and self.workdir and should_persist_runtime_event(event):
                 await asyncio.to_thread(self._persist, event)
             await self.sink(event.model_dump(mode="json", by_alias=True))
@@ -198,12 +217,24 @@ class RuntimeEventEmitter:
             workdir=self.workdir,
         )
 
-    async def replay_after(self, after_sequence: int, *, limit: int = 2_048) -> ReplayWindow:
+    async def replay_after(self, after_sequence: int, *, limit: int = 2_048,
+                           after_event_id: str = "", stream_id: str = "") -> ReplayWindow:
         window = self.replay.after(
             self.session_id,
             after_sequence,
-            limit=limit,
+            limit=limit, scope=self.replay_scope,
+            after_event_id=after_event_id, stream_id=stream_id,
         )
+        # Do not send a partial batch across a process reset, interleaved
+        # emitters or an oversized tool payload. The caller sends a snapshot.
+        if not window.gap and window.events:
+            size = 0
+            for expected, row in enumerate(window.events, start=after_sequence + 1):
+                size += len(json.dumps(row, ensure_ascii=False).encode())
+                if expected != row["sequence"] or size > 512 * 1024 or expected - after_sequence > 256:
+                    return ReplayWindow((), window.oldest_sequence, window.latest_sequence, True)
+            if window.events[-1]["sequence"] != window.latest_sequence:
+                return ReplayWindow((), window.oldest_sequence, window.latest_sequence, True)
         # 缓冲头之前已经丢失时，发送残缺尾部会制造看似连续但不完整的状态。
         # 调用方必须改发 messages/state snapshot。
         if not window.gap:

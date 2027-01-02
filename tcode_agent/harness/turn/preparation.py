@@ -8,7 +8,8 @@ import time
 from ...runtime.async_resume import active_resume
 from ...tools.builtin.goal_checkpoint import goal_checkpoint_active
 from ...types import Message
-from . import delegation, recovery, sources
+from ..model.research_sections import active_finding_passage
+from . import delegation, image_read, recovery, sources
 from .policy import (
     _PREPARATION_TOOLS,
     _evidence_read_names,
@@ -20,6 +21,9 @@ from .state import Iteration, TurnState
 async def initialize(turn: TurnState) -> None:
     """Read budgets and goal metadata after preload and any recovery guidance."""
     engine = turn.engine
+    # Direct callers share the active budget. Ordered commits always use
+    # their own turn, even if a later turn has already been initialized.
+    engine._direct_tool_retries = (turn.turn_id, turn.retries)
     turn.max_iterations = engine.agent.agent_info.steps or 100
     workflow_min_iterations = _workflow_stage_min_iterations(engine.agent)
     if workflow_min_iterations:
@@ -27,7 +31,8 @@ async def initialize(turn: TurnState) -> None:
     if turn.text_repair:
         turn.max_iterations = 1
 
-    await sources.initialize(turn)
+    if not getattr(engine, "approved_context", False):
+        await sources.initialize(turn)
     turn.max_tools = engine._max_tool_calls_per_turn()
     engine._computer_loop = None
     engine._browser_loop = None
@@ -36,8 +41,13 @@ async def initialize(turn: TurnState) -> None:
     engine._browser_vision_cache = {}
     engine.agent._verified_browser_result = None
     engine.agent._blocked_browser_open = None
+    if getattr(engine, "approved_context", False):
+        # The user approved an exact context. Never synthesize a browser or
+        # computer action from the wording of a message on this path.
+        return
     direct_build = getattr(engine.agent.agent_info, "name", "") == "build" and not (
         turn.sources.desktop_read
+        or getattr(engine.agent, "_phone_turn", None) is not None
         or active_resume.get()
         or goal_checkpoint_active.get()
         or turn.goal_id
@@ -194,11 +204,20 @@ async def _load_catalog(turn: TurnState, step: Iteration, guidance_messages: lis
             gui_tools = gui.step_tools()
             gui.deferred_catalog = gui_tools is not None
     if desktop_tools is None and browser_tools is None and gui_tools is None:
+        previous_messages = engine.agent.messages
         await engine._compact_turn_context(
             turn_id=turn.turn_id,
             user_message_id=turn.user.id,
             iteration=turn.iteration,
         )
+        if engine.agent.messages is not previous_messages:
+            turn.refresh_start()
+        if getattr(turn, "image_call_id", "") and turn.iteration == 2 and not guidance_messages:
+            # Recheck the exact receipt after compaction. A plain final answer
+            # has no tools, so there is no second discovery pass to wait for.
+            image_read.prepare(turn, step)
+            if step.image_answer:
+                return
     show_tool_init_logs = os.getenv("TCODE_CLI_SHOW_TOOL_INIT_LOGS", "1").strip().lower() not in {
         "0",
         "false",
@@ -226,7 +245,15 @@ async def _load_catalog(turn: TurnState, step: Iteration, guidance_messages: lis
 
 async def prepare_tools(turn: TurnState, step: Iteration, guidance_messages: list[Message]) -> None:
     engine = turn.engine
+    if active_finding_passage(engine.agent, turn.user):
+        step.tools = []
+        return
+    if getattr(engine, "approved_context", False):
+        step.tools = await engine.agent._get_tool_definitions()
+        return
     await _load_catalog(turn, step, guidance_messages)
+    if step.image_answer:
+        return
     if turn.repair.source_followup:
         step.allowed_reads = (
             _evidence_read_names(step.tools, turn.contract.source_policy)
@@ -267,4 +294,6 @@ async def prepare_tools(turn: TurnState, step: Iteration, guidance_messages: lis
         ]
     if not guidance_messages and not goal_checkpoint_active.get():
         delegation.prepare(turn, step)
+        if turn.iteration == 1:
+            image_read.prepare(turn, step)
     turn.progress.synthesis = False

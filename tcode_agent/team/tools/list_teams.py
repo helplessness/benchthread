@@ -7,7 +7,6 @@ from ...agent.agents import BuiltinAgents
 from ...tools.base import Tool, ToolContext, ParameterSchema
 from ...types import ToolResult
 from ..catalog import TeamCatalog
-from ..protein_team_config import load_protein_team_config
 
 
 class ListTeamsParameters(ParameterSchema):
@@ -17,44 +16,6 @@ class ListTeamsParameters(ParameterSchema):
 class ListTeamsTool(Tool):
     @staticmethod
     def _expected_members_for_team(entry: Any) -> list[dict[str, str]]:
-        team_key = getattr(entry, "key", "")
-        key = str(team_key or "").strip().lower()
-        if key == "protein":
-            cfg = load_protein_team_config()
-            rows: list[dict[str, str]] = []
-            for item in cfg.get("workers", []):
-                if not isinstance(item, dict):
-                    continue
-                name = str(item.get("name", "") or "").strip()
-                if not name:
-                    continue
-                rows.append(
-                    {
-                        "name": name,
-                        "role": str(item.get("role", "") or "").strip(),
-                        "agent_name": f"worker_{name}",
-                    }
-                )
-            return rows
-
-        if key == "paper":
-            rows: list[dict[str, str]] = []
-            for agent in BuiltinAgents.list():
-                name = str(getattr(agent, "name", "") or "").strip()
-                if not name.startswith("paper_"):
-                    continue
-                if name == "paper_auto_coordinator":
-                    continue
-                rows.append(
-                    {
-                        "name": name,
-                        "role": str(getattr(agent, "description", "") or "").strip(),
-                        "agent_name": name,
-                    }
-                )
-            rows.sort(key=lambda item: item.get("name", ""))
-            return rows
-
         rows: list[dict[str, str]] = []
         for worker in getattr(entry, "workers", ()) or ():
             enabled = bool(getattr(worker, "enabled", True))

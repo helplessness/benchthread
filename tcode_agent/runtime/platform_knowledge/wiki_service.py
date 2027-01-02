@@ -53,8 +53,9 @@ def vars_for_scope(owner):
 
 
 class WikiService:
-    def __init__(self, owner: KnowledgeOwner) -> None:
+    def __init__(self, owner: KnowledgeOwner, *, local_search_only: bool = False) -> None:
         self.owner = owner
+        self.local_search_only = local_search_only
         from ... import desktop_scope
         self._scope = desktop_scope.logical_owner(vars_for_scope(owner))
 
@@ -69,6 +70,8 @@ class WikiService:
             / "library"
         )
         state_db = library_root / "wiki" / "state" / "wiki.sqlite3"
+        if self.local_search_only:
+            desktop_scope.checked(state_db)
         if not state_db.is_file():
             raise PlatformKnowledgeValidationError("Workspace Wiki is unavailable")
         from ...server.paper_wiki_loader import paper_wiki_module
@@ -76,7 +79,8 @@ class WikiService:
         return paper_wiki_module().PaperWikiStore(
             library_root=library_root,
             workdir=self.owner.workdir,
-            vector_search_enabled=True,
+            vector_search_enabled=not self.local_search_only,
+            **({"local_search_only": True} if self.local_search_only else {}),
         )
 
     def search(self, query: str = "", *, limit: int = 8) -> dict[str, Any]:

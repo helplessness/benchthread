@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Optional
+
+from ..plugins.packaged import LEGACY_WORKFLOWS, contributions
 
 if TYPE_CHECKING:
     from ..tools.capabilities import ToolCapability
@@ -101,15 +103,15 @@ _PROFILES: dict[str, ExecutionProfile] = {
         task_done_multiplier=1.35,
         allow_all=True,
     ),
-    "bio-safe": ExecutionProfile(
-        name="bio-safe",
-        description="生物领域安全只读配置，禁止高副作用工具。",
+    "read-only-planning": ExecutionProfile(
+        name="read-only-planning",
+        description="只读与计划，禁止写入、外部计算与任务委派。",
         allowed_tags=("read_only", "web", "memory", "history", "planning", "interaction", "import"),
         blocked_tags=("shell", "domain_job", "write", "orchestration", "team"),
     ),
-    "paper-review": ExecutionProfile(
-        name="paper-review",
-        description="文献审阅配置，仅开放检索、阅读、历史与记忆能力。",
+    "read-only": ExecutionProfile(
+        name="read-only",
+        description="只读审阅，开放检索、阅读、历史与记忆能力。",
         allowed_tags=("read_only", "web", "history", "memory", "interaction", "import"),
         blocked_tags=("shell", "domain_job", "write", "orchestration", "team"),
     ),
@@ -118,11 +120,6 @@ _PROFILES: dict[str, ExecutionProfile] = {
         description="研究检索配置，适合网页检索与本地只读分析。",
         allowed_tags=("read_only", "web", "history", "memory", "planning", "interaction", "import"),
         blocked_tags=("domain_job", "team"),
-    ),
-    "protein-design": ExecutionProfile(
-        name="protein-design",
-        description="蛋白设计配置，允许领域任务与工件工作流。",
-        allow_all=True,
     ),
     "manager-only": ExecutionProfile(
         name="manager-only",
@@ -157,7 +154,6 @@ _PROFILE_ALIASES: dict[str, str] = {
 
 _BUDGET_MULTIPLIERS: dict[str, str] = {
     "max_input_chars": "input_char_multiplier",
-    "emergency_message_chars": "retry_char_multiplier",
     "retry_total_chars": "retry_char_multiplier",
     "retry_per_message_chars": "retry_char_multiplier",
     "worker_execution_prompt_chars": "worker_prompt_multiplier",
@@ -175,24 +171,52 @@ def _normalize_profile_key(profile: str | None) -> str:
     return "-".join(part for part in normalized.split("-") if part)
 
 
-def normalize_execution_profile(profile: str | None) -> str:
-    normalized = _normalize_profile_key(profile)
-    if normalized in _PROFILES:
-        return normalized
-    return _PROFILE_ALIASES.get(normalized, "")
-
-
-def is_known_execution_profile(profile: str | None) -> bool:
-    return bool(normalize_execution_profile(profile))
-
-
-def list_execution_profiles() -> list[str]:
-    return list(_PROFILES.keys())
+def _declared_profiles() -> dict[str, ExecutionProfile]:
+    """An installation may name an existing policy, never add grants or override a builtin."""
+    previous = LEGACY_WORKFLOWS["execution_profiles"]
+    profiles = {}
+    for source, entries in contributions("execution_profiles"):
+        for name, declaration in entries.items():
+            if (not name or name != _normalize_profile_key(name)
+                    or name in _PROFILES or name in _PROFILE_ALIASES or name in profiles):
+                raise ValueError("Invalid or duplicate execution profile")
+            base = declaration["base"]
+            description = declaration["description"]
+            if (base not in _PROFILES or not isinstance(description, str) or not description.strip()
+                    or set(declaration) != {"base", "description"}
+                    or name in previous and previous[name] != {"source": source, "base": base}):
+                raise ValueError("Execution profile does not match an approved policy")
+            profiles[name] = replace(_PROFILES[base], name=name, description=description, prompt_modifier="")
+    return profiles
 
 
 def get_execution_profile(profile: str | None) -> ExecutionProfile | None:
-    normalized = normalize_execution_profile(profile)
-    return _PROFILES.get(normalized) if normalized else None
+    key = _normalize_profile_key(profile)
+    if not key:
+        return None
+    canonical = _PROFILE_ALIASES.get(key, key)
+    if canonical in _PROFILES:
+        return _PROFILES[canonical]
+    declared = _declared_profiles().get(key)
+    if declared is not None:
+        return declared
+    # An old restricted session must never fall through to an unknown profile
+    # (which has no profile gate) when its optional package is unavailable.
+    fallback = LEGACY_WORKFLOWS["execution_profiles"].get(key)
+    return _PROFILES[fallback["base"]] if fallback else None
+
+
+def normalize_execution_profile(profile: str | None) -> str:
+    resolved = get_execution_profile(profile)
+    return resolved.name if resolved else ""
+
+
+def is_known_execution_profile(profile: str | None) -> bool:
+    return get_execution_profile(profile) is not None
+
+
+def list_execution_profiles() -> list[str]:
+    return [*_PROFILES, *_declared_profiles()]
 
 
 def get_execution_profile_prompt_budget_tokens(profile: str | None, default: int = 16_000) -> int:
@@ -240,10 +264,9 @@ def profile_allows_tool(
     tool_id: str,
     capability: ToolCapability | None = None,
 ) -> bool:
-    normalized = normalize_execution_profile(profile)
-    if not normalized:
+    profile_info = get_execution_profile(profile)
+    if profile_info is None:
         return True
-    profile_info = _PROFILES[normalized]
     if profile_info.allow_all:
         return True
     tool_name = str(tool_id or "").strip()

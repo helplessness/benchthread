@@ -15,12 +15,15 @@ import hmac
 import json
 import logging
 import secrets
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 
 _client: "ComputerBrokerClient | None" = None
+# Set by an admitted phone turn only; browser/model input cannot set it.
+delegated_turn: ContextVar[Any] = ContextVar("computer_delegated_turn", default=None)
 
 COMPUTER_MODEL_TOOLS = frozenset({
     "computer_discover", "computer_observe", "computer_element_action",
@@ -132,6 +135,9 @@ class ComputerBrokerClient:
         return self.config.capture_root or str((Path(self.config.socket_path).parent / "captures").resolve())
 
     async def request(self, operation: str, payload: dict[str, Any], *, timeout: float = 35.0) -> dict[str, Any]:
+        delegate = delegated_turn.get()
+        if delegate is not None:
+            payload = await delegate.prepare_command(operation, payload)
         writer = None
         request_sent = False
         write_operation = operation in COMPUTER_WRITE_OPERATIONS
@@ -170,6 +176,9 @@ class ComputerBrokerClient:
             if welcome.get("type") != "welcome":
                 raise ComputerBrokerError("authentication_failed")
             request_id = secrets.token_hex(16)
+            if delegate is not None:
+                await delegate.running.wait()
+                delegate.check_computer()
             if isinstance(payload.get("task_intent"), dict):
                 payload = dict(payload)
                 payload["task_intent_proof"] = hmac.new(
@@ -199,6 +208,8 @@ class ComputerBrokerClient:
             )
             if response.get("request_id") != request_id:
                 raise ComputerBrokerError("protocol_error")
+            if delegate is not None and operation == "observe":
+                delegate.observed(response, self.capture_root)
             return response
         except ComputerBrokerError as exc:
             if write_operation and request_sent:
@@ -239,6 +250,20 @@ class ComputerBrokerClient:
                     await writer.wait_closed()
                 except Exception:
                     pass
+
+    async def window_signal(self, task: str, view: dict, mode: str, ms: int) -> str:
+        """Wait on an existing host observation. No approval or input is possible here."""
+        try:
+            reply = await self.request("window_signal", {
+                "task_id": task, "target_ref": view["target_ref"], "observation_id": view["observation_ref"],
+                "mode": mode, "wait_ms": ms,
+            }, timeout=ms / 1000 + 2)
+        except (ComputerBrokerError, KeyError, TimeoutError, OSError):
+            return "unavailable"
+        if reply.get("status") != "completed_known":
+            return "revoked"
+        state = (reply.get("result") or {}).get("state")
+        return state if state in ("motion", "changed", "layout", "idle", "timeout") else "unavailable"
 
     async def _recover_sent_action(self, payload: dict[str, Any], action_id: str) -> dict[str, Any] | None:
         if not action_id:

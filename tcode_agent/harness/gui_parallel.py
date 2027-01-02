@@ -10,13 +10,14 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
 import os
+import time
 from urllib.parse import urlsplit
 import uuid
 
 from ..browser.parallel import BrowserLane, TurnPage, _program, current_lane
 from ..prompt.builder import ProjectPromptAssembler
 from ..providers.base import ChatResponse
-from ..runtime.computer import finalize_computer_task
+from ..runtime.computer import computer_broker_client, finalize_computer_task
 from ..runtime.execution_profile import profile_allows_tool
 from .browser_shortcut import _owner
 from .computer_loop import _RESTRICTION, _SENSITIVE
@@ -40,13 +41,21 @@ class Lane:
     binding: BrowserLane | None = None
     outputs: dict[str, str | int] = field(default_factory=dict)
     bound_inputs: bool = False
+    refresh_pending: bool = False
+    prepared_at: float | None = None
 
     @property
     def done(self):
         return bool(self.failure or self.answer)
 
-    def request(self):
-        if self.route.inputs and not self.bound_inputs:
+    def request(self, *, prepare=False):
+        if prepare:
+            if (not self.route.prepare_window or self.prepared_at is not None or self.task_id or self.navigation or self.bound_inputs
+                    or self.route.kind == "web" or not self.route.inputs or self.done):
+                raise ValueError("Invalid window preparation")
+            # Start the age limit before dispatch, including any approval wait.
+            self.prepared_at = time.monotonic()
+        elif self.prepared_at is not None or (self.route.inputs and not self.bound_inputs):
             raise ValueError("Unresolved GUI inputs")
         if self.route.kind == "web":
             if self.page and self.page.handle:
@@ -55,6 +64,9 @@ class Lane:
                             "prompt": self.route.program, "wait": self.page is None, "allowed_tools": ["browser"]}
         if not self.navigation:
             return "computer_discover", {"query": self.route.query, "observe_if_unique": True}
+        if self.refresh_pending:
+            return "computer_observe", {"operation": "observe", "target_ref": self.view["target_ref"],
+                                        "delivery_mode": "background", "require_image": False}
         return "computer_element_action", self.navigation.bind(self.view)[0]
 
     def _discover(self, meta):
@@ -68,16 +80,80 @@ class Lane:
         if not group:
             return False
         identity, items, selected, page = group
-        if (page != (self.route.kind == "page") or any(
-                k not in items or _SENSITIVE.search(items[k]["label"]) or _RESTRICTION.search(items[k]["label"])
-                for k in self.route.steps)):
+        if page != (self.route.kind == "page"):
             return False
-        targets = [(k, i, None, None) for i, k in enumerate(self.route.steps)]
-        self.navigation = NavigationRead(identity, items, selected, targets, page, False)
+        self.navigation = NavigationRead(identity, items, selected, [], page, False)
         self.view = view
-        return self.navigation.safe_evidence(view)
+        if not self.navigation.safe_evidence(view):
+            return False
+        if self.prepared_at is not None:
+            if not (audit.get("timing") or {}).get("perception"):
+                self.refresh_pending = True
+            return True
+        return self._bind_targets()
+
+    def _bind_targets(self):
+        items = self.navigation.items
+        if any(k not in items or _SENSITIVE.search(items[k]["label"]) or _RESTRICTION.search(items[k]["label"])
+               for k in self.route.steps):
+            return False
+        self.navigation.targets = [(k, i, None, None) for i, k in enumerate(self.route.steps)]
+        return True
+
+    async def validate_preparation(self):
+        """Only a current, exact-window observation can supply a navigation token."""
+        if not self.bound_inputs or not self.navigation or not self._bind_targets():
+            self.failure = "前置结果与准备好的窗口控件不匹配，未执行。"
+            return
+        # An already selected target needs new evidence after its dependencies,
+        # even if no click would be necessary. Never report a prepared value.
+        client = computer_broker_client()
+        state = "unavailable"
+        if (client and not self.refresh_pending and time.monotonic() - self.prepared_at < 10
+                and self.navigation.selected != self.route.steps[0]):
+            state = await client.window_signal(self.task_id, self.view, "plan", 0)
+        if state == "revoked":
+            self.failure = "提前观察的窗口授权已经失效，未执行。"
+            return
+        # Minor animation does not change the tab/page identity. The broker
+        # and native adapter still revalidate the exact token at dispatch.
+        self.refresh_pending = state not in ("idle", "motion")
+        self.prepared_at = None
+
+    def refused_before_input(self, call, result):
+        """Only the native token validator can attest that no input occurred."""
+        meta = result.metadata or {}
+        audit = meta.get("computer_audit") or {}
+        sent = meta.get("computer") or {}
+        return bool(self.navigation and not self.done and call.tool_name == "computer_element_action"
+                    and result.error == "stale_observation" and audit.get("task_id") == self.task_id
+                    and audit.get("operation") == "click_element" and audit.get("status") == "failed_known"
+                    and audit.get("error_code") == result.error and meta.get("computer_dispatched") is False
+                    and not any(meta.get(key) for key in ("computer_observation", "computer_feedback_error",
+                                "outcome_unknown", "permission_denied", "execution_skipped", "should_end_turn"))
+                    and sent.get("target_ref") == self.view["target_ref"]
+                    and sent.get("driver_error") == {"raw_code": "native_navigation_not_dispatched",
+                        "effect": "Refused", "actual_delivery": "", "requested_delivery": "background"})
 
     def _observe(self, call, meta):
+        if self.refresh_pending:
+            self.refresh_pending = False
+            # Rebind only the exact document, group and prior selection. A
+            # different selection must not advance this sequence.
+            view = meta.get("computer") or {}
+            audit = meta.get("computer_audit") or {}
+            group = _group(view, audit)
+            if (call.tool_name != "computer_observe" or audit.get("operation") != "observe"
+                    or audit.get("status") != "completed_known" or meta.get("model_images")
+                    or view.get("observation_ref") == self.view["observation_ref"]
+                    or not group or group[0] != self.navigation.identity or group[2] != self.navigation.selected
+                    or not self.navigation.safe_evidence(view)
+                    or any(item["element_token"] == self.navigation.items[key]["element_token"]
+                           for key, item in group[1].items())):
+                return False
+            self.view = view
+            self.navigation.items = group[1]
+            return True
         feedback = meta.get("computer_observation") or {}
         view = feedback.get("computer") or {}
         items = self.navigation.verified_navigation(
@@ -126,6 +202,9 @@ class Lane:
                 self.failure = "网页未能逐步核实。"
         elif not (self._observe(call, meta) if self.navigation else self._discover(meta)):
             self.failure = "未核实唯一窗口、导航控件或目标状态，已停止。"
+        elif self.prepared_at is not None:
+            # Discovery cannot produce visits, completion or downstream values.
+            return
         else:
             # An already-selected requested state needs no synthetic click.
             nav = self.navigation
@@ -192,7 +271,18 @@ class ParallelGui:
                ((m.metadata or {}).get("internal") or _RESTRICTION.search(_LIMIT.sub("", str(m.content))))
                for m in agent.messages):
             return None
-        return cls(turn, atoms, native, web)
+        lane_plan = cls(turn, atoms, native, web)
+        # A mixed DAG needs a model plan. Do not probe for a local title map,
+        # a disabled tool, a custom endpoint, an injected client or a Jev call.
+        prepare = getattr(agent.provider, "prepare_gui_connection", None)
+        if (native and web and os.getenv("TCODE_GUI_MODEL_PREWARM") == "1" and callable(prepare)
+                and lane_plan.current()
+                and all(agent._is_tool_enabled_for_agent(name)
+                        and agent._resolve_permission_action(name) != "deny"
+                        and profile_allows_tool(getattr(agent, "_execution_profile", None), name)
+                        for name in lane_plan.needed)):
+            lane_plan.warming = prepare(lane_plan.transport)
+        return lane_plan
 
     def __init__(self, turn, atoms, native, web):
         self.agent = turn.engine.agent
@@ -214,6 +304,19 @@ class ParallelGui:
         self.closed = False
         self.incomplete = False
         self.max_tools, self.iterations = turn.max_tools, turn.max_iterations
+        self.refresh_available = False
+        self.preparable = set()
+        self.warming = None
+        self.transport = {}
+
+    async def finish_warming(self):
+        # Catalog preparation bounds the head start. Never stall inference
+        # waiting for a speculative request or share its task with a later turn.
+        warm, self.warming = self.warming, None
+        if warm:
+            if not warm.done():
+                warm.cancel()
+            await asyncio.gather(warm, return_exceptions=True)
 
     def current(self):
         session = getattr(self.agent, "_existing_session", None)
@@ -280,6 +383,11 @@ class ParallelGui:
             lane.failure = "任务范围变化，未继续。"
             return
         try:
+            # At most one extra read and one freshly bound proposal per plan.
+            if self.refresh_available and lane.refused_before_input(call, result):
+                self.refresh_available = False
+                lane.refresh_pending = True
+                return
             lane.record(call, result)
         except (KeyError, IndexError, ValueError, TypeError, AttributeError):
             lane.failure = "回执无效，已停止。"
@@ -299,6 +407,7 @@ class ParallelGui:
         # Propagate a failure to every descendant even in reverse text order.
         order = TopologicalSorter({i: lane.route.after for i, lane in self.lanes.items()})
         eligible = []
+        loading = set()
         for index in order.static_order():
             lane = self.lanes[index]
             if lane.done:
@@ -307,6 +416,8 @@ class ParallelGui:
             if any(p.failure for p in parents):
                 lane.failure = "前置任务未核实，未执行。"
             elif all(p.answer for p in parents):
+                if lane.page and lane.page.handle and lane.page.job and not lane.page.job.done():
+                    loading.add(index)
                 if lane.route.inputs and not lane.bound_inputs:
                     route = materialize(lane.route, {p.route.index: p.outputs for p in parents})
                     if not route:
@@ -314,6 +425,13 @@ class ParallelGui:
                         continue
                     lane.route, lane.bound_inputs = route, True
                 eligible.append(lane)
+            elif loading.intersection(lane.route.after):
+                # Only overlap with an accepted, still running browser task
+                # in this lane's own dependency chain, including transitive edges.
+                loading.add(index)
+                if (lane.route.prepare_window and not lane.task_id and "computer_discover" in self.needed
+                        and index in self.preparable):
+                    eligible.append(lane)
         eligible.sort(key=lambda lane: lane.route.index)
         # Never put a slow page wait in front of a ready native action. A
         # completed page can immediately unblock its dependent lanes.
@@ -360,6 +478,10 @@ class ParallelGui:
                 return None
             if not self.admitted(tools):
                 return self._decline_plan("所需工具未获准使用")
+            await self.finish_warming()
+            if not self.current():
+                await self.close()
+                return None
             routes = await plan(self.agent, self.message, self.atoms)
             if not self.current():
                 await self.close()
@@ -372,15 +494,33 @@ class ParallelGui:
             cost = sum(1 + int(overlap) if r.kind == "web" else 1 + len(r.steps) for r in routes)
             if cost > self.max_tools or cost + 1 > self.iterations:
                 return self._decline_plan("本轮预算不足")
+            self.refresh_available = cost + 2 <= self.max_tools and cost + 3 <= self.iterations
             self.lanes = {r.index: Lane(r) for r in routes}
             if overlap:
                 self.needed.add("task_wait")
+                # Discovery is moved, never duplicated. Reserve one exact
+                # re-observation per prepared window without spending the
+                # existing refused-before-input recovery allowance.
+                spare = min(self.max_tools, self.iterations - 1) - cost - (2 if self.refresh_available else 0)
+                candidates = [r.index for r in routes if r.prepare_window]
+                if candidates and spare > 0 and all(
+                        self.agent._resolve_permission_action(name) == "allow" for name in _NATIVE):
+                    self.preparable = set(candidates[:spare])
         if self.pending or not self.admitted(tools):
             for lane in self.lanes.values():
                 if not lane.done:
                     lane.failure = "工具权限或当前回执已变化，未继续。"
             return self.finish()
         ready = self.ready()
+        prepared = [lane for lane in ready if lane.bound_inputs and lane.prepared_at is not None]
+        if prepared:
+            await asyncio.gather(*(lane.validate_preparation() for lane in prepared))
+            if not self.current():
+                await self.close()
+                return None
+            if not self.admitted(tools):
+                return self._decline_plan("窗口核验期间工具权限已变化")
+            ready = self.ready()
         if not ready:
             return self.finish()
         calls = []
@@ -388,7 +528,8 @@ class ParallelGui:
             if "task_wait" in self.needed and lane.route.kind == "web" and not lane.page:
                 program = lane.route.program
                 lane.page = TurnPage(program, _program(program), parent_id=self.session_id, turn_id=self.turn_id)
-            name, args = lane.request()
+            prepare = lane.route.index in self.preparable and not lane.bound_inputs
+            name, args = lane.request(prepare=prepare)
             if name == "computer_discover":
                 lane.task_id = "gui_" + uuid.uuid4().hex
             uid = self.agent._generate_id()
@@ -406,6 +547,7 @@ class ParallelGui:
         self.closed = True
         self.disabled = True
         self.pending.clear()
+        await self.finish_warming()
         await asyncio.gather(self.drain_pages(),
                              *(finalize_computer_task(lane.task_id, self.turn_id)
                                for lane in self.lanes.values() if lane.task_id))

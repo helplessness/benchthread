@@ -26,14 +26,14 @@ from ...workflow.applicability import (
     workflow_applicability_fingerprint,
     workflow_original_request,
 )
-from ...workflow.protein_design import resolve_approved_protein_design_brief
+from ...workflow.approval import require_workflow_approval
+from ...plugins.packaged import LEGACY_WORKFLOWS
 from ...workflow.input_bindings import bind_workflow_request, latest_user_request
 from ..base import ParameterSchema, Tool, ToolContext
 from .question import QuestionTool
 
 
 ASYNC_WAITING_STATUSES = {"waiting_external_job", "review_pending", "collecting"}
-PROTEIN_DESIGN_LOOP_TEMPLATE = "protein_design_loop"
 
 
 def _direct_workflow_report(run: Any, final_report: str) -> str:
@@ -91,16 +91,6 @@ class WorkflowRunParameters(ParameterSchema):
 
     template_key: str = ""
     input_payload: dict[str, Any] = pydantic.Field(default_factory=dict)
-    target_description: str | None = None
-    receptor_path: str | None = None
-    ligand_path: str | None = None
-    autobox_ligand_path: str | None = None
-    paper_paths: Any = None
-    substrate_or_product: str | None = None
-    design_goal: str | None = None
-    constraints: Any = None
-    success_metrics: Any = None
-    brief_path: str | None = None
     max_loop_iterations: int | None = None
     run_id: str | None = None
     continue_existing: bool = True
@@ -110,6 +100,19 @@ class WorkflowRunParameters(ParameterSchema):
         description="仅使用上次工具返回的 64 位确认指纹；不能填写用户确认的说明文字。与 applicability_request 原样配对。")
     applicability_request: str = pydantic.Field(default="",
         description="上次工具返回的完整原始用户请求；不是 Workflow 名称、确认问题或用户本轮的确认回答。")
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def _read_legacy_arguments(cls, value):
+        if not isinstance(value, dict) or not isinstance(value.get("input_payload", {}), dict):
+            return value
+        raw = dict(value)
+        payload = dict(raw.get("input_payload", {}))
+        for key in LEGACY_WORKFLOWS["legacy_arguments"]:
+            item = raw.pop(key, None)
+            if item is not None and (not isinstance(item, str) or item.strip()):
+                payload.setdefault(key, item)
+        return {**raw, "input_payload": payload}
 
     @pydantic.field_validator("max_auto_stages")
     @classmethod
@@ -121,7 +124,7 @@ class WorkflowRunParameters(ParameterSchema):
     @pydantic.field_validator("max_loop_iterations")
     @classmethod
     def _validate_max_loop_iterations(cls, value: int | None) -> int | None:
-        """限制 Protein 设计循环次数，避免无界执行。"""
+        """限制执行循环次数，避免无界执行。"""
 
         if value is None:
             return None
@@ -156,7 +159,7 @@ class WorkflowRunTool(Tool):
 
         return """Create or resume a template-driven workflow run.
 
-Use this only when the user explicitly selected a workflow template or an existing workflow run should continue. Every new run performs an applicability preflight, including explicitly selected templates. Pass applicability_confirmation and applicability_request only as the bound pair returned by a prior mismatch warning after the user explicitly accepted it. Put plugin-defined custom fields in input_payload. The template_key must match one of the JSON templates listed by the workflow template registry. protein_design_loop requires an approved protein_design_brief.md, then runs a bounded maker-checker loop until verified success or human escalation."""
+Use this only when the user explicitly selected a workflow template or an existing workflow run should continue. Every new run performs an applicability preflight, including explicitly selected templates. Pass applicability_confirmation and applicability_request only as the bound pair returned by a prior mismatch warning after the user explicitly accepted it. Put plugin-defined custom fields in input_payload. The template_key must match one of the JSON templates listed by the workflow template registry. Any additional template approval is checked by the host."""
 
     @property
     def parameters(self) -> type:
@@ -198,7 +201,9 @@ Use this only when the user explicitly selected a workflow template or an existi
                 error="workflow_template_not_allowed", metadata={"error": "workflow_template_not_allowed", "should_end_turn": True})
 
         resource_context = dict((context.extra or {}).get("resource_context") or {})
-        input_payload = self._build_input_payload(parsed)
+        input_payload = dict(parsed.input_payload)
+        if parsed.max_loop_iterations is not None:
+            input_payload["max_loop_iterations"] = parsed.max_loop_iterations
         existing_run = self._find_existing_run(
             context=context,
             parsed=parsed,
@@ -303,26 +308,13 @@ Use this only when the user explicitly selected a workflow template or an existi
                     "confirmed": False,
                     "required": False,
                 }
-        if template_key == PROTEIN_DESIGN_LOOP_TEMPLATE:
-            approved_brief, brief_error = resolve_approved_protein_design_brief(
-                workdir=workdir,
-                brief_path=parsed.brief_path,
-            )
-            if brief_error:
-                return ToolResult(
-                    title="Protein Design Loop",
-                    output=brief_error,
-                    metadata={
-                        "error": "brainstorm_approval_required",
-                        "template_key": template_key,
-                    },
-                )
-            input_payload["brief_path"] = str(approved_brief)
-            if parsed.max_loop_iterations is None:
-                input_payload["max_loop_iterations"] = max(
-                    1,
-                    int((template.metadata or {}).get("max_loop_iterations", 3) or 3),
-                )
+        try:
+            input_payload = require_workflow_approval(template_key, workdir, input_payload)
+        except ValueError as exc:
+            return ToolResult(title="Workflow Run", output=str(exc), error="approval_required",
+                              metadata={"error": "approval_required", "template_key": template_key})
+        if template.metadata.get("loop_enabled") and "max_loop_iterations" not in input_payload:
+            input_payload["max_loop_iterations"] = max(1, min(20, int(template.metadata.get("max_loop_iterations") or 3)))
         run = self._select_or_create_run(
             context=context,
             parsed=parsed,
@@ -557,35 +549,6 @@ Use this only when the user explicitly selected a workflow template or an existi
             )
         except Exception:
             pass
-
-    def _build_input_payload(self, parsed: WorkflowRunParameters) -> dict[str, Any]:
-        """合并通用插件输入与旧领域参数，显式领域参数具有更高优先级。"""
-
-        payload: dict[str, Any] = dict(parsed.input_payload or {})
-        for field in (
-            "target_description",
-            "receptor_path",
-            "ligand_path",
-            "autobox_ligand_path",
-            "paper_paths",
-            "substrate_or_product",
-            "design_goal",
-            "constraints",
-            "success_metrics",
-            "brief_path",
-            "max_loop_iterations",
-        ):
-            value = getattr(parsed, field)
-            if value is None:
-                continue
-            if isinstance(value, str):
-                normalized = value.strip()
-                if not normalized:
-                    continue
-                payload[field] = normalized
-                continue
-            payload[field] = value
-        return payload
 
     def _find_existing_run(
         self,
@@ -915,7 +878,7 @@ Use this only when the user explicitly selected a workflow template or an existi
             if not stage_id:
                 break
             try:
-                run = await appmod._execute_workflow_stage_with_protein_worker(
+                run = await appmod._execute_workflow_stage(
                     run_id,
                     stage_id,
                     workdir=str(workdir or ""),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Any
 
 from ...providers.base import (
@@ -14,6 +15,10 @@ from ...providers.base import (
 
 if TYPE_CHECKING:
     from ..prompt_builder import AgentPromptBuilder
+
+
+# A text envelope is not a provider tool call. Never interpret its contents.
+UNEXECUTED_TOOL_TEXT = re.compile(r"<[｜|]+DSML[｜|]+\s*(?:calls|invoke|function_calls)\b")
 
 
 def reject_truncated_response(response: Any) -> None:
@@ -138,9 +143,15 @@ def account_usage(agent: Any, response: ChatResponse) -> None:
             agent.total_usage.completion_tokens += usage.completion_tokens
             agent.total_usage.total_tokens += usage.total_tokens
 
+            billing = ("Go subscription · balance charged $0"
+                       if getattr(agent.provider, "name", "") == "opencode-go"
+                       else "Codex · ChatGPT plan, no per-request bill" if getattr(agent.provider, "name", "") == "codex-chatgpt"
+                       else "Client-managed usage" if getattr(agent.provider, "client_managed", False)
+                       else "Local model" if getattr(agent.provider, "provider_id", "").startswith("local-")
+                       else f"est. cost: ${agent.total_usage.cost:.4f}")
             print(
                 f"\n💰 This turn: {usage} | Total: {agent.total_usage} "
-                f"(est. cost: ${agent.total_usage.cost:.4f})\n"
+                f"({billing})\n"
             )
         except Exception as exc:  # noqa: BLE001 - usage reporting cannot fail a successful call
             print(f"\n⚠️  Usage tracking error: {exc}\n")
@@ -181,6 +192,29 @@ def decode_tool_calls(
             )
         tool_calls.append(normalized_call)
     return tool_calls, malformed_calls
+
+
+def coalesce_file_reads(calls: list[dict[str, Any]], tools: list[ToolDefinition]) -> list[dict[str, Any]]:
+    """Drop adjacent identical built-in reads in a single read-only proposal, before dispatch."""
+    owners = {name: [getattr(t, "provider_id", None) for t in tools if t.name == name]
+              for name in ("read", "inspect_file")}
+    kept = []
+    previous = None
+    for call in calls:
+        fn = call["function"]
+        name, args = fn["name"], fn["arguments"]
+        # Unknown tools, mixed batches, ambiguous ownership and malformed calls
+        # must go through the normal validation and approval path unchanged.
+        if (not isinstance(name, str) or owners.get(name) != ["tcode.builtin"]
+                or not call.get("id") or "_tcode_argument_parse_error" in call
+                or not isinstance(args, dict) or not isinstance(args.get("filePath"), str)
+                or not args["filePath"].strip()):
+            return calls
+        key = (name, json.dumps(args, sort_keys=True))
+        if key != previous:
+            kept.append(call)
+            previous = key
+    return kept
 
 
 def argument_retry_notice(malformed_calls: list[dict[str, Any]]) -> str:

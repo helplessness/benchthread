@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from ...message_context import applied_turn_guidance, is_real_user_message
+from ...message_context import applied_turn_guidance, forbids_commands, is_real_user_message
 from ...runtime.async_resume import active_resume
 from ...task.outcome_planner import OutcomeContractPlanner, _requests_high_risk_action, work_signals
 from ...tools.builtin.goal_checkpoint import goal_checkpoint_active
@@ -22,7 +22,7 @@ _EXPLICIT = re.compile(
 )
 _OPT_OUT = re.compile(
     r"(?:不要|不用|无需|禁止|不必|不能|别|不许|不得|不允许|不需要)(?:再|去|使用|用|调用|启用|创建|安排|启动|借助|交给|通过|任何|其他|其它|\s)*"
-    r"(?:工具|命令|委派|代理|助手|子任务|子代理|子助手|子智能体|蜂群|组队|分工|协作|其他人|团队|task|agents?)|"
+    r"(?:工具|委派|代理|助手|子任务|子代理|子助手|子智能体|蜂群|组队|分工|协作|其他人|团队|task|agents?)|"
     r"(?:你自己|独自|独立|单人|单独)(?:来|直接)?(?:处理|完成|回答|分析|做)|"
     r"\b(?:(?:no|without|never|do not|don't)\s+(?:(?:use|using|call|calling|any|other)\s+)*"
     r"(?:delegat\w*|(?:sub[-_ ]?)?agents?|tools?|teams?|swarm|task)|on your own|by yourself|work alone)\b", re.I,
@@ -37,18 +37,21 @@ _ACTION_OR_PRIVATE_DATA = re.compile(
     r"\b(?:upload|write|save|create|execute|commit|merge|push|secrets?|tokens?|credentials?|sensitive|private|passwords?)\b", re.I,
 )
 _READ_TOOLS = ("read", "glob", "grep", "inspect_file")
+_DELEGATION_REQUEST = re.compile(
+    r"(?:调用|使用|用|通过)\s*(?:一次\s*)?\btask\b|委派|组建团队|请(?:让|安排).{0,16}(?:分工|并行)|\bsubagent_type\b", re.I,
+)
 _DESCRIPTIONS = {
     "supervisor": "请一名助手独立核对关键证据，由我复核并汇总",
     "chain": "先整理证据，再接力复核结论",
     "swarm": "安排两名成员分工核查",
-    "auto_swarm_builder": "请 Swarms 根据需求设计两名成员的分工",
+    "auto_swarm_builder": "根据需求设计两名成员的分工",
 }
 
 
 def work_scope(text: str, contract, mode: str) -> str:
     """Use the existing intent plan when available, with a conservative offline fallback."""
     if (not text or mode not in _DESCRIPTIONS or _EXPLICIT.search(text)
-            or _OPT_OUT.search(text) or _requests_high_risk_action(text)
+            or _OPT_OUT.search(text) or forbids_commands(text) or _requests_high_risk_action(text)
             or contract.risk_level == "critical"):
         return ""
     brief, facets, workspace, sequential = work_signals(text)
@@ -88,7 +91,11 @@ def prepare(turn: TurnState, step: Iteration) -> None:
     native_build = getattr(agent.agent_info, "name", "") == "build" and getattr(agent.agent_info, "native", False)
     if not native_build:
         return
+    # An explicit read-only team may operate without a shell. The tool
+    # policy propagates the command ban to every child. Do not implicitly
+    # delegate a restricted request or override an actual delegation ban.
     if not step.browser_route and (_OPT_OUT.search(turn.user_message)
+            or (forbids_commands(turn.user_message) and not _DELEGATION_REQUEST.search(turn.user_message))
             or (OutcomeContractPlanner._clearly_simple_chat(turn.user_message)
                 and not _EXPLICIT.search(turn.user_message))):
         step.direct_only = True

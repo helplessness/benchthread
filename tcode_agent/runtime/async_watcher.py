@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -643,6 +644,7 @@ def _patch_tracker_sync_state(
     reg: dict[str, Any],
     issue: dict[str, Any],
     workdir: str,
+    delivered_summary: str = "",
 ) -> None:
     payload = {
         "sync_status": str(reg.get("sync_status") or "pending"),
@@ -670,6 +672,7 @@ def _patch_tracker_sync_state(
                 identifier=identifier,
                 metadata_patch={"async_watcher": payload},
                 workspace_patch={"async_watcher": payload},
+                result_summary=delivered_summary if payload["sync_status"] == "succeeded" else "",
                 event_kind="async_sync_updated",
                 source="async_watcher",
                 workdir=candidate_workdir,
@@ -724,7 +727,10 @@ def _persist_sync_outcome(
     *, identifier: str, reg: dict[str, Any], issue: dict[str, Any], workdir: str,
     status: str, phase: str, error: str = "", continuation: Optional[dict[str, Any]] = None,
 ) -> None:
-    _patch_tracker_sync_state(identifier=identifier, reg=reg, issue=issue, workdir=workdir)
+    _patch_tracker_sync_state(
+        identifier=identifier, reg=reg, issue=issue, workdir=workdir,
+        delivered_summary=str((continuation or {}).get("result_summary") or "").strip(),
+    )
     _update_run_sync_state(
         identifier=identifier, reg=reg, issue=issue, status=status, phase=phase,
         error=error, continuation=continuation,
@@ -799,6 +805,48 @@ def _finish_watch_registration(identifier: str, reg: dict[str, Any]) -> None:
         _injected.pop()
 
 
+def _receipt_origin(reg: dict, issue: dict) -> str:
+    # A restarted watcher may have only a tracker row. Never infer the
+    # request ID from the task description or remote result text.
+    for source in (reg, issue.get('resume_data'), issue.get('review_data')):
+        if isinstance(source, dict):
+            value = str(source.get('origin_request_id') or '').strip()
+            if value.lower() not in {'', 'none', 'null', 'undefined'}:
+                return value
+    return ''
+
+
+def _already_delivered(session, identifier: str, reg: dict, issue: dict) -> bool:
+    """A successful sync replaces the collector envelope with a display summary.
+
+    Replaying that summary as a collector response would erase the original
+    validated receipt. Only skip an exact, durable delivery to the same session.
+    """
+    from .async_completion import session_completion_events, verified_event_result
+
+    if session is None or session.id != reg.get("session_id") or issue.get("error_summary"):
+        return False
+    if str(issue.get("state") or "").lower() not in {"completed", "complete", "done", "closed", "success"}:
+        return False
+    workspace = _workspace_from_issue(issue)
+    sync = workspace.get("async_watcher")
+    ref = workspace.get("job_ref") or issue.get("job_ref")
+    if not isinstance(sync, dict) or sync.get("sync_status") != "succeeded" or not isinstance(ref, dict):
+        return False
+    job_id = ref.get("job_id")
+    if not job_id or (reg.get("job_id") and reg["job_id"] != job_id) or job_id != _resolved_job_id(identifier, reg, issue):
+        return False
+    return any(
+        event.get("identifier") == identifier
+        and event.get("job_id") == job_id
+        and event.get("delivery_status") in {"delivered", "stored", "queued"}
+        and event.get("result_summary") == issue.get("result_summary")
+        and verified_event_result(event)
+        and (event.get("result_receipt") or {}).get("job_id") == job_id
+        for event in session_completion_events(session)
+    )
+
+
 async def _inject_result(
     *,
     identifier: str,
@@ -834,6 +882,9 @@ async def _inject_result(
         await asyncio.to_thread(_patch_tracker_sync_state, identifier=identifier, reg=dict(reg), issue=issue, workdir=workdir)
         _finish_watch_registration(identifier, reg)
         return False
+    if _already_delivered(origin_session, identifier, reg, issue):
+        _finish_watch_registration(identifier, reg)
+        return True
     reg["sync_status"] = "syncing"
     reg["status"] = "collecting"
     reg["next_retry_at"] = 0.0
@@ -847,11 +898,16 @@ async def _inject_result(
         result_content = result_output or _build_fallback_result(identifier, issue)
         if ((issue.get("workspace") or {}).get("cancellation") or {}).get("request_id"):
             reg["continuation_policy"] = "notify"
+        from ..server.goal_jobs import matches_goal_result
+        goal = (getattr(origin_session, 'metadata', None) or {}).get('goal_mode')
+        origin = _receipt_origin(reg, issue)
+        goal_owned = matches_goal_result(goal, origin, identifier)
         continuation = await asyncio.to_thread(
             _build_continuation_payload,
             identifier=identifier,
             reg=reg,
             issue=issue,
+            goal_owned=goal_owned,
             result_output=result_content,
             additional_artifacts=list((issue.get("workspace") or {}).get("artifacts") or []) if (issue.get("workspace") or {}).get("transfer_state") == "ready" else None,
             materialized_output_path=str((issue.get("workspace") or {}).get("output_root") or "") if (issue.get("workspace") or {}).get("transfer_state") == "ready" else "",
@@ -938,6 +994,7 @@ async def _inject_result(
                 identifier=identifier,
                 reg=reg,
                 issue=issue,
+                goal_owned=goal_owned,
                 result_output=result_content,
                 additional_artifacts=list(
                     settlement_details.get("agent_artifacts") or []
@@ -1001,7 +1058,7 @@ async def _inject_result(
             run_id=str(job_ref.get("run_id") or issue_workspace.get("run_id") or ""),
             origin_turn_id=str(reg.get("origin_turn_id") or ""),
             task_context=dict(reg.get("task_context") or {}),
-            origin_request_id=str(reg.get("origin_request_id") or ""),
+            origin_request_id=str(origin or ""),
             continuation_policy=str(reg.get("continuation_policy") or "notify"),
         )
         if completion_event is None:
@@ -1013,10 +1070,15 @@ async def _inject_result(
         if continuation_policy == "store_only":
             delivery_status = "stored"
         else:
+            # Keep the precise notification identity if a running conversation
+            # defers the card. The external identifier alone can be reused.
+            continuation["completion_event_id"] = completion_event["id"]
             delivery_status = await _append_or_queue_continuation(
                 session_id=session_id,
                 continuation=continuation,
             )
+            if delivery_status == "already_delivered":
+                delivery_status = "delivered"
         continuation["delivery_status"] = delivery_status
         await record_completion_event(
             session_id=session_id,
@@ -1027,7 +1089,7 @@ async def _inject_result(
             run_id=str(job_ref.get("run_id") or issue_workspace.get("run_id") or ""),
             origin_turn_id=str(reg.get("origin_turn_id") or ""),
             task_context=dict(reg.get("task_context") or {}),
-            origin_request_id=str(reg.get("origin_request_id") or ""),
+            origin_request_id=str(origin or ""),
             continuation_policy=str(reg.get("continuation_policy") or "notify"),
         )
         if delivery_status not in {"delivered", "already_delivered", "stored"}:
@@ -1040,10 +1102,13 @@ async def _inject_result(
             workdir=workdir,
             continuation=continuation,
         )
+        # "injected" is the delivery phase. A successful notification must
+        # never change a cancellation or failure into a successful computation.
+        outcome = continuation["status"]
         await asyncio.to_thread(
             _record_async_runtime,
             identifier,
-            status="completed",
+            status=outcome,
             tracker_task_id=str(issue.get("id") or ""),
             phase="injected",
             session_id=session_id,
@@ -1062,7 +1127,6 @@ async def _inject_result(
         if (getattr(origin_session, 'metadata', None) or {}).get('goal_mode'):
             try:
                 from ..server.goal_mode import goal_service
-                origin = reg.get('origin_request_id') or (issue.get('resume_data') or {}).get('origin_request_id')
                 goal_service.result_delivered(origin_session, origin, identifier)
             except Exception:
                 import logging
@@ -1076,7 +1140,8 @@ async def _inject_result(
                     "job_identifier": identifier,
                     "target_server": reg.get("target_server", ""),
                     "target_tool": reg.get("target_tool", ""),
-                    "message": f"Async job {identifier} completed and result injected.",
+                    "status": outcome,
+                    "message": f"Async job {identifier} {outcome}.",
                 })
                 if hasattr(result, "__await__"):
                     await result
@@ -1273,8 +1338,8 @@ async def _collect_job_result(
         if state in {"completed", "complete", "done", "closed", "success"} and persisted_result:
             # Tracker summaries are deliberately bounded.  A structured MCP
             # result can therefore be cut in the middle of its JSON payload,
-            # which would silently discard presentation blocks such as GNINA's
-            # ranking table.  Reuse complete JSON and ordinary text summaries,
+            # which would silently discard presentation blocks. Reuse
+            # complete JSON and ordinary text summaries,
             # but recollect a truncated structured payload from Job Protocol.
             structured_prefix = persisted_result.lstrip().startswith(("{", "["))
             if not structured_prefix or _parse_json_object(persisted_result) is not None:
@@ -1399,19 +1464,19 @@ def _nested_get(payload: Any, keys: tuple[str, ...]) -> Any:
     return None
 
 
-def _extract_error_summary(payload: Any) -> str:
+def _extract_error_summary(payload: Any, *, explicit_only: bool = False) -> str:
     if not isinstance(payload, dict):
         return ""
-    for key in ("error", "error_summary", "message", "detail", "stderr"):
+    keys = ("error", "error_summary", "stderr") if explicit_only else ("error", "error_summary", "message", "detail", "stderr")
+    for key in keys:
         value = payload.get(key)
         if value:
             return _short_text(value)
-    text = _content_text(payload)
-    if text:
+    if not explicit_only and (text := _content_text(payload)):
         return _short_text(text)
     for nested_key in ("structuredContent", "result", "data", "summary"):
         nested = payload.get(nested_key)
-        error = _extract_error_summary(nested)
+        error = _extract_error_summary(nested, explicit_only=explicit_only)
         if error:
             return error
     return ""
@@ -1423,6 +1488,17 @@ def _workspace_from_issue(issue: dict[str, Any]) -> dict[str, Any]:
 
 
 def _candidate_result_files(reg: dict[str, Any], issue: dict[str, Any], collect_payload: Any) -> list[Path]:
+    workspace = _workspace_from_issue(issue)
+    ref = workspace.get("job_ref") or issue.get("job_ref")
+    if (workspace.get("transfer_state") == "ready" and isinstance(ref, dict)
+            and ref.get("broker") == "tcode-local"):
+        from ..artifact_transport import find_output_bundle
+
+        # The gateway receipt owns the status of a returned bundle. Neither
+        # stale runner files nor downloaded data are a second status source.
+        # Actual delivered paths are passed separately for run settlement.
+        if find_output_bundle(collect_payload):
+            return []
     candidates: list[Path] = []
 
     def _add(path_value: Any, base: str = "") -> None:
@@ -1439,7 +1515,6 @@ def _candidate_result_files(reg: dict[str, Any], issue: dict[str, Any], collect_
         if resolved not in candidates:
             candidates.append(resolved)
 
-    workspace = _workspace_from_issue(issue)
     for base in (
         workspace.get("workdir"),
         reg.get("workdir"),
@@ -1479,10 +1554,13 @@ def _collect_artifact_paths(issue: dict[str, Any], collect_payload: Any) -> list
             paths.append(text)
 
     workspace = _workspace_from_issue(issue)
+    bundle = isinstance(collect_payload, dict) and isinstance(collect_payload.get("output_bundle"), dict)
     for source in (collect_payload if isinstance(collect_payload, dict) else {}, workspace, issue):
         if not isinstance(source, dict):
             continue
-        for key in ("artifacts", "expected_artifacts", "rejected_artifacts"):
+        # A returned bundle supersedes local runner expectations. A planned
+        # mcp_result.json or a rejected file is not a delivered artifact.
+        for key in (("artifacts",) if bundle else ("artifacts", "expected_artifacts", "rejected_artifacts")):
             values = source.get(key)
             if isinstance(values, list):
                 for item in values:
@@ -1638,13 +1716,18 @@ def _record_tracker_result(
     )
     if not candidates:
         candidates = [""]
+    # A retry reads the original collector response from tracker.result_summary.
+    # Keep it until the session event is durable. The final sync patch replaces
+    # it with the display summary in the same transaction that marks success.
+    pending_delivery = (status == "completed" and reg.get("sync_status") == "syncing"
+                        and job_ref.get("broker") == "tcode-local")
     for candidate_workdir in candidates:
         try:
             updated = SharedTracker.record_result(
                 identifier=identifier,
                 status=status,
                 source="async_watcher",
-                result_summary=result_summary,
+                result_summary="" if pending_delivery else result_summary,
                 error_summary=error_summary,
                 workspace_patch=workspace_patch,
                 job_ref=job_ref if isinstance(job_ref, dict) else None,
@@ -1779,6 +1862,84 @@ def _continuation_status(issue: dict[str, Any], result_payload: Any) -> tuple[st
     return "completed", ""
 
 
+def _inline_job_json(collect: Any, ref: Any) -> str:
+    """Keep a small, complete JSON result from the collector, never a file or a display preview."""
+    if (not isinstance(collect, dict) or not isinstance(ref, dict)
+            or not ref.get("job_id") or ref["job_id"] != collect.get("job_id")
+            or collect.get("status") != "completed" or collect.get("validated") is not True
+            or collect.get("result_type") != "generic" or collect.get("isError")
+            or collect.get("output_bundle") or collect.get("rejected_artifacts")):
+        return ""
+    target = collect.get("target_result")
+    if not isinstance(target, dict) or target.get("isError"):
+        return ""
+    # A remote-job result is already unwrapped. A blocking MCP tool can
+    # return a CallToolResult envelope instead. Do not copy its transport data.
+    if "structuredContent" in target or "content" in target or "_meta" in target:
+        target = target.get("structuredContent") or target.get("data")
+    from .async_completion import compact_job_result
+    return compact_job_result(target)
+
+
+def _inline_artifact_metrics(collect, ref, workspace, returned_files):
+    """Accept numeric measurements only for a matching, locally verified bundle member."""
+    from .async_completion import compact_job_result
+
+    if (not isinstance(ref, dict) or ref.get("broker") != "tcode-local"
+            or not ref.get("job_id") or ref["job_id"] != collect.get("job_id")
+            or collect.get("status") != "completed" or collect.get("validated") is not True
+            or collect.get("isError") or collect.get("rejected_artifacts") or not returned_files):
+        return ""
+    target = collect.get("target_result")
+    bundle = collect.get("output_bundle")
+    if (not isinstance(target, dict) or target.get("isError") or not target.get("job_id")
+            or target["job_id"] != collect.get("remote_job_id")
+            or not isinstance(bundle, dict) or bundle.get("kind") != "artifact_bundle"
+            or not isinstance(target.get("output_bundle"), dict)
+            or any(not bundle.get(k) or bundle[k] != target["output_bundle"].get(k)
+                   for k in ("kind", "service_id", "bundle_id"))):
+        return ""
+    metrics = target.get("artifact_metrics")
+    receipts = workspace.get("returned_file_receipts")
+    if (not isinstance(metrics, dict) or not isinstance(receipts, list) or len(receipts) != len(returned_files)
+            or not metrics.get("artifact_id") or not re.fullmatch(r"[a-f0-9]{64}", str(metrics.get("sha256")))):
+        return ""
+    values = metrics.get("values")
+    if not isinstance(values, dict) or not 1 <= len(values) <= 32 or any(
+        not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", name) or type(value) not in (float, int)
+        for name, value in values.items()
+    ):
+        return ""
+    for path, member in zip(returned_files, receipts):
+        if (isinstance(path, str) and isinstance(member, dict)
+                and all(member.get(k) == bundle[k] for k in ("service_id", "bundle_id"))
+                and all(member.get(k) == metrics[k] for k in ("artifact_id", "sha256"))):
+            return compact_job_result({"file": Path(path).name, "rows": [values]})
+    return ""
+
+
+def _generic_preview(text: str) -> str:
+    """Check duplicate JSON in MCP text blocks and tracker summaries before clipping it."""
+    if not text:
+        return ""
+    from .jobs import redact_job_value
+    from .telemetry import redact_telemetry_text
+
+    start = text.lstrip()
+    if start.startswith("{") or (start.startswith("[") and start[1:].lstrip().startswith("{")):
+        try:
+            data = json.loads(text)
+        except (ValueError, RecursionError):
+            return ""
+        # Never fall back to displaying the transport envelope. Its text
+        # blocks may themselves be serialized copies of rejected data.
+        if isinstance(data, dict) and ("target_result" in data or isinstance(data.get("content"), list)):
+            return ""
+        if redact_job_value(data) != data:
+            return ""
+    return redact_telemetry_text(text, limit=len(text))
+
+
 def _completion_result_receipt(collect_payload: Any, result_payload: Any) -> dict[str, Any]:
     """Build a bounded, machine-readable receipt from the collected result.
 
@@ -1803,7 +1964,13 @@ def _completion_result_receipt(collect_payload: Any, result_payload: Any) -> dic
             output_bundle = structured.get("output_bundle")
     rejected = source.get("rejected_artifacts")
     rejected_count = len(rejected) if isinstance(rejected, list) else 0
+    from ..presentation.research_result import bind_result, semantics
+    review = semantics(source)
+    if review:
+        job_id = source.get("job_id")
+        review = bind_result(review, job_id, _inline_job_json(source, {"job_id": job_id}))
     return {
+        **({"reproduction": review} if review else {}),
         "schema": "tcode.async-completion-receipt.v1",
         "job_id": str(source.get("job_id") or presentation.get("job_id") or "").strip(),
         "run_id": str(_nested_get(source, ("run_id",)) or "").strip(),
@@ -1828,6 +1995,7 @@ def _build_continuation_payload(
     additional_artifacts: Optional[list[str]] = None,
     materialized_output_path: str = "",
     station_receipt: Optional[dict[str, Any]] = None,
+    goal_owned: bool = False,
 ) -> dict[str, Any]:
     if station_receipt is None:
         collect_payload, result_payload, artifacts = _result_payload_for_summary(
@@ -1854,16 +2022,26 @@ def _build_continuation_payload(
     )
     if not output_path:
         output_path = workspace.get("output_root") or workspace.get("workdir") or ""
+    generic = (station_receipt is None and isinstance(collect_payload, dict)
+               and collect_payload.get("result_type") == "generic")
+    bundle = (station_receipt is None and isinstance(collect_payload, dict)
+              and isinstance(collect_payload.get("output_bundle"), dict))
+    # A completed collector may include a human-readable success message.
+    # Preserve explicit errors and all diagnostics for failed jobs.
+    verified = ((generic or bundle) and status == "completed" and collect_payload.get("validated") is True
+                and collect_payload.get("status") == "completed" and not job_failure_reason(collect_payload))
     error_summary = (
         str(issue.get("error_summary") or "").strip()
-        or _extract_error_summary(result_payload)
-        or _extract_error_summary(collect_payload)
+        or _extract_error_summary(result_payload, explicit_only=verified)
+        or _extract_error_summary(collect_payload, explicit_only=verified)
     )
     from .remote_recovery import _failure_detail
     worker_failure = _parse_json_object(_failure_detail(result_payload))
     if isinstance(worker_failure, dict) and worker_failure.get("failure_kind") == "local_wait_timeout":
         error_summary = json.dumps(worker_failure, ensure_ascii=False)
     issue_summary = str(issue.get("result_summary") or "").strip()
+    if bundle:
+        issue_summary = _generic_preview(issue_summary)
     state = str(issue.get("state", "") or "").strip() or status
     result_summary = issue_summary or _extract_summary_text(result_payload, collect_payload)
     content_blocks = tmcp_content_blocks(
@@ -1881,6 +2059,7 @@ def _build_continuation_payload(
                                "tool_name":app.get("tool"), "resource_uri":app.get("uri"),
                                "async_task":identifier, "fallback":"查看交互结果"})
     result_receipt = _completion_result_receipt(collect_payload, result_payload)
+    inline = ""
     failure_record = _parse_json_object(error_summary)
     local_wait_timeout = status == "failed" and isinstance(failure_record, dict) and (
         failure_record.get("failure_kind") == "local_wait_timeout"
@@ -1905,14 +2084,23 @@ def _build_continuation_payload(
     if isinstance(catalog, dict):
         lines.append(f"远端产物清单已登记：{catalog.get('total_files', 0)} 个文件，共 {catalog.get('total_size', 0)} 字节；"
                      "文件内容未自动下载。使用 artifact_query 的 list 分页查看，再按当前分析需要 resolve 单个引用；清单不代表文件内容已读取或验证。")
+    if (generic or bundle) and status == "completed":
+        if verified and not error_summary:
+            inline = (_inline_artifact_metrics(collect_payload, ref, workspace, returned_files)
+                      if bundle else _inline_job_json(collect_payload, ref))
+        if inline:
+            result_receipt["inline_json"] = inline
+        else:
+            result_summary = _generic_preview(result_summary)
     if output_path:
-        lines.append(f"结果目录: `{output_path}`")
+        if not (bundle and returned_files):
+            lines.append(f"结果目录: `{output_path}`")
         absolute_output_path = _resolve_workspace_relative_output_path(
             output_path,
             reg=reg,
             issue=issue,
         )
-    if artifacts:
+    if artifacts and not (bundle and returned_files):
         preview = ", ".join(f"`{item}`" for item in artifacts[:5])
         suffix = f" 等 {len(artifacts)} 项" if len(artifacts) > 5 else ""
         lines.append(f"相关产物: {preview}{suffix}")
@@ -1929,23 +2117,38 @@ def _build_continuation_payload(
         detail = (
             presentation_summary
             or result_summary
-            or _nested_get(result_payload, ("summary", "message", "detail"))
+            or (not generic and _nested_get(result_payload, ("summary", "message", "detail")))
         )
-        if detail:
+        if inline:
+            # A clipped MCP envelope may look like a complete but shorter
+            # series. Show the actual values once, with no broker metadata.
+            if bundle:
+                lines.append("以下数值由计算服务从上列文件提取，已核对回传文件的 SHA-256。"
+                             "这些指标可直接用于后续计算，无需另读文件或查询任务。")
+            lines.append(f"已回传结构化结果: {inline}")
+            result_summary = inline
+        elif detail:
             lines.append(f"结果摘要: {_short_text(detail, 900)}")
             if not result_summary:
                 result_summary = _short_text(detail, 4000)
-        if isinstance(collect_payload, dict) and collect_payload.get('result_type') == 'generic':
-            target = collect_payload.get('target_result')
-            if isinstance(target, dict) and not target.get('isError'):
-                data = target.get('structuredContent') or target.get('data')
-                if isinstance(data, dict):
-                    lines.append(f"已回传结构化结果: {_short_text(json.dumps(data, ensure_ascii=False), 2000)}")
-        lines.append(
-            ("下一步: 结果清单已回传，文件内容按需下载。" if isinstance(catalog, dict) else "下一步: 结果已经安全回传到原会话。") + "点击消息卡片上的“继续此任务”后，"
-            f"编排器会创建独立的新轮次继续处理；也可以回复“继续异步任务 {identifier}”。"
-        )
+        if goal_owned:
+            lines.append("下一步: 结果已回传原目标。目标可执行且预算充足时会自动继续，无需手动重提。")
+        else:
+            lines.append(
+                ("下一步: 结果清单已回传，文件内容按需下载。" if isinstance(catalog, dict) else "下一步: 结果已经安全回传到原会话。") + "点击消息卡片上的“继续此任务”后，"
+                f"编排器会创建独立的新轮次继续处理；也可以回复“继续异步任务 {identifier}”。"
+            )
 
+    # An MCP envelope can pair the actual measurements with a short textual
+    # preview. Give the card the same complete rows as the goal and verifier.
+    tool_text = ""
+    if status == "completed":
+        if inline and isinstance(json.loads(inline).get("rows"), list):
+            tool_text = inline
+        else:
+            tool_text = async_tool_text(collect_payload)
+            if generic:
+                tool_text = _generic_preview(tool_text) or inline
     return {
         "id": identifier,
         "kind": "async_job_completed",
@@ -1958,8 +2161,8 @@ def _build_continuation_payload(
         "content_blocks": content_blocks,
         "presentation_summary": _short_text(presentation_summary, 4000),
         "workspace_files": returned_files,
-        "tool_result_text": async_tool_text(collect_payload) if status == "completed" else "",
-        "result_summary": _short_text(result_summary, 4000),
+        "tool_result_text": tool_text,
+        "result_summary": inline or _short_text(result_summary, 4000),
         "result_receipt": result_receipt,
         "error_summary": _short_text(error_summary, 4000),
         "artifacts": artifacts,
@@ -2010,6 +2213,21 @@ def _upsert_pending_continuation(metadata: dict[str, Any], continuation: dict[st
     if not replaced:
         items.append(dict(continuation))
     metadata[_PENDING_CONTINUATIONS_METADATA_KEY] = items[-50:]
+    event_id = continuation.get("completion_event_id")
+    if event_id and continuation.get("delivery_status") == "delivered":
+        # The same session mutation appends the visible card. Otherwise a
+        # completed job delivered after a chat turn remains "queued" forever
+        # and its legitimate Continue action cannot be offered on reconnect.
+        from .async_completion import ASYNC_COMPLETION_EVENTS_KEY
+        events = metadata.get(ASYNC_COMPLETION_EVENTS_KEY) or []
+        matches = [i for i, event in enumerate(events) if isinstance(event, dict)
+                   and event.get("id") == event_id and event.get("identifier") == identifier
+                   and event.get("kind") == "async_completion"
+                   and event.get("status") == continuation.get("status")]
+        if len(matches) == 1 and events[matches[0]].get("delivery_status") in {"pending", "queued"}:
+            events = list(events)
+            events[matches[0]] = dict(events[matches[0]], delivery_status="delivered")
+            metadata[ASYNC_COMPLETION_EVENTS_KEY] = events
     return metadata[_PENDING_CONTINUATIONS_METADATA_KEY]
 
 

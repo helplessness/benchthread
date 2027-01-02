@@ -12,23 +12,24 @@ import os
 
 from ..memory import lineage
 import uuid
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 from ..atomic_storage import atomic_write_json, file_transaction
 from ..memory.filters import apply_memory_filters
-from ..memory.budget import enforce_memory_budget
+from ..memory.budget import compact_once, delete_record, enforce_memory_budget, load_bounded, publish_records
+from ..memory.retention import collect, publication_guard
 from ..memory.indexing import (
     ensure_vector_index,
-    hydrate_embeddings,
     persistent_memory_record,
-    rank_with_vector_index,
-    records_contain_embeddings,
+    store_version,
 )
-from ..memory.levels import build_l0_summary, build_l1_overview, build_l2_detail, choose_memory_level
-from ..memory.retriever import build_search_text, cosine_similarity
+from ..memory.levels import build_l0_summary, build_l1_overview, build_l2_detail, project_level
+from ..memory.recall import index_text_getter, select
+from ..memory.usage import prune
+from ..memory.retriever import build_search_text
 from ..memory.schema import STRUCTURED_MEMORY_KEYS, normalize_structured_fields
 
 
@@ -53,6 +54,11 @@ class TeamMemoryEntry:
     l1_overview: str = ""
     l2_detail: str = ""
     revision_ref: str = ""
+    idempotency_digests: list[str] = field(default_factory=list)
+
+    updated_at: Optional[str] = None
+    expires_at: str = ""
+    previous_revision: str = ""
 
     def __post_init__(self):
         if self.constraints is None:
@@ -66,7 +72,7 @@ class TeamMemoryEntry:
 class TeamMemoryManager:
     """Persistent memory scoped to a specific team (manager session).
 
-    For protein team workers, use a stable memory_key (e.g. 'protein_orchestrator:requirements')
+    For fixed team workers, use a stable runtime:member memory key
     so each worker accumulates their own knowledge across all sessions.
     """
 
@@ -119,21 +125,10 @@ class TeamMemoryManager:
         cls._ensure(team_id, workdir)
         path = cls._path(team_id, workdir)
         with file_transaction(path):
-            raw = cls._read_records(path)
-            parsed = cls._deserialize(raw)
-            if len(parsed) != len(raw):
-                raise ValueError("Invalid memory record; refusing to overwrite existing data")
-            valid = lineage.visible(parsed, path, workdir)
-            original = [persistent_memory_record(item) for item in parsed]
-            final = valid if len(valid) < len(parsed) else enforce_memory_budget(parsed, path, cls.MEMORY_SCOPE_KIND)
-            bounded = [persistent_memory_record(item) for item in final]
-            if len(valid) != len(parsed):
-                pass  # keep quarantined rows in the original file
-            elif bounded != original:
-                atomic_write_json(path, bounded)
-            elif records_contain_embeddings(raw):
-                atomic_write_json(path, [persistent_memory_record(item) for item in raw])
-        cls._rebuild_vector_index(final, team_id, workdir)
+            final = load_bounded(cls, path, workdir, cls.MEMORY_SCOPE_KIND,
+                                 lambda rows: cls._compact_to_limit(rows, workdir=workdir, path=path))
+            version = store_version(path)
+        cls._rebuild_vector_index(final, team_id, workdir, expected_version=version)
         return final
 
     @classmethod
@@ -160,6 +155,10 @@ class TeamMemoryManager:
                     l0_summary=str(item.get("l0_summary", "")),
                     l1_overview=str(item.get("l1_overview", "")),
                     revision_ref=str(item.get("revision_ref") or ""),
+                    expires_at=str(item.get("expires_at") or ""),
+                    previous_revision=str(item.get("previous_revision") or ""),
+                    updated_at=item.get("updated_at") or None,
+                    idempotency_digests=list(item.get("idempotency_digests") or []),
                     l2_detail=str(item.get("l2_detail", "")),
                 ))
             except Exception:
@@ -169,13 +168,16 @@ class TeamMemoryManager:
     @classmethod
     def _save(cls, entries: list, team_id: str, workdir: str) -> list:
         cls._ensure(team_id, workdir)
-        persisted = cls._compact_to_limit(entries, workdir=workdir)
         path = cls._path(team_id, workdir)
-        with file_transaction(path):
+        with file_transaction(path), publication_guard(workdir):
+            lineage.visible(entries, path, workdir, strict=True)
+            persisted = cls._compact_to_limit(entries, workdir=workdir, path=path)
             lineage.visible(persisted, path, workdir, strict=True)
             persisted = enforce_memory_budget(persisted, path, cls.MEMORY_SCOPE_KIND)
             atomic_write_json(path, [persistent_memory_record(e) for e in persisted])
-        cls._rebuild_vector_index(persisted, team_id, workdir)
+            prune(path, persisted)
+            version = store_version(path)
+        cls._rebuild_vector_index(persisted, team_id, workdir, expected_version=version)
         return persisted
 
     @classmethod
@@ -186,6 +188,7 @@ class TeamMemoryManager:
         workdir: str,
         *,
         force: bool = False,
+        expected_version: tuple[int, int, int, int] | None = None,
     ) -> None:
         try:
             ensure_vector_index(
@@ -193,8 +196,8 @@ class TeamMemoryManager:
                 base_path=cls._vector_base_path(team_id, workdir),
                 workdir=workdir,
                 id_getter=lambda item: item.id,
-                text_getter=lambda item: item.search_text or item.content,
-                force=force,
+                text_getter=index_text_getter(workdir),
+                force=force, expected_version=expected_version,
             )
         except Exception:
             pass
@@ -215,7 +218,7 @@ class TeamMemoryManager:
         *,
         workdir: str,
     ) -> TeamMemoryEntry:
-        content = (
+        content = left.content if left.content == right.content else (
             f"{left.content}\n"
             f"[auto-merged {left.id[:8]} + {right.id[:8]}]\n"
             f"{right.content}"
@@ -245,6 +248,7 @@ class TeamMemoryManager:
             tags=tags,
             created_at=min(left.created_at, right.created_at),
             source=source,
+            idempotency_digests=list(dict.fromkeys(lineage.idempotency_keys(left) + lineage.idempotency_keys(right))),
             task_type=task_type,
             goal=goal,
             constraints=constraints,
@@ -275,44 +279,13 @@ class TeamMemoryManager:
         return lineage.merge(output, left, right, workdir)
 
     @classmethod
-    def _compact_to_limit(cls, entries: list, *, workdir: str) -> list:
+    def _compact_to_limit(cls, entries: list, *, workdir: str, path: str) -> list:
         result = list(entries)
         if not cls._auto_compact_enabled():
             return result
         limit = cls._max_entries()
         while len(result) > limit:
-            # Protect the newest entry and merge within a bounded window of the
-            # oldest records.  This makes write cost predictable for long-lived scopes.
-            candidate_count = min(64, max(2, len(result) - 1))
-            candidates = result[:candidate_count]
-            hydrate_embeddings(
-                candidates,
-                workdir=workdir,
-                text_getter=lambda item: item.search_text or item.content,
-            )
-            best_pair = (0, 1)
-            best_score = float("-inf")
-            for left_index in range(len(candidates)):
-                for right_index in range(left_index + 1, len(candidates)):
-                    score = cosine_similarity(
-                        candidates[left_index].embedding,
-                        candidates[right_index].embedding,
-                    )
-                    if score > best_score:
-                        best_score = score
-                        best_pair = (left_index, right_index)
-            left_index, right_index = best_pair
-            merged = cls._merge_pair(
-                result[left_index],
-                result[right_index],
-                workdir=workdir,
-            )
-            result = [
-                item
-                for index, item in enumerate(result)
-                if index not in {left_index, right_index}
-            ]
-            result.insert(left_index, merged)
+            result = compact_once(result, path, workdir, cls._merge_pair)
         return result
 
     @classmethod
@@ -326,6 +299,20 @@ class TeamMemoryManager:
         structured: Optional[dict] = None,
         *, _transfer=None,
     ) -> TeamMemoryEntry:
+        entry, _ = cls._publish(team_id, workdir, content, tags, source, structured, _transfer=_transfer)
+        return entry
+
+    @classmethod
+    def _publish(
+        cls,
+        team_id: str,
+        workdir: str,
+        content: str,
+        tags: Optional[list] = None,
+        source: str = "manager",
+        structured: Optional[dict] = None,
+        *, _transfer=None, _idempotency_digest="", _edit=None, expires_at="",
+    ) -> tuple[TeamMemoryEntry, bool]:
         text = (content or "").strip()
         if not text:
             raise ValueError("Memory content cannot be empty")
@@ -337,6 +324,8 @@ class TeamMemoryManager:
             tags=[t.strip() for t in (tags or []) if str(t).strip()],
             created_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             source=source,
+            idempotency_digests=[_idempotency_digest] if _idempotency_digest else [],
+            expires_at=lineage.normalize_expiry(expires_at),
             task_type=normalized["task_type"],
             goal=normalized["goal"],
             constraints=normalized["constraints"],
@@ -363,24 +352,35 @@ class TeamMemoryManager:
             ),
             l2_detail=build_l2_detail(content=text, outcome=normalized["outcome"] or text),
         )
-        cls._ensure(team_id, workdir)
         path = cls._path(team_id, workdir)
-        with file_transaction(path):
+        if _edit is None:
+            cls._ensure(team_id, workdir)
+        elif not Path(path).is_file():
+            raise ValueError("memory_revision_changed")
+        with file_transaction(path), publication_guard(workdir):
+            if _edit is not None and not Path(path).is_file():
+                raise ValueError("memory_revision_changed")
             raw = cls._read_records(path)
             parsed = cls._deserialize(raw)
             if len(parsed) != len(raw):
                 raise ValueError("Invalid memory record")
-            entries = lineage.visible(parsed, path, workdir)
-            isolated = [x for x in parsed if x not in entries] if len(parsed) != len(entries) else []
+            entries, isolated = lineage.partition(parsed, path, workdir)
+            if _idempotency_digest:
+                for previous in entries:
+                    if _idempotency_digest in lineage.idempotency_keys(previous):
+                        return previous, False
             if _transfer and any(item.id == _transfer["target"] for item in parsed):
                 raise ValueError("memory_target_unavailable")
-            entries.append(lineage.bind(entry, path, workdir, transfer=_transfer))
-            if not _transfer:
-                entries = cls._compact_to_limit(entries, workdir=workdir)
+            previous = lineage.prepare_edit(entries, entry, _edit, path=path, workdir=workdir)
+            entries.append(lineage.bind(entry, path, workdir, transfer=_transfer, previous=previous))
+            entries = cls._compact_to_limit(entries, workdir=workdir, path=path)
             entries = enforce_memory_budget(entries, path, cls.MEMORY_SCOPE_KIND)
-            atomic_write_json(path, [persistent_memory_record(item) for item in [*entries, *isolated]])
-        cls._rebuild_vector_index(entries, team_id, workdir)
-        return next((item for item in entries if item.id == entry.id), entry)
+            saved = next(item for item in entries if item.id == entry.id)
+            publish_records(path, entries, parsed, raw, isolated)
+            version = store_version(path)
+        cls._rebuild_vector_index(entries, team_id, workdir, expected_version=version)
+        collect(workdir)
+        return saved, previous is None
 
     @classmethod
     def add_structured(
@@ -407,10 +407,9 @@ class TeamMemoryManager:
     def query(cls, team_id: str, workdir: str, query: Optional[str] = None, limit: int = 30, level: str = "l1", filters: Optional[dict] = None) -> list:
         entries = cls.load(team_id, workdir)
         entries = apply_memory_filters(entries, filters)
-        entries.reverse()  # newest first
-        if query:
-            entries = cls._query_semantic(team_id, workdir, entries, query)
-        return cls._apply_level(entries[:max(1, min(limit, 200))], level)
+        ranked = select(cls, entries, query, limit,
+                        base=cls._vector_base_path(team_id, workdir), workdir=workdir)
+        return project_level(ranked, level)
 
     @classmethod
     def query_related(
@@ -424,6 +423,7 @@ class TeamMemoryManager:
         limit: int = 10,
         level: str = "l1",
         filters: Optional[dict] = None,
+        defer_hits: bool = False,
     ) -> list:
         entries = cls.load(team_id, workdir)
         if task_type:
@@ -433,45 +433,22 @@ class TeamMemoryManager:
             ]
         entries = apply_memory_filters(entries, filters)
         query_text = " ".join(part for part in [task_type or "", goal or "", query or ""] if part).strip()
-        entries = cls._query_semantic(team_id, workdir, entries, query_text)
-        return cls._apply_level(entries[:max(1, min(limit, 200))], level)
+        ranked = select(cls, entries, query_text, limit, defer_hits=defer_hits,
+                        base=cls._vector_base_path(team_id, workdir), workdir=workdir)
+        return project_level(ranked, level)
 
-    @classmethod
-    def _apply_level(cls, entries: list, level: str) -> list:
-        normalized = str(level or "l1").strip().lower()
-        if normalized not in {"l0", "l1", "l2"}:
-            normalized = "l1"
-        result = []
-        for item in entries:
-            clone = TeamMemoryEntry(**asdict(item))
-            clone.content = choose_memory_level(normalized, item)
-            result.append(clone)
-        return result
-
-    @classmethod
-    def _query_semantic(cls, team_id: str, workdir: str, entries: list, query: str) -> list:
-        return rank_with_vector_index(
-            entries,
-            query=query,
-            base_path=cls._vector_base_path(team_id, workdir),
-            workdir=workdir,
-            id_getter=lambda item: item.id,
-            text_getter=lambda item: item.search_text or item.content,
-        )
+    _apply_level = staticmethod(project_level)
 
     @classmethod
     def delete(cls, team_id: str, workdir: str, memory_id: str) -> bool:
         cls._ensure(team_id, workdir)
         path = cls._path(team_id, workdir)
-        with file_transaction(path):
-            entries = cls._deserialize(cls._read_records(path))
-            before = len(entries)
-            entries = [entry for entry in entries if entry.id != memory_id]
-            if len(entries) == before:
-                return False
-            lineage.revoke(workdir, path, memory_id)
-            atomic_write_json(path, [persistent_memory_record(item) for item in entries])
-        cls._rebuild_vector_index(entries, team_id, workdir)
+        with file_transaction(path), publication_guard(workdir):
+            active = delete_record(cls, path, workdir, memory_id)
+            version = store_version(path)
+        if active is None:
+            return False
+        cls._rebuild_vector_index(active, team_id, workdir, expected_version=version)
         return True
 
     @classmethod

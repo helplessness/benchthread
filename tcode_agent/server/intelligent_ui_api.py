@@ -160,7 +160,7 @@ async def _store(request: Request, session_id: str, *, write: bool = False, stor
     if session is None:
         raise HTTPException(404, "session_not_found")
     try:
-        return await run_in_threadpool(store_type, session.workdir, tenant_id=user.tenant_id,
+        return await run_in_threadpool(store_type, session.workdir, session_id=session_id, tenant_id=user.tenant_id,
                                        user_id=user.user_id, workspace_id=session.workspace_id)
     except CanvasError as exc:
         raise HTTPException(exc.status, exc.code) from exc

@@ -215,7 +215,8 @@ async def _recall(agent, study, visible, *, continuing=None):
     if not candidates:
         return False
     # Do not attach history to a hidden steering instruction or a different user.
-    index = next((i for i in range(len(visible)-1, 0, -1) if visible[i].role == "user"), None)
+    index = next((i for i in range(len(visible)-1, 0, -1)
+                  if visible[i].role == "user" and not getattr(visible[i], "internal_handoff", False)), None)
     if index is None:
         return False
     user = visible[index]

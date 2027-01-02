@@ -27,6 +27,12 @@ class TurnProjection:
         return payload
 
 
+def _deliverable(message: Any) -> bool:
+    # A previously yielded candidate can be withdrawn at the final safe point.
+    return (message is not None and getattr(message, "presentation", None) != "commentary"
+            and not (getattr(message, "metadata", None) or {}).get("superseded_by_guidance"))
+
+
 class TurnDriver:
     """以一个异步消息驱动同时服务同步和流式 Agent 入口。
 
@@ -55,12 +61,14 @@ class TurnDriver:
     ) -> AsyncIterator[Any]:
         """逐条转发唯一状态机产生的过程消息和最终消息。"""
 
-        async for message in self._stream_factory(
-            user_message,
-            output_format,
-            outcome_contract,
-        ):
-            yield message
+        stream = self._stream_factory(user_message, output_format, outcome_contract)
+        try:
+            async for message in stream:
+                yield message
+        finally:
+            close = getattr(stream, "aclose", None)
+            if callable(close):
+                await close()
 
     async def complete(
         self,
@@ -82,7 +90,7 @@ class TurnDriver:
         ):
             if str(getattr(message, "role", "") or "") == "assistant":
                 final_message = message
-        if final_message is None:
+        if not _deliverable(final_message):
             raise RuntimeError("Turn driver completed without an assistant message")
         return final_message
 
@@ -117,9 +125,12 @@ class TurnDriver:
                     "tool_calls": tool_calls,
                 }
             )
+        deliverable = _deliverable(final_message)
+        if final_message is not None and not deliverable and outcome_status == "completed":
+            outcome_status = "blocked"
         return TurnProjection(
             messages=tuple(projected),
-            final_content=str(getattr(final_message, "content", "") or ""),
+            final_content=str(getattr(final_message, "content", "") or "") if deliverable else "",
             outcome_status=str(outcome_status or ""),
         )
 

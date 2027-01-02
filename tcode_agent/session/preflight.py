@@ -9,22 +9,134 @@ import os
 import sqlite3
 import stat
 import threading
-from contextlib import closing
+from collections import OrderedDict
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from typing import NamedTuple
 
 from ..file_lock import StateLockBusy, state_thread_lock
-from .events import SessionEventIntegrityError, SessionEventStore, _LOCK
+from .events import SessionEventIntegrityError, SessionEventStore, _LOCK, _OWNER_FIELDS
+
+
+class _ArchiveBoundary(NamedTuple):
+    hot: str
+    cold: bytes
+
+
+class _WritePrefix(NamedTuple):
+    sid: str
+    version: int
+    size: int
+    count: int
+    digest: bytes
+
+
+class _CheckedHistory(NamedTuple):
+    stamp: tuple
+    archived: bool
+    boundary: _ArchiveBoundary | None
+    prefix: _WritePrefix | None
+
 
 # A detected conflict stays quarantined for this process, even if someone removes
 # the journal while it is running. A new instance rechecks the sealed boundary.
 _blocked: dict[Path, str] = {}
-_checked: dict[Path, tuple] = {}
+_checked: dict[Path, _CheckedHistory] = {}
 _deleted: set[Path] = set()
 # Rebuilt by the existing startup verification. This is an index of IDs, never authority.
 _retired: dict[Path, tuple] = {}
 _guard = threading.RLock()
 _directory_scans: ContextVar[dict | None] = ContextVar("journal_directory_scans", default=None)
+
+# The protocol journal can contain dozens of full transcripts. Only its
+# transaction and ownership fields matter to subsequent, unrelated appends.
+# Never retain payloads, messages or metadata. Only a locked scan with the
+# same path, session, schema and exact on-disk prefix can use the index.
+_RUNTIME_HEADERS: OrderedDict[Path, tuple[_WritePrefix, bytes]] = OrderedDict()
+_HEADER_LIMIT = 1024 * 1024
+_HEADER_FIELDS = ("sequence", "event_type", "transaction_id", "transaction_size",
+                  "transaction_index", "owner", "idempotency_key")
+
+
+def _transport(event: dict) -> bool:
+    kind = event.get("event_type")
+    return isinstance(kind, str) and (kind.startswith(("runtime.v2.", "verification.model.")) or kind == "model.call")
+
+
+def _remember_headers(path: Path, proof: _WritePrefix | None, events: list) -> None:
+    _RUNTIME_HEADERS.pop(path, None)
+    if not proof or len(events) > 4096 or not all(map(_transport, events)):
+        return
+    # Project only ordinary store-generated headers. Historical or custom
+    # values may have different types or contain additional fields.
+    for row in events:
+        owner = row.get("owner")
+        if (not isinstance(owner, dict)
+                or any(k not in _OWNER_FIELDS or type(v) is not str or len(v) > 128 for k, v in owner.items())
+                or any(type(row.get(k)) is not str or len(row[k]) > 240
+                       for k in ("event_type", "transaction_id", "idempotency_key"))
+                or any(type(row.get(k)) is not int for k in ("sequence", "transaction_size", "transaction_index"))):
+            return
+    headers = [{k: row.get(k) for k in _HEADER_FIELDS} for row in events]
+    blob = SessionEventStore._json_bytes(headers)
+    if len(blob) <= _HEADER_LIMIT:
+        _RUNTIME_HEADERS[path] = (proof, blob)
+        while len(_RUNTIME_HEADERS) > 4 or sum(len(v[1]) for v in _RUNTIME_HEADERS.values()) > _HEADER_LIMIT:
+            _RUNTIME_HEADERS.popitem(last=False)
+
+
+class _WriteScan:
+    """Hash the same JSONL bytes being decoded, retaining no messages."""
+
+    def __init__(self, path: Path, sid: str, version: int):
+        self.path = path
+        self.previous = _checked.get(path)
+        self.sid = sid
+        self.version = version
+        self.size = self.matched = 0
+        self.complete = False
+        self.digest = hashlib.sha256()
+
+    def resume_transport(self, handle, keys: frozenset[str]) -> list:
+        prior = self.previous.prefix if self.previous else None
+        cached = _RUNTIME_HEADERS.get(self.path)
+        if not (prior and cached and prior == cached[0]
+                and prior.sid == self.sid and prior.version == self.version):
+            return []
+        headers = json.loads(cached[1])
+        # A duplicate must return the original, complete event to the caller.
+        if keys and any(row["idempotency_key"] in keys for row in headers):
+            return []
+        digest = hashlib.sha256()
+        remaining = prior.size
+        while remaining and (chunk := handle.read(min(remaining, 1024 * 1024))):
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if remaining or digest.digest() != prior.digest:
+            handle.seek(0)
+            return []
+        self.digest, self.size, self.matched, self.complete = digest, prior.size, prior.count, True
+        return headers
+
+    def update(self, raw: bytes) -> None:
+        self.digest.update(raw)
+        self.size += len(raw)
+        self.complete = raw.endswith(b"\n")
+        prior = self.previous.prefix if self.previous else None
+        if (prior and self.complete and self.size == prior.size and self.sid == prior.sid
+                and prior.version == self.version and self.digest.digest() == prior.digest):
+            self.matched = prior.count
+
+    def prefix(self, count: int) -> _WritePrefix | None:
+        if self.complete:
+            return _WritePrefix(self.sid, self.version, self.size, count, self.digest.digest())
+        return None
+
+
+def write_base_changed(path: Path, digest: bytes) -> bool:
+    checked = _checked.get(path)
+    return bool(checked and checked.prefix and checked.prefix.digest != digest)
 
 
 def retirement_scope(events):
@@ -107,7 +219,48 @@ def sidecars(path: Path) -> None:
         raise SessionEventIntegrityError(_blocked[path])
 
 
-def _archive_check(path: Path, sid: str, first: dict, collect: tuple[str, list] | None = None) -> None:
+def _index_stamp(index: Path) -> tuple:
+    stamp = _stamp(index)
+    wal, shm, journal = (Path(str(index) + ext) for ext in ("-wal", "-shm", "-journal"))
+    if os.path.lexists(journal):
+        raise SessionEventIntegrityError("archive_index_recovery_required")
+    if not os.path.lexists(wal) and not os.path.lexists(shm):
+        return stamp
+    # An ordinary read-only SQLite client can leave a zero-byte WAL and
+    # its initial 32 KiB shared-memory region. There are no frames to replay.
+    # Both files must be regular, unlinked elsewhere and present as a pair.
+    if (not os.path.lexists(wal) or not os.path.lexists(shm)
+            or _stamp(wal)[2] != 0 or _stamp(shm)[2] != 32 * 1024):
+        raise SessionEventIntegrityError("archive_index_recovery_required")
+    return stamp
+
+
+@contextmanager
+def read_archive_index(index: Path):
+    """Inspect only a stable main database without creating or repairing sidecars."""
+    index = index.absolute()
+    before = _index_stamp(index)
+    with closing(sqlite3.connect(index.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        yield db
+    if _index_stamp(index) != before:
+        raise SessionEventIntegrityError("session_archive_changed_during_read")
+
+
+def _archive_index(path: Path, sid: str) -> list[tuple]:
+    folder = path.parent / "archive" / path.stem
+    if not folder.is_dir() or folder.is_symlink() or folder.parent.is_symlink():
+        raise SessionEventIntegrityError("archive_boundary_missing")
+    with read_archive_index(path.parent / "archive_index.sqlite3") as db:
+        return list(db.execute(
+            "SELECT archive_path,line_number,checksum,tenant_id,user_id,workspace_id "
+            "FROM events WHERE session_id=? ORDER BY archive_path,line_number", (sid,),
+        ))
+
+
+def _archive_check(path: Path, sid: str, first: dict, collect: tuple[frozenset[str], list] | None = None) -> None:
     folder = path.parent / "archive" / path.stem
     # A verified, terminal purge marker has no history to replay. Cold files
     # can still be awaiting removal after a crash. Never read them as a baseline.
@@ -115,23 +268,11 @@ def _archive_check(path: Path, sid: str, first: dict, collect: tuple[str, list] 
         if collect is not None:
             raise SessionEventIntegrityError("deleted_session")
         return
-    baseline = first.get("event_type") == "session.baseline"
-    if not baseline and not folder.exists():
+    if first.get("event_type") != "session.baseline":
+        if folder.exists():
+            raise SessionEventIntegrityError("archive_boundary_missing")
         return
-    if not baseline or not folder.is_dir() or folder.is_symlink() or folder.parent.is_symlink():
-        raise SessionEventIntegrityError("archive_boundary_missing")
-    index = path.parent / "archive_index.sqlite3"
-    _stamp(index)
-    if any(os.path.lexists(str(index) + ext) for ext in ("-wal", "-shm", "-journal")):
-        raise SessionEventIntegrityError("archive_index_recovery_required")
-    with closing(sqlite3.connect(index.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-        db.execute("PRAGMA temp_store=MEMORY")
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA query_only=ON")
-        indexed = list(db.execute(
-            "SELECT archive_path,line_number,checksum,tenant_id,user_id,workspace_id "
-            "FROM events WHERE session_id=? ORDER BY archive_path,line_number", (sid,),
-        ))
+    indexed = _archive_index(path, sid)
     actual = []
     latest = first["payload"]["archive"]
     found = False
@@ -145,8 +286,8 @@ def _archive_check(path: Path, sid: str, first: dict, collect: tuple[str, list] 
         events = [json.loads(line) for line in data.splitlines()]
         SessionEventStore.verify(events, expected_session_id=sid)
         if collect is not None:
-            kind, matches = collect
-            matches.extend(event for event in events if event.get("event_type") == kind)
+            kinds, matches = collect
+            matches.extend(event for event in events if event.get("event_type") in kinds)
         if name == latest:
             found = True
             key = f"baseline:{len(events)}:{hashlib.sha256(data).hexdigest()}"
@@ -165,7 +306,8 @@ def validate(sid: str, events: list, workdir=None) -> None:
     _validate_history(sid, events, workdir, 0, None)
 
 
-def _validate_history(sid: str, events: list, workdir, prefix: int, stamp_before, *, collect=None) -> None:
+def _validate_history(sid: str, events: list, workdir, prefix: int, stamp_before, *,
+                      collect=None, scan: _WriteScan | None = None) -> None:
     path = _path(sid, workdir)
     if not events:
         raise SessionEventIntegrityError("empty_event_log")
@@ -173,7 +315,17 @@ def _validate_history(sid: str, events: list, workdir, prefix: int, stamp_before
         SessionEventStore._verify_records(events, sid, prefix)
     else:
         SessionEventStore.verify(events, expected_session_id=sid)
-    _archive_check(path, sid, events[0], collect)
+    archived = events[0].get("event_type") == "session.baseline"
+    # Only a locked disk read can establish the boundary. Callers of
+    # validate() can supply records other than the ones currently on disk.
+    boundary = _archive_boundary(path, sid) if archived and stamp_before is not None else None
+    if boundary and scan and boundary.hot != scan.digest.hexdigest():
+        raise SessionEventIntegrityError("session_log_changed_during_read")
+    # Only a writer with the identical verified baseline and all previous
+    # bytes may reuse archive verification. Reads/exports always replay it.
+    if not (boundary and scan and scan.matched and scan.previous and scan.previous.boundary
+            and scan.previous.boundary.cold == boundary.cold and collect is None):
+        _archive_check(path, sid, events[0], collect)
     owner = {}
     for event in events:
         for key, value in (event.get("owner") or {}).items():
@@ -185,13 +337,32 @@ def _validate_history(sid: str, events: list, workdir, prefix: int, stamp_before
     if (snapshot.get("id", sid) != sid
             or any(snapshot.get(k) and snapshot[k] != v for k, v in owner.items())):
         raise SessionEventIntegrityError("projection_owner_conflict")
+    if boundary is not None and _archive_boundary(path, sid) != boundary:
+        raise SessionEventIntegrityError("session_archive_changed_during_read")
     stamp = _stamp(path)
     if stamp_before is not None and stamp != stamp_before:
         raise SessionEventIntegrityError("session_log_changed_during_read")
     if projection["deleted"]:
         _deleted.add(path)
         remember_retired(path, events)
-    _checked[path] = (stamp, events[0].get("event_type") == "session.baseline")
+    proof = scan.prefix(len(events)) if scan and not projection["deleted"] else None
+    if scan:
+        _remember_headers(path, proof, events)
+    _checked[path] = _CheckedHistory(stamp, archived, boundary, proof)
+
+
+def _archive_boundary(path: Path, sid: str) -> _ArchiveBoundary:
+    # Retain no messages. Check the actual bytes even on filesystems with
+    # coarse timestamps, and only this session's rows in the shared index.
+    indexed = _archive_index(path, sid)
+    folder = path.parent / "archive" / path.stem
+    archives = []
+    for entry in sorted(folder.iterdir()):
+        if not entry.name.endswith(".jsonl.gz"):
+            raise SessionEventIntegrityError("archive_pending")
+        archives.append((entry.name, _digest(entry)))
+    cold = hashlib.sha256(SessionEventStore._json_bytes([sid, archives, indexed])).digest()
+    return _ArchiveBoundary(_digest(path), cold)
 
 
 def check(sid: str, workdir=None, *, creating: bool = False) -> None:
@@ -202,9 +373,22 @@ def check(sid: str, workdir=None, *, creating: bool = False) -> None:
         try:
             sidecars(path)
             if path.exists():
-                if (_checked.get(path) != (_stamp(path), False)
-                        or (path.parent / "archive" / path.stem).exists()):
-                    SessionEventStore._read_raw(sid, workdir=workdir, _for_write=creating)
+                stamp = _stamp(path)
+                checked = _checked.get(path)
+                if not creating and checked and checked.stamp == stamp and checked.boundary is not None:
+                    # Still take the process lock and observe transaction sidecars.
+                    with SessionEventStore._process_lock(sid, workdir=workdir, reading=True):
+                        if _archive_boundary(path, sid) != checked.boundary or _stamp(path) != stamp:
+                            SessionEventStore._read_raw(sid, workdir=workdir)
+                elif (not checked or checked.stamp != stamp or checked.archived
+                      or (path.parent / "archive" / path.stem).exists()):
+                    # A status lookup between writes used to discard the verified
+                    # prefix and replay the archive twice. Continue the same
+                    # byte-checked scan on growth. Public reads still replay
+                    # everything, and an edit to either prefix forces full checks.
+                    grew = bool(checked and checked.prefix and stamp[2] > checked.prefix.size)
+                    SessionEventStore._read_raw(sid, workdir=workdir, _for_write=creating or grew,
+                                                _append_keys=frozenset())
             elif path in _checked or (path.parent / "archive" / path.stem).exists():
                 raise SessionEventIntegrityError("session_log_missing")
         except StateLockBusy:
@@ -216,6 +400,23 @@ def check(sid: str, workdir=None, *, creating: bool = False) -> None:
             raise SessionEventIntegrityError(_blocked[path]) from exc
         if creating and path in _deleted:
             raise SessionEventIntegrityError("deleted_session")
+
+
+def projectable(sid: str, workdir=None) -> bool:
+    """Admit only already verified logs. A history read cannot replay private neighbours."""
+    path = _path(sid, workdir)
+    try:
+        with _guard:
+            if path in _blocked or path in _deleted:
+                return False
+            sidecars(path)
+            checked = _checked.get(path)
+            if not path.exists():
+                return not checked and not (path.parent / "archive" / path.stem).exists()
+            return bool(checked and checked.stamp == _stamp(path) and
+                        (not checked.boundary or checked.boundary == _archive_boundary(path, sid)))
+    except (OSError, ValueError, SessionEventIntegrityError):
+        return False
 
 
 def deleted(sid: str, workdir=None) -> bool:

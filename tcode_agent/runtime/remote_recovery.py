@@ -151,12 +151,17 @@ def _materialize_recovery_outputs(raw: dict, task: dict, workdir: str) -> dict:
         raw, destination, preserve_existing=True, automatic=True,
         target_server=owner_alias(target, workdir, workspace), control_workdir=str(local_root),
     )
+    preview = [item for item in saved["files"][:5] if Path(item["path"]).is_relative_to(local_root)]
     patch = {
         "output_root": saved["root"],
         "artifacts": [item["path"] for item in saved["files"]],
-        "returned_file_preview": [
-            Path(item["path"]).relative_to(local_root).as_posix() for item in saved["files"][:5]
-            if Path(item["path"]).is_relative_to(local_root)
+        "returned_file_preview": [Path(item["path"]).relative_to(local_root).as_posix() for item in preview],
+        # Pair only files whose bytes were verified by the transport with the
+        # corresponding preview. A deferred catalog is not a download receipt.
+        "returned_file_receipts": [
+            {"service_id": saved.get("service_id"), "bundle_id": saved.get("bundle_id"),
+             "artifact_id": item.get("artifact_id"), "sha256": item.get("sha256")}
+            for item in preview
         ],
     }
     if saved.get("remote_catalog"):
@@ -228,7 +233,7 @@ async def reconcile_task(task_id: str, workdir: str) -> None:
             if status in {"completed", "failed"}:
                 # A failed computation may still return diagnostics. Collection
                 # is read-only, tied to its accepted job, and never changes failure to success.
-                patch["transfer_state"] = "downloading"
+                patch.update(job_status=status, transfer_state="downloading")
                 await asyncio.to_thread(
                     SharedTracker.record_result, task_id=task_id, status=status, workspace_patch=patch,
                     workdir=workdir, source="recovery",

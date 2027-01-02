@@ -52,7 +52,7 @@ TOOL_CAPABILITIES = {
 TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
     "tcode_result_item_read": {"description": "Read the exact structure data of an item already selected by the user in this session. Does not run a calculation.", "inputSchema": {"type": "object", "properties": {"item_id": {"type": "string"}}, "required": ["item_id"], "additionalProperties": False}},
     "tcode_look_at": {
-        "description": "Inspect a workspace image with TCode's admitted vision model. Use this for text-only models.",
+        "description": "Inspect a workspace image with BenchThread's admitted vision model. Use this for text-only models.",
         "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "question": {"type": "string"}}, "required": ["path"], "additionalProperties": False},
     },
     "tcode_evidence_search": {
@@ -76,7 +76,7 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
         "inputSchema": {"type": "object", "properties": {"evidence_id": {"type": "string", "maxLength": 200}, "text": {"type": "string", "maxLength": 20000}, "limit": {"type": "integer", "minimum": 1, "maximum": 500}}, "additionalProperties": False},
     },
     "tcode_wiki_search": {
-        "description": "Search the current owner's TCode Wiki.",
+        "description": "Search the current owner's BenchThread Wiki.",
         "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 25}}, "additionalProperties": False},
     },
     "tcode_wiki_read": {
@@ -88,7 +88,7 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
         "inputSchema": {"type": "object", "properties": {"operations": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "object"}}}, "required": ["operations"], "additionalProperties": False},
     },
     "tcode_research_list": {
-        "description": "List research projects owned by the current TCode workspace.",
+        "description": "List research projects owned by the current BenchThread workspace.",
         "inputSchema": {"type": "object", "properties": {"include_archived": {"type": "boolean"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, "additionalProperties": False},
     },
     "tcode_research_get": {
@@ -108,7 +108,7 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
         "inputSchema": {"type": "object", "properties": {"skill_id": {"type": "string"}}, "required": ["skill_id"], "additionalProperties": False},
     },
     "tcode_artifact_publish": {
-        "description": "Register a regular file inside the current workspace as a structured TCode Artifact.",
+        "description": "Register a regular file inside the current workspace as a structured BenchThread Artifact.",
         "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "title": {"type": "string"}}, "required": ["path"], "additionalProperties": False},
     },
     "job_describe_target_tool": {
@@ -116,7 +116,7 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
         "inputSchema": {"type": "object", "properties": {"target_server": {"type": "string"}, "target_tool": {"type": "string"}, "detail": {"type": "string", "enum": ["compact", "full"]}, "arguments": {"type": "object"}}, "required": ["target_server", "target_tool"], "additionalProperties": False},
     },
     "job_submit": {
-        "description": "Submit one allowlisted asynchronous compute job through TCode Job Protocol. Do not poll after a LOCAL acceptance ID is returned.",
+        "description": "Submit one allowlisted asynchronous compute job through BenchThread Job Protocol. Do not poll after a LOCAL acceptance ID is returned.",
         "inputSchema": {"type": "object", "properties": {"target_server": {"type": "string"}, "target_tool": {"type": "string"}, "arguments": {"type": "object"}, "continuation_policy": {"type": "string", "enum": ["notify", "auto", "store_only"]}, "idempotency_key": {"type": "string"}}, "required": ["target_server", "target_tool", "arguments"], "additionalProperties": False},
     },
 }
@@ -421,7 +421,7 @@ class BridgeTools:
         target_server = str(args.get("target_server") or "").strip()
         target_tool = str(args.get("target_tool") or "").strip()
         if not self.policy.allows_job_tool(target_server, target_tool):
-            raise BridgeToolError("Target server/tool is not admitted by TCode policy", code="job_target_not_allowed")
+            raise BridgeToolError("Target server/tool is not admitted by BenchThread policy", code="job_target_not_allowed")
         from ...mcp.manager_auto import MCPManager
 
         raw = await MCPManager.call_tool(
@@ -446,23 +446,7 @@ class BridgeTools:
         assert_submission_allowed(target_server, target_tool)
         arguments = dict(args.get("arguments") or {})
         if not self.policy.allows_job_tool(target_server, target_tool):
-            raise BridgeToolError("Target server/tool is not admitted by TCode policy", code="job_target_not_allowed")
-        if target_server.lower() == "gnina-mcp" and target_tool == "gnina_mcp_server":
-            input_config = arguments.get("input_config")
-            if isinstance(input_config, dict):
-                normalized_config = dict(input_config)
-                has_explicit_box = bool(
-                    normalized_config.get("autobox_ligand")
-                    or all(
-                        normalized_config.get(key) is not None
-                        for key in ("center_x", "center_y", "center_z")
-                    )
-                )
-                if not has_explicit_box and normalized_config.get("ligand"):
-                    # Redocking with two input files has one deterministic
-                    # default: use the supplied ligand to define the search box.
-                    normalized_config["autobox_ligand"] = normalized_config["ligand"]
-                arguments["input_config"] = normalized_config
+            raise BridgeToolError("Target server/tool is not admitted by BenchThread policy", code="job_target_not_allowed")
         digest = hashlib.sha256(
             json.dumps(
                 [target_server, target_tool, arguments],

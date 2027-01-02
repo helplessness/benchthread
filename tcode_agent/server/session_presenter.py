@@ -7,16 +7,18 @@ import json
 import re
 from typing import Any, Callable
 
-from ..message_context import is_real_user_message
+from ..message_context import is_completed_text_exchange, is_real_user_message
 from ..protocol import SessionSummary
 from ..protocol.v2 import runtime_message_from_legacy
 from ..research.citations import project_knowledge_citations
 from ..runtime import TaskRuntimeStore
+from ..runtime.telemetry import redact_telemetry_text
 from ..runtime.task_runtime import TERMINAL_TURN_STATES
 from ..runtime.async_completion import unread_completion_count
 from ..session.manager import Session, SessionManager
 from ..session.transcript import without_legacy_native_agui_user_echoes
 from ..session.usage import session_own_usage
+from .input_limits import COMPOSER_CREDENTIAL, composer_text
 
 
 _PUBLIC_PROCESS_TOOLS = {
@@ -98,12 +100,41 @@ def public_process_note(note: Any) -> dict[str, Any]:
     return public
 
 
+def latest_composer_reply(messages):
+    """Only the last visible exchange can supply the current input's hint."""
+    from ._shared import _is_internal_frontend_message
+
+    for row in reversed(messages):
+        if isinstance(row, dict):
+            # v2 snapshots also accept legacy dictionary rows. Ignore rows
+            # that can't be projected into a message, including a missing ID.
+            if not (row.get("id") or row.get("message_id")):
+                continue
+            role = row.get("role")
+        else:
+            role = getattr(row, "role", None)
+        if role in ("user", "assistant") and not _is_internal_frontend_message(row):
+            return row if role == "assistant" else None
+    return None
+
+
 def serialize_runtime_messages(session: Session) -> list[dict[str, Any]]:
     """Build a v2 snapshot, skipping legacy messages the protocol cannot decode."""
+    from ._shared import _is_internal_frontend_message
+
     messages = []
-    for message in project_knowledge_citations(getattr(session, "messages", []) or []):
+    visible = SessionManager.visible_messages(session)
+    latest = latest_composer_reply(visible)
+    for message in project_knowledge_citations(visible):
+        if _is_internal_frontend_message(message):
+            continue
         try:
             payload = runtime_message_from_legacy(message).model_dump(mode="json", by_alias=True)
+            metadata = payload.get("metadata") or {}
+            if "composer_suggestion" in metadata:
+                hint = _composer_hint_metadata(metadata) if message is latest else {}
+                metadata.pop("composer_suggestion")
+                metadata.update(hint)
             if payload.get("process_notes"):
                 payload["process_notes"] = [public_process_note(note) for note in payload["process_notes"]]
             messages.append(payload)
@@ -153,7 +184,7 @@ def _goal_terminal_status(session: Session, messages) -> str | None:
                     return "completed_unverified"
                 return goal["status"]
             return None
-        if is_real_user_message(message):
+        if is_real_user_message(message, include_image_only=True):
             return None
     return None
 
@@ -215,11 +246,17 @@ def serialize_session_summary(
     session_context: Any,
     workdir_name: Callable[[str, Any], str],
 ) -> dict[str, Any]:
+    from ._shared import _is_internal_frontend_message
+
     archived_at = SessionManager.archived_at(session)
-    visible_messages = without_legacy_native_agui_user_echoes(
+    transcript = without_legacy_native_agui_user_echoes(
         SessionManager.visible_messages(session),
         session_metadata=getattr(session, "metadata", {}),
     )
+    # The final round marker belongs to the internal supervisor turn. Use it
+    # for attribution only, keeping prompts out of all public message fields.
+    terminal_status = _goal_terminal_status(session, transcript)
+    visible_messages = [message for message in transcript if not _is_internal_frontend_message(message)]
     message_preview = ""
     if visible_messages:
         first_message = visible_messages[0]
@@ -254,7 +291,7 @@ def serialize_session_summary(
         "completed_reply_id": _completed_reply_id(session, visible_messages),
         "async_completion_unread_count": unread_completion_count(session, receipts=receipts),
         "usage": session_own_usage(session),
-        "goal_terminal_status": _goal_terminal_status(session, visible_messages),
+        "goal_terminal_status": terminal_status,
         "goal_status": _current_goal_status(session, visible_messages),
         "task_runtime": {
             "session_id": task_runtime["session_id"],
@@ -302,7 +339,85 @@ def _serialize_frontend_tool_call(tool_call: Any) -> dict[str, Any]:
     }
 
 
-def _public_frontend_message_metadata(message: Any, *, session_metadata=None) -> dict[str, Any]:
+def closed_composer_exchange(messages, reply, standalone_text: str | None, plan: dict | None) -> bool:
+    """Only suppress predictions for a completed, self-contained text exchange."""
+    if not standalone_text or len(messages) < 2 or messages[-1] is not reply:
+        return False
+    # The terminal fallback can legitimately omit the public proof level.
+    # Check the actual plan, never infer a simple task from a missing field.
+    if not isinstance(plan, dict) or plan.get("level") != "V0" or plan.get("formal_verification") is not False:
+        return False
+    question = messages[-2]
+    if question.content != standalone_text or not is_completed_text_exchange(question, reply):
+        return False
+    if reply.verification.get("required_proof_level") not in (None, "P0"):
+        return False
+    # A simple opening can still generate a question, a choice or an offer.
+    text = (reply.content or "").strip()
+    return bool(0 < len(text) <= 160 and "\n" not in text and not re.search(
+        r"[?？]|下一步|接下来|如果你|你可以|我可以|需要的话|请(?:提供|选择|确认)|"
+        r"\b(?:next step|would you|if you|let me know|i can|please (?:provide|choose|confirm))\b",
+        text, re.I,
+    ))
+
+
+# A request for the user's inputs followed by an offer to do the work is
+# the assistant continuing its answer. Keep first-person user questions.
+_ASSISTANT_OFFER = re.compile(
+    r"(?:请(?:你)?(?:提供|告诉我|发给我|上传)|把.{1,30}发给我).*(?:我来|我(?:就)?可以帮你|我会为你)|"
+    r"\b(?:please (?:provide|share|upload|send)|send me)\b.*\bi(?:['’]ll| can help you| will)\b",
+    re.I,
+)
+
+
+def safe_composer_suggestion(value: Any) -> str | None:
+    """One plain, editable line. Never accept a command, markup or a secret."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if (not 0 < len(text) <= 160 or not text.isprintable() or text.lower() in {"null", "none"}
+            or text.startswith(("/", "```", "<", "{")) or COMPOSER_CREDENTIAL.search(text)
+            or _ASSISTANT_OFFER.search(text) or redact_telemetry_text(text) != text):
+        return None
+    return text
+
+
+def attach_composer_suggestion(reply: Any, *, side_user: str | None = None) -> None:
+    """Complete the opt-in even when the model omitted or invalidated the hint."""
+    meta = reply.metadata
+    meta["skip_composer_prediction"] = True
+    meta.pop("composer_suggestion", None)
+    if (reply.role != "assistant" or reply.error or reply.tool_calls or not reply.content
+            or meta.get("outcome_status") not in (None, "", "completed")
+            or meta.get("turn_interruption") or meta.get("superseded_by_guidance")):
+        return
+    source, candidate = getattr(reply, "_composer_suggestion", (None, None))
+    suggestion = safe_composer_suggestion(candidate) if source == reply.content else None
+    if side_user is not None:
+        from .side_chat_relay import allow_relay_hint
+
+        receipt = meta.get("side_chat_relay")
+        state = receipt.get("state") if isinstance(receipt, dict) else None
+        delivered = state in ("sent", "saved")
+        if delivered:
+            # Relay ends at a trusted tool receipt, without another model turn.
+            suggestion = "如何核对这次调整是否生效？" if state == "sent" else "下一轮应该重点核对什么？"
+        if suggestion and not allow_relay_hint(composer_text(side_user), suggestion, delivered):
+            return
+    if suggestion:
+        meta["composer_suggestion"] = suggestion
+
+
+def _composer_hint_metadata(raw: dict) -> dict[str, str]:
+    request_id = raw.get("native_chat_request_id")
+    if (raw.get("skip_composer_prediction") is True and isinstance(request_id, str) and request_id
+            and raw.get("source_runtime_id") == "tcode-native"
+            and (hint := safe_composer_suggestion(raw.get("composer_suggestion")))):
+        return {"composer_suggestion": hint}
+    return {}
+
+
+def _public_frontend_message_metadata(message: Any, *, session_metadata=None, include_hint=True) -> dict[str, Any]:
     """Project only supported display and guidance fields."""
 
     raw = getattr(message, "metadata", None) or {}
@@ -310,6 +425,21 @@ def _public_frontend_message_metadata(message: Any, *, session_metadata=None) ->
         return {}
     public: dict[str, Any] = {}
     role = getattr(message, "role", None)
+    timing = raw.get("vision_timing")
+    if role == "assistant" and isinstance(timing, dict):
+        metrics = {key: timing[key] for key in (
+                       "tool_setup_ms", "turn_ms", "finalize_ms", "admission_ms",
+                       "workflow_ms", "stream_ms", "delivery_ms",
+                   )
+                   if type(timing.get(key)) is int and timing[key] >= 0}
+        if metrics:
+            public["vision_timing"] = metrics
+    if (role == "assistant" and raw.get("forked_from_message_id")
+            and raw["forked_from_message_id"] == (session_metadata or {}).get("forked_from_message_id")):
+        public["fork_point"] = True
+    if (raw.get("forked_from_message_id") and raw.get("side_origin_id")
+            and raw["side_origin_id"] == (session_metadata or {}).get("forked_from_side_session_id")):
+        public["side_origin_id"] = raw["side_origin_id"]
     if role in {"assistant", "user"}:
         state = raw.get("outcome_status")
         interruption = raw.get("turn_interruption")
@@ -374,6 +504,16 @@ def _public_frontend_message_metadata(message: Any, *, session_metadata=None) ->
             text = async_tool_text(summary)
         if text:
             public["tool_result_text"] = text
+    source = raw.get("side_chat_source")
+    receipt = raw.get("side_chat_relay")
+    if role == "assistant" and isinstance(receipt, dict) and receipt.get("state") in {"sent", "saved", "failed"}:
+        public["side_chat_relay"] = {key: receipt[key] for key in ("state", "guidance_id", "message_id")
+                                     if isinstance(receipt.get(key), str)}
+    if role == "user" and isinstance(source, dict) and source.get("session_id"):
+        public["side_chat_source"] = {
+            "session_id": str(source["session_id"]),
+            "title": str(source.get("title") or "侧边聊天")[:60],
+        }
     guidance = raw.get("guidance")
     if isinstance(guidance, dict):
         allowed = {
@@ -401,6 +541,10 @@ def _public_frontend_message_metadata(message: Any, *, session_metadata=None) ->
     native_chat_request_id = raw.get("native_chat_request_id")
     if isinstance(native_chat_request_id, str) and native_chat_request_id:
         public["native_chat_request_id"] = native_chat_request_id[:160]
+        if role == "assistant" and raw.get("skip_composer_prediction") is True:
+            public["skip_composer_prediction"] = True
+            if include_hint and "composer_suggestion" in raw:
+                public.update(_composer_hint_metadata(raw))
     source_runtime_id = str(raw.get("source_runtime_id") or "").strip()
     if source_runtime_id:
         public["source_runtime_id"] = source_runtime_id[:200]
@@ -506,7 +650,7 @@ def _extract_subagent_details(session) -> dict[str, Any]:
                 conversation_with.add("parent_agent")
             else:
                 conversation_with.add("human")
-        elif role == "assistant" and content.strip():
+        elif role == "assistant" and content.strip() and getattr(msg, "presentation", None) != "commentary":
             last_response = content
 
         for tc in getattr(msg, "tool_calls", None) or []:

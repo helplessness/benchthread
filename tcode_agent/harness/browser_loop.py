@@ -324,7 +324,8 @@ class BrowserExecutionLoop:
                 plan = parse_plan(buffer.partition("\n")[0], instructions) if len(buffer) <= 4096 else []
                 first.set_result(plan[0] if plan else None)
         options = primary_options(self.provider)
-        if first is not None and getattr(self.provider, "supports_text_delta_stream", False):
+        if (first is not None and getattr(self.provider, "supports_text_delta_stream", False)
+                and not getattr(self.provider, "requires_verified_response", False)):
             options["on_text_delta"] = delta
         response = await propose_text(
             lambda: self.agent._prompt_builder._provider_chat(
@@ -586,8 +587,23 @@ class BrowserExecutionLoop:
             guard["expected_search"] = True
         elif queue and "scroll" in queue[0] and guard["kind"] in ("open", "link", "submit", "history", "scroll"):
             guard["expected_scroll"] = queue[0]["scroll"]
-        elif guard["kind"] == "history" and queue and "history" in queue[0]:
-            guard["next_history"] = True
+            # Only a closed program can promise that no remaining step
+            # needs fresh controls. Each scroll still binds its own revision.
+            if (guard["kind"] == "scroll" and self.program and not (self.remaining or self.stream)
+                    and all("scroll" in item for item in queue)):
+                guard["scroll_only"] = True
+        elif guard["kind"] == "scroll" and self.program and not (queue or self.remaining or self.stream):
+            # A closed, DOM-only plan still requires an actual offset receipt.
+            guard["final_scroll"] = True
+        elif queue and "history" in queue[0]:
+            if guard["kind"] == "history":
+                guard["next_history"] = True
+            elif guard["kind"] == "scroll" and self.program:
+                # This only identifies what the scroll receipt must prove.
+                # _bind still checks the history entry on the new observation.
+                destination = self.trail.target(queue[0]["history"], self.view)
+                if destination and queue[0].get("return_heading", destination["h1"]) == destination["h1"]:
+                    guard["next_history"] = True
         # Bring later named links into the same bounded observation. The
         # trail can then check that they still point to the same destination
         # after a return, even on pages with hundreds of navigation links.

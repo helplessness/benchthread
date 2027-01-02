@@ -128,7 +128,10 @@ class TCodeNativeBackend:
                     ),
                 )
             )
-            return str(resolution.get("answer") or "")
+            answer = str(resolution.get("answer") or "")
+            if not answer and payload.get("required", True):
+                context.native_turn["awaitingInput"] = True
+            return answer
 
         async def ask_permission(tool_name: str, arguments: dict[str, Any]) -> str | bool:
             owner_key = f"{context.tenant_id}:{context.user_id}"
@@ -179,6 +182,8 @@ class TCodeNativeBackend:
                     ),
                 )
             )
+            if decision != "allow":
+                context.native_turn["permissionDenied"] = True
             return decision == "allow"
 
         if hasattr(agent, "set_agent_event_emitter"):
@@ -228,6 +233,9 @@ class TCodeNativeBackend:
             while True:
                 kind, payload = await queue.get()
                 if kind == "done":
+                    verdict = getattr(agent, "_last_outcome_status", "")
+                    if verdict in {"completed", "partial", "blocked", "failed", "interrupted", "cancelled"}:
+                        context.native_turn["status"] = verdict
                     break
                 if kind == "error":
                     if isinstance(payload, asyncio.CancelledError):
@@ -307,6 +315,7 @@ class TCodeNativeBackend:
         tool_calls = list(getattr(message, "tool_calls", []) or [])
         if role == "assistant" and message_id not in seen_messages:
             seen_messages.add(message_id)
+            context.native_turn["messageId"] = message_id
             content = str(getattr(message, "content", "") or "")
             yield context.event(
                 "message.started",
@@ -383,6 +392,11 @@ class TCodeNativeBackend:
                 state_value = str(getattr(getattr(tool_call, "state", None), "value", "completed"))
                 state = state_value if state_value in {"completed", "error", "skipped", "interrupted"} else "completed"
                 error = str(getattr(tool_call, "error", "") or "")
+                flags = getattr(tool_call, "metadata", None) or {}
+                if flags.get("permission_denied") or flags.get("permission_rejected"):
+                    context.native_turn["permissionDenied"] = True
+                if flags.get("awaiting_input") or flags.get("waiting_for_user"):
+                    context.native_turn["awaitingInput"] = True
                 yield context.event(
                     "tool.result",
                     tool_call_id=call_id,

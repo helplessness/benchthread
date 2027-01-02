@@ -75,7 +75,10 @@ def can_retry_public_page(url: str) -> bool:
 
 def permits_automatic_browser(text: str, *, allow_builtin=False) -> bool:
     from ..context.tool_router import browser_selection
+    from ..message_context import bound_literature_only
     from ..runtime.goal_source_followup import permits_public_sources
+    if bound_literature_only(text):
+        return False
     allowed = {"unspecified", "builtin"} if allow_builtin else {"unspecified"}
     return browser_selection(text) in allowed and permits_public_sources(text) and not re.search(
         r"(?:不要|不用|不许|不必|禁止|别)[^，。！？\n]{0,12}浏览器"

@@ -107,7 +107,7 @@ _CAPABILITY_MAP: dict[str, ToolCapability] = {
         "research_read",
         side_effect_level="none",
         result_budget_tokens=8_000,
-        preferred_profiles=("deep", "research-web", "paper-review"),
+        preferred_profiles=("deep", "research-web"),
         tags=("research", "memory", "read_only", "progressive_read"),
     ),
     "research_workspace": ToolCapability(
@@ -125,17 +125,9 @@ _CAPABILITY_MAP: dict[str, ToolCapability] = {
         result_budget_tokens=8_000,
         tags=("research", "control_plane", "write", "owner_scoped", "explicit_confirmation"),
     ),
-    "protein_candidate": ToolCapability(
-        "protein_candidate",
-        side_effect_level="low",
-        artifact_contract="file",
-        supports_review=True,
-        concurrency_safe=False,
-        preferred_profiles=("protein-design", "orchestrated", "bio-safe"),
-        tags=("protein", "artifact", "write"),
-    ),
     "skill": ToolCapability("skill", side_effect_level="none", tags=("read_only", "skill")),
     "goal_checkpoint": ToolCapability('goal_checkpoint', side_effect_level='none', tags=('goal', 'checkpoint', 'progress', 'interaction')),
+    "relay_to_main": ToolCapability("relay_to_main", side_effect_level="low", concurrency_safe=False, tags=("interaction",)),
     "environment_prepare": ToolCapability(
         "environment_prepare",
         side_effect_level="high",
@@ -163,7 +155,7 @@ _CAPABILITY_MAP: dict[str, ToolCapability] = {
         "execute_code",
         side_effect_level="low",
         concurrency_safe=False,
-        preferred_profiles=("deep", "research-web", "paper-review"),
+        preferred_profiles=("deep", "research-web"),
         tags=("read_only", "code_execution"),
     ),
     "question": ToolCapability(
@@ -234,6 +226,8 @@ _CAPABILITY_MAP: dict[str, ToolCapability] = {
     "artifact_upload": ToolCapability("artifact_upload", side_effect_level="high", concurrency_safe=False, tags=("artifact", "local_fs", "write")),
     "artifact_browse": ToolCapability("artifact_browse", side_effect_level="none", tags=("artifact", "read_only")),
     "session_search": ToolCapability("session_search", side_effect_level="none", tags=("history", "read_only")),
+    "session_list": ToolCapability("session_list", side_effect_level="none", tags=("sessions", "read_only")),
+    "session_status": ToolCapability("session_status", side_effect_level="none", tags=("sessions", "read_only")),
     "ontology_query": ToolCapability("ontology_query", side_effect_level="none", tags=("knowledge", "read_only")),
     "computer": ToolCapability(
         "computer", side_effect_level="high", concurrency_safe=False,
@@ -265,7 +259,6 @@ def get_tool_capability(tool_id: str) -> ToolCapability:
             concurrency_safe=False,
             interrupt_behavior="async_job",
             result_budget_tokens=12_000,
-            preferred_profiles=("protein-design", "orchestrated"),
             tags=("mcp", "domain_job"),
         )
     mapped = _CAPABILITY_MAP.get(normalized)

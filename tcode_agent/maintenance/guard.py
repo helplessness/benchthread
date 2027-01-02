@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -64,6 +65,13 @@ def _has_existing_state(root: Path) -> bool:
     # Source checkouts and empty runtime/config folders can be new installations.
     # Never infer that a missing host registration means an existing DB is new.
     def populated(path):
+        if path == root / ".tcode" and path.is_symlink():
+            return True
+        if path == root / ".tcode" and path.is_dir():
+            # A checkout ships .tcode/skills. Any other entry (including a
+            # link masquerading as the skills folder) still needs approval.
+            return any(item.name != "skills" or item.is_symlink() or not item.is_dir()
+                       for item in path.iterdir())
         return path.exists() and (not path.is_dir() or any(path.iterdir()))
 
     return any(populated(root / name) for name in (
@@ -121,7 +129,33 @@ class Control:
                 raise Blocked("control_inside_data")
         return reservation(paths)
 
-    def _load_approval(self, proposed: dict, *, inspect_only=False) -> None:
+    def _desktop_stamp(self) -> str:
+        # Darwin may renumber a mounted volume at boot. Bind both *objects*
+        # (including creation time) independently of that transient number.
+        return digest([[s.st_ino, s.st_birthtime] for s in
+                       (self.root.lstat(), self.lock.lstat())])
+
+    def _desktop_remounted(self, claim: dict) -> bool:
+        if (sys.platform != "darwin" or os.environ.get("TCODE_HOST_REGISTRY")
+                or not self.root.is_relative_to(Path.home().resolve())
+                or self.root.is_symlink() or not self.root.is_dir()
+                or self.lock.is_symlink() or not self.lock.is_file()):
+            return False
+        root, lock = self.root.lstat(), self.lock.lstat()
+        old = claim.get("object")
+        if not (isinstance(old, list) and len(old) == 2 and old[0] != root.st_dev
+                and old[1] == root.st_ino and claim.get("lock") == [old[0], lock.st_ino]
+                and root.st_dev == lock.st_dev == Path.home().stat().st_dev
+                and root.st_uid == lock.st_uid == uid() and lock.st_nlink == 1):
+            return False
+        stamp = claim["targets"].get("desktop_birth")
+        if stamp is not None:
+            return stamp == self._desktop_stamp()
+        # Old installations lack the stamp. Both original inodes must predate
+        # the last sealed approval, which must itself still match the guard DB.
+        return max(root.st_birthtime, lock.st_birthtime) <= self.approval.stat().st_mtime
+
+    def _load_approval(self, proposed: dict, *, inspect_only=False, desktop=False) -> bool:
         """Called under the host lock, for both preflight and actual acquisition."""
         self.claim = {}
         for path in self.registry.glob("*.json"):
@@ -134,21 +168,23 @@ class Control:
             elif overlaps(proposed, claim["targets"]):
                 raise Blocked("reservation_conflict")
         if not self.claim:
-            return
+            return False
         if self.claim["uid"] != uid() or self.claim["root"] != self.key:
             raise Blocked("identity_mismatch")
         if not inspect_only and self.claim["targets"]["locations"] != proposed["locations"]:
             raise Blocked("configuration_changed")
-        if not self.root.is_dir() or self.claim["object"] != identity(self.root):
+        remount = desktop and not inspect_only and self._desktop_remounted(self.claim)
+        if not self.root.is_dir() or (not remount and self.claim["object"] != identity(self.root)):
             raise Blocked("root_replaced")
         for directory in (self.directory.parent, self.directory):
             if not directory.is_dir():
                 raise Blocked("controls_missing")
             ensure_private(directory, create=False)
-        if not self.lock.is_file() or self.claim["lock"] != identity(self.lock):
+        if not self.lock.is_file() or (not remount and self.claim["lock"] != identity(self.lock)):
             raise Blocked("controls_missing")
         if self.pending.exists():
             raise Blocked("unconfirmed_control")
+        return remount
 
     def preflight(self) -> dict:
         """An advisory, non-mutating deployment check. The launcher repeats it."""
@@ -157,10 +193,10 @@ class Control:
             if not os.environ.get("TCODE_HOST_REGISTRY"):
                 ensure_private(self.registry, create=False)
             with exclusive(self.registry, directory=True, existing=True):
-                self._load_approval(proposed)
+                remount = self._load_approval(proposed, desktop=True)
                 if self.claim:
                     with exclusive(self.lock, existing=True):
-                        self.read()
+                        self._read_sealed(remount=remount)
                         self.require_normal()
                         return {"available": True, "registered": True}
         if self.directory.exists() or _has_existing_state(self.root):
@@ -190,7 +226,8 @@ class Control:
         with ExitStack() as stack:
             try:
                 with exclusive(self.registry, directory=True, existing=not create):
-                    self._load_approval(proposed, inspect_only=inspect_only or bool(_receive))
+                    remount = self._load_approval(
+                        proposed, inspect_only=inspect_only or bool(_receive), desktop=desktop)
                     if self.claim:
                         if not self.db.is_file():
                             raise Blocked("controls_missing")
@@ -206,6 +243,14 @@ class Control:
                         self.lease = object()
                     if not self.claim:
                         self._create(proposed, desktop=desktop, source=_receive)
+                    elif remount:
+                        # Under both locks. Read-only inspection never republishes.
+                        self._read_sealed(remount=True)
+                        self.require_normal()
+                        if (not os.path.samestat(os.fstat(self.fd), self.lock.lstat())
+                                or self._verify_paths() != proposed):
+                            raise Blocked("reservation_changed")
+                        self._publish(proposed, identity(self.root))
                     self.read()
                     if not inspect_only and not _receive and self._verify_paths()["locations"] != proposed["locations"]:
                         raise Blocked("reservation_changed")
@@ -253,6 +298,8 @@ class Control:
         self.change(mode="R4", admission="normal", snapshot_ref=baseline, boundary_ref=baseline)
 
     def _publish(self, paths: dict, physical: list[int] | None, *, moved_site=False) -> None:
+        if sys.platform == "darwin" and physical and self.scope.get("desktop") == "committed":
+            paths = {**paths, "desktop_birth": self._desktop_stamp()}
         with self.db.open("rb") as stream:
             version = _control_version(stream, moved_site=moved_site or isinstance(self.claim.get("version"), dict))
         claim = {"targets": paths, "root": self.key, "object": physical,
@@ -269,15 +316,20 @@ class Control:
         with self._publication_lock:
             return self._read_sealed()
 
-    def _read_sealed(self) -> dict:
+    def _read_sealed(self, *, remount=False) -> dict:
         claim = read_json(self.approval)
         _validate_claim(claim)
         if claim["root"] != self.key or claim["uid"] != uid():
             raise Blocked("identity_mismatch")
-        if claim["object"] != identity(self.root):
+        if remount and (claim != self.claim or not self._desktop_remounted(claim)):
+            raise Blocked("reservation_changed")
+        if not remount and claim["object"] != identity(self.root):
+            raise Blocked("root_replaced")
+        if ("desktop_birth" in claim["targets"] and sys.platform == "darwin"
+                and self.lock.is_file() and claim["targets"]["desktop_birth"] != self._desktop_stamp()):
             raise Blocked("root_replaced")
         if (self.pending.exists() or not self.db.is_file() or self.db.is_symlink()
-                or self.db.stat().st_nlink != 1 or claim["lock"] != identity(self.lock)
+                or self.db.stat().st_nlink != 1 or (not remount and claim["lock"] != identity(self.lock))
                 or any(self.directory.glob("guard.sqlite-*"))):
             raise Blocked("control_not_sealed")
         with self.db.open("rb") as stream:
@@ -290,6 +342,8 @@ class Control:
             self.state = dict(row)
         self.claim = claim
         self.scope = json.loads(self.state["scope_ref"])
+        if remount and self.scope.get("desktop") != "committed":
+            raise Blocked("root_replaced")
         return self.state
 
     def _backup_path(self, path: Path) -> Path:

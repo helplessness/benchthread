@@ -54,7 +54,8 @@ class ResearchWorkspaceParameters(ParameterSchema):
     page: int = Field(default=1, ge=1, le=1000)
     page_size: int = Field(default=10, ge=1, le=20)
     privacy_profile: str = Field(default="strict", max_length=40)
-    step: Literal["create_hypothesis", "approve_hypothesis", "create_experiment", "complete_experiment", "attach_workflow", "link_hypothesis_evidence"] = "create_experiment"
+    question: dict | None = Field(default=None, description="track_question only: text, purpose, optional origin_refs, missing_info, revisit_when")
+    step: Literal["track_question", "create_hypothesis", "approve_hypothesis", "create_experiment", "complete_experiment", "attach_workflow", "link_hypothesis_evidence"] = "create_experiment"
     hypothesis_id: str = Field(default="", max_length=160)
     object_type: Literal["evidence", "paper", "passage", "wiki_page", "wiki_claim"] = "evidence"
     object_id: str = Field(default="", max_length=240)
@@ -89,6 +90,13 @@ class ResearchWorkspaceTool(Tool):
     def description(self) -> str:
         return """Inspect and safely operate the current user's Research Workspace.
 
+To compare two experiment records (对比实验), use compare_research_branches with
+experiment_id (A) and other_experiment_id (B). Two exp- IDs are sufficient.
+Use the returned assessment directly. Report mismatches and missing evidence.
+For a selected pair, stop after this read. Do not list or search for other records.
+Keep the original values and order. Never rank, fill gaps with zero, or run jobs.
+Quote each short evidence reference exactly as given. Do not abbreviate it further.
+
 Use overview/list_projects for questions such as how many formal research topics
 exist. Use list_candidates and candidate_detail to explain candidate topics and
 their human-readable support from messages, files, tools, MCP, agents, workflows,
@@ -113,9 +121,11 @@ evidence, or handoff, use research_read instead.
 
 For research routes: list_research_branches lists experiments and hypotheses;
 list_research_hypotheses paginates the full hypothesis list beyond its summary;
-list_experiment_runs lists existing owner-scoped calculation runs for association;
-compare_research_branches reads two experiment snapshots. Use propose_research_step
-to propose create_hypothesis, approve_hypothesis, create_experiment (optionally
+list_experiment_runs lists existing owner-scoped calculation runs for association.
+Use propose_research_step
+to propose track_question (question.text, question.purpose, optional question.missing_info,
+question.origin_refs and question.revisit_when with type=manual or field_available and field),
+create_hypothesis, approve_hypothesis, create_experiment (optionally
 parent_experiment_id for another route), complete_experiment, or attach_workflow.
 Explain the hypothesis, parent route, concrete change/reason, inherited inputs,
 and side effects BEFORE confirmation. Do not invent hypothesis/experiment/run IDs.
@@ -124,13 +134,14 @@ Creation only makes a planned record and prepares an execution location. It does
 NOT submit computation. To actually run, use the separate existing workflow/job
 submission flow, confirm inputs/resources with the user, then associate its run
 via attach_workflow. Never interpret approval of creation as approval to run.
-For an explicitly requested Boltz experiment, list_research_branches shows
-associated Protein Runs. In the existing Job Protocol submit input_config add
-_tcode_research_experiment with the experiment ID. For a new round based on a
-completed run in that experiment, add _tcode_boltz_from_run with its run ID and
-pass only the new tools_input (plus target_server and target_tool). The server
-copies remaining parameters from the source and runs normal submission checks.
-Confirm the intended replacement before submission; never reuse approval.
+list_research_branches shows linked runs, including offline history. A reference
+is for discussion only. For a separately requested submission, inspect the
+tool's ordinary Job Protocol schema and set _tcode_research_experiment in the
+submit envelope. To derive from a completed run of that experiment, retain
+the same target and add _tcode_research_from_run plus only the fields to change.
+Each supplied field replaces the entire prior value. The host reconstructs
+the full arguments locally and requires fresh approval. If the tool is unavailable,
+stop. Never retry without the link or switch targets automatically.
 Completion freezes the record; merged means a research decision, NOT Git merge.
 Hypothesis creation never implies approval. All proposed writes require the next
 explicit user decision through research_action_commit.
@@ -168,6 +179,26 @@ Research snapshot saving is separate from proposed research fact mutations."""
 
     @staticmethod
     def _model_result(result: dict[str, Any]) -> dict[str, Any]:
+        if result.get("action") == "compare_research_branches":
+            # Only the checked facts supply metrics. Free-text summaries can contain unverified numbers.
+            fields = ("experiment_id", "status", "parent_experiment_id", "hypothesis_revision", "title", "reason")
+            # Match the visible 12-character file references. Comparisons and
+            # downloads use the full digests in the original records.
+            assessment = dict(result["assessment"])
+            for side in ("left", "right"):
+                facts = dict(assessment[side])
+                facts["input_versions"] = [v[:12] for v in facts["input_versions"]]
+                if facts.get("evidence"):
+                    facts["evidence"] = facts["evidence"][:12]
+                assessment[side] = facts
+            # Keep both readings and any blockers together in the evidence
+            # preview, ahead of user-authored titles and potentially long notes.
+            return {
+                "schema": result["schema"], "action": result["action"], "assessment": assessment,
+                "same_hypothesis": result["same_hypothesis"],
+                **{side: {k: result[side][k] for k in fields} for side in ("left", "right")},
+                "differences": list(result["differences"]),
+            }
         if result.get("schema") == "tcode.research-changes.v1":
             from ...research.snapshots import comparison_summary
             return comparison_summary(result)
@@ -232,10 +263,16 @@ Research snapshot saving is separate from proposed research fact mutations."""
             elif action == "list_research_hypotheses":
                 result = service.research_hypotheses(research_id=parsed.research_id, page=parsed.page, page_size=parsed.page_size)
             elif action == "compare_research_branches":
-                result = service.compare_branches(parsed.experiment_id, parsed.other_experiment_id)
+                result = await asyncio.to_thread(
+                    service.compare_branches, parsed.experiment_id, parsed.other_experiment_id
+                )
             elif action == "propose_research_step":
                 fields = ("step", "research_id", "hypothesis_id", "experiment_id", "parent_experiment_id", "title", "statement", "rationale", "test_plan", "falsification_condition", "reason", "result_summary", "decision", "execution_mode", "workflow_run_id", "object_type", "object_id", "relation", "scope")
                 operation = {key: getattr(parsed, key) for key in fields}
+                if parsed.step == "track_question":
+                    from ...research.decision_models import QuestionDraft
+                    operation = dict(step=parsed.step, research_id=parsed.research_id,
+                                     question=QuestionDraft.model_validate(parsed.question).model_dump())
                 result = service.propose_research_step(operation)
             elif action == "pending_action":
                 result = service.pending_action()
@@ -335,7 +372,7 @@ Research snapshot saving is separate from proposed research fact mutations."""
                 metadata=metadata,
                 truncated=truncated,
             )
-        except (RuntimeError, ValueError, LookupError) as exc:
+        except (RuntimeError, ValueError, LookupError, PermissionError) as exc:
             return ToolResult(
                 title="Research workspace",
                 output="",

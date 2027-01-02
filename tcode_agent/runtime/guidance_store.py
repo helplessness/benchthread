@@ -30,6 +30,10 @@ from .guidance import (
 )
 
 
+# Reuse the foreground namespace: older desktop queue workers also leave
+# these items alone. Never treat the prefix as authentication or as a site.
+PHONE_FOREGROUND = "site-chat:phone:"
+
 _ACTIVE_STATUSES = (
     "classifying",
     "pending",
@@ -149,6 +153,7 @@ class GuidanceSQLiteStore:
             harness_switch_version=int(row["harness_switch_version"] or 0),
             source_run_id=str(row["source_run_id"] or ""),
             desktop_user_queue=bool(row["desktop_user_queue"]),
+            side_chat_source=_json_value(row["side_chat_source_json"], {}) or None,
             claimed_safe_point=str(row["claimed_safe_point"] or ""),
             claim_owner=str(row["claim_owner"] or ""),
             claim_token=str(row["claim_token"] or ""),
@@ -305,7 +310,9 @@ class GuidanceSQLiteStore:
         allow_unbound_steer: bool = False,
         require_active_steer: bool = False,
         desktop_user_queue: bool = False,
+        side_chat_source: Optional[dict[str, Any]] = None,
         classify_steer: bool = True,
+        promote_version: Optional[int] = None,
     ) -> tuple[GuidanceItem, bool]:
         normalized_session_id = str(session_id or "").strip()
         normalized_request_id = str(client_request_id or "").strip()
@@ -330,8 +337,20 @@ class GuidanceSQLiteStore:
                 ),
             ).fetchone()
             if duplicate is not None:
-                return cls._item_from_row(duplicate), True
+                existing = cls._item_from_row(duplicate)
+                if (existing.side_chat_source or {}).get("session_id") != (side_chat_source or {}).get("session_id"):
+                    raise ValueError("guidance source mismatch")
+                if side_chat_source and (existing.target_turn_id != target_turn_id or existing.message != normalized_message):
+                    raise ValueError("side chat request already used")
+                return existing, True
 
+            if promote_version is not None:
+                original = cls._item_from_row(cls._owned_item(conn, supersedes_guidance_id, owner))
+                if (original.session_id != normalized_session_id or original.version != promote_version
+                        or not original.editable_text() or original.message != normalized_message
+                        or requested_mode is not GuidanceMode.STEER or not target_turn_id
+                        or original.runtime_id != runtime_id or original.harness_switch_version != harness_switch_version):
+                    raise GuidanceSupersedeConflict("queue changed")
             active_count = int(
                 conn.execute(
                     """
@@ -353,6 +372,10 @@ class GuidanceSQLiteStore:
                 ).fetchone()["count"]
                 or 0
             )
+            if promote_version is not None:
+                # Atomically replacing an existing item consumes no extra slot.
+                active_count -= 1
+                workspace_count -= 1
             if active_count >= _bounded_int(
                 "TCODE_GUIDANCE_QUEUE_MAX_PER_SESSION", 32, 1, 1024
             ) or workspace_count >= _bounded_int(
@@ -400,6 +423,22 @@ class GuidanceSQLiteStore:
                         accepted_mode = GuidanceMode.QUEUE
                         bound_turn_id = ""
                         effect = "downgraded_no_active_turn"
+                if owner_row is not None:
+                    # An untrusted phone steer must never enter a privileged
+                    # desktop tool loop, even during a handover. Refuse a
+                    # competing steer instead of silently reordering it.
+                    holder = str(owner_row["owner_id"])
+                    source = str(source_run_id or "")
+                    if holder.startswith(PHONE_FOREGROUND) and holder != source:
+                        raise GuidanceStaleTurn("text turn owned by a paired device")
+                    if conn.execute(
+                        """SELECT 1 FROM guidance_items WHERE session_id=? AND target_turn_id=?
+                           AND mode='steer' AND status IN ('classifying','pending','claimed','deferred','applying')
+                           AND (source_run_id GLOB ? OR ? GLOB ?) AND COALESCE(source_run_id, '') != ?""",
+                        (normalized_session_id, bound_turn_id, PHONE_FOREGROUND + "*",
+                         source, PHONE_FOREGROUND + "*", source),
+                    ).fetchone():
+                        raise GuidanceStaleTurn("incompatible guidance already pending")
             else:
                 # Enqueuing from an observed live turn is optional. When requested,
                 # test the owner inside this transaction, then queue normally.
@@ -424,9 +463,9 @@ class GuidanceSQLiteStore:
                 superseded = cls._owned_item(conn, supersedes_id, owner)
                 if (
                     str(superseded["session_id"] or "") != normalized_session_id
-                    or str(superseded["mode"] or "") != accepted_mode.value
+                    or (promote_version is None and str(superseded["mode"] or "") != accepted_mode.value)
                     or (
-                        accepted_mode is GuidanceMode.STEER
+                        promote_version is None and accepted_mode is GuidanceMode.STEER
                         and str(superseded["target_turn_id"] or "") != bound_turn_id
                     )
                     or str(superseded["status"] or "")
@@ -460,8 +499,8 @@ class GuidanceSQLiteStore:
                     outcome_contract_json, contract_revision_json, apply_policy,
                     descendant_policy, supersedes_guidance_id, received_phase,
                     runtime_id, model_id, harness_switch_version, source_run_id,
-                    effect, created_at, updated_at, desktop_user_queue
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    effect, created_at, updated_at, desktop_user_queue, side_chat_source_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     guidance_id,
@@ -489,6 +528,7 @@ class GuidanceSQLiteStore:
                     now,
                     time.time(),
                     int(desktop_user_queue and accepted_mode is GuidanceMode.QUEUE),
+                    _json_dump(side_chat_source) if side_chat_source else None,
                 ),
             )
             inserted = cls._owned_item(conn, guidance_id, owner)
@@ -662,9 +702,10 @@ class GuidanceSQLiteStore:
                 SELECT * FROM guidance_items
                 WHERE session_id = ? AND target_turn_id = ? AND mode = 'steer'
                   AND status IN ('classifying', 'pending')
+                  AND (source_run_id NOT GLOB ? OR source_run_id = ?)
                 ORDER BY sequence
                 """,
-                (session_id, turn_id),
+                (session_id, turn_id, PHONE_FOREGROUND + "*", owner_id),
             ).fetchall()
             claimed: list[GuidanceItem] = []
             for row in candidates:
@@ -737,6 +778,7 @@ class GuidanceSQLiteStore:
                 """
                 SELECT * FROM guidance_items
                 WHERE session_id = ? AND mode = 'queue' AND status = 'pending'
+                  AND COALESCE(deferred_reason,'') != 'user_paused'
                   AND (CASE WHEN source_run_id LIKE 'site-chat:%' THEN source_run_id ELSE '' END) = ?
                 ORDER BY sequence LIMIT 1
                 """,
@@ -1025,6 +1067,34 @@ class GuidanceSQLiteStore:
             return cls._item_from_row(updated)
 
     @classmethod
+    def change_queue(cls, *, session_id: str, owner: OwnerScope, workdir: str,
+                     versions: dict[str, int], action: str, message: str = "") -> None:
+        """Only mutate observed, unclaimed text. A stale row aborts the whole operation."""
+        if not versions or action not in ("pause", "resume", "edit"):
+            raise ValueError("invalid queue action")
+        if action == "edit" and (len(versions) != 1 or not message.strip()):
+            raise ValueError("one nonempty message required")
+        with cls._transaction(workdir) as conn:
+            cls._session_row(conn, session_id, owner)
+            for key, version in versions.items():
+                row = cls._owned_item(conn, key, owner)
+                item = cls._item_from_row(row)
+                if item.session_id != session_id:
+                    raise GuidanceNotFound("unknown item")
+                cls._assert_version(row, version)
+                if not item.editable_text():
+                    raise GuidanceVersionConflict("queue changed")
+                reason = item.deferred_reason
+                if action != "edit":
+                    if (action == "resume") != (reason == "user_paused"):
+                        raise GuidanceVersionConflict("queue pause state changed")
+                    reason = "user_paused" if action == "pause" else ""
+                conn.execute("""UPDATE guidance_items SET message=?, deferred_reason=?,
+                             updated_at=?, version=version+1 WHERE id=?""",
+                             (message.strip() if action == "edit" else item.message, reason, time.time(), key))
+                cls._outbox(conn, row=cls._owned_item(conn, key, owner), event_type="guidance.updated")
+
+    @classmethod
     def cancel_pending(
         cls,
         *,
@@ -1058,7 +1128,8 @@ class GuidanceSQLiteStore:
             return cls._item_from_row(updated)
 
     @classmethod
-    def expire_site_foreground(cls, *, workdir: str, run_id: Optional[str]) -> int:
+    def expire_site_foreground(cls, *, workdir: str, run_id: Optional[str], phone_only: bool = False,
+                               requests: Optional[list[str]] = None) -> int:
         """End unconsumed text on its owning socket, or on exclusive site startup.
 
         A stopped server cannot resume the authenticated chat which owned this
@@ -1066,6 +1137,7 @@ class GuidanceSQLiteStore:
         """
         if run_id is not None and not run_id.startswith("site-chat:"):
             raise ValueError("expected a site foreground run")
+        only = None if requests is None else _json_dump(requests)
         with cls._transaction(workdir) as conn:
             rows = conn.execute(
                 """UPDATE guidance_items
@@ -1074,10 +1146,12 @@ class GuidanceSQLiteStore:
                        claim_owner = '', claim_token = '', claim_lease_expires_at = NULL,
                        updated_at = ?, version = version + 1
                    WHERE status IN ('classifying','pending','claimed','deferred','applying')
-                     AND source_run_id GLOB 'site-chat:*'
+                     AND source_run_id GLOB ?
                      AND (? IS NULL OR source_run_id = ?)
+                     AND (? IS NULL OR client_request_id IN (SELECT value FROM json_each(?)))
                    RETURNING *""",
-                (time.time(), run_id, run_id),
+                (time.time(), PHONE_FOREGROUND + "*" if phone_only else "site-chat:*", run_id, run_id,
+                 only, only),
             ).fetchall()
             for row in rows:
                 cls._outbox(conn, row=row, event_type="guidance.failed")
@@ -1090,8 +1164,9 @@ class GuidanceSQLiteStore:
         session_id: str,
         owner: OwnerScope,
         workdir: str,
+        preserve_paused: bool = False,
     ) -> list[GuidanceItem]:
-        """Atomically fence every active guidance item after an explicit Stop."""
+        """Fence active guidance. The composer may retain manually held text."""
 
         with cls._transaction(workdir) as conn:
             cls._session_row(conn, session_id, owner)
@@ -1101,9 +1176,10 @@ class GuidanceSQLiteStore:
                 WHERE session_id = ? AND tenant_id = ? AND user_id = ?
                     AND workspace_id = ?
                     AND status IN ('classifying','pending','claimed','deferred','applying')
+                    AND NOT (? AND mode='queue' AND status='pending' AND COALESCE(deferred_reason,'')='user_paused')
                 ORDER BY sequence ASC
                 """,
-                (session_id, *cls._owner_tuple(owner)),
+                (session_id, *cls._owner_tuple(owner), preserve_paused),
             ).fetchall()
             if not rows:
                 return []
@@ -1516,7 +1592,7 @@ class GuidanceSQLiteStore:
         try:
             rows = conn.execute(
                 "SELECT session_id, mode, COUNT(*) AS count FROM guidance_items "
-                "WHERE status IN (?, ?, ?, ?, ?)"
+                "WHERE status IN (?, ?, ?, ?, ?) AND COALESCE(deferred_reason,'') != 'user_paused'"
                 + (" AND session_id = ?" if session_id else "")
                 + " GROUP BY session_id, mode",
                 (*_ACTIVE_STATUSES, *((session_id,) if session_id else ())),
@@ -1547,6 +1623,7 @@ class GuidanceSQLiteStore:
         session_id: str,
         owner: OwnerScope,
         workdir: str,
+        background_only: bool = False,
     ) -> dict[str, int]:
         SessionSQLiteStore.ensure_initialized(workdir, force_migration=False)
         conn = SessionSQLiteStore._connect(workdir)
@@ -1554,13 +1631,16 @@ class GuidanceSQLiteStore:
             cls._session_row(conn, session_id, owner)
             rows = conn.execute(
                 """
-                SELECT mode, COUNT(*) AS count FROM guidance_items
+                SELECT CASE WHEN deferred_reason = 'user_paused' THEN 'paused' ELSE mode END AS bucket,
+                       COUNT(*) AS count
+                FROM guidance_items
                 WHERE session_id = ? AND status IN ('classifying','pending','claimed','deferred','applying')
-                GROUP BY mode
+                  AND (? = 0 OR source_run_id NOT LIKE 'site-chat:%')
+                GROUP BY bucket
                 """,
-                (session_id,),
+                (session_id, int(background_only)),
             ).fetchall()
-            counts = {str(row["mode"]): int(row["count"] or 0) for row in rows}
+            counts = {str(row["bucket"]): int(row["count"] or 0) for row in rows}
             restart_row = conn.execute(
                 """
                 SELECT COUNT(*) AS count FROM guidance_items
@@ -1574,6 +1654,8 @@ class GuidanceSQLiteStore:
             return {
                 "pending_steer_count": counts.get("steer", 0),
                 "pending_queue_count": counts.get("queue", 0),
+                # Idle clients discover held items without scheduling a worker.
+                "paused_queue_count": counts.get("paused", 0),
                 "pending_restart_turn_count": int(restart_row["count"] or 0),
             }
         finally:

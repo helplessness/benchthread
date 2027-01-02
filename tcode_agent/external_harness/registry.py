@@ -377,6 +377,9 @@ class HarnessRuntimeRegistry:
         }
 
     def is_enabled(self, runtime_id: str) -> bool:
+        from ..providers.subscriptions import active
+        if active():
+            return False
         explicitly = {
             item.strip()
             for item in str(
@@ -430,7 +433,7 @@ class HarnessRuntimeRegistry:
         if definition is None or record is None:
             return False, "runtime is not registered"
         if record.compatibility_state != "compatible":
-            return False, "runtime is incompatible with this TCode version"
+            return False, "runtime is incompatible with this BenchThread version"
         if record.trust_state in {"untrusted", "rejected"}:
             return False, "runtime provider is not trusted"
         if not self.is_enabled(runtime_id):

@@ -91,6 +91,35 @@ def harness_projection_for_session(session: Session) -> dict[str, Any]:
     return harness_handoff_store.projection(state)
 
 
+async def context_usage_for_session(session: Session, harness: dict) -> dict | None:
+    from ..providers.factory import configured_input_limits
+    from ..session.compaction import CompactionConfig
+    from .desktop_inference import auxiliary_context
+
+    if harness.get("runtime_id", "tcode-native") != "tcode-native" or session.metadata.get("scheduled_task_session"):
+        return None
+    model = harness.get("model_id") or session.metadata.get("model")
+    if str(model or "").startswith("site:") or await auxiliary_context(session) is None:
+        return None
+    config = CompactionConfig.from_env()
+    provider = getattr(ServerState.agents.get(session.id), "provider", None)
+    if provider is not None and (not model or getattr(provider, "model_ref", None) == model):
+        limit = config.context_limit(provider)
+    else:
+        try:
+            window, chars = configured_input_limits(session.workdir, model)
+        except (ValueError, TypeError, OSError):
+            window, chars = None, None
+        limit = config.context_limit(window=window, char_limit=chars)
+    usage = config.usage(session.messages, limit)
+    if ServerState.is_running(session.id):
+        if ServerState.active_chat_request_ids.get(session.id, "").startswith("compact-"):
+            usage["phase"] = "manual"
+        elif (session.metadata.get("active_turn") or {}).get("state") == "compacting":
+            usage["phase"] = "running"
+    return usage
+
+
 @router.get("/api/sessions/{session_id}/harness-state")
 async def get_harness_state(session_id: str, request: Request):
     session = await _owned_session(session_id, request)
@@ -110,9 +139,9 @@ async def switch_harness(
     session = await _owned_session(session_id, request)
     if payload.target_runtime_id != "tcode-native" or payload.expected_current_runtime_id != "tcode-native":
         from .desktop_inference import require_local_model
-        require_local_model(session)
+        await require_local_model(session)
     try:
-        return await harness_switch_service.switch(
+        result = await harness_switch_service.switch(
             session=session,
             target_runtime_id=payload.target_runtime_id,
             model_id=payload.model_id,
@@ -136,6 +165,15 @@ async def switch_harness(
                 "current_state": projection,
             },
         ) from exc
+    # Reuse the committed model choice so the composer can update immediately
+    # without fetching the whole transcript or invalidating the switch result.
+    try:
+        usage = await context_usage_for_session(session, {
+            "runtime_id": result["current_runtime_id"], "model_id": result["model_id"],
+        })
+    except Exception:
+        usage = None
+    return {**result, "context_usage": usage}
 
 
 __all__ = [

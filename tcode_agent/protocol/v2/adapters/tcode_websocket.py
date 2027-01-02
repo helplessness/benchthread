@@ -152,7 +152,9 @@ class TCodeWebSocketAdapter:
                 role=role,
                 causation_id=_text(payload.get("parent_id"), limit=200),
             )
-        if bool(payload.get("done")):
+        # An in-turn user message is complete on arrival, without completing
+        # the run or becoming its terminal assistant payload.
+        if bool(payload.get("done")) or role == "user" and (payload.get("metadata") or {}).get("side_chat_source"):
             if message_id in self._finished_messages:
                 return
             self._finished_messages.add(message_id)
@@ -170,7 +172,8 @@ class TCodeWebSocketAdapter:
                 },
                 metadata=metadata,
             )
-            self._pending_terminal_payload = dict(payload)
+            if role == "assistant":
+                self._pending_terminal_payload = dict(payload)
             return
 
         delta = payload.get("delta")

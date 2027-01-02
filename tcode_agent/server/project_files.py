@@ -251,18 +251,25 @@ def rename_bound(runtime, owner, grant, relative, name):
                 raise HTTPException(409, "目标名称已存在") from exc
 
 
-def entries(row, rel):
+def iter_entries(row, rel, needle=""):
     with opened(row, rel, directory=True) as fd, os.scandir(fd) as scan:
-        result = []
         for item in scan:
+            if needle and not item.name.casefold().startswith(needle):
+                continue
             if item.name.startswith(".") or item.name == "node_modules" or item.is_symlink():
                 continue
             if not (item.is_file(follow_symlinks=False) or item.is_dir(follow_symlinks=False)):
                 continue
-            result.append({"name": item.name, "path": "/".join(filter(None, (rel, item.name))),
-                           "size": item.stat(follow_symlinks=False).st_size if item.is_file(follow_symlinks=False) else 0,
-                           "type": "directory" if item.is_dir(follow_symlinks=False) else "file"})
-        return sorted(result, key=lambda item: (item["type"] != "directory", item["name"].casefold()))
+            try:
+                size = item.stat(follow_symlinks=False).st_size if item.is_file(follow_symlinks=False) else 0
+            except FileNotFoundError:
+                continue  # An experiment may replace or remove an output during enumeration.
+            yield {"name": item.name, "path": "/".join(filter(None, (rel, item.name))), "size": size,
+                   "type": "directory" if item.is_dir(follow_symlinks=False) else "file"}
+
+
+def entries(row, rel):
+    return sorted(iter_entries(row, rel), key=lambda item: (item["type"] != "directory", item["name"].casefold()))
 
 
 def trash_bound(runtime, scope, grant, rel, *, expected=None):

@@ -50,7 +50,7 @@ def evaluate_compatibility(definition: HarnessRuntimeDef) -> CompatibilityResult
         return CompatibilityResult(
             "incompatible",
             (
-                f"TCode {__version__} is outside "
+                f"BenchThread {__version__} is outside "
                 f"{definition.compatibility.tcode_version}",
             ),
         )

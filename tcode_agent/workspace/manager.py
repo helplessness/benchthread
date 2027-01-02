@@ -241,32 +241,22 @@ class AgentWorkspaceManager:
         if value in {"protein_run", "git_worktree", "snapshot", "shared"}:
             return value
 
-        normalized_domain = str(domain or "").strip().lower()
-        normalized_agent = str(agent_name or "").strip().lower()
-        normalized_worker = str(worker_name or "").strip().lower()
-        if (
-            normalized_domain == "protein"
-            or normalized_agent.startswith("protein_")
-            or normalized_agent == "protein_orchestrator"
-        ):
-            return "protein_run"
+        # The strict isolation gate above always wins. Never give an unregistered
+        # agent shared workdir access based on the spelling of its name.
+        from ..plugins.packaged import contributions
 
-        # ``_biosafety`` is governance metadata shared by every team task.  It
-        # intentionally does not select an execution backend; only an explicit
-        # domain/strategy or a protein execution agent does that.
-
-        # Paper agents operate on runtime research state (uploaded PDFs, the
-        # local paper registry and generated evidence), not on a committed
-        # source snapshot. A detached Git worktree cannot see untracked upload
-        # files and would write library updates outside the control workspace.
-        # Keep their automatic execution in the canonical research workspace;
-        # callers can still explicitly request another strategy when needed.
-        if (
-            normalized_domain == "paper"
-            or normalized_agent.startswith(("paper_", "worker_paper_"))
-            or normalized_worker.startswith("paper_")
-        ):
-            return "shared"
+        subject = (str(domain or "").strip().lower(), str(agent_name or "").strip().lower(),
+                   str(worker_name or "").strip().lower())
+        defaults = {
+            rule["strategy"] for _, rule in contributions("workspace_defaults")
+            if rule["strategy"] in {"protein_run", "shared", "snapshot", "git_worktree"}
+            and ((subject[0] and subject[0] == rule.get("domain"))
+                 or subject[1] in rule.get("agents", ()) or subject[2] in rule.get("workers", ()))
+        }
+        if len(defaults) == 1:
+            return defaults.pop()
+        if defaults:
+            raise AgentWorkspaceError("conflicting workspace strategies")
 
         control = Path(control_workdir or os.getcwd()).expanduser().resolve(strict=False)
         return "git_worktree" if cls._repo_root(control) is not None else "shared"

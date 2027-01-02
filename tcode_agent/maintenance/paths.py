@@ -154,6 +154,7 @@ def targets(root: Path) -> dict[str, Path]:
     for relative in (".tcode", *desktop_paths.values(), "tmp", "workdirs", ".tcode/runtime", ".tcode/workflow",
                      ".tcode/session_events", ".tcode/sessions", ".tcode/agent-gateway.sqlite3",
                      ".tcode/auth.sqlite", ".tcode/sessions.sqlite", ".tcode/workspaces.sqlite3",
+                     ".tcode/research-control.sqlite3",
                      ".tcode/job-protocol", ".tcode/job-protocol/tcode-jobs.sqlite3",
                      ".tcode/site-compute.sqlite3", ".tcode/scheduled_tasks.sqlite", "tmp/kanban.sqlite", "tmp/shared_tracker.sqlite"):
         item = root / relative

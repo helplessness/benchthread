@@ -13,6 +13,7 @@ import threading
 from pathlib import Path
 
 plugin_workspace = ContextVar("plugin_workspace", default="")
+_temporary_registry = ContextVar("temporary_registry", default=None)
 
 
 def bind_plugin_workspace(workdir):
@@ -20,12 +21,24 @@ def bind_plugin_workspace(workdir):
 
 
 @contextmanager
-def registry_workspace(workdir):
+def registry_workspace(workdir, *, temporary=False):
+    """A one-job workspace must not leave its definitions in the process cache."""
     token = bind_plugin_workspace(workdir)
+    scoped = _temporary_registry.set((plugin_workspace.get(), {})) if temporary else None
     try:
         yield
     finally:
+        if scoped is not None:
+            _temporary_registry.reset(scoped)
         plugin_workspace.reset(token)
+
+
+def _workspace_state(cls):
+    workspace = plugin_workspace.get()
+    transient = _temporary_registry.get()
+    if transient and transient[0] == workspace:
+        return transient[1].setdefault(cls, {})
+    return type.__getattribute__(cls, "_workspace_states").setdefault(workspace, {})
 
 
 class WorkspaceRegistryMeta(type):
@@ -40,9 +53,8 @@ class WorkspaceRegistryMeta(type):
     def __getattribute__(cls, name):
         defaults = type.__getattribute__(cls, "_workspace_defaults")
         if name in defaults:
-            states = type.__getattribute__(cls, "_workspace_states")
             with type.__getattribute__(cls, "_workspace_state_lock"):
-                state = states.setdefault(plugin_workspace.get(), {})
+                state = _workspace_state(cls)
                 if name not in state:
                     state[name] = copy(defaults[name])
                 return state[name]
@@ -51,9 +63,8 @@ class WorkspaceRegistryMeta(type):
     def __setattr__(cls, name, value):
         defaults = type.__getattribute__(cls, "_workspace_defaults")
         if name in defaults:
-            states = type.__getattribute__(cls, "_workspace_states")
             with type.__getattribute__(cls, "_workspace_state_lock"):
-                states.setdefault(plugin_workspace.get(), {})[name] = value
+                _workspace_state(cls)[name] = value
         else:
             type.__setattr__(cls, name, value)
 

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from ...runtime.tool_pipeline import ToolPipelineStage, advance_tool_pipeline_stage
 from ...types import ToolCall, ToolResult, ToolState
+from .runtime import start as start_tool
 
 if TYPE_CHECKING:
     from ...mcp.agent_integration import MCPTool
@@ -81,7 +82,12 @@ async def execute_approved(
             source="missing",
         )
 
-    return await _execute_builtin(executor, tool_call, context, local_tool)
+    # Only errors from execution become tool failures. A failing hook or
+    # journal must not run a second finalization on an already completed call.
+    result = await _execute_builtin(executor, tool_call, context, local_tool)
+    return await executor._finalize_and_record(
+        tool_call=tool_call, result=result, context=context, source="builtin",
+    )
 
 
 def inner_timeout_message(exc: BaseException) -> str:
@@ -135,25 +141,7 @@ async def _execute_builtin(
     body_entered = False
     body_completed = False
     try:
-        tool_call.state = ToolState.RUNNING
-        tool_call.start_time = executor.agent._current_time()
-        executor._append_research_tool_event(
-            tool_call=tool_call,
-            context=context,
-            event_type="tool.started",
-            source="builtin",
-        )
-        executor._record_tool_runtime(
-            tool_call=tool_call,
-            context=context,
-            status="running",
-            phase="execute",
-            source="builtin",
-        )
-        await executor._emit_realtime_tool_progress(
-            tool_call=tool_call,
-            status="running",
-        )
+        await start_tool(executor, tool_call, context, source="builtin")
         timeout_seconds = executor._builtin_tool_timeout_seconds(tool_call.tool_name)
         try:
             advance_tool_pipeline_stage(
@@ -178,12 +166,7 @@ async def _execute_builtin(
                 outcome="timeout",
                 failure_type=type(exc).__name__,
             )
-            return await executor._finalize_and_record(
-                tool_call=tool_call,
-                result=timeout_result,
-                context=context,
-                source="builtin",
-            )
+            return timeout_result
         body_completed = True
         advance_tool_pipeline_stage(
             ToolPipelineStage.TOOL_BODY_COMPLETED,
@@ -197,12 +180,7 @@ async def _execute_builtin(
             tool_call.state = ToolState.COMPLETED
         tool_call.output = result.output
         tool_call.end_time = executor.agent._current_time()
-        return await executor._finalize_and_record(
-            tool_call=tool_call,
-            result=result,
-            context=context,
-            source="builtin",
-        )
+        return result
     except Exception as exc:  # noqa: BLE001 - surface tool exceptions through the result pipeline
         if body_entered and not body_completed:
             advance_tool_pipeline_stage(
@@ -224,14 +202,9 @@ async def _execute_builtin(
                 "retryable": True,
                 "should_end_turn": True,
             }
-        return await executor._finalize_and_record(
-            tool_call=tool_call,
-            result=ToolResult(
-                title="",
-                output="",
-                error=inner_timeout_text or str(exc),
-                metadata=metadata,
-            ),
-            context=context,
-            source="builtin",
+        return ToolResult(
+            title="",
+            output="",
+            error=inner_timeout_text or str(exc),
+            metadata=metadata,
         )

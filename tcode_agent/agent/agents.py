@@ -24,18 +24,6 @@ class BuiltinAgents(metaclass=WorkspaceRegistryMeta):
     _custom_agents: dict[str, AgentInfo] = {}
     _custom_agent_sources: dict[str, str] = {}
     _custom_agent_registrations: dict[str, RegistrationToken] = {}
-    _protein_design_team_members: tuple[tuple[str, str], ...] = (
-        ("orchestrator", "protein_orchestrator"),
-        ("requirements", "protein_requirements"),
-        ("design", "protein_design"),
-        ("structure", "protein_structure"),
-        ("scoring", "protein_scoring"),
-        ("experiment", "protein_experiment"),
-        ("risk", "protein_risk"),
-        ("verifier", "protein_verifier"),
-        ("report", "protein_report"),
-    )
-
     BUILD = AgentInfo(
         name="build",
         description="The default agent. Handles direct execution and general tools, but does not manage team workers.",
@@ -44,7 +32,7 @@ class BuiltinAgents(metaclass=WorkspaceRegistryMeta):
         prompt="""Handle tasks directly with the available tools.
 
 For interactive website operations (open, click, type, submit, download, or visually
-inspect a page), default to TCode's built-in browser through the task tool with
+inspect a page), default to BenchThread's built-in browser through the task tool with
 subagent_type=agent-browser. Choose it when the task requires page controls,
 rendered content, or visual confirmation even if the user never says "browser".
 Prefer search or direct retrieval for text that is already readable. Do not
@@ -166,17 +154,20 @@ Never turn an unverified candidate title into a confirmed first result or first 
         if config_path is None:
             return None
 
+        # An unreadable policy is not an unconfigured workspace. Never use a
+        # permissive package default for an invalid file or a malformed rule.
+        denied = {"allowed_tools": [], "allowed_routed_servers": []}
         try:
             raw = json.loads(config_path.read_text(encoding="utf-8"))
-        except Exception:
-            return None
-
-        agents_cfg = raw.get("agents", {})
+        except (OSError, ValueError):
+            return denied
+        agents_cfg = raw.get("agents") if isinstance(raw, dict) else None
         if not isinstance(agents_cfg, dict):
+            return denied
+        if agent_name not in agents_cfg:
             return None
-
-        config = agents_cfg.get(agent_name)
-        return config if isinstance(config, dict) else None
+        config = agents_cfg[agent_name]
+        return config if isinstance(config, dict) else denied
 
     @classmethod
     def _normalize_allowed_tool_patterns(cls, allowed_tools: Any) -> Optional[list[str]]:
@@ -192,31 +183,15 @@ Never turn an unverified candidate title into a confirmed first result or first 
                 continue
             if value == "all":
                 return None
-            if value.startswith("mcp_"):
-                patterns.append(value)
+            # A bare name is a native tool, never a server or a substring
+            # of another permission. MCP tools use the published ID or an
+            # explicit server.method (including an intentional server.*).
+            if not value.startswith("mcp_") and "." in value:
+                server, method = (part.strip() for part in value.split(".", 1))
+                if server and method:
+                    patterns.append(f"mcp_{server}_{method}")
                 continue
-            if "." in value and not value.startswith("mcp_"):
-                server_name, tool_name = value.split(".", 1)
-                server_name = server_name.strip()
-                tool_name = tool_name.strip()
-                if server_name and tool_name:
-                    patterns.append(f"mcp_{server_name}_{tool_name}")
-                    continue
-            if "*" in value or "?" in value:
-                patterns.extend([value, f"mcp_{value}"])
-                continue
-            # Workflow contracts may name native tools (read, write, glob)
-            # as well as MCP servers. Preserve the exact native identifier.
             patterns.append(value)
-            patterns.append(f"mcp_{value}_*")
-            underscore_value = value.replace("-", "_")
-            if underscore_value != value:
-                patterns.append(f"mcp_{underscore_value}_*")
-            stem = value.replace("_", "-")
-            if stem.endswith("-mcp"):
-                stem = stem[: -len("-mcp")]
-            if stem:
-                patterns.append(f"mcp_*{stem.replace('-', '*')}*")
 
         return list(dict.fromkeys(patterns))
 
@@ -239,7 +214,7 @@ Never turn an unverified candidate title into a confirmed first result or first 
         """Keep role permissions intact, even for wildcard and dynamically loaded tools."""
         if allowed_tools == "all":
             return agent
-        # Only workflow stages also accept MCP server aliases. A task's "read"
+        # Only workflow stages also accept qualified MCP names. A task's "read"
         # must never authorize unrelated MCP tools containing the word read.
         patterns = cls._normalize_allowed_tool_patterns(allowed_tools) if workflow else allowed_tools
         if patterns is None:
@@ -387,6 +362,15 @@ Return concise and structured verification feedback.""",
                 AgentLoader.default_agents_dir(),
                 source="json-directory",
             )
+            from ..plugins.packaged import contributions, package_file
+            for source, roles in contributions("roles"):
+                for name in roles.values():
+                    if name in cls._custom_agents or name in cls._builtin_agents():
+                        continue
+                    path = package_file(source, f"agents/{name}.json")
+                    agent = AgentLoader.load_one(path, source=source)
+                    if agent and agent.name == name:
+                        cls.register_custom(agent, source="package:" + source, replace=False)
         except Exception:
             pass
 
@@ -424,17 +408,28 @@ Return concise and structured verification feedback.""",
         return agents
 
     @classmethod
-    def protein_design_team(cls) -> dict[str, AgentInfo]:
-        """Get protein design domain team preset"""
-        return {
-            role: cls._require_agent(agent_name)
-            for role, agent_name in cls._protein_design_team_members
-        }
+    def team_roles(cls, source: str) -> dict[str, AgentInfo]:
+        """Resolve installed role declarations by package, keeping the original names."""
+        from ..plugins.packaged import installed
+        return {role: cls._require_agent(name)
+                for role, name in installed().get(source, {}).get("roles", {}).items()}
 
     @classmethod
-    def protein_design_team_names(cls) -> list[str]:
-        """Get ordered agent names for protein design workflow"""
-        return [agent_name for _, agent_name in cls._protein_design_team_members]
+    def review_agent(cls, purpose: str) -> AgentInfo | None:
+        """Resolve one installation-owned reviewer. Reject a shadowed or ambiguous role."""
+        from ..plugins.packaged import installed
+
+        providers = [(source, spec) for source, spec in installed().items()
+                     if purpose in spec.get("review_roles", {})]
+        if len(providers) != 1:
+            return None
+        source, spec = providers[0]
+        role = spec["review_roles"][purpose]
+        name = spec.get("roles", {}).get(role)
+        if not isinstance(name, str) or not name:
+            return None
+        agent = cls.get(name)
+        return agent if cls._custom_agent_sources.get(name) == "package:" + source else None
 
     @classmethod
     def list(cls) -> list[AgentInfo]:

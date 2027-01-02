@@ -34,6 +34,27 @@ _CONTINUE_ASYNC_TASK_RE = re.compile(
     r"[。.]?[ \t]*(?:\r?\n|\Z)"
 )
 _SUCCESSFUL_ASYNC_STATUSES = {"completed", "succeeded", "success", "done"}
+INLINE_RESULT_MAX_BYTES = 4096
+
+
+def compact_job_result(data: Any) -> str:
+    """Return a whole JSON value for the model, or leave it on the normal result path."""
+    from .jobs import redact_job_value
+
+    if not isinstance(data, dict) or not data or data.get("output_bundle") or data.get("isError"):
+        return ""
+    try:
+        # The live collector and a restarted gateway may return the same
+        # object in different key orders. Keep quotations stable across both.
+        text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
+        # Keep one data record per line. Tool text cannot close prompt tags.
+        text = (text.replace("<", r"\u003c").replace(">", r"\u003e")
+                .replace("\u2028", r"\u2028").replace("\u2029", r"\u2029"))
+        if len(text.encode()) <= INLINE_RESULT_MAX_BYTES and redact_job_value(data) == data:
+            return text
+    except (TypeError, ValueError, RecursionError):
+        pass
+    return ""
 
 
 def _utc_now_iso() -> str:
@@ -231,15 +252,34 @@ def trusted_completion_receipt(
         ),
         None,
     )
-    if not isinstance(event, dict):
-        return {}
-    if str(event.get("kind") or "").strip() != "async_completion":
+    return verified_event_receipt(event)
+
+
+def verified_event_receipt(event: Any) -> dict[str, Any]:
+    """Validate a host-owned event already matched to its authorized task.
+
+    Batch readers need not load notification read markers once per job.
+    Caller-supplied events must never be passed here.
+    """
+    if not isinstance(event, dict) or not event.get("can_continue"):
         return {}
     if str(event.get("continuation_status") or "").strip().lower() == "continued":
         return {}
+    return verified_event_result(event)
+
+
+def verified_event_result(event: Any) -> dict[str, Any]:
+    """Read-only result for an already matched task, never authority to continue it."""
+    if not isinstance(event, dict):
+        return {}
+    identifier = str(event.get("identifier") or "").strip()
+    if not identifier or async_continuation_identifier(f"继续异步任务 {identifier}。") != identifier:
+        return {}
+    if str(event.get("kind") or "").strip() != "async_completion":
+        return {}
     if str(event.get("status") or "").strip().lower() not in _SUCCESSFUL_ASYNC_STATUSES:
         return {}
-    if not bool(event.get("can_continue")) or str(event.get("error_summary") or "").strip():
+    if str(event.get("error_summary") or "").strip():
         return {}
 
     receipt = event.get("result_receipt")
@@ -342,6 +382,11 @@ def _upsert_event_list(
             if not incoming.get(key) and existing.get(key):
                 preserved[key] = existing[key]
         if existing.get("status") == incoming.get("status"):
+            # A queued write can return after the watcher has already flushed
+            # the corresponding card during a foreground turn handoff.
+            if (existing.get("delivery_status") == "delivered"
+                    and incoming.get("delivery_status") in {"pending", "queued"}):
+                preserved["delivery_status"] = "delivered"
             for key in ("message", "content_blocks", "workspace_files", "result_summary", "result_receipt",
                         "output_path", "output_abs_path", "artifacts"):
                 if not incoming.get(key) and existing.get(key):
@@ -363,8 +408,6 @@ def _upsert_event_list(
         ),
     }
     events.append(created)
-    if len(events) > ASYNC_COMPLETION_EVENT_LIMIT:
-        del events[: len(events) - ASYNC_COMPLETION_EVENT_LIMIT]
     return created
 
 
@@ -451,8 +494,15 @@ async def record_completion_event(
             for item in (metadata.get(ASYNC_COMPLETION_EVENTS_KEY) or [])
             if isinstance(item, dict)
         ]
+        # Pin old sessions' existing receipts before a replay can overwrite one.
+        goal = metadata.get("goal_mode")
+        legacy = list(events) if isinstance(goal, dict) and "job_receipts" not in goal else []
         stored = _upsert_event_list(events, incoming)
-        metadata[ASYNC_COMPLETION_EVENTS_KEY] = events
+        if isinstance(goal, dict) and goal.get("id"):
+            from ..server.goal_jobs import retain_goal_receipts
+            # Commit goal evidence in the same revision as the bounded notification list.
+            retain_goal_receipts(session, goal, [*legacy, *events[:-ASYNC_COMPLETION_EVENT_LIMIT], stored])
+        metadata[ASYNC_COMPLETION_EVENTS_KEY] = events[-ASYNC_COMPLETION_EVENT_LIMIT:]
         session.metadata = metadata
         session.last_active_at = datetime.now().timestamp()
         return dict(stored)
@@ -498,6 +548,7 @@ async def mark_completion_continued(
     workspace_id: Optional[str] = None,
     attempt_id: str = "",
     before_commit: Callable[[], None] | None = None,
+    with_reply: Callable[[Session], None] | None = None,
 ) -> dict[str, Any]:
     """Persist that an async result has started its continuation turn.
 
@@ -577,6 +628,12 @@ async def mark_completion_continued(
         if matched and events:
             # Keep timestamps/status updates even when it was already continued.
             metadata[ASYNC_COMPLETION_EVENTS_KEY] = events
+        if with_reply is not None:
+            # A foreground text continuation must not leave a visible answer
+            # and an unconsumed result if the process dies between two saves.
+            if events_changed != 1:
+                raise ValueError("async_resume_completion_event_changed")
+            with_reply(session)
         session.metadata = metadata
         if matched:
             session.last_active_at = datetime.now().timestamp()
@@ -586,7 +643,8 @@ async def mark_completion_continued(
             "messages_removed": 0,
         }
 
-    result = await SessionManager.mutate(target_session_id, _mutate, agent_snapshot=bool(attempt_id), **owner)
+    result = await SessionManager.mutate(target_session_id, _mutate, agent_snapshot=bool(attempt_id),
+                                         isolate=with_reply is not None, **owner)
     return dict(
         result
         or {

@@ -225,7 +225,6 @@ from ._shared import (
     _merge_resource_context as _merge_resource_context,
     _migrate_session_guidance_v2 as _migrate_session_guidance_v2,
     _refine_workflow_route_with_model as _refine_workflow_route_with_model,
-    _resolve_paper_workflow_agent as _resolve_paper_workflow_agent,
     _run_subagent_turn_background as _run_subagent_turn_background,
     _select_or_create_auto_workflow_run as _select_or_create_auto_workflow_run,
     _symphony_refresh_timeout_seconds as _symphony_refresh_timeout_seconds,
@@ -244,9 +243,9 @@ from ._shared import (
     current_user_from_request as current_user_from_request,
     detect_workflow_route as detect_workflow_route,
     ensure_auth_store as ensure_auth_store,
-    guard_protein_design_brainstorming_route as guard_protein_design_brainstorming_route,
+    guard_approval_route as guard_approval_route,
     inspect_image_file as inspect_image_file,
-    is_protein_design_brainstorm_mode as is_protein_design_brainstorm_mode,
+    agent_requires_approval as agent_requires_approval,
     math as math,
     parse_workflow_markers as parse_workflow_markers,
     question_request_event as question_request_event,
@@ -341,7 +340,7 @@ from .workflow_api import (
     _append_workflow_stage_narration_message_if_needed as _append_workflow_stage_narration_message_if_needed,
     _auto_continue_workflow_run_from_current_stage as _auto_continue_workflow_run_from_current_stage,
     _ensure_workflow_stage_agent_session as _ensure_workflow_stage_agent_session,
-    _execute_workflow_stage_with_protein_worker as _execute_workflow_stage_with_protein_worker,
+    _execute_workflow_stage as _execute_workflow_stage,
     _get_workflow_run_or_404 as _get_workflow_run_or_404,
     _recover_workflow_interrupted_stages as _recover_workflow_interrupted_stages,
     _reset_workflow_worker_session_messages as _reset_workflow_worker_session_messages,
@@ -382,7 +381,7 @@ from .workspaces_api import (
 
 
 
-from . import desktop_authorization, registration, server_discovery
+from . import desktop_authorization, registration, server_discovery, external_identity
 from .site_boundary import SiteGate
 
 from fastapi.exceptions import RequestValidationError
@@ -401,6 +400,7 @@ async def validation_error(request, exc):
 app.add_middleware(SiteGate)
 app.include_router(server_discovery.router)
 app.include_router(registration.router)
+app.include_router(external_identity.router)
 app.include_router(desktop_authorization.router)
 from . import inference_api, site_files, workbench
 from .compute import api as site_compute, clients, mcp_api
@@ -449,8 +449,13 @@ async def chat_status(session_id: str, request: Request):
         current = ServerState.sessions.get(session_id)
         if isinstance(current, dict) and _runtime_session_matches_context(current, workspace_context):
             from .desktop_permissions import live_permission_mode
+            pending = ServerState.pending_permission_request(session_id)
+            if ((pending or {}).get("arguments") or {}).get("cloud_suggestion"):
+                from .cloud_turns import account_may_answer
+                if not account_may_answer(getattr(request.state, "site_principal", None), session_id):
+                    pending = None
             return {
-                "permission_request": ServerState.pending_permission_request(session_id),
+                "permission_request": pending,
                 "permission_review": ServerState.permission_reviews.get(session_id),
                 "active_desktop_permission_mode": live_permission_mode(session_id),
             }
@@ -541,7 +546,11 @@ async def health_check():
     from .server_discovery import configured
     if configured():
         return {"status": "ok"}
-    return {"status": "ok", "sessions": len(ServerState.sessions), "maintenance": maintenance.status()}
+    from .managed_job_protocol import web_bridge_status
+    health = {"status": "ok", "sessions": len(ServerState.sessions), "maintenance": maintenance.status()}
+    if bridge := web_bridge_status():
+        health["bridge"] = bridge
+    return health
 
 
 app.include_router(catalog_api.router)
@@ -993,6 +1002,13 @@ async def _start_scheduler(stack):
     stack.push_async_callback(scheduled.stop)
     scheduled.set_executor(_execute_scheduled_agent_task)
     scheduled.set_completion_notifier(_notify_scheduled_task_completion)
+    from .server_discovery import configured
+    from ..research.config import manual_desktop_available
+    if not configured() and (load_research_settings().enabled or manual_desktop_available()):
+        from .research_runtime import tick
+        from .research_schedule import serve
+        scheduled.set_research_tick(tick, serve)
+        stack.callback(scheduled.set_research_tick, None)
     await scheduled.start()
 
 
@@ -1056,6 +1072,8 @@ async def _start_services(stack: AsyncExitStack) -> None:
             await _owned_io(GuidanceSQLiteStore.expire_site_foreground, workdir=_guidance_store_workdir(), run_id=None)
         # Only a private, explicitly registered HTTP Job Protocol service. No local runner or plugin.
         site_compute.start(stack)
+        from . import site_metering
+        site_metering.start(stack)
     if not maintenance.background_allowed():
         return
 
@@ -1100,6 +1118,8 @@ async def _start_services(stack: AsyncExitStack) -> None:
 
 @asynccontextmanager
 async def _lifespan(application):
+    from ..providers import go_metering
+
     # The direct ASGI entry also owns a lease. Launchers acquire theirs before
     # binding sockets, writing a port file or constructing optional services.
     with ExitStack() as owner:
@@ -1116,6 +1136,7 @@ async def _lifespan(application):
             try:
                 from ..runtime.tool_bridge.session import platform_bridge_runtime
                 stack.callback(platform_bridge_runtime.close)
+                go_metering.start_admission()
                 await _start_services(stack)
                 yield
             except BaseException:
@@ -1124,7 +1145,10 @@ async def _lifespan(application):
             finally:
                 maintenance.stop_admission()
                 try:
-                    await stack.aclose()
+                    try:
+                        await go_metering.drain()
+                    finally:
+                        await stack.aclose()
                 except BaseException:
                     maintenance.stop_admission(failed=True)
                     raise

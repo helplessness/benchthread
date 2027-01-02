@@ -27,7 +27,7 @@ _EXTRA = re.compile(
 # Only execution constraints already enforced by this route may follow the
 # answer request. Unknown clauses (including extra questions) need the planner.
 _CONSTRAINT = re.compile(
-    r"(?:请)?(?:在|用|使用)?(?:TCode)?(?:内置|隔离)?浏览器(?:的?同一(?:个)?(?:会话|标签页))?"
+    r"(?:请)?(?:在|用|使用)?(?:BenchThread|TCode)?(?:内置|隔离)?浏览器(?:的?同一(?:个)?(?:会话|标签页))?"
     r"(?:按顺序|依次)?(?:实际|真实)?(?:操作|执行|浏览)?"
     r"|(?:只|仅)(?:能|可)?(?:在)?(?:开始|最初|首次)(?:时)?打开(?:给出|指定|提供)?的?(?:首页|网址|页面|链接)"
     r"|(?:后续|之后)?(?:仅|只)?(?:通过|使用|用)(?:页面|网页)(?:控件|链接)(?:操作|完成|导航)?"

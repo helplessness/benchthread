@@ -86,7 +86,8 @@ async def read_screenshot(agent, *, session, view, image, question, region=None)
         if (reader.model_ref != ref or reader.provider_id != ref.split("/", 1)[0]
                 or getattr(reader, "_web_managed", False)):
             raise ValueError("unexpected visual provider")
-        options = {"extra_body": {"thinking": {"type": "disabled"}}} if ref.endswith("kimi-k2.6") else {}
+        from ..providers.request_options import features
+        options = features(ref).vision_options()
         async with asyncio.timeout(45):
             result = await agent._prompt_builder._provider_chat(
                 _desktop_provider=reader, _desktop_stage="browser_vision", messages=messages,

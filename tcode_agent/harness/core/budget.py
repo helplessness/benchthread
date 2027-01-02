@@ -73,3 +73,48 @@ def tool_call_limit_result(tool_call: ToolCall, *, limit: int) -> ToolResult:
             },
         },
     )
+
+
+def _seconds(
+    name: str, default: float, minimum: float, maximum: float, *, allow_off: bool = False
+) -> float:
+    """Read at the point of use. Only the heartbeat and storage timers allow disabling."""
+    try:
+        raw = float(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        raw = default
+    if allow_off and raw <= 0:
+        return 0.0
+    return max(minimum, min(raw, maximum))
+
+
+def recommended_skill_preload_timeout_seconds() -> float:
+    return _seconds("TCODE_RECOMMENDED_SKILL_PRELOAD_TIMEOUT_SECONDS", 4.0, 0.5, 30.0)
+
+
+def tool_definitions_timeout_seconds() -> float:
+    return _seconds("TCODE_TOOL_DEFINITIONS_TIMEOUT_SECONDS", 12.0, 1.0, 300.0)
+
+
+def session_persistence_timeout_seconds() -> float:
+    return _seconds("TCODE_SESSION_PERSIST_TIMEOUT_SECONDS", 15.0, 0.5, 120.0, allow_off=True)
+
+
+def tool_heartbeat_interval_seconds() -> float:
+    return _seconds("TCODE_TOOL_HEARTBEAT_SECONDS", 12.0, 3.0, 120.0, allow_off=True)
+
+
+def guidance_batch_window_seconds() -> float:
+    try:
+        milliseconds = float(os.environ.get("TCODE_GUIDANCE_BATCH_WINDOW_MS", "100") or 100)
+    except (TypeError, ValueError):
+        milliseconds = 100.0
+    return max(0.0, min(0.5, milliseconds / 1000.0))
+
+
+def guidance_model_cancel_timeout_seconds() -> float:
+    try:
+        seconds = float(os.environ.get("TCODE_GUIDANCE_MODEL_CANCEL_TIMEOUT_SECONDS", "2") or 2)
+    except (TypeError, ValueError):
+        seconds = 2.0
+    return max(0.5, min(10.0, seconds))

@@ -8,7 +8,9 @@ import hashlib
 import json
 import os
 import uuid
-from typing import Any, Optional
+from typing import Any, Optional, Literal
+
+from pydantic import BaseModel, Field
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -82,6 +84,7 @@ from .workspace_scope import (
     _workspace_context_from_request,
 )
 from .site_identity import is_admin as site_admin
+from .stream_activity import ReplyWait
 from .auth import auth_required, require_current_user
 from .guidance_runtime import guidance_runtime
 from .input_limits import ChatInputLimitError, validate_chat_message
@@ -158,6 +161,10 @@ def _observed_site_turn(request, persisted, expected=None):
         runtime.get(key) != getattr(persisted, key) for key in ("tenant_id", "user_id", "workspace_id")
     )):
         raise HTTPException(404, "Session not found")
+    if runtime and runtime.get("cloud_owner"):
+        from .cloud_turns import account_may_answer
+        if not account_may_answer(request.state.site_principal, sid):
+            raise HTTPException(403, "请使用发起会话的官方账号")
     task = ServerState.get_turn_task(sid)
     engine = getattr(ServerState.agents.get(sid), "_engine", None)
     live = str(getattr(engine, "_active_guidance_turn_id", "") or "") if (
@@ -168,6 +175,19 @@ def _observed_site_turn(request, persisted, expected=None):
     return live
 
 
+@router.post("/api/chat/stop-reply")
+async def stop_reply(request: Request, session_id: str, reply_id: str):
+    """A narrow stop cannot fall through to the older, broader cancel route."""
+    context = _workspace_context_from_request(request)
+    session = await SessionManager.get(session_id, **_session_owner_kwargs(context))
+    if session is None or SessionManager.is_archived_session(session):
+        raise HTTPException(404, "Session not found")
+    _observed_site_turn(request, session)
+    if not ReplyWait.stop(session, reply_id):
+        raise HTTPException(409, "这次回复已经结束或发生变化，请核对当前会话")
+    return {"status": "stopping", "session_id": session_id, "reply_id": reply_id}
+
+
 @router.post("/api/chat/cancel")
 async def cancel_chat(
     request: Request,
@@ -176,6 +196,7 @@ async def cancel_chat(
     auto_replan: bool = Query(False),
     controller_session_id: str = Query(""),
     clear_guidance: bool = Query(False),
+    preserve_paused: bool = False,
     target_turn_id: str = Query(''),
 ):
     workspace_context = _workspace_context_from_request(request)
@@ -210,7 +231,10 @@ async def cancel_chat(
     ), session_id))
     from .site_history import basic_project_reads
     foreground = bool(getattr(request.state, "site_principal", None)) and basic_project_reads()
-    await ServerState.cancel_session(session_id, clear_guidance=clear_guidance or foreground)
+    await ServerState.cancel_session(
+        session_id, clear_guidance=clear_guidance or foreground,
+        preserve_paused=preserve_paused and not getattr(request.state, "site_principal", None),
+    )
     if foreground:
         # Stopping a text turn must neither start a background runtime nor
         # cancel an independently accepted Job Protocol task.
@@ -278,8 +302,10 @@ async def _guide_chat_v2(
     persisted: Session,
     runtime: Optional[dict[str, Any]],
     session_owner: dict[str, str],
+    promote_version: Optional[int] = None,
     start_if_idle: bool = True,
     desktop_user_queue: bool = False,
+    side_chat_source: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     await _migrate_session_guidance_v2(persisted)
     guidance_workdir = _guidance_store_workdir()
@@ -316,6 +342,9 @@ async def _guide_chat_v2(
         )
         source_run_id = str((active_harness_run or {}).get("run_id") or "").strip()
         runtime_guidance_mode = await guidance_mode_for_runtime(guidance_runtime_id)
+    if side_chat_source and (guidance_runtime_id != "tcode-native" or runtime_guidance_mode != "in_turn"
+                             or requested_mode is not GuidanceMode.STEER or not payload.target_turn_id):
+        raise HTTPException(409, "当前主线程不支持本轮转达")
     if runtime_guidance_mode == "unsupported":
         raise HTTPException(
             409,
@@ -394,9 +423,11 @@ async def _guide_chat_v2(
                     initial_effect=initial_effect,
                     require_active_steer=native_steer,
                     desktop_user_queue=desktop_user_queue,
+                    side_chat_source=side_chat_source,
                     # Foreground-only guidance is text for the current agent.
                     # It cannot revise contracts or trigger a descendant worker.
                     classify_steer=not foreground_run,
+                    promote_version=promote_version,
                 )
                 break
             except GuidanceStaleTurn:
@@ -524,6 +555,11 @@ async def _guide_chat_v2(
             active_descendants=active_descendants,
         )
         revision_payload = revision.to_dict(include_contract=False)
+        # Relaying a change (e.g. "drop step C") never authorizes the host
+        # to abort a running session or its workers.
+        if classified_item.side_chat_source and revision.classification == "CANCEL":
+            revision_payload.update(needs_user_confirmation=True, approval_required=True, can_apply=False)
+            return revision_payload, None, "replan"
         effective_contract = classified_item.outcome_contract
         if effective_contract is None and revision.can_apply and revision.revised_contract is not None:
             effective_contract = revision.revised_contract.to_dict()
@@ -822,6 +858,66 @@ async def guide_chat(payload: ChatGuideRequest, request: Request):
     )
 
 
+def _queue_projection(item, request):
+    if item.editable_text() and not getattr(request.state, "site_principal", None):
+        return dict(item.public_projection(), message=item.message, editable=True)
+    return item.public_projection()
+
+
+class QueueChange(BaseModel):
+    action: Literal["edit", "pause", "resume", "steer"]
+    versions: dict[str, int] = Field(min_length=1, max_length=1024)
+    message: str = ""
+    target_turn_id: str = ""
+
+
+def _editable_turn(sid):
+    engine = getattr(ServerState.agents.get(sid), "_engine", None)
+    return str(getattr(engine, "_active_guidance_turn_id", "") or "")
+
+
+@router.patch("/api/chat/guidance/{session_id}")
+async def change_chat_queue(session_id: str, payload: QueueChange, request: Request):
+    if getattr(request.state, "site_principal", None):
+        raise HTTPException(403, "本站不支持修改队列")
+    context = _workspace_context_from_request(request)
+    saved = await SessionManager.get(session_id, **_session_owner_kwargs(context))
+    if not saved or SessionManager.is_archived_session(saved) or (saved.metadata or {}).get("side_question"):
+        raise HTTPException(404, "会话不可用")
+    scope = OwnerScope(tenant_id=saved.tenant_id, user_id=saved.user_id, workspace_id=saved.workspace_id)
+    try:
+        message = validate_chat_message(payload.message).strip() if payload.action in ("edit", "steer") else ""
+        if payload.action == "steer":
+            if len(payload.versions) != 1 or not message:
+                raise HTTPException(400, "请选择一条排队消息")
+            if not payload.target_turn_id or _editable_turn(session_id) != payload.target_turn_id:
+                raise HTTPException(409, "当前轮次已经改变，排队消息未移动")
+            key, version = next(iter(payload.versions.items()))
+            return await _guide_chat_v2(
+                payload=ChatGuideRequest(session_id=session_id, mode="steer", message=message,
+                    target_turn_id=payload.target_turn_id, supersedes_guidance_id=key,
+                    client_request_id=f"promote-{key}-{version}"),
+                message=message, persisted=saved, runtime=ServerState.sessions.get(session_id),
+                session_owner=_session_owner_kwargs_from_session(saved), promote_version=version)
+        stopped = payload.action == "resume" and ServerState.session_cancelled(session_id)
+        if stopped and ServerState.is_running(session_id):
+            raise HTTPException(409, "上一轮仍在停止中，请稍后恢复")
+        await asyncio.to_thread(GuidanceSQLiteStore.change_queue, session_id=session_id, owner=scope,
+                                workdir=_guidance_store_workdir(), versions=payload.versions,
+                                action=payload.action, message=message)
+    except ChatInputLimitError as exc:
+        raise HTTPException(413, "消息过长") from exc
+    except (GuidanceVersionConflict, GuidanceV2NotFound) as exc:
+        raise HTTPException(409, "队列已变化，请核对后重试") from exc
+    except ValueError as exc:
+        raise HTTPException(400, "请检查排队消息") from exc
+    if payload.action == "resume":
+        if stopped and not ServerState.is_running(session_id):
+            ServerState.clear_session_cancelled(session_id)
+        _ensure_session_guidance_drain_v2(session_id)
+    return {"status":"ok"}
+
+
 @router.get("/api/chat/guidance/{session_id}")
 async def chat_guidance_queue(session_id: str, request: Request):
     workspace_context = _workspace_context_from_request(request)
@@ -860,9 +956,11 @@ async def chat_guidance_queue(session_id: str, request: Request):
     return {
         "status": "ok",
         "session_id": session_id,
-        "items": [item.public_projection() for item in items],
+        "items": [_queue_projection(item, request) for item in items],
         **(await _chat_runtime_status_async(session_id)),
-        "active_turn_id": _observed_site_turn(request, persisted),
+        "active_turn_id": (_observed_site_turn(request, persisted) if getattr(request.state, "site_principal", None)
+                           else _editable_turn(session_id)),
+        "reply_id": active.id if (active := ReplyWait.current(persisted)) else "",
         "pending_guidance_count": pending_total,
         "pending_guidance_interrupt": bool(counts.get("pending_steer_count", 0)),
         "guidance_worker_active": pending_total > 0,
@@ -890,6 +988,7 @@ async def delete_chat_guidance(
     session_id: str,
     guidance_id: str,
     request: Request,
+    expected_version: int | None = None,
 ):
     normalized_guidance_id = str(guidance_id or "").strip()
     if not normalized_guidance_id:
@@ -914,13 +1013,15 @@ async def delete_chat_guidance(
         cancelled = await asyncio.to_thread(
             GuidanceSQLiteStore.cancel_pending,
             guidance_id=normalized_guidance_id,
-            expected_version=None,
+            expected_version=expected_version,
             session_id=session_id,
             owner=owner_scope,
             workdir=guidance_workdir,
         )
     except GuidanceV2NotFound as exc:
         raise HTTPException(404, {"code": exc.code, "message": str(exc)}) from exc
+    except GuidanceVersionConflict as exc:
+        raise HTTPException(409, "队列已变化，请核对后重试") from exc
     except GuidanceV2NotCancellable as exc:
         raise HTTPException(409, {"code": exc.code, "message": str(exc)}) from exc
     counts = await asyncio.to_thread(
@@ -946,7 +1047,7 @@ async def delete_chat_guidance(
         "session_id": session_id,
         "guidance_id": cancelled.id,
         "version": cancelled.version,
-        "items": [item.public_projection() for item in items],
+        "items": [_queue_projection(item, request) for item in items],
         **(await _chat_runtime_status_async(session_id)),
         "pending_guidance_count": pending_total,
         "pending_guidance_interrupt": bool(counts.get("pending_steer_count", 0)),
@@ -975,6 +1076,12 @@ async def reply_permission(payload: PermissionReplyRequest, request: Request):
         raise HTTPException(400, "Invalid permission response")
 
     pending = ServerState.permission_requests.get(payload.session_id, {}).get(payload.request_id) or {}
+    if (pending.get("arguments") or {}).get("cloud_suggestion"):
+        from .cloud_turns import account_may_answer
+        if not account_may_answer(getattr(request.state, "site_principal", None), payload.session_id):
+            raise HTTPException(403, "请用发起任务的官方账号处理")
+        if response not in ("once", "reject"):
+            raise HTTPException(400, "云端文件仅支持单次授权")
     if (pending.get("arguments") or {}).get("site_suggestion"):
         from .desktop_drafts import trusted_window
         trusted_window(request)

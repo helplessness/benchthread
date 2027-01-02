@@ -160,7 +160,7 @@ def _execute(request: dict) -> dict:
             )
         ):
             raise TypeError("Builder cannot bind the selected provider")
-        builder = ConfiguredBuilder(name="tcode-auto-swarm", description="Auto-generated swarm for TCode",
+        builder = ConfiguredBuilder(name="tcode-auto-swarm", description="Auto-generated swarm for BenchThread",
                                     verbose=False, max_loops=1, model_name=model_name, auto_execute=True,
                                     additional_llm_args=connection)
     except Exception:
@@ -235,7 +235,97 @@ async def _stop(process: asyncio.subprocess.Process) -> None:
         await process.wait()
 
 
+async def _go_builder(prompt, provider, team):
+    """Do not let a subprocess or LiteLLM discover another connection.
+
+    As in the optional builder, only roles are returned for tool-bound teams.
+    Prompt-only teams have no local tool access. No model, URL or credentials
+    can be chosen by a generated member.
+    """
+    from pydantic import BaseModel, ValidationError
+    from ..providers.base import ChatMessage, is_deepseek_v4
+    from ..providers.go_profile import GoBlocked
+    from ..runtime.model_calls import new_model_call, observe_provider_call
+
+    from ..providers.subscriptions import CODEX, LOCAL
+    source = getattr(provider, "provider_id", "")
+    engine = "local_model" if source in LOCAL else "codex_chatgpt" if source == CODEX else "opencode_go"
+
+    async def ask(stage, instructions, limit):
+        model = provider.clone()
+        try:
+            trace = new_model_call(model, stage=stage, session_id=model._session_id)
+            options = {"extra_body": {"thinking": {"type": "disabled"}}} if is_deepseek_v4(model._model) else {}
+            with observe_provider_call(trace):
+                reply = await model.chat(
+                    [ChatMessage("system", instructions), ChatMessage("user", prompt)],
+                    max_tokens=limit, **options,
+                )
+            if reply.finish_reason != "stop" or reply.tool_calls or not str(reply.content or "").strip():
+                raise GoBlocked("订阅模型分工回复不完整，已停止。")
+            return reply.content.strip()
+        finally:
+            await model.close()
+
+    size = "exactly two" if team else "two to four"
+    raw = await ask("team_design", (
+        f"Design {size} complementary roles. Return ONLY a JSON object of the form "
+        '{"agents":[{"agent_name":"short role","system_prompt":"assignment"}]}. '
+        "Do not do the work. Keep the input order, explicit role assignments, paths and limits. "
+        "Do not add tools, permissions, models or actions. Write each assignment in the user language."
+    ), 2048)
+    if raw.startswith("```") and raw.endswith("```"):
+        raw = raw.split("\n", 1)[-1][:-3].strip()
+    try:
+        members = _executable_team_schema(BaseModel, pair=bool(team)).model_validate_json(raw).agents
+    except ValidationError:
+        raise GoBlocked("订阅模型未生成可用的团队分工，请检查任务说明。") from None
+    if not 2 <= len(members) <= 4:
+        raise GoBlocked("订阅模型未返回约定的团队人数。")
+    assignments = [{"role": m.agent_name, "brief": m.system_prompt} for m in members]
+    if team == "design":
+        return {"assignments": assignments, "engine": engine}
+    names = [m.agent_name for m in members]
+    replies = await asyncio.gather(*(
+        ask(f"team_member_{i}", m.system_prompt + "\nUse only the provided prompt. You have no tools.", 4096)
+        for i, m in enumerate(members, 1)
+    ), return_exceptions=True)
+    # Drain other in-flight receipts, but never retry or downgrade a blocked member.
+    for reply in replies:
+        if isinstance(reply, BaseException):
+            raise reply
+    # Use the same attributed transcript the task tool and evidence ledger
+    # consume. Model reports are separate from observed tool receipts.
+    return {"engine": engine, "agents": names, "failed_subagents": [],
+            "output": [{"role": name, "content": text} for name, text in zip(names, replies)]}
+
+
 async def run_builder(prompt: str, model: str, provider, *, abort=None, timeout: float = 0, team: str = "") -> dict:
+    from ..providers.go import GoProvider
+    from ..providers.go_profile import GoBlocked
+    from ..providers.codex import CodexProvider
+    from ..providers.local_subscription import LocalProvider
+    from ..providers.subscriptions import active
+
+    if active() or isinstance(provider, (GoProvider, CodexProvider, LocalProvider)):
+        if not isinstance(provider, (GoProvider, CodexProvider, LocalProvider)):
+            raise GoBlocked("仅订阅模式不能使用其他团队模型。")
+        if abort and abort.is_set():
+            raise asyncio.CancelledError
+        job = asyncio.create_task(_go_builder(prompt, provider, team))
+        pending = [job] + ([asyncio.create_task(abort.wait())] if abort else [])
+        try:
+            done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED, timeout=timeout or None)
+            if abort and abort.is_set():
+                raise asyncio.CancelledError
+            if job not in done:
+                raise GoBlocked("订阅模型自动分工超时，已停止。")
+            return job.result()
+        finally:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
     base = str(getattr(provider, "_base_url", "") or "").strip()
     key = str(getattr(provider, "_api_key", "") or "").strip()
     if model.startswith("openai/") and base and not key:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class PermissionReplyRequest(BaseModel):
@@ -20,6 +20,7 @@ class QuestionReplyRequest(BaseModel):
 
 class OutcomeConfirmationRequest(BaseModel):
     session_id: str
+    parent_session_id: str = Field(default="", max_length=256)
     message_id: str
     decision: Literal["accept", "modify"]
     feedback: Optional[str] = None
@@ -50,6 +51,18 @@ class SelectModelRequest(BaseModel):
     session_id: Optional[str] = None
 
 
+def checked_skills(names):
+    if (not isinstance(names, list) or len(names) > 8 or any(
+            not isinstance(name, str) or not name.strip() or len(name) > 200 for name in names)):
+        raise ValueError("selected_skills must contain at most 8 valid skill names")
+    return list(dict.fromkeys(name.strip() for name in names))
+
+
+class SideImage(BaseModel):
+    path: str = Field(pattern=r"^(?:/workspace/)?upload/[^./\\][^/\\]*$", max_length=512)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class SubagentChatRequest(BaseModel):
     parent_session_id: str
     subagent_session_id: str
@@ -58,7 +71,15 @@ class SubagentChatRequest(BaseModel):
     output_format: Optional[dict[str, Any]] = None
     outcome_contract: Optional[dict[str, Any]] = None
     background: bool = False
+    edit_message_id: str | None = Field(default=None, min_length=1, max_length=256)
     request_id: str = Field(default="", max_length=160)
+    composer_prediction: Literal["inline"] | None = None
+    site_turn: dict[str, Any] | None = None
+    side_epoch: str | None = Field(default=None, max_length=32)
+    side_images: list[SideImage] = Field(default_factory=list, max_length=2)
+    reasoning_effort: Literal["minimal", "low", "medium", "high"] | None = None
+    selected_skills: list[str] = Field(default_factory=list)
+    _skills = field_validator("selected_skills", mode="before")(checked_skills)
 
 
 class SideQuestionRequest(BaseModel):
@@ -120,6 +141,7 @@ class HumanReviewSubmitRequest(BaseModel):
 
 
 class HumanReviewApproveRequest(BaseModel):
+    expected_updated_at: Optional[str] = None
     issue_id: Optional[str] = None
     issue_identifier: Optional[str] = None
     comments: Optional[str] = None
@@ -130,6 +152,7 @@ class HumanReviewApproveRequest(BaseModel):
 
 
 class HumanReviewRejectRequest(BaseModel):
+    expected_updated_at: Optional[str] = None
     issue_id: Optional[str] = None
     issue_identifier: Optional[str] = None
     reason: str

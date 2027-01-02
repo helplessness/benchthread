@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass, field
+from pathlib import PurePosixPath
 from typing import Any
 
 from .source_receipts import DELEGATED_SOURCE_TOOLS, checked_citations, observed_source_records
@@ -39,7 +40,7 @@ def _delegation_evidence(metadata: dict) -> dict:
         if isinstance(names, list) and names:
             facts[key] = [name for name in names[:12] if isinstance(name, str)]
     facts = redact_telemetry_value(facts, text_limit=96)
-    auto = metadata.get("engine") == "swarms_auto_swarm_builder"
+    auto = metadata.get("engine") in ("swarms_auto_swarm_builder", "opencode_go", "codex_chatgpt", "local_model")
     tasks = metadata.get("member_reports" if auto else "tasks")
     if metadata.get("scheduler_mode") in {"chain", "swarm", "auto_swarm_builder"} and isinstance(tasks, list):
         reports = member_reports(
@@ -173,6 +174,23 @@ def _call_facts(tool_name: str, arguments: dict, metadata: dict) -> dict[str, An
     return facts
 
 
+def _workspace_read(call: Any, metadata: dict) -> str:
+    """A workspace read is identified by the host resolution, never model arguments or output."""
+    from .telemetry import redact_telemetry_text
+
+    name = metadata.get("relative_path")
+    if (not isinstance(name, str) or not name or len(name) > 1024 or not name.isprintable()
+            or metadata.get("workspace_io_guarded") is not True or metadata.get("external_mount")
+            or metadata.get("workspace_io_blocked") or metadata.get("synthetic") or metadata.get("permission_denied")
+            or getattr(call, "compacted_at", None) or metadata.get("container_path") != "/workspace/" + name
+            or redact_telemetry_text(name) != name):
+        return ""
+    path = PurePosixPath(name)
+    if path.is_absolute() or not path.parts or ".." in path.parts or str(path) != name:
+        return ""
+    return name
+
+
 @dataclass
 class EvidenceEntry:
     tool_name: str
@@ -197,6 +215,9 @@ class EvidenceLedger:
     ordinary_source_review: bool = False
     # An optional in-process observer. Never evidence, never serialised.
     learning_review: Any = field(default=None, repr=False, compare=False)
+    # A quoted input for semantic recall only. Never counts as execution.
+    prior_side_notes: tuple[str, ...] = field(default=(), repr=False)
+    continuation: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_messages(
@@ -286,6 +307,18 @@ class EvidenceLedger:
                     and isinstance(arguments, dict)
                 ):
                     refs.update(_call_facts(tool_name, arguments, metadata))
+                    if state_value == "completed" and not error and tool_name == "read" and getattr(tool_call, "call_id", ""):
+                        if path := _workspace_read(tool_call, metadata):
+                            refs["workspace_read"] = path
+                            refs["complete_read"] = (
+                                all(metadata.get(k) is False for k in ("hasMore", "prefixOmitted", "truncated"))
+                                and not getattr(tool_call, "truncated", False) and arguments.get("offset", 1) == 1
+                                and not arguments.get("columnOffset") and "[truncated]" not in content.lower()
+                            )
+                    if tool_name in {"exec", "bash"} and not metadata.get("synthetic"):
+                        start, end = getattr(tool_call, "start_time", None), getattr(tool_call, "end_time", None)
+                        if type(start) is int and type(end) is int and 0 < start <= end:
+                            refs["tool_elapsed_ms"] = end - start
                 execution = refs.get("execution") or {}
                 if refs.get("browser_page_key") and state_value == "completed" and not error:
                     try:
@@ -410,7 +443,7 @@ class EvidenceLedger:
             path_match = 1.0 if entry.output_path in expected_paths else 0.0
             failure_weight = 0.15 if entry.status in {"error", "failed"} else 0.0
             score = contract_overlap * 0.55 + candidate_overlap * 0.2 + path_match + failure_weight
-            if entry.references.get("local_queue_receipt"):
+            if entry.references.get("local_queue_receipt") or entry.references.get("async_result"):
                 score += 1
             if (entry.references.get("web_evidence_section") or entry.references.get("browser_page_read")) and candidate_overlap:
                 score += 0.25
@@ -418,6 +451,10 @@ class EvidenceLedger:
                 score += 10
             if entry.references.get("requested_read"):
                 score += 1
+            if (path := entry.references.get("workspace_read")) and path in query_text:
+                score += 1
+            if self.applied_user_guidance and entry.references.get("tool_elapsed_ms"):
+                score += 0.25
             if cited_sources.intersection(row["url"] for row in entry.references.get("source_records", [])):
                 score += 1
             if score > 0 or not query_tokens:
@@ -440,8 +477,9 @@ class EvidenceLedger:
             payload["references"].pop("tool_execution_log_paths", None)
             preview = str(payload.get("content_preview") or "")
             limit = max(preview_chars, 16_000) if entry.tool_name in {"intelligent_page", "canvas", "knowledge_search"} or entry.references.get("hypothesis_map") or entry.references.get("research_changes") else preview_chars
-            if entry.references.get("requested_read"):
-                # The host already bounded the complete set of named inputs.
+            if entry.references.get("requested_read") or entry.references.get("async_result"):
+                # Named inputs and JSON receipts are already bounded by the host.
+                # Clipping again can silently remove the last measurements.
                 limit = max(limit, len(preview))
             if (entry.references.get("web_evidence_section") or entry.references.get("browser_page_read")) and extended_sections < 6:
                 limit = max(limit, 8500)

@@ -88,6 +88,12 @@ async def _next_decision(engine: AgentHarnessEngine, tools: list[Any], iteration
         browser.deferred_turn = None
         await engine._compact_turn_context(turn_id=turn_id, user_message_id=user_id, iteration=iteration)
         tools[:] = await engine._safe_get_tool_definitions()
+    from ..window_replan import with_window_guard
+
+    return await with_window_guard(engine, tools, lambda: _desktop_or_general(engine, tools, iteration))
+
+
+async def _desktop_or_general(engine: AgentHarnessEngine, tools: list[Any], iteration: int) -> ModelResult:
     loop = getattr(engine, "_computer_loop", None)
     if loop and not loop.disabled:
         suggestion = await loop.decide(tools)

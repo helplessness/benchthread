@@ -13,8 +13,8 @@ from .registry import WorkerRegistry
 from .channel import TeamChannel
 from .catalog import TeamCatalog
 from .worker_scoper import WorkerScoper
-from .memory import TeamMemoryManager
-from .worker_memory import WorkerMemoryManager
+from ..memory.provider_manager import SharedWorkerMemoryProvider
+from ..memory.service import ScopedMemoryService
 from .profile import score_worker_for_task
 from ..session.manager import SessionManager
 from ..subtask_handoff import (
@@ -133,6 +133,7 @@ async def _enqueue_biosafety_human_review(
     workdir: str,
     team_id: str,
     scope_hash: str,
+    reviewer_agent: str,
     result: BiosafetyGateResult,
 ) -> dict[str, Any]:
     decision = result.decision
@@ -145,7 +146,7 @@ async def _enqueue_biosafety_human_review(
         review_context = ToolContext(
             session_id=team_id,
             message_id="biosafety-review",
-            agent="protein_risk",
+            agent=reviewer_agent,
             abort=None,
             extra={
                 "workdir": workdir,
@@ -167,7 +168,7 @@ async def _enqueue_biosafety_human_review(
             ),
             context=review_context,
             review_check={
-                "reason": decision.reason or "该蛋白设计范围需要人工生物安全审查",
+                "reason": decision.reason or "该范围需要人工生物安全审查",
                 "trigger": "biosafety_risk_worker_escalation",
                 "check_type": "biosafety_scope",
             },
@@ -246,6 +247,13 @@ async def _wait_for_previous_worker_task(task: Optional[asyncio.Task]) -> None:
 def _clear_active_worker_task(worker_session_id: str, task: asyncio.Task) -> None:
     if _active_tasks.get(worker_session_id) is task:
         _active_tasks.pop(worker_session_id, None)
+
+
+def live_worker_children() -> set[tuple[str, str]]:
+    """Observe only active, team-bound handles, without reloading or pruning the registry."""
+    return {(worker.team_id, sid) for sid, task in _active_tasks.items()
+            if not task.done() and (worker := WorkerRegistry._workers.get(sid)) is not None
+            and worker.session_id == sid and worker.status in {"busy", "running"}}
 
 
 def get_worker_task(worker_session_id: str) -> Optional[asyncio.Task]:
@@ -1014,20 +1022,6 @@ def _worker_review_timeout_seconds() -> float:
     return max(10.0, min(value, 1800.0))
 
 
-def _worker_review_fail_open() -> bool:
-    raw = str(os.environ.get("TCODE_WORKER_REVIEW_FAIL_OPEN", "true") or "true").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
-
-
-def _worker_requires_review(worker_name: str) -> bool:
-    """Deterministic paper persistence tools already return auditable metadata."""
-
-    return str(worker_name or "").strip().lower() not in {
-        "paper_library_manager",
-        "paper_synthesis",
-    }
-
-
 def _max_total_rework_retries() -> Optional[int]:
     raw = str(os.environ.get("TCODE_TOTAL_REWORK_MAX_RETRIES", "") or "").strip()
     if not raw:
@@ -1183,7 +1177,7 @@ def _infer_task_type(task_prompt: str) -> str:
     text = str(task_prompt or "").lower()
     if any(word in text for word in ["review", "verify", "audit", "检查", "复核"]):
         return "review"
-    if any(word in text for word in ["design", "protein", "结构", "序列"]):
+    if any(word in text for word in ["design", "设计"]):
         return "domain_design"
     if any(word in text for word in ["code", "implement", "fix", "编码", "实现", "修复"]):
         return "coding"
@@ -1199,82 +1193,34 @@ def _infer_constraints(task_prompt: str) -> list[str]:
 
 
 
-def _stringify_recovered_worker_payload(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value.strip()
-    if isinstance(value, (dict, list)):
-        try:
-            return json.dumps(value, ensure_ascii=False, indent=2).strip()
-        except Exception:
-            return str(value).strip()
-    return str(value).strip()
-
-
-def _normalize_recovered_worker_output(tool_name: str, text: str) -> str:
-    normalized = str(text or "").strip()
-    if not normalized:
-        return ""
-    if tool_name == "team_memory_write":
-        normalized = re.sub(r"^✅\s*已记忆（id=[^)]+）：", "", normalized).strip()
-    return normalized
-
-
 def _recover_worker_result_from_messages(messages: list[Any]) -> str:
-    preferred_tool_arg_fields: dict[str, tuple[str, ...]] = {
-        "team_memory_write": ("content", "outcome", "decision"),
-        "paper_write_artifact": ("content",),
-        "paper_save_cards": ("paper_cards",),
-        "write": ("content",),
-    }
-    preferred_tool_message_order = (
-        "team_memory_write",
-        "paper_write_artifact",
-        "paper_save_cards",
-        "write",
-        "bash",
-    )
-
+    """Recover explicit deliverables only, never planned arguments or queued/failed calls."""
     for message in reversed(messages or []):
-        if str(getattr(message, "role", "") or "").strip() != "assistant":
+        if getattr(message, "role", "") != "tool" or getattr(message, "error", None):
             continue
-        for tool_call in reversed(getattr(message, "tool_calls", []) or []):
-            tool_name = str(getattr(tool_call, "tool_name", "") or "").strip()
-            if not tool_name:
-                continue
-            arguments = getattr(tool_call, "arguments", {}) or {}
-            if not isinstance(arguments, dict):
-                continue
-            for field_name in preferred_tool_arg_fields.get(tool_name, ()):
-                recovered = _stringify_recovered_worker_payload(arguments.get(field_name))
-                recovered = _normalize_recovered_worker_output(tool_name, recovered)
-                if recovered:
-                    return recovered
-
-    for tool_name in preferred_tool_message_order:
-        for message in reversed(messages or []):
-            if str(getattr(message, "role", "") or "").strip() != "tool":
-                continue
-            tool_calls = getattr(message, "tool_calls", []) or []
-            if not tool_calls:
-                continue
-            linked_tool_name = str(getattr(tool_calls[0], "tool_name", "") or "").strip()
-            if linked_tool_name != tool_name:
-                continue
-            recovered = _normalize_recovered_worker_output(tool_name, getattr(message, "content", ""))
-            if recovered:
-                return recovered
-
-    for message in reversed(messages or []):
-        if str(getattr(message, "role", "") or "").strip() != "tool":
+        calls = getattr(message, "tool_calls", None) or []
+        if len(calls) != 1:
             continue
-        tool_calls = getattr(message, "tool_calls", []) or []
-        linked_tool_name = str(getattr(tool_calls[0], "tool_name", "") or "").strip() if tool_calls else ""
-        recovered = _normalize_recovered_worker_output(linked_tool_name, getattr(message, "content", ""))
-        if recovered:
-            return recovered
-
+        call = calls[0]
+        meta = getattr(call, "metadata", None) or {}
+        state = getattr(call, "state", None)
+        if (getattr(state, "value", state) != "completed" or getattr(call, "error", None)
+                or any(meta.get(k) for k in ("isError", "error", "accepted_async", "human_review_required",
+                                             "outcome_unknown", "execution_skipped", "truncated"))):
+            continue
+        if meta.get("status") not in (None, "", "completed", "succeeded", "success"):
+            continue
+        # The built-in writer receipt may confirm a side effect, but its requested
+        # arguments and the model's draft cannot establish the saved contents.
+        if call.tool_name in {"write", "edit", "team_memory_write"}:
+            output = str(getattr(message, "content", "") or "")
+            if output and output == getattr(call, "output", None):
+                return output
+        receipt = meta.get("deliverable")
+        if (isinstance(receipt, dict) and receipt.get("status") == "completed"
+                and isinstance(receipt.get("text"), str) and receipt["text"].strip()
+                and receipt.get("text") == getattr(message, "content", "")):
+            return receipt["text"]
     return ""
 
 
@@ -1518,7 +1464,7 @@ async def _maybe_auto_reassign_failure(
     return True
 
 
-def _inject_worker_memory(
+async def _inject_worker_memory(
     task_prompt: str,
     worker,
     workdir: str,
@@ -1534,7 +1480,9 @@ def _inject_worker_memory(
     if not worker.memory_key:
         return _truncate_for_prompt(task_prompt, prompt_budget, label="worker task prompt")
     try:
-        memory = WorkerMemoryManager.render_context(worker.memory_key, workdir)
+        provider = SharedWorkerMemoryProvider(worker.memory_key, workdir)
+        section = await provider.render_prompt_section_async()
+        memory = section.content if section else ""
         if memory:
             safe_memory = _truncate_for_prompt(
                 memory,
@@ -1768,47 +1716,13 @@ async def _review_worker_result(
             timeout=_worker_review_timeout_seconds(),
         )
     except Exception as exc:
-        fail_open = True  # Automatic review is always advisory, even on timeout.
-        verdict = "REVISE"
-        reason = "review timed out" if isinstance(exc, asyncio.TimeoutError) else f"{type(exc).__name__}: {exc}"
+        reason = "review timed out" if isinstance(exc, asyncio.TimeoutError) else type(exc).__name__
         review = {
-            "verdict": verdict,
-            "critic": {
-                "verdict": verdict,
-                "summary": (
-                    f"Critic/Verifier review skipped because the review pipeline failed: {reason}. "
-                    "Worker result is returned without blocking the completed execution."
-                    if fail_open
-                    else f"Critic/Verifier review failed: {reason}"
-                ),
-                "issues": [] if fail_open else [reason],
-                "missing_evidence": [],
-                "confidence": 0.0,
-                "recommended_next_step": (
-                    "如需更严格质量门，请稍后重新复核该结果。"
-                    if fail_open
-                    else "先修复 review pipeline 再继续。"
-                ),
-            },
-            "verifier": {
-                "verdict": verdict,
-                "summary": (
-                    "Verifier skipped; fail-open policy returned the completed worker result."
-                    if fail_open
-                    else "Verifier skipped because review pipeline failed."
-                ),
-                "issues": [],
-                "missing_evidence": [],
-                "confidence": 0.0,
-                "recommended_next_step": (
-                    "不要重复执行已经完成的工具链；必要时单独触发复核。"
-                    if fail_open
-                    else "检查 review pipeline。"
-                ),
-            },
-            "review_level": review_level,
-            "review_failed_open": fail_open,
-            "review_error": reason,
+            "verdict": "REVISE", "review_failed_open": True, "review_error": reason,
+            "critic": {"verdict": "REVISE", "summary": "追加复核不可用，结果未经复核。",
+                       "issues": [reason], "missing_evidence": [], "confidence": 0.0},
+            "verifier": {"verdict": "REVISE", "summary": "请单独重试复核，避免重复执行已完成的工具。",
+                         "issues": [], "missing_evidence": [], "confidence": 0.0},
         }
     review["review_level"] = review_level
     review["advisory"] = True
@@ -1817,13 +1731,12 @@ async def _review_worker_result(
         safe_result_text = str(review["revised_result_text"])
     revisions = report_revision_evidence([item for item in tool_trace or [] if isinstance(item, dict)])
     review['report_revision_evidence'] = revisions
-    if re.search(r'读回|read.?back', task_prompt, re.IGNORECASE):
-        unread = revisions['unread_files']
-        if unread:
-            review['verdict'] = 'REVISE'
-            review['verifier']['verdict'] = 'REVISE'
-            review['verifier'].setdefault('missing_evidence', []).append('最终写入后缺少完整成功读回：' + ', '.join(unread))
-            review['verifier']['recommended_next_step'] = '在原有额度内读回最终版本，再据此更新并读回复核记录；额度不足则保留部分结果。'
+    if revisions["unread_files"]:
+        missing = "未观察到最终写入后的完整读回：" + ", ".join(revisions["unread_files"])
+        review["verifier"].setdefault("missing_evidence", []).append(missing)
+        if review["verifier"].get("readback_verified"):
+            review["verdict"] = review["verifier"]["verdict"] = "REVISE"
+            review["verifier"]["readback_verified"] = False
 
     critic_summary = str(review.get("critic", {}).get("summary", "") or "").strip()
     verifier_summary = str(review.get("verifier", {}).get("summary", "") or "").strip()
@@ -1831,8 +1744,8 @@ async def _review_worker_result(
     if critic_summary or verifier_summary:
         reviewed_result_text = (
             f"{safe_result_text}\n\n"
-            f"## Critic\n{critic_summary or 'PASS'}\n\n"
-            f"## Verifier\n{verifier_summary or 'PASS'}\n\n"
+            f"## Critic\n{critic_summary or '无复核摘要'}\n\n"
+            f"## Verifier\n{verifier_summary or '无复核摘要'}\n\n"
             f"## Review Verdict\n{review.get('verdict', 'REVISE')}"
         )
     reviewed_result_text = _truncate_for_prompt(
@@ -2230,38 +2143,17 @@ async def _finalize_worker_result(
     try:
         summary = handoff_text[:800].strip()
         if summary and not awaiting_input:
-            # Protein team workers save to their own fixed memory_key (cross-session)
-            # Regular workers save to team memory (keyed by team_id = session_id)
-            if worker.memory_key:
-                WorkerMemoryManager.add_structured(
-                    memory_key=worker.memory_key,
-                    workdir=workdir,
-                    task_type=task_type,
-                    goal=task_prompt[:200],
-                    constraints=constraints,
-                    decision=critic_summary[:300],
-                    outcome=summary,
+            await ScopedMemoryService(workdir).put(
+                scope="worker" if worker.memory_key else "team",
+                scope_key=worker.memory_key or team_id,
+                content=summary, tags=["task_result"], source=f"worker:{worker.name}",
+                structured=dict(
+                    task_type=task_type, goal=task_prompt[:200], constraints=constraints,
+                    decision=critic_summary[:300], outcome=summary,
                     confidence=float(review.get("verifier", {}).get("confidence", 0.0) or 0.0),
-                    toolchain=toolchain,
-                    failure_reason=failure_reason,
-                    tags=["task_result"],
-                    source=f"worker:{worker.name}",
-                )
-            else:
-                TeamMemoryManager.add_structured(
-                    team_id=team_id,
-                    workdir=workdir,
-                    task_type=task_type,
-                    goal=task_prompt[:200],
-                    constraints=constraints,
-                    decision=critic_summary[:300],
-                    outcome=summary,
-                    confidence=float(review.get("verifier", {}).get("confidence", 0.0) or 0.0),
-                    toolchain=toolchain,
-                    failure_reason=failure_reason,
-                    tags=["task_result"],
-                    source=f"worker:{worker.name}",
-                )
+                    toolchain=toolchain, failure_reason=failure_reason,
+                ),
+            )
     except Exception:
         pass
 
@@ -2516,7 +2408,7 @@ async def _run_worker_with_review_retries(
                         usage_cursor['calls'].add(tool_call.call_id)
 
                 agent._execution_gate = execution_gate
-                enriched_prompt = _inject_worker_memory(
+                enriched_prompt = await _inject_worker_memory(
                     current_prompt,
                     worker,
                     workdir,
@@ -2723,48 +2615,6 @@ async def _run_worker_with_review_retries(
                 subtask_handoff=checkpoint_handoff,
             )
             return checkpoint_handoff
-
-        if not _worker_requires_review(worker.name):
-            review_payload = {
-                "review": {
-                    "verdict": "PASS",
-                    "critic": {
-                        "summary": "文献库专用工具已返回可审计的结构化结果。",
-                        "issues": [],
-                        "recommended_next_step": "继续主任务。",
-                    },
-                    "verifier": {
-                        "summary": "跳过重复的模型复核。",
-                        "missing_evidence": [],
-                        "recommended_next_step": "继续主任务。",
-                        "confidence": 1.0,
-                    },
-                },
-                "reviewed_result_text": result_text,
-                "critic_summary": "文献库专用工具已返回可审计的结构化结果。",
-                "verifier_summary": "跳过重复的模型复核。",
-            }
-            terminal_handoff = _make_terminal_handoff(review_payload)
-            await _finalize_worker_result(
-                worker,
-                team_id,
-                workdir,
-                channel,
-                agent,
-                result_text,
-                task_prompt,
-                started_at,
-                review_payload["review"],
-                result_text,
-                review_payload["critic_summary"],
-                runtime_task_id,
-                task_contract=task_contract,
-                resource_context=resource_context,
-                append_manager_summary=append_manager_summary,
-                execution_profile=execution_profile,
-                subtask_handoff=terminal_handoff,
-            )
-            return terminal_handoff
 
         await _wait_worker_execution(runtime_task_id)
         RuntimeTaskManager.transition(
@@ -3377,6 +3227,7 @@ async def assign_worker_task(
                     workdir=workdir,
                     team_id=team_id,
                     scope_hash=biosafety_scope,
+                    reviewer_agent=workspace_agent_name,
                     result=risk_record,
                 )
                 if human_review_issue:
@@ -4015,6 +3866,7 @@ async def run_worker_task_inline(
                 workdir=workdir,
                 team_id=team_id,
                 scope_hash=biosafety_scope,
+                reviewer_agent=workspace_agent_name,
                 result=risk_record,
             )
             if risk_record.decision is None:

@@ -1,4 +1,4 @@
-"""Install a Tcode skill from a GitHub repository."""
+"""Install a BenchThread skill from a GitHub repository."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ class SkillInstallTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Install a Tcode Skill from a GitHub repository URL or owner/repo path. "
+            "Install a BenchThread Skill from a GitHub repository URL or owner/repo path. "
             "Use this when the user explicitly asks to install, add, or import a Skill. "
             "A /tree/<ref>/<path> URL needs no separate path; a repository URL requires path. "
             "Public repositories download directly and private repositories can use existing git credentials. "
@@ -96,7 +96,7 @@ class SkillInstallTool(Tool):
             output=(
                 f"Skill {installed['name']} installed successfully.\n"
                 f"Location: {installed['location']}\n"
-                "It is available to Tcode agents immediately."
+                "It is available to BenchThread agents immediately."
             ),
             metadata={"skill_install": True, **installed},
         )

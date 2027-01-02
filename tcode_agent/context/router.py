@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import asdict, dataclass
 from typing import Any, Optional
 
-from ..memory import MemoryManager
+from ..memory.service import MemoryOperationRejected, ScopedMemoryService
+from ..memory.recall import detail_threshold
 from ..memory.retriever import build_embedding, cosine_similarity, semantic_rank
 from ..task.state_graph import TaskStateGraphManager
 from ..team.memory import TeamMemoryManager
@@ -164,12 +166,20 @@ def route_context(
     query_text = str(query or "").strip()
     safe_limit = max(2, min(limit or 8, 20))
 
-    global_items = MemoryManager.query_related(
-        workdir=workdir,
-        goal=query_text,
-        query=query_text,
-        limit=safe_limit,
-    )
+    service = ScopedMemoryService(workdir)
+
+    def recall(scope, key, count):
+        # The skill router runs on the recommendation thread, outside the agent loop.
+        try:
+            return asyncio.run(service.query_entries(
+                scope=scope, scope_key=key, query=query_text, related=True,
+                source="skill_recommendation", level="l1", limit=count, defer_hits=scope == "team",
+                require_query=True,
+            ))
+        except MemoryOperationRejected:
+            return []
+
+    global_items = recall("global", "", safe_limit)
     trace.append(
         RetrievalTraceStep(
             phase="scope_select",
@@ -184,13 +194,10 @@ def route_context(
     task_graph = None
 
     if team_mode:
-        team_items = TeamMemoryManager.query_related(
-            session_id,
-            workdir,
-            goal=query_text,
-            query=query_text,
-            limit=max(2, safe_limit // 2),
-        )
+        # Drill down only within the same hook-approved result, never reload
+        # the underlying store after a filtered or vetoed recall.
+        team_entries_all = recall("team", session_id, 200)
+        team_items = team_entries_all[:max(2, safe_limit // 2)]
         trace.append(
             RetrievalTraceStep(
                 phase="scope_select",
@@ -234,7 +241,6 @@ def route_context(
 
         task_graph = TaskStateGraphManager.get(session_id)
         selected_tasks: list[Any] = []
-        team_entries_all = TeamMemoryManager.load(session_id, workdir)
         if task_graph:
             ranked_tasks = _rank_scope_candidates(
                 query_text,
@@ -317,8 +323,7 @@ def route_context(
                 )
             )
 
-        # Aggregate: drill-down items (worker + task) get L2 for top-3 hits,
-        # preserving the expensive recursive recall precision. Other items stay L1.
+        # Only the final selection counts as a hit. Do not count every drill-down candidate.
         all_items = _dedupe_by_id(
             [*team_items, *worker_drilldown_items, *task_drilldown_items],
             safe_limit,
@@ -330,17 +335,16 @@ def route_context(
         }
         team_items = []
         l2_budget = 3
-        for item in all_items:
+        threshold = detail_threshold()
+        for item in service.finalize_team_recall(session_id, all_items):
             item_id = getattr(item, "id", "")
-            if item_id in drilldown_ids and l2_budget > 0:
+            if item_id in drilldown_ids and l2_budget > 0 and (item.score or 0) >= threshold:
                 team_items.append(
                     TeamMemoryManager._apply_level([item], "l2")[0]
                 )
                 l2_budget -= 1
             else:
-                team_items.append(
-                    TeamMemoryManager._apply_level([item], "l1")[0]
-                )
+                team_items.append(item)
         trace.append(
             RetrievalTraceStep(
                 phase="taskgraph_select",

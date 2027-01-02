@@ -56,10 +56,32 @@ def usage_cost(usage: dict[str, int]) -> float:
     ) / 1000
 
 
-def session_own_usage(session: Any) -> dict[str, int]:
+def summary_usage(messages: list[Any]) -> dict[str, int]:
+    """Include earlier summary calls even after their messages have been replaced."""
     total = empty_usage()
-    for message in getattr(session, "messages", []) or []:
+    for message in messages:
+        if not getattr(message, "summary", False):
+            continue
+        previous = (getattr(message, "metadata", None) or {}).get("prior_summary_usage")
+        total = add_usage(total, normalize_usage(previous))
         total = add_usage(total, normalize_usage(getattr(message, "usage", None)))
+    return total
+
+
+def session_own_usage(session: Any) -> dict[str, int]:
+    messages = getattr(session, "messages", []) or []
+    total = summary_usage(messages)
+    # Retained messages belong to both projections. Prefer the live revision
+    # and only count one provider result per message ID.
+    counted = set()
+    for group in (messages, getattr(session, "display_messages", []) or []):
+        for message in group:
+            if getattr(message, "summary", False) or not getattr(message, "usage", None):
+                continue
+            key = getattr(message, "id", None) or id(message)
+            if key not in counted:
+                counted.add(key)
+                total = add_usage(total, normalize_usage(message.usage))
     return total
 
 

@@ -49,6 +49,10 @@ def update_settings(change) -> dict:
 
 
 def apply_settings(config: dict) -> None:
+    from .providers import subscriptions
+    if subscriptions.active():
+        subscriptions.current_profile().apply(config)
+        return
     if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
         return
     try:

@@ -54,7 +54,7 @@ _ISSUE_COLUMNS = ", ".join(
         "task_id", "identifier", "title", "description", "status", "labels_json",
         "created_at", "updated_at", "workspace_json", "result_summary", "error_summary",
         "execution_channel", "claim_owner", "claim_expires_at", "claim_heartbeat_at",
-        "job_ref_json", "resume_data_json", "fingerprint", "metadata_json",
+        "job_ref_json", "resume_data_json", "session_id", "parent_session_id", "fingerprint", "metadata_json",
     )
 )
 _REVIEW_PATCH_COLUMNS = {
@@ -915,6 +915,8 @@ class SharedTracker:
             "claim_expires_at": str(row.get("claim_expires_at", "") or ""),
             "claim_heartbeat_at": str(row.get("claim_heartbeat_at", "") or ""),
             "resume_data": resume_data if isinstance(resume_data, dict) else {},
+            "session_id": str(row.get("session_id", "") or ""),
+            "parent_session_id": str(row.get("parent_session_id", "") or ""),
             "fingerprint": str(row.get("fingerprint", "") or ""),
         }
         if isinstance(metadata, dict):
@@ -1068,7 +1070,7 @@ class SharedTracker:
             or existing.get("execution_channel")
             or "symphony"
         ).strip().lower() or "symphony"
-        if execution_channel not in {"symphony", "bridge"}:
+        if execution_channel not in {"symphony", "bridge", "research"}:
             execution_channel = "symphony"
         task = {
             "task_id": str(
@@ -1737,6 +1739,58 @@ class SharedTracker:
                 conn.close()
 
     @classmethod
+    def session_job_rows(cls, workdir: str, workspaces: dict[str, str], *,
+                         tenant_id: str, user_id: str) -> tuple[list, list]:
+        """One read snapshot for a workspace. No arguments, result bodies or tracker claims."""
+        if not tenant_id or not user_id or not workspaces:
+            return [], []
+        ids = _normalize_json_text(workspaces)
+        identity = ("session_id", "tenant_id", "user_id", "workspace_id", "workspace_generation", "private_site")
+
+        def fields(column, prefix, *names):
+            # All SQL names and paths below are internal constants. Keep large
+            # private payloads inside SQLite even when inspecting a long history.
+            return "json_object(" + ",".join(
+                f"'{name}',json_extract({column},'$.{prefix}{name}')" for name in names) + ")"
+
+        with cls._reader(workdir) as conn:
+            if conn is None:
+                return [], []
+            conn.execute("BEGIN")
+            scope = task_runtime_db._scope_id(conn, str(task_runtime_db.workspace_path(workdir)))
+            records = conn.execute(f"""
+                SELECT r.session_id, r.runtime_id, r.tracker_task_id, r.status, r.updated_at,
+                       json_extract(payload,'$.external_id') AS identifier,
+                       json_extract(payload,'$.tool_name') AS tool_name,
+                       json_extract(payload,'$.phase') AS phase,
+                       {fields("payload", "metadata.", *identity, "identifier", "job_id", "target_server",
+                               "server_name", "target_tool", "site_execution")} AS metadata,
+                       {fields("payload", "metadata.owner.", *identity)} AS owner,
+                       {fields("payload", "metadata.submit_input.", *identity)} AS submit,
+                       {fields("payload", "metadata.submit_input.workspace.", *identity)} AS workspace,
+                       EXISTS(SELECT 1 FROM tracker_tasks t
+                              WHERE t.identifier=json_extract(r.payload,'$.external_id')) AS tracked
+                FROM json_each(?) s JOIN task_runtime_records r ON r.session_id=s.key AND r.workspace_id=s.value
+                WHERE r.scope_id=? AND r.runtime_kind='mcp_job' AND r.tenant_id=? AND r.user_id=?
+                  AND payload IS NOT NULL AND json_extract(payload,'$.session_id')=r.session_id
+                  AND json_extract(payload,'$.runtime_kind')=r.runtime_kind
+                  AND json_extract(payload,'$.runtime_id')=r.runtime_id
+                  AND json_extract(payload,'$.tracker_task_id') IS r.tracker_task_id
+                """, (ids, scope, tenant_id, user_id)).fetchall()
+            tasks = conn.execute(
+                f"""SELECT task_id, identifier, session_id, status, tool_server, tool_name, created_at, updated_at,
+                           {fields("workspace_json", "", *identity, "tool", "task_type", "job_id")} AS workspace,
+                           {fields("workspace_json", "owner.", *identity)} AS owner,
+                           {fields("submit_input_json", "workspace.", *identity)} AS submitted,
+                           {fields("job_ref_json", "", *identity, "job_id", "id")} AS job_ref
+                    FROM tracker_tasks WHERE {_VISIBLE_ISSUE}
+                    AND session_id IN (SELECT key FROM json_each(?))
+                    AND json_extract(workspace_json, '$.tenant_id')=?
+                    AND json_extract(workspace_json, '$.user_id')=?""", (ids, tenant_id, user_id),
+            ).fetchall()
+            return records, tasks
+
+    @classmethod
     def watcher_recovery_tasks(
         cls, workdir: Optional[str] = None, *, registered: Iterable[str],
     ) -> list[dict[str, Any]]:
@@ -2252,6 +2306,7 @@ class SharedTracker:
     def request_cancellation(
         cls, *, task_id: str, workdir: Optional[str] = None, reject_terminal: bool = False,
         expected_owner: Optional[dict[str, str]] = None,
+        expected_task: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Persist intent before I/O, atomically fencing a never-claimed submission."""
         with _LOCK:
@@ -2266,6 +2321,15 @@ class SharedTracker:
                     str(workspace.get(key) or "") != expected_owner[key] for key in _WORKSPACE_SCOPE_KEYS
                 ):
                     raise TrackerIssueConflict("关联任务所有权尚待核对")
+                if expected_task is not None and (
+                    any(task.get(k) != expected_task.get(k) for k in
+                        ("task_id", "session_id", "identifier", "job_ref", "created_at", "updated_at", "status"))
+                    or any(workspace.get(k) != expected_task["workspace"].get(k)
+                           for k in ("workspace_generation", "job_id", "attempt", "cancellation"))
+                ):
+                    raise TrackerIssueConflict("计算任务有更新，请重新核对")
+                if task.get("execution_channel") == "research":
+                    raise TrackerIssueConflict("请从原研究问题撤回本次批准或申请取消")
                 cancellation = dict(workspace.get("cancellation") or {})
                 status = task["status"]
                 if reject_terminal and status in _TASK_TERMINAL_STATUSES:
@@ -2299,7 +2363,7 @@ class SharedTracker:
         with _LOCK, closing(cls._connect(workdir)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = cls._get_task_row(conn, task_id=task_id)
-            if not row or row.get("deleted_at"):
+            if not row or row.get("deleted_at") or row.get("execution_channel") == "research":
                 return None
             workspace = _parse_json_text(row["workspace_json"], {})
             job_ref = _parse_json_text(row["job_ref_json"], {})
@@ -2329,7 +2393,7 @@ class SharedTracker:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 task = cls._get_existing_task(conn, task_id=task_id)
-                if (not task or task.get("status") != "queued" or task.get("claim_owner")
+                if (not task or task.get("execution_channel") == "research" or task.get("status") != "queued" or task.get("claim_owner")
                         or task.get("job_ref") or task.get("workspace", {}).get("job_id")
                         or task.get("metadata", {}).get("execution_pid")):
                     conn.commit()

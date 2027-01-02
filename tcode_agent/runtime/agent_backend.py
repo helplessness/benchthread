@@ -75,6 +75,8 @@ class RunContext:
     platform_content_blocks: list[dict[str, Any]] = field(default_factory=list)
     platform_artifacts: list[dict[str, Any]] = field(default_factory=list)
     platform_tool_state: dict[str, Any] = field(default_factory=dict)
+    # Compact, server-owned receipt for native AG-UI replays. No model text or tool arguments.
+    native_turn: dict[str, Any] = field(default_factory=dict, init=False)
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
     _sequence: int = 0
     snapshot_fence: Callable[[], ContextManager[None]] | None = field(default=None, repr=False, compare=False)

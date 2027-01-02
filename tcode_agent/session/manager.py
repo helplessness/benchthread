@@ -8,7 +8,7 @@ import json
 import uuid
 from collections import defaultdict, deque
 from contextvars import ContextVar
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 from datetime import datetime
@@ -207,8 +207,8 @@ class Session:
     created_at: float = field(default_factory=lambda: datetime.now().timestamp())
     last_active_at: float = field(default_factory=lambda: datetime.now().timestamp())
     messages: list = field(default_factory=list)
-    # 完整前端会话历史。为空表示尚未发生上下文压缩，直接使用 messages。
-    # messages 在压缩后只承担模型继续执行所需的“摘要 + 最近消息”。
+    # 截至上次压缩的原始记录。读取时按消息 ID 合并之后新增的对话。
+    # messages 在压缩后只承担模型继续执行所需的摘要和近期消息。
     display_messages: list = field(default_factory=list)
 
     # Compaction metadata
@@ -225,90 +225,6 @@ class Session:
         self.messages.append(msg)
         self.last_active_at = datetime.now().timestamp()
         return msg
-
-    def get_messages(self) -> list:
-        """Get all messages"""
-        return self.messages
-
-    def clear_messages(self):
-        """Clear messages but keep session"""
-        self.messages = []
-        self.display_messages = []
-
-
-
-    @classmethod
-    async def restore_context(cls, session_id: str) -> str:
-        """Build a recovery summary from the last session's state.
-
-        Extracts: what was being worked on, completed steps, pending steps,
-        unresolved LOCAL jobs, workspace path. Returns a string suitable
-        for injection into a new session's system prompt.
-        """
-        session = await cls.get(session_id)
-        if session is None:
-            return ""
-
-        lines = ["# Session Recovery Context", ""]
-
-        messages = list(getattr(session, "messages", []) or [])
-        metadata = dict(getattr(session, "metadata", {}) or {})
-
-        # Extract last user message
-        from ..message_context import is_real_user_message
-
-        for msg in reversed(messages):
-            if is_real_user_message(msg):
-                content = str(getattr(msg, "content", "") or "").strip()
-                if content:
-                    lines.append(f"Last request: {content[:200]}")
-                    break
-
-        # Extract last assistant actions
-        last_tools = []
-        for msg in reversed(messages):
-            for tc in (getattr(msg, "tool_calls", []) or []):
-                name = str(getattr(tc, "tool_name", "") or "").strip()
-                if name and name not in last_tools:
-                    last_tools.append(name)
-                    if len(last_tools) >= 8:
-                        break
-            if last_tools:
-                break
-        if last_tools:
-            lines.append(f"Last tools used: {', '.join(last_tools)}")
-
-        # Plan status
-        plan = metadata.get("structured_plan")
-        if isinstance(plan, dict):
-            goal = str(plan.get("goal", "") or "").strip()
-            if goal:
-                lines.append(f"Plan goal: {goal[:200]}")
-            steps = plan.get("steps", []) or []
-            completed = [s for s in steps if s.get("status") == "completed"]
-            pending = [s for s in steps if s.get("status") in ("pending", "in_progress")]
-            if completed:
-                lines.append(f"Completed steps ({len(completed)}):")
-                for s in completed[-5:]:
-                    lines.append(f"  ✅ {s.get('content', '')[:100]}")
-            if pending:
-                lines.append(f"Pending steps ({len(pending)}):")
-                for s in pending[:5]:
-                    lines.append(f"  ⬜ {s.get('content', '')[:100]}")
-
-        # Workspace
-        workdir = getattr(session, "workdir", "") or ""
-        if workdir:
-            lines.append(f"Workspace: {workdir}")
-
-        # Active agent
-        agent_name = getattr(session, "agent_name", "") or ""
-        if agent_name:
-            lines.append(f"Previous agent: {agent_name}")
-
-        lines.append("")
-        lines.append("Resume from this state. Do not repeat already-completed steps.")
-        return "\n".join(lines)
 
 
 class SessionOwnerConflict(ValueError):
@@ -328,23 +244,6 @@ class SessionManager:
         cls._loaded = False
         cls._sessions = {}
         cls._lock = None
-
-    @classmethod
-    def _storage_path(cls) -> str:
-        base = os.environ.get("TCODE_WORKDIR", os.getcwd())
-        return os.path.join(base, ".tcode", "sessions.json")
-
-    @classmethod
-    def _sqlite_path(cls) -> str:
-        return SessionSQLiteStore.db_path().as_posix()
-
-    @classmethod
-    def _ensure_storage(cls):
-        path = cls._storage_path()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        if not os.path.exists(path):
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump({}, f)
 
     @classmethod
     def _message_to_dict(cls, msg: Message) -> dict[str, Any]:
@@ -373,7 +272,11 @@ class SessionManager:
                 for item in (getattr(msg, "input_images", []) or [])
                 if isinstance(item, dict)
             ],
-            "metadata": dict(getattr(msg, "metadata", {}) or {}),
+            "metadata": {
+                **dict(getattr(msg, "metadata", {}) or {}),
+                **({"internal": True} if getattr(msg, "_internal", False)
+                   or getattr(msg, "_hide_from_frontend", False) else {}),
+            },
             "usage": {
                 "prompt_tokens": msg.usage.prompt_tokens,
                 "completion_tokens": msg.usage.completion_tokens,
@@ -498,11 +401,14 @@ class SessionManager:
         }
 
     @staticmethod
-    def _is_compaction_context_message(message: Message) -> bool:
-        content = str(getattr(message, "content", "") or "")
-        return bool(getattr(message, "summary", False)) or content.startswith(
-            "[COMPACTION MARKER"
-        )
+    def _is_compaction_context_message(message: Message | dict) -> bool:
+        get = message.get if isinstance(message, dict) else lambda key, default: getattr(message, key, default)
+        content = str(get("content", "") or "")
+        role = get("role", "")
+        return bool(get("summary", False)) or (
+            role in {"assistant", "system"} and content.startswith(("[SESSION SUMMARY]", "[COMPACTION MARKER"))
+        ) or (content.startswith("[COMPACTION MARKER")
+              and str(get("id", "")).startswith(("compaction-", "marker-")))
 
     @classmethod
     def visible_messages(
@@ -541,20 +447,26 @@ class SessionManager:
                     session.display_messages = list(preserved)
             except Exception:
                 preserved = []
-        if not preserved:
-            return current
-
-        merged = list(preserved)
-        known_ids = {str(getattr(message, "id", "") or "") for message in merged}
+        merged = [message for message in preserved if not cls._is_compaction_context_message(message)]
+        if not merged:
+            return [message for message in current if not cls._is_compaction_context_message(message)]
+        positions = {str(getattr(message, "id", "") or ""): i for i, message in enumerate(merged)}
         for message in current:
             if cls._is_compaction_context_message(message):
                 continue
             message_id = str(getattr(message, "id", "") or "")
-            if message_id and message_id in known_ids:
+            if message_id and message_id in positions:
+                index = positions[message_id]
+                original = merged[index]
+                # A retained turn can finish or be stopped after compression.
+                # Keep its latest state without substituting a shortened body.
+                if (message.role == original.role and message.content == original.content
+                        and message.tool_calls == original.tool_calls and message.input_images == original.input_images):
+                    merged[index] = message
                 continue
-            merged.append(message)
             if message_id:
-                known_ids.add(message_id)
+                positions[message_id] = len(merged)
+            merged.append(message)
         return merged
 
     @classmethod
@@ -668,8 +580,8 @@ class SessionManager:
 
         isolated = preflight.scan()
         SessionSQLiteStore.ensure_initialized()
-        path = cls._storage_path()
-        if SessionSQLiteStore.is_empty() and os.path.exists(path):
+        path = SessionSQLiteStore.legacy_json_path()
+        if SessionSQLiteStore.is_empty() and path.exists():
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     raw = json.load(f)
@@ -897,6 +809,7 @@ class SessionManager:
             dict[str, list[dict[str, Any]]]
         ] = None,
         staged_session: Optional[Session] = None,
+        guarded: bool = True,
     ) -> None:
         """在线程中保存权威快照和 SQLite 投影，避免阻塞 Web 事件循环。
 
@@ -917,7 +830,7 @@ class SessionManager:
                 return cls._save_to_disk(session_ids, related_events_by_session=related_events_by_session)
             # Linearize the disk write against lease recovery. Never hold
             # the gateway transaction across an await or while waiting for I/O workers.
-            with _snapshot_fence(staged_session.id)():
+            with _snapshot_fence(staged_session.id)() if guarded else nullcontext():
                 cls._save_to_disk([staged_session.id], staged_session=staged_session,
                                   related_events_by_session=related_events_by_session)
 
@@ -948,39 +861,6 @@ class SessionManager:
                 # cache behind disk merely because its original caller stopped.
                 cls._sessions[staged_session.id].__dict__.update(staged_session.__dict__)
             raise
-
-    @classmethod
-    async def recover_from_events(
-        cls,
-        session_id: str,
-        *,
-        tenant_id: Optional[str] = None,
-        user_id: Optional[str] = None,
-        workspace_id: Optional[str] = None,
-    ) -> Optional[Session]:
-        """按 Owner 约束从 Canonical Event 重建一个 SQLite Session Projection。"""
-
-        from .events import SessionEventStore
-
-        projection = SessionEventStore.project(session_id)
-        snapshot = projection.get("session")
-        if not isinstance(snapshot, dict) or not snapshot:
-            return None
-        session = cls._deserialize_session(snapshot)
-        if not cls._matches_owner(
-            session,
-            tenant_id=tenant_id,
-            user_id=user_id,
-            workspace_id=workspace_id,
-        ):
-            return None
-        async with cls._get_lock():
-            cls._sessions[session.id] = session
-            SessionSQLiteStore.upsert(cls._serialize_session(session))
-            persisted = SessionSQLiteStore.get(session.id)
-            if persisted:
-                session.current_revision = int(persisted.get("current_revision", 0) or 0)
-        return session
 
     @classmethod
     def _get_lock(cls):
@@ -1226,6 +1106,16 @@ class SessionManager:
         return session
 
     @classmethod
+    def _snapshot_recorded(cls, session: Session) -> bool:
+        """An event may be durable even if updating the SQLite projection raised."""
+        from .events import SessionEventStore
+
+        saved = SessionEventStore.project(session.id).get("session")
+        return bool(saved) and SessionEventStore._json_bytes(saved) == SessionEventStore._json_bytes(
+            cls._serialize_session(session)
+        )
+
+    @classmethod
     async def update(
         cls,
         session_id: str,
@@ -1235,6 +1125,7 @@ class SessionManager:
         workspace_id: Optional[str] = None,
         related_events: Optional[list[dict[str, Any]]] = None,
         agent_snapshot: bool = False,
+        isolate: bool = False,
         mark_user_title: bool = False,
         metadata_keys: Optional[Iterable[str]] = None,
         **kwargs,
@@ -1243,6 +1134,7 @@ class SessionManager:
 
         Session 不存在或 Owner 过滤失败时返回 False。消息、元数据和 Checkpoint 都在同一 Session
         锁内按顺序提交，Canonical Snapshot 由 ``_save_to_disk`` 统一追加。
+        isolate 与 mutate 的暂存语义一致，供需要持久确认的消息写入使用。
         """
         async with cls._get_lock():
             cls._load_from_disk()
@@ -1255,11 +1147,18 @@ class SessionManager:
             ):
                 live = cls._sessions[session_id]
                 guarded = agent_snapshot and _snapshot_fence(session_id) is not None
-                session = copy.copy(live) if guarded else live
+                # An acknowledged instruction must not become visible in the live
+                # projection if the snapshot fails, even outside a gateway lease.
+                staged = guarded or isolate
+                session = copy.copy(live) if staged else live
                 if guarded:
                     kwargs = copy.deepcopy(kwargs)
                 if "metadata" in kwargs and isinstance(kwargs.get("metadata"), dict):
                     metadata = dict(kwargs.get("metadata") or {})
+                    if agent_snapshot:
+                        for key in ("context_compactions", "context_generation"):
+                            if key in (live.metadata or {}):
+                                metadata[key] = live.metadata[key]
                     if agent_snapshot and "goal_mode" in (live.metadata or {}):
                         # The supervisor, not the agent's turn snapshot, owns
                         # the goal. An edit can commit while that snapshot waits.
@@ -1267,7 +1166,7 @@ class SessionManager:
                         for selection in ("research_context", "wiki_context", "goal_notebooks", "past_goal_messages"):
                             if selection in live.metadata:
                                 metadata[selection] = live.metadata[selection]
-                    if guarded and metadata_keys is not None:
+                    if (guarded or (isolate and not agent_snapshot)) and metadata_keys is not None:
                         # A detached turn only owns its fields; a watcher may
                         # have delivered a result since the agent opened it.
                         merged = dict(live.metadata or {})
@@ -1298,12 +1197,15 @@ class SessionManager:
                         for message in incoming
                     )
                     if incoming and has_compaction_context:
-                        if not session.display_messages:
-                            session.display_messages = list(session.messages)
-                        session.display_messages = cls.visible_messages(
-                            session,
-                            current_messages=incoming,
-                        )
+                        # The frozen prefix is extended only on compaction. The
+                        # live tail is merged by visible_messages when reading.
+                        previous_summary = next((m.id for m in session.messages if m.summary), None)
+                        # Replacing a worker's summary starts a fresh task. Save
+                        # all messages since the previous reset before discarding its tail.
+                        if not session.display_messages or not any(
+                            m.summary and m.id == previous_summary for m in incoming
+                        ):
+                            session.display_messages = cls.visible_messages(session)
                     elif session.display_messages:
                         # Rewind/clear/full-history replacement intentionally
                         # starts a fresh uncompressed transcript projection.
@@ -1328,14 +1230,23 @@ class SessionManager:
                 for key, value in kwargs.items():
                     if hasattr(session, key):
                         setattr(session, key, value)
-                await cls._save_to_disk_async(
-                    [session_id],
-                    related_events_by_session={
-                        session_id: list(related_events or [])
-                    },
-                    **({"staged_session": session} if guarded else {}),
-                )
-                if guarded:
+                try:
+                    await cls._save_to_disk_async(
+                        [session_id],
+                        related_events_by_session={session_id: list(related_events or [])},
+                        **({"staged_session": session, "guarded": guarded} if staged else {}),
+                    )
+                except (Exception, asyncio.CancelledError):
+                    if isolate:
+                        # Keep later writes from overwriting a committed instruction
+                        # with a stale cache. Check while the session lock is held.
+                        try:
+                            if await asyncio.to_thread(cls._snapshot_recorded, session):
+                                live.__dict__.update(session.__dict__)
+                        except Exception:
+                            pass
+                    raise
+                if staged:
                     live.__dict__.update(session.__dict__)
                 
                 # Save only meaningful execution milestones. The transcript is
@@ -1364,6 +1275,7 @@ class SessionManager:
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
         agent_snapshot: bool = False,
+        isolate: bool = False,
         related_events: Optional[list[dict[str, Any]]] = None,
     ) -> Any:
         """Atomically mutate one persisted session and return the callback result.
@@ -1371,6 +1283,8 @@ class SessionManager:
         Background result delivery must not implement read/modify/write with separate
         ``get`` and ``update`` calls. A foreground chat turn can commit between those
         calls and otherwise lose completion metadata or messages.
+        Use isolate for transcript replacements. Readers keep seeing the old
+        timeline until the write succeeds, including when the caller is stopped.
         """
 
         async with cls._get_lock():
@@ -1388,7 +1302,8 @@ class SessionManager:
             live = session
             before = copy.deepcopy(session)
             guarded = agent_snapshot and _snapshot_fence(session_id) is not None
-            if guarded:
+            staged = guarded or isolate
+            if staged:
                 session = before
             try:
                 result = mutator(session)
@@ -1399,14 +1314,16 @@ class SessionManager:
                 await cls._save_to_disk_async(
                     [session_id],
                     **({"related_events_by_session": {session_id: list(related_events)}} if related_events else {}),
-                    **({"staged_session": session} if guarded else {}),
+                    **({"staged_session": session, "guarded": guarded} if staged else {}),
                 )
-                if guarded:
-                    live.__dict__.update(copy.deepcopy(session.__dict__))
+                if staged:
+                    live.__dict__.update(copy.deepcopy(session.__dict__) if guarded else session.__dict__)
+                    if not guarded and result is session:
+                        result = live
             except BaseException:
                 # Failed writes/cancellation must not leave phantom success in
                 # the shared in-memory projection seen by later requests.
-                if not guarded:
+                if not staged:
                     session.__dict__.clear()
                     session.__dict__.update(before.__dict__)
                 raise
@@ -1426,8 +1343,21 @@ class SessionManager:
         tenant_id: Optional[str] = None,
         user_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
+        expected_stamp: tuple | None = None,
     ):
         """按 Owner 删除 Session，在删除投影前清理其私有记忆并写 Tombstone。"""
+        from .events import SessionEventStore
+
+        def require_unchanged():
+            if expected_stamp is not None:
+                path = SessionEventStore.path_for(session_id, create=False)
+                if preflight._stamp(path) != expected_stamp:
+                    raise RuntimeError("会话已变化，未删除记录")
+                # A new child need not modify the parent's event log. Check
+                # membership under the same lock as creation and retirement.
+                if any(row.parent_id == session_id for row in cls._sessions.values()):
+                    raise RuntimeError("子会话已变化，未删除父会话")
+
         async with cls._get_lock():
             cls._load_from_disk()
             if await asyncio.to_thread(preflight.deleted, session_id):
@@ -1442,6 +1372,7 @@ class SessionManager:
                 return
             if session is None:
                 return
+            require_unchanged()
             resolved_session = session
 
         resolved_workdir = str(getattr(resolved_session, "workdir", "") or os.getcwd())
@@ -1566,8 +1497,9 @@ class SessionManager:
                     from ..server.desktop_permissions import set_mode
 
                     await asyncio.to_thread(set_mode, current, "ask")
-                from .events import SessionEventStore
-
+                # A selected chat can be edited while asynchronous deletion
+                # hooks run. Check again under the writer lock before retiring it.
+                require_unchanged()
                 SessionEventStore.append(
                     session_id=current.id,
                     event_type="session.deleted",
@@ -1626,6 +1558,8 @@ class SessionManager:
             # The first load replays canonical logs and can span gigabytes.
             # Keep the event loop responsive while holding the session lock.
             await asyncio.to_thread(cls._load_from_disk)
+            # Review cards and runtime polls ask for children repeatedly. Do not
+            # replay the parent's archive (or unrelated histories) for each one.
             def selected(s):
                 return ((not status or s.status == status) and (not parent_id or s.parent_id == parent_id)
                         and (include_archived is None or cls.is_archived_session(s) == include_archived))

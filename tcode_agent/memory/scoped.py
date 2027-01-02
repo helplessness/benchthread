@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from typing import Any, Optional
 
 from ..agent.agents import BuiltinAgents
 from ..session.manager import SessionManager
-from ..team.memory import TeamMemoryManager
 from ..team.registry import WorkerRegistry
-from ..team.worker_memory import WorkerMemoryManager
 from ..types import AgentMode
-from .manager import MemoryManager
-from .session_memory import SessionMemoryManager
+from .service import ScopedMemoryService
 
 VALID_MEMORY_SCOPES = frozenset({"auto", "global", "team", "worker", "session"})
 
@@ -268,62 +266,29 @@ async def resolve_memory_scope(
     raise ValueError(f"unsupported scope: {target_scope}")
 
 
-def query_memory_scope(
-    resolved: ResolvedMemoryScope,
-    *,
-    workdir: Optional[str],
-    query: Optional[str],
-    limit: int,
-    level: str,
-    filters: Optional[dict[str, Any]] = None,
-) -> list[Any]:
-    if resolved.resolved_scope == "global":
-        return MemoryManager.query(
-            workdir=workdir,
-            query=query,
-            limit=limit,
-            level=level,
-            filters=filters,
-        )
-    manager = {
-        "team": TeamMemoryManager,
-        "worker": WorkerMemoryManager,
-        "session": SessionMemoryManager,
-    }[resolved.resolved_scope]
-    return manager.query(
-        resolved.scope_key,
-        workdir or "",
-        query=query,
-        limit=limit,
-        level=level,
-        filters=filters,
-    )
+def auto_memory_enabled() -> bool:
+    raw = str(os.environ.get("TCODE_AUTO_MEMORY_ENABLED", "1") or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
 
 
-def write_memory_scope(
-    resolved: ResolvedMemoryScope,
-    *,
-    workdir: Optional[str],
-    content: str,
-    tags: Optional[list[str]],
-    source: str,
-) -> Any:
-    if resolved.resolved_scope == "global":
-        return MemoryManager.add(
-            content=content,
-            tags=tags,
-            workdir=workdir,
-            source=source,
-        )
-    manager = {
-        "team": TeamMemoryManager,
-        "worker": WorkerMemoryManager,
-        "session": SessionMemoryManager,
-    }[resolved.resolved_scope]
-    return manager.add(
-        resolved.scope_key,
-        workdir or "",
-        content=content,
-        tags=tags,
-        source=resolved.source or source,
+def _auto_memory_min_confidence() -> float:
+    try:
+        value = float(os.environ.get("TCODE_AUTO_MEMORY_MIN_CONFIDENCE", "0.5"))
+        return min(max(value, 0.0), 1.0) if math.isfinite(value) else 0.5
+    except ValueError:
+        return 0.5
+
+
+async def collect_global_memory(*, agent: str, workdir: str | None, source: str, tags: list[str],
+                                idempotency_key: str = "", **fields):
+    """Automatic collection follows the same agent write policy as the explicit tool."""
+    allowed, _ = _agent_may_write_global(agent)
+    if not allowed or not auto_memory_enabled():
+        return None
+    confidence = float(fields.get("confidence") or 0)
+    if not math.isfinite(confidence) or confidence < _auto_memory_min_confidence():
+        return None
+    return await ScopedMemoryService(workdir).put(
+        scope="global", source=source, tags=tags, content=fields["outcome"], structured=fields,
+        idempotency_key=idempotency_key,
     )

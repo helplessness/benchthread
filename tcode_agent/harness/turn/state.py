@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from ..gui_recovery import GuiRounds
+from ..tools.loop_guard import RetryState
 
 if TYPE_CHECKING:
+    from ...memory.conventions import SaveRequest
     from ...browser.fallback import PublicBrowserRead
     from ...providers.base import ChatResponse, ToolDefinition
     from ...runtime.computer import ComputerCycleTimer
@@ -99,11 +102,24 @@ class TurnState:
     consecutive_failures: int = 0
     terminal_summary: bool = False
     terminal_result: ToolResult | None = None
+    last_assistant: Message | None = None
+    accepted_answer: Message | None = None
     completion_state: str = "partial"
     sources: SourceState = field(default_factory=SourceState)
     repair: RepairState = field(default_factory=RepairState)
     recovery: MethodRecovery = field(default_factory=MethodRecovery)
     progress: ObservationState = field(default_factory=ObservationState)
+    retries: RetryState = field(default_factory=RetryState)
+    started: float = field(default_factory=monotonic)
+    tool_setup_ms: int = 0
+    image_call_id: str = ""
+
+    def refresh_start(self) -> None:
+        """A normal or deferred compaction can move the active user message."""
+        messages = self.engine.agent.messages
+        if self.start < len(messages) and messages[self.start].id == self.user.id:
+            return
+        self.start = next((i for i, m in enumerate(messages) if m.id == self.user.id), self.start)
 
     def append_hidden(self, message: Message) -> None:
         """Keep internal steering in model history and out of the frontend stream."""
@@ -151,7 +167,14 @@ class TurnState:
         return True
 
     async def finalize(self, message: Message, state: str) -> Message:
-        return await self.engine._finalize_turn(
+        finalizing = monotonic()
+        if self.user.input_images:
+            # From turn preparation to answer generation, excluding delivery and terminal persistence.
+            message.metadata = {**(message.metadata or {}), "vision_timing": {
+                "tool_setup_ms": self.tool_setup_ms,
+                "turn_ms": round((finalizing - self.started) * 1000),
+            }}
+        result = await self.engine._finalize_turn(
             user_message=self.user_message,
             final_message=message,
             turn_messages=self.engine.agent.messages[self.start :],
@@ -159,6 +182,9 @@ class TurnState:
             user_message_id=self.user.id,
             completion_state=state,
         )
+        if self.user.input_images:
+            message.metadata["vision_timing"]["finalize_ms"] = round((monotonic() - finalizing) * 1000)
+        return result
 
     async def interrupt(self, reason: str, stage: str, **context: Any) -> Message:
         return await self.engine._deliver_interrupted_turn(
@@ -191,6 +217,9 @@ class Iteration:
     followup_action: tuple[str, dict[str, Any]] | None = None
     browser_route: str = ""
     team_request: dict[str, Any] | None = None
+    image_request: dict[str, Any] | None = None
+    memory_request: SaveRequest | None = None
+    image_answer: bool = False
     direct_only: bool = False
     browser_block: str = ""
     browser_reused: bool = False
@@ -201,6 +230,7 @@ class Iteration:
     decision_start: float = 0.0
     decision_end: float = 0.0
     stream_id: str = ""
+    phase_shown: str = ""
     streamed: bool = False
     goal_chat: bool = False
     model_call_active: bool = False

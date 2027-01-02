@@ -8,13 +8,7 @@ from typing import Any
 
 from ..config.manager import ConfigManager
 from ..config.options import TEMPLATE_MODEL_REFS, TEMPLATE_MODEL_SETUP_HINT
-
-
-PREFERRED_MODEL = "deepseek/deepseek-v4-flash"
-MODEL_ALIASES = {
-    "deepseek-flash": PREFERRED_MODEL,
-    "deepseek-v4-flash": PREFERRED_MODEL,
-}
+from ..providers.request_options import LEGACY_MODEL_REFS
 
 
 class ModelPolicyError(ValueError):
@@ -63,16 +57,16 @@ def _allowlist(runtime_id: str) -> set[str] | None:
         key, separator, values = entry.partition("=")
         if separator and key.strip() == runtime_id:
             return {
-                MODEL_ALIASES.get(item.strip(), item.strip())
+                normalize_model_alias(item, runtime_id)
                 for item in values.split("|")
                 if item.strip()
             }
     return set()
 
 
-def normalize_model_alias(model_id: str) -> str:
+def normalize_model_alias(model_id: str, runtime_id: str = "tcode-native") -> str:
     value = str(model_id or "").strip()
-    return MODEL_ALIASES.get(value, value)
+    return LEGACY_MODEL_REFS.get(value, value) if runtime_id == "tcode-native" else value
 
 
 def select_runtime_model(
@@ -83,20 +77,20 @@ def select_runtime_model(
     default_model: str = "",
 ) -> RuntimeModelSelection:
     available = tuple(dict.fromkeys(str(item).strip() for item in available_models if str(item).strip()))
-    requested = normalize_model_alias(requested_model)
-    default = normalize_model_alias(default_model)
-    # A configured native model also selects a provider and billing route.
-    # A catalogue hint must not silently switch it to a different service.
-    selected = requested or (default if runtime_id == "tcode-native" else "")
-    if not selected:
-        selected = PREFERRED_MODEL if PREFERRED_MODEL in available else default
+    requested = normalize_model_alias(requested_model, runtime_id)
+    default = normalize_model_alias(default_model, runtime_id)
+    allowlist = _allowlist(runtime_id)
+    # An explicit selection identifies a billing route. Report a denied or
+    # unavailable selection instead of silently using a different service.
+    selected = requested or default
     if not selected and available:
-        selected = available[0]
+        selected = next((m for m in available if allowlist is None or m in allowlist), "")
+        if not selected:
+            raise ModelPolicyError(f"no allowed models for runtime {runtime_id}")
     if selected and available and selected not in available:
         raise ModelPolicyError(
             f"model is unavailable for runtime {runtime_id}: {selected}"
         )
-    allowlist = _allowlist(runtime_id)
     if selected and allowlist is not None and selected not in allowlist:
         raise ModelPolicyError(
             f"model is not allowed for runtime {runtime_id}: {selected}"
@@ -156,9 +150,7 @@ async def resolve_runtime_model(
 
 
 __all__ = [
-    "MODEL_ALIASES",
     "ModelPolicyError",
-    "PREFERRED_MODEL",
     "RuntimeModelSelection",
     "configured_native_model",
     "native_model_ids",

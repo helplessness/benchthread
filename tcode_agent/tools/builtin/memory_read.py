@@ -2,7 +2,9 @@
 
 from typing import Any
 
-from ...memory.scoped import query_memory_scope, resolve_memory_scope
+from ...memory.scoped import resolve_memory_scope
+from ...memory.service import MemoryServiceError, ScopedMemoryService
+from ...memory.usage import public_fields
 from ..base import Tool, ToolContext, ParameterSchema
 from ...types import ToolResult
 
@@ -31,6 +33,7 @@ class MemoryReadTool(Tool):
 
 Parameters:
 - query: optional keyword filter
+- Results include the full ID and revision required for an update or feedback.
 - limit: max memories to return (default: 20)
 - scope: auto | global | team | worker | session
 - filters: structured field filters using eq/contains/in/gt/gte/lt/lte and all/any/not
@@ -54,24 +57,20 @@ Default scope:
                 scope=parsed.scope,
                 for_write=False,
             )
-        except ValueError as exc:
-            return ToolResult(title="Memory read", output="", error=str(exc))
-
-        try:
             from ...server import site_history
             if site_history.basic_project_reads() and resolved.resolved_scope != "global":
                 raise ValueError("仅可读取本人当前项目的记忆。")
             if site_history.configured() and resolved.resolved_scope == "global":
                 workdir = await site_history.personal_read_root(context)
-            items = query_memory_scope(
-                resolved,
-                workdir=workdir,
+            items = await ScopedMemoryService(workdir).query_entries(
+                scope=resolved.resolved_scope, scope_key=resolved.scope_key,
+                source=context.agent,
                 query=parsed.query,
                 limit=parsed.limit or 20,
                 level=parsed.level or "l1",
                 filters=parsed.filters,
             )
-        except ValueError as exc:
+        except (ValueError, MemoryServiceError) as exc:
             return ToolResult(title="Memory read", output="", error=str(exc))
 
         expand_ids: set[str] = set()
@@ -85,6 +84,7 @@ Default scope:
             "level": parsed.level or "l1",
             "query": parsed.query or "",
             "count": len(items),
+            "scores": [item.score for item in items],
             "filters": parsed.filters or {},
             "embedding_provider": "unknown",
         }
@@ -120,9 +120,13 @@ Default scope:
             tags = f" [tags: {', '.join(item.tags)}]" if item.tags else ""
             source = str(getattr(item, "source", "") or "").strip()
             source_txt = f" [{source}]" if source else ""
-            lines.append(f"{i}. ({item_id}) {item.content}{tags}{source_txt}")
+            score = f" score={item.score:.3f}" if item.score is not None else ""
+            lines.append(f"{i}. ({item_id} revision={item.revision}{score}) {item.content}{tags}{source_txt}")
 
             meta = {
+                **public_fields(item),
+                "expires_at": item.expires_at,
+                "previous_revision": item.previous_revision,
                 "id": item_id,
                 "content": item.content,
                 "tags": item.tags,
@@ -147,6 +151,14 @@ Default scope:
 
             item_metas.append(meta)
 
+        from ...memory.conventions import RecalledRule, conflict_message, conflicts, convention, plain_entry
+
+        groups = conflicts([
+            RecalledRule(rule, resolved.resolved_scope, item.source, item.id)
+            for item in items if plain_entry(item) and (rule := convention(getattr(item, "_memory_body", "")))
+        ])
+        for group in groups:
+            lines.append("[conflict] " + conflict_message(group))
         return ToolResult(
             title=f"Memory read [{resolved.resolved_scope}]",
             output="\n".join(lines),
@@ -156,6 +168,7 @@ Default scope:
                 "requested_scope": resolved.requested_scope,
                 "scope_key": resolved.scope_key,
                 "items": item_metas,
+                "conflicts": [[r.memory_id for r in group] for group in groups],
                 "trace": trace,
                 "expanded_ids": list(expand_ids),
             },

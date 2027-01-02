@@ -6,6 +6,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from .conventions import RecalledRule
+
 
 @dataclass
 class MemoryPromptSection:
@@ -13,6 +15,7 @@ class MemoryPromptSection:
     content: str
     guidance: str = ""
     provider: str = ""
+    rules: tuple[RecalledRule, ...] = ()
 
 
 @dataclass

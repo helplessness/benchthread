@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 
@@ -71,4 +72,22 @@ def choose_memory_level(level: str, item: Any) -> str:
         return str(getattr(item, "l0_summary", "") or getattr(item, "content", ""))
     if normalized == "l2":
         return str(getattr(item, "l2_detail", "") or getattr(item, "content", ""))
-    return str(getattr(item, "l1_overview", "") or getattr(item, "content", ""))
+    overview = str(getattr(item, "l1_overview", "") or "")
+    body = str(getattr(item, "content", "") or "").strip()
+    summary = body[:240] + ("…" if len(body) > 240 else "")
+    if summary and summary not in overview:
+        return "\n".join(filter(None, (summary, overview)))
+    return overview
+
+
+def project_level(entries, level):
+    """Keep transient retrieval metadata without persisting it in records."""
+    result = []
+    for item in entries:
+        clone = deepcopy(item)
+        # Typed consumers must not parse L0 labels or L2 headings to recover a
+        # literal value. Like score, this is transient and absent from asdict.
+        clone._memory_body = item.content
+        clone.content = choose_memory_level(level, item)
+        result.append(clone)
+    return result

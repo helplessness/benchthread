@@ -7,6 +7,12 @@ from importlib.machinery import PathFinder
 def auto_swarm_builder_availability() -> dict[str, object]:
     if os.environ.get("TCODE_USE_SWARMS", "1").strip().lower() in {"0", "false", "off", "no"}:
         return {"available": False, "reason": "服务配置已关闭扩展蜂群引擎（TCODE_USE_SWARMS）。"}
+    from ..providers.subscriptions import selected, CODEX, PAUSED, LOCAL
+
+    if (source := selected()) == PAUSED:
+        return {"available": False, "reason": "已解除订阅，请先选择模型来源。"}
+    if source:
+        return {"available": True, "reason": "", "engine": "local_model" if source in LOCAL else "codex_chatgpt" if source == CODEX else "opencode_go"}
     search_path = None
     for module in ("swarms", "swarms.structs", "swarms.structs.auto_swarm_builder"):
         try:

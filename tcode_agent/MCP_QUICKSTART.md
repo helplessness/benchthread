@@ -75,7 +75,7 @@ Linux 上若用 `systemd`，可让服务的 `EnvironmentFile=` 读取这个私�
 }
 ```
 
-配置结构见 [MCP 模板](../config/templates/mcp.example.json)。只添加需要的服务，替换 URL 并设置所需环境变量。可选的普通、异步和蛋白部署配置见 [MCP 接入示例](../config/examples/README.md)。
+配置结构见 [MCP 模板](../config/templates/mcp.example.json)。只添加需要的服务，替换 URL 并设置所需环境变量。可选的普通工具、异步服务和插件部署配置见 [MCP 接入示例](../config/examples/README.md)。
 
 请求头支持 `${ENV_NAME}` 占位符，并在建立连接时读取环境变量。变量不存在时连接会失败，错误只显示变量名，不显示其他请求头内容。不要把真实令牌写入公开模板或提交到 Git。
 
@@ -124,3 +124,32 @@ python scripts/dsh.py smoke \
 真实远端 MCP 需要另外验证：连接与认证、工具发现、长任务提交、进度恢复、取消、重连和最终 Artifact 完整性。本机 Smoke 通过不能替代这些结果。
 
 Agent 可见的服务范围由 `.tcode-local/mcp_agent_config.json` 控制，见 [Agent 配置模板](../config/templates/mcp_agent_config.example.json)。
+
+在 Agent 的 MCP 白名单中按照原始大小写填写完整服务名、`服务名.方法名` 或已发布的工具 ID。单独的方法名、拼写近似或连字符替换都不会授予跨服务权限。服务可见性、文件访问、执行与人工确认按各自的权限检查。普通直连工具可独立使用。异步任务需要已获准的队列、执行端和工具声明，见[多轮实验](../docs/RESEARCH-SETUP.md#用自己的-mcp-做多轮实验)。
+
+`allowed_tools` 控制直连方法。仅授权一个方法时，目录不会额外列出没有可用方法的同名服务。不同服务和方法组合如果生成相同的工具 ID，BenchThread 会隐藏这个冲突项。请为其中一个服务选择唯一的名称。
+
+异步路由在 `allowed_routed_servers` 中填写完整的目标服务名。旧配置未设置该项时，BenchThread 仍读取 `allowed_tools`，其中的方法授权只匹配这一次请求的服务和方法。查询任务状态的权限不会授予提交新任务的权限。恢复审批时会重新核对当前权限。
+
+## 可选的结果展示
+
+MCP 成功返回的 `structuredContent.comparison` 或插件结果中的 `metadata.comparison` 可以提供一份比较数据。例如以下内容可以展示两个版式的边距。
+
+```json
+{
+  "schema": "tcode.comparison-data.v1",
+  "result_id": "draft-1",
+  "title": "页面边距",
+  "item_type": "layout",
+  "columns": [{"key": "margin", "label": "边距", "kind": "number", "unit": "mm"}],
+  "sort": {"key": "margin", "order": "asc"},
+  "candidates": [
+    {"candidate_id": "a", "label": "方案 A", "fields": {"margin": 10}},
+    {"candidate_id": "b", "label": "方案 B", "fields": {"margin": 14}}
+  ]
+}
+```
+
+同一会话、工具和 `result_id` 使用最近一次有效回执。建议给每次独立运行设置不同的 ID。列键与候选 ID 不能重复。限制为 32 列、200 项、512000 字节。错误、待审和仅入队的结果不能作为完成回执。比较数据不授予文件读取或执行权限。
+
+插件工具还可以在已完成且 `metadata.ok` 为真的结果中提供 `metadata.public_progress`。每条消息需包含 `finding`、`epistemic_status` 和非空的 `source_refs`。状态可用 `reported`、`hypothesis` 或 `unknown`。`"$call"` 引用本次调用。请只填写可公开展示的内容，保留原始证据与不确定性。

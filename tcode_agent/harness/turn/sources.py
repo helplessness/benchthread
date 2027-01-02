@@ -43,6 +43,11 @@ async def initialize(turn: TurnState) -> None:
         set(fallback.public_page_links(turn.sources.intent)) if turn.goal_id else set()
     )
     turn.sources.lookup = needs_public_entry(public_lookup_text)
+    if turn.sources.lookup and not turn.goal_id:
+        # Public lookup restricts the model to websearch/webfetch. A request
+        # for another session's latest status needs the admitted local readers.
+        from ...context.tool_router import session_activity_intent
+        turn.sources.lookup = not session_activity_intent(public_lookup_text, engine.agent.messages)
     turn.sources.automatic_browser = fallback.permits_automatic_browser(turn.sources.intent)
     turn.sources.followup = (turn.user.metadata or {}).get("goal_source_followup") or []
     turn.sources.fallback_used = bool(

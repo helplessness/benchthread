@@ -65,6 +65,34 @@ def _workspace_changed() -> HTTPException:
     return HTTPException(409, "workspace state changed; retry the request")
 
 
+@router.get("/api/workdirs/storage", include_in_schema=False)
+@router.post("/api/workdirs/storage", include_in_schema=False)
+async def storage_usage(request: Request):
+    from .server_discovery import configured
+    from .storage import storage
+
+    # Named deployments require the workbench's device and membership checks.
+    if configured():
+        raise HTTPException(403)
+    from .auth import current_user_from_request
+    owner = current_user_from_request(request) or workdir_utils.resolve_workspace_context()
+    token = None
+    if request.method == "POST":
+        from .workbench import CleanHistory, ReviewChats, RemoveChat
+        from pydantic import TypeAdapter
+        try:
+            if request.headers.get("content-type", "").split(";")[0] != "application/json":
+                raise HTTPException(415)
+            cmd = TypeAdapter(CleanHistory | ReviewChats | RemoveChat).validate_json(await request.body())
+        except ValueError:
+            raise HTTPException(422, "请重新确认清理范围") from None
+        if isinstance(cmd, (ReviewChats, RemoveChat)):
+            from .storage_chats import storage_chats
+            return await storage_chats(ServerState.get_workdir(), owner, cmd)
+        token = cmd.confirmation_token
+    return await storage(ServerState.get_workdir(), owner, token)
+
+
 @router.get("/api/workdirs")
 async def list_workdirs(request: Request):
     workspace_context = _workspace_context_from_request(request)

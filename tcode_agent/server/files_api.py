@@ -7,6 +7,7 @@ This module never imports the application entry point.
 import asyncio
 import errno
 import hashlib
+import heapq
 import logging
 import mimetypes
 import os
@@ -244,13 +245,29 @@ def _search_workspace_files(
     return [item for _score, item in candidates[:bounded_limit]], scanned, truncated
 
 
+def _directory_page(items, offset, limit):
+    def order(item):
+        return item["type"] != "directory", item["name"].casefold(), item["name"], item["path"]
+
+    if limit is None:  # Keep older callers that request the full list working.
+        return {"items": sorted(items, key=order)[offset:]}
+    end = offset + limit
+    # Directory enumeration is unordered. Keep the first end + 1 candidates, not the whole directory.
+    rows = heapq.nsmallest(end + 1, items, key=order)
+    return {"items": rows[offset:end], "next_offset": end if len(rows) > end else None}
+
+
 @router.get("/api/files")
 async def list_files(
     request: Request,
     path: str = Query(default=""),
     workspace_id: str = Query(default=""),
+    offset: Annotated[int, Query(ge=0, le=2**31-1)] = 0,
+    limit: Annotated[int | None, Query(ge=1, le=100)] = None,
+    name_prefix: Annotated[str, Query(max_length=255)] = "",
 ):
     workspace_context = _workspace_context_from_request(request, workspace_id=workspace_id)
+    needle = name_prefix.casefold()
     project = project_roots.inventory(ServerState.get_workdir(), workspace_context)
     if project_roots.uses_project_root(project, path):
         from collections import Counter
@@ -258,19 +275,29 @@ async def list_files(
         labels = {r["root_id"]: (r["path"] if names[Path(r["path"]).name] > 1 else Path(r["path"]).name)
                   for r in project["roots"]}
         if path in ("", "@roots") and (project["default_id"] != "primary" or len(project["roots"]) > 1 or path == "@roots"):
-            return {"path": path, "project_bound": True, "root_labels": labels, "items": [
+            roots = [
                 {"name": labels[r["root_id"]], "path": "@roots/" + r["root_id"], "type": "directory",
-                 "access": r["access"]} for r in project["roots"]]}
+                 "access": r["access"]} for r in project["roots"] if labels[r["root_id"]].casefold().startswith(needle)]
+            page = _directory_page(roots, offset, limit) if limit or name_prefix or offset else {"items": roots}
+            return {"path": path, "project_bound": True, "root_labels": labels, **page}
         row, relative = project_roots.resolve(project, path)
-        items = await asyncio.to_thread(project_files.entries, row, relative)
-        for item in items:
+        page = await asyncio.to_thread(_directory_page, project_files.iter_entries(row, relative, needle), offset, limit)
+        for item in page["items"]:
             item["path"] = "@roots/" + row["root_id"] + "/" + item["path"]
-        return {"path": path, "project_bound": True, "root_labels": labels, "items": items}
+        return {"path": path, "project_bound": True, "root_labels": labels, **page}
     base_dir, full_path = _resolve_workspace_file_path(path, workspace_context)
     if not full_path.is_dir():
         raise HTTPException(400, "Not a directory")
-    items = []
+    page = await asyncio.to_thread(_directory_page, _workspace_entries(base_dir, full_path, needle), offset, limit)
+    return {"path": path, **page, "project_bound": False}
+
+
+def _workspace_entries(base_dir, full_path, needle):
+    scoped = configured()
     for entry in os.scandir(full_path):
+        # Skip nonmatches before path resolution or a filesystem stat.
+        if needle and not entry.name.casefold().startswith(needle):
+            continue
         if entry.name.startswith(".") and entry.name not in [
             ".claude",
             ".tcode",
@@ -280,7 +307,7 @@ async def list_files(
         if entry.name in ["__pycache__", "node_modules", ".git", "venv", ".venv"]:
             continue
         rel_path = os.path.relpath(entry.path, base_dir.as_posix())
-        if configured():
+        if scoped:
             try:
                 _site_path(base_dir, rel_path)
             except HTTPException:
@@ -295,9 +322,7 @@ async def list_files(
                 item["size"] = entry.stat().st_size
             except:
                 item["size"] = 0
-        items.append(item)
-    items.sort(key=lambda x: (x["type"] != "directory", x["name"].lower()))
-    return {"path": path, "items": items, "project_bound": False}
+        yield item
 
 
 @router.get("/api/files/search")
@@ -391,14 +416,32 @@ async def delete_workspace_file(
     return {"deleted": True, "path": path}
 
 
+async def _preview_access(path: str, context, side_session_id: str) -> tuple[Path, Path]:
+    if side_session_id:
+        from .side_chat_context import side_chat_directory
+
+        root = await side_chat_directory(context, side_session_id)
+        if root != _resolve_user_workdir_path(context.workspace_id, context).resolve():
+            # All reads below use managed_files' descriptor-relative no-follow
+            # open. Never fall back to a same-named file in the parent project.
+            target = root / path.strip().removeprefix("/workspace/")
+            if not target.is_relative_to(root) or any(
+                part.startswith(".") for part in target.relative_to(root).parts
+            ):
+                raise HTTPException(403, "Access denied")
+            return root, target
+    return await asyncio.to_thread(_resolve_local_file_access, path, context)
+
+
 @router.get("/api/files/content")
 async def get_file_content(
     request: Request,
     path: str = Query(...),
     workspace_id: str = Query(default=""),
+    side_session_id: str = "",
 ):
     workspace_context = _workspace_context_from_request(request, workspace_id=workspace_id)
-    _base_dir, full_path = await asyncio.to_thread(_resolve_local_file_access, path, workspace_context)
+    _base_dir, full_path = await _preview_access(path, workspace_context, side_session_id)
     if not full_path.is_file():
         raise HTTPException(404, "File not found")
     try:
@@ -501,9 +544,10 @@ async def download_file(
     request: Request,
     path: str = Query(...),
     workspace_id: str = Query(default=""),
+    side_session_id: str = "",
 ):
     workspace_context = _workspace_context_from_request(request, workspace_id=workspace_id)
-    _base_dir, full_path = await asyncio.to_thread(_resolve_local_file_access, path, workspace_context)
+    _base_dir, full_path = await _preview_access(path, workspace_context, side_session_id)
 
     if not full_path.is_file():
         raise HTTPException(404, "File not found")
@@ -521,9 +565,10 @@ async def inline_file(
     request: Request,
     path: str = Query(...),
     workspace_id: str = Query(default=""),
+    side_session_id: str = "",
 ):
     workspace_context = _workspace_context_from_request(request, workspace_id=workspace_id)
-    _base_dir, full_path = await asyncio.to_thread(_resolve_local_file_access, path, workspace_context)
+    _base_dir, full_path = await _preview_access(path, workspace_context, side_session_id)
     if not full_path.is_file():
         raise HTTPException(404, "File not found")
 
@@ -549,10 +594,11 @@ async def html_preview(
     request: Request,
     path: str = Query(...),
     workspace_id: str = Query(default=""),
+    side_session_id: str = "",
 ):
     """Render workspace HTML in an opaque, offline iframe origin."""
     workspace_context = _workspace_context_from_request(request, workspace_id=workspace_id)
-    _base_dir, full_path = await asyncio.to_thread(_resolve_local_file_access, path, workspace_context)
+    _base_dir, full_path = await _preview_access(path, workspace_context, side_session_id)
     if not full_path.is_file() or full_path.suffix.lower() not in {".html", ".htm"}:
         raise HTTPException(404, "HTML file not found")
     return await run_in_threadpool(

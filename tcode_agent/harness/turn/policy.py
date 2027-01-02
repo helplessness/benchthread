@@ -11,13 +11,6 @@ from ..core import budget
 
 _PREPARATION_TOOLS = frozenset({"read", "glob", "grep", "write", "edit"})
 _SOURCE_READS = frozenset({"read", "webfetch", "websearch", "knowledge_search"})
-_GOAL_EVIDENCE_MCP = frozenset(
-    {
-        "mcp_paper-search-mcp_search_papers",
-        "mcp_paper-search-mcp_resolve_paper",
-        "mcp_paper-download-mcp_download_paper",
-    }
-)
 _GOAL_LOCAL_METHODS = (
     frozenset({"read", "glob", "grep", "inspect_file"}),
     frozenset({"artifact_browse", "result_item_read"}),
@@ -38,13 +31,16 @@ def _evidence_read_names(tools, source_policy=None):
 def _goal_alternative_tools(tools, attempted, source_policy):
     if (source_policy or {}).get("scope") == "supplied_only":
         return set()
+    from ...mcp.research_roles import bindings
+
+    sources = bindings()
     return (
         _evidence_read_names(tools, source_policy)
         | {
             tool.name
             for tool in tools
-            if tool.name in _GOAL_EVIDENCE_MCP
-            and getattr(tool, "provider_id", "") == f"mcp:{tool.name.split('_', 2)[1]}"
+            if tool.name in sources
+            and getattr(tool, "provider_id", "") == f"mcp:{sources[tool.name][0]}"
         }
     ) - attempted
 

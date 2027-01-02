@@ -59,6 +59,17 @@ class TeamRouteRule:
     instance_id: str = ""
 
 
+def matches_command(message, commands):
+    """Match a literal directive at the beginning of the user message only."""
+    text = str(message or "").strip().casefold()
+    for command in commands:
+        prefix = str(command).strip().casefold()
+        if prefix and (text == prefix or (text.startswith(prefix)
+                and text[len(prefix)] in " \n\t:：,，。!?！？")):
+            return True
+    return False
+
+
 class TeamRoutingPolicy:
     _rules: list[TeamRouteRule] = []
     _rule_order = 0
@@ -166,8 +177,22 @@ class TeamRoutingPolicy:
         return [token.key for token in tokens if cls.unregister_exact(token)]
 
     @classmethod
+    def _ordered_rules(cls):
+        # A registered team may opt into explicit manager commands. Never route from
+        # attachment type, extracted text, path, or the content of a resource.
+        rules = list(cls._rules)
+        for entry in TeamCatalog.list(available_only=False):
+            if entry.manager_commands:
+                rules.append(TeamRouteRule(
+                    name="manager_" + entry.key + "_team", team_key=entry.key, source=entry.source,
+                    resolver=lambda request, team=entry: (
+                        request.requested_agent_name in {"", "manager"}
+                        and matches_command(request.message, team.manager_commands))))
+        return sorted(rules, key=lambda item: (-item.priority, item.order))
+
+    @classmethod
     def list_rules(cls) -> list[dict[str, Any]]:
-        ordered = sorted(cls._rules, key=lambda item: (-item.priority, item.order))
+        ordered = cls._ordered_rules()
         return [
             {
                 "name": rule.name,
@@ -185,7 +210,7 @@ class TeamRoutingPolicy:
         *,
         available_only: bool = True,
     ) -> Optional[TeamRouteDecision]:
-        ordered = sorted(cls._rules, key=lambda item: (-item.priority, item.order))
+        ordered = cls._ordered_rules()
         for rule in ordered:
             entry = TeamCatalog.get_by_key(rule.team_key, available_only=available_only)
             if entry is None:

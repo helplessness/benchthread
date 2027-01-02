@@ -27,8 +27,8 @@ from ...types import ToolResult
 from ..base import ParameterSchema, Tool, ToolContext
 from ..capabilities import get_tool_capability
 from .computer_step import complete_table, execute_step, observation_output, visual_request
-from .computer_vision import reader_for, read_frame
-from ...runtime.visual_region import VisualRegion, select_region
+from .computer_vision import capture_change, prior_capture, reader_for, read_frame
+from ...runtime.visual_region import VisualRegion, change_requested, select_region
 
 
 _RECOVERABLE_ERRORS = {
@@ -166,6 +166,22 @@ class ComputerWaitCondition(ParameterSchema):
                 min(1, caption["y"] + caption["h"] + .01))
         bound = self.model_copy(update={"anchors": [*self.anchors, parts[0].strip()], "region": rect})
         return bound, int(counts[0][1])
+
+    def page_reference(self, data):
+        """Bind an AX page counter only when the requested anchors identify the document."""
+        if (data.get("page_status_ready") is not True or self.progress_at_least is None
+                or self.text is not None or self.region or self.failure_text):
+            return None
+        ref, title = data.get("observation_ref"), data.get("window_title")
+        if (not isinstance(ref, str) or not re.fullmatch(r"obs_[a-f0-9]{32}", ref)
+                or not isinstance(title, str) or not any(a in title for a in self.anchors)):
+            return None
+        windows = [row for row in data.get("elements") or [] if isinstance(row, dict) and row.get("role") == "AXWindow"]
+        if len(windows) != 1 or not isinstance(windows[0].get("label"), str):
+            return None
+        if all(a in windows[0]["label"] for a in self.anchors) and self.check(windows)[0] == "pending":
+            return ref
+        return None
 
     def check_receipt(self, data, expected_total=None):
         state, detail = self.check(data.get("elements"), expected_total)
@@ -422,7 +438,7 @@ class ComputerDiscoverParameters(_VisualParameters):
 
 
 class ComputerObserveParameters(_VisualParameters):
-    visual_question: str | None = Field(default=None, max_length=400, description="For observe only. Request specific visual evidence from the authorized reader. Include only visible field names or locations, never history or secrets. Implies require_image.")
+    visual_question: str | None = Field(default=None, max_length=400, description="For observe only. Request specific visual evidence from the authorized reader. For a changed region only, use '只读取变化区域' after a prior observation of the same window. Never include history or secrets. Implies require_image.")
     wait_for: ComputerWaitCondition | None = Field(default=None, description="Wait locally in one call. Only request require_image when the user needs visual verification after the condition matches.")
     require_image: bool = Field(default=False, description="Only for observe: request visual evidence when the text controls cannot identify or verify the task target.")
     operation: Literal["list_windows", "observe"]
@@ -593,7 +609,7 @@ class ComputerTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Observe or operate a user-authorized macOS application through the TCode desktop host. "
+            "Observe or operate a user-authorized macOS application through the BenchThread desktop host. "
             "Start with capabilities or list_apps. list_apps needs no target_ref; pass query to search installed apps by name/bundle id. "
             "Without query, list_apps intentionally returns running apps only; absence never proves an app is uninstalled, so search once with the user-visible app name before concluding that. "
             "list_windows requires the app target_ref from list_apps and returns window target_refs. Copy the matching window target_ref exactly; use that window ref for observe and every subsequent action, and never pass it back to list_windows. "
@@ -713,12 +729,18 @@ class ComputerTool(Tool):
         # Use one recipient throughout discovery, approval, writes and feedback.
         # Only the trusted, explicitly configured reader may receive a frame.
         reader = reader_for(config, provider, model_ref)
+        task_text = str(intent.get("text") or "") if isinstance(intent, dict) else ""
         region = None
-        if operation == "observe" and parsed.require_image:
+        delta = operation == "observe" and change_requested(parsed.visual_question, task_text)
+        # Only the validated GUI lane above can opt in. This is a driver
+        # sizing hint, not a model argument or a new source of authority.
+        if (lane and operation == "observe" and not feedback_for and not parsed.wait_for
+                and not parsed.require_image and not delta):
+            payload["navigation_preview"] = True
+        if operation == "observe" and (parsed.require_image or delta):
             try:
-                region = select_region(parsed.visual_question, parsed.visual_region,
-                                       task=intent.get("text", "") if isinstance(intent, dict) else "")
-                if region and not reader.rsplit("/", 1)[-1].casefold().startswith("kimi-"):
+                region = select_region(parsed.visual_question, parsed.visual_region, task=task_text)
+                if (region or delta) and not reader.rsplit("/", 1)[-1].casefold().startswith("kimi-"):
                     raise ValueError("no authorized regional reader")
             except ValueError:
                 return ToolResult(title="局部识图不可用", error="visual_region_unavailable",
@@ -883,6 +905,11 @@ class ComputerTool(Tool):
                 error="screenshot_unavailable", metadata={"computer": public, "computer_audit": audit, "model_images": [],
                     "retryable": False, "terminal_tool_error": not ax_available, "should_end_turn": not ax_available,
                     "requires_final_summary": not ax_available})
+        if operation == "observe" and reader and not error_code:
+            recipient = payload.get("screenshot_service")
+            settings = (config.get("provider") or {}).get(recipient)
+            revision = hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode()).digest()
+            previous = prior_capture(context, getattr(client, "capture_root", ""), reader, revision, public, image, audit)
         if image_path:
             vision = configured_model_supports_images(config, model_ref) if model_ref else None
             recipient = payload.get("screenshot_service")
@@ -904,8 +931,15 @@ class ComputerTool(Tool):
                 try:
                     # A changed service definition invalidates both the client
                     # and its reading, even if the model keeps the same name.
-                    settings = (config.get("provider") or {}).get(recipient)
-                    revision = hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode()).digest()
+                    if delta:
+                        try:
+                            region = await asyncio.to_thread(capture_change, previous, image, client.capture_root,
+                                                             parsed.visual_question, task_text, region)
+                        except (ValueError, OSError):
+                            return ToolResult(title="未能限定变化区域", output="缺少可比较的画面或变化范围过大，未发送截图。",
+                                error="visual_region_unavailable", metadata={"computer_audit": audit, "model_images": [],
+                                    "should_end_turn": True, "retryable": False})
+                        audit["timing"] = {**(audit.get("timing") or {}), "vision_changed_region": 1}
                     text = await read_frame(workdir=workdir, context=context, ref=reader, image=image,
                                             root=client.capture_root, view=public, target=parsed.target_ref,
                                             question=parsed.visual_question, audit=audit, revision=revision, region=region)
@@ -1010,8 +1044,18 @@ class ComputerTool(Tool):
         confirm_ocr = False
         first_read = True
         expected_total = None
+        page_ref = None
         while not (context.abort and context.abort.is_set()):
-            receipt = await client.request("observe", {**payload, "local_wait_probe": True})
+            probe = {**payload, "local_wait_probe": True}
+            if page_ref:
+                probe["local_wait_page_ref"] = page_ref
+            elif (first_read and not parsed.require_image and condition.progress_at_least is not None
+                  and not condition.failure_text and not condition.region and len(condition.anchors) > 1
+                  and payload.get("delivery_mode") == "background" and payload.get("target_ref")
+                  and any(re.fullmatch(r"/[1-9]\d?", anchor) for anchor in condition.anchors)):
+                probe["local_wait_page_anchors"] = condition.anchors
+            receipt = await client.request("observe", probe)
+            page_ref = None
             if context.abort and context.abort.is_set():
                 break
             if receipt.get("status") != "completed_known" or receipt.get("error_code"):
@@ -1046,8 +1090,33 @@ class ComputerTool(Tool):
                 last_detail = detail
             if context.abort and context.abort.is_set():
                 break
-            await asyncio.sleep(interval)
-            interval = min(interval * 2, 30)
+            # A scoped notification only wakes a new, fully authorized read.
+            # Keep the OCR confirmation and the original polling fallback.
+            signal = getattr(client, "window_signal", None)
+            changed = False
+            if callable(signal) and ((receipt.get("audit") or {}).get("timing") or {}).get("perception"):
+                deadline = time.monotonic() + interval
+                while (remaining := deadline - time.monotonic()) > 0.001:
+                    chunk = min(5000, int(1000 * remaining))
+                    state = await signal(payload["task_id"], data, "condition", chunk)
+                    if state == "revoked":
+                        return local_wait_result("unavailable", "窗口授权或观察已失效，本地等待已结束。")
+                    if state == "timeout" and remaining > 5:
+                        continue
+                    if state in {"changed", "layout", "motion"}:
+                        # A layout change forces a complete host read. Keep
+                        # the reference so it can also reject a new document.
+                        if not used_ocr and not parsed.require_image:
+                            page_ref = condition.page_reference(data)
+                        # Busy indicators must not turn an OCR wait into a hot loop.
+                        await asyncio.sleep(max(0, deadline - interval + 0.45 - time.monotonic()))
+                        changed = True
+                        break
+                    await asyncio.sleep(max(0, deadline - time.monotonic()))
+                    break
+            else:
+                await asyncio.sleep(interval)
+            interval = 5 if changed else min(interval * 2, 30)
         return local_wait_result("cancelled", "本地等待已停止。")
 
     @classmethod

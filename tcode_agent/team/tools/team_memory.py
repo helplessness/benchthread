@@ -4,8 +4,9 @@ from typing import Any, Optional
 
 from ...tools.base import Tool, ToolContext, ParameterSchema
 from ...types import ToolResult
-from ..memory import TeamMemoryManager
-from ..worker_memory import WorkerMemoryManager
+from ...memory.service import MemoryServiceError, ScopedMemoryService
+from ...memory.usage import public_fields
+from ...tools.builtin.memory_write import write_memory
 
 
 def _resolve_memory_scope(context: ToolContext) -> tuple[str, str, str]:
@@ -24,7 +25,12 @@ def _resolve_memory_scope(context: ToolContext) -> tuple[str, str, str]:
 # ── Write ──────────────────────────────────────────────────────────────────
 
 class TeamMemoryWriteParameters(ParameterSchema):
-    content: str
+    action: str = "write"
+    memory_id: Optional[str] = None
+    expected_revision: Optional[str] = None
+    expires_at: Optional[str] = None
+    helpful: Optional[bool] = None
+    content: Optional[str] = None
     tags: Optional[str] = None  # comma-separated
     task_type: Optional[str] = None
     goal: Optional[str] = None
@@ -46,6 +52,9 @@ class TeamMemoryWriteTool(Tool):
         return """将重要信息写入团队长期记忆（持久化存储，跨会话可见）。
 
 参数：
+- action 默认为 write，update 替换正文和结构化字段，feedback 提交 helpful 布尔值
+- 更新或反馈时传入 team_memory_read 返回的 memory_id 和 expected_revision
+- expires_at 可选，使用带时区的 ISO 8601 时间，更新时传空字符串可移除期限
 - content: 要记忆的内容（决策、Worker 结论、项目背景等）
 - tags: 可选，逗号分隔的标签（如 "worker_result,researcher"）
 - 也支持结构化字段：task_type / goal / constraints / decision / outcome / confidence / toolchain / failure_reason
@@ -67,39 +76,30 @@ class TeamMemoryWriteTool(Tool):
         constraints = [t.strip() for t in (parsed.constraints or "").split(",") if t.strip()]
         toolchain = [t.strip() for t in (parsed.toolchain or "").split(",") if t.strip()]
 
-        if scope_kind == "worker":
-            entry = WorkerMemoryManager.add_structured(
-                memory_key=scope_key,
-                workdir=workdir,
-                goal=parsed.goal or parsed.content.strip(),
-                task_type=parsed.task_type or "",
-                constraints=constraints,
-                decision=parsed.decision or "",
-                outcome=parsed.outcome or parsed.content.strip(),
-                confidence=float(parsed.confidence or 0.0),
-                toolchain=toolchain,
-                failure_reason=parsed.failure_reason or "",
-                tags=tags,
-                source=source,
+        content = (parsed.content or "").strip()
+        outcome = parsed.outcome or content
+        try:
+            result = await write_memory(
+                ScopedMemoryService(workdir), parsed, scope=scope_kind, scope_key=scope_key,
+                source=source, content=outcome, tags=tags if parsed.tags is not None else None,
+                structured=dict(
+                    goal=parsed.goal or content, task_type=parsed.task_type or "",
+                    constraints=constraints, decision=parsed.decision or "", outcome=outcome,
+                    confidence=float(parsed.confidence or 0.0), toolchain=toolchain,
+                    failure_reason=parsed.failure_reason or "",
+                ),
             )
-        else:
-            entry = TeamMemoryManager.add_structured(
-                team_id=scope_key,
-                workdir=workdir,
-                goal=parsed.goal or parsed.content.strip(),
-                task_type=parsed.task_type or "",
-                constraints=constraints,
-                decision=parsed.decision or "",
-                outcome=parsed.outcome or parsed.content.strip(),
-                confidence=float(parsed.confidence or 0.0),
-                toolchain=toolchain,
-                failure_reason=parsed.failure_reason or "",
-                tags=tags,
-                source=source,
-            )
+        except (ValueError, MemoryServiceError) as exc:
+            return ToolResult(title="team_memory_write", output="", error=str(exc))
+        if parsed.action == "feedback":
+            return ToolResult(title="team_memory_write", output="已提交记忆反馈", metadata=result)
+        entry = result["entry"]
         return ToolResult(
             title="team_memory_write",
-            output=f"✅ 已记忆（id={entry.id[:8]}）：{parsed.content[:120]}",
+            output=f"已记忆（id={entry['id']} revision={entry['revision']}）{entry['content'][:120]}",
+            metadata={"id": entry["id"], "scope": scope_kind, "scope_key": scope_key,
+                      "revision": entry["revision"], "previous_revision": entry["previous_revision"],
+                      "expires_at": entry["expires_at"]},
         )
 
     @classmethod
@@ -142,30 +142,18 @@ class TeamMemoryReadTool(Tool):
         parsed = TeamMemoryReadParameters(**args)
         workdir = (context.extra or {}).get("workdir", "") or ""
         scope_kind, scope_key, _ = _resolve_memory_scope(context)
-        manager = WorkerMemoryManager if scope_kind == "worker" else TeamMemoryManager
-
-        if parsed.query or parsed.task_type or parsed.goal:
-            items = manager.query_related(
-                team_id=scope_key,
-                workdir=workdir,
-                task_type=parsed.task_type,
-                goal=parsed.goal,
-                query=parsed.query,
-                limit=parsed.limit or 20,
-                level=parsed.level or "l1",
-                filters=parsed.filters,
+        query = " ".join(v for v in (parsed.goal, parsed.query) if v)
+        try:
+            items = await ScopedMemoryService(workdir).query_entries(
+                scope=scope_kind, scope_key=scope_key, source=context.agent,
+                query=query, limit=parsed.limit or 20, level=parsed.level or "l1",
+                related=bool(query or parsed.task_type), task_type=parsed.task_type, filters=parsed.filters,
             )
-        else:
-            items = manager.query(
-                team_id=scope_key,
-                workdir=workdir,
-                query=parsed.query,
-                limit=parsed.limit or 20,
-                level=parsed.level or "l1",
-                filters=parsed.filters,
-            )
+        except (ValueError, MemoryServiceError) as exc:
+            return ToolResult(title="team_memory_read", output="", error=str(exc))
         if not items:
-            return ToolResult(title="team_memory_read", output="（暂无团队记忆）")
+            return ToolResult(title="team_memory_read", output="（暂无团队记忆）",
+                              metadata={"items": [], "count": 0, "scope": scope_kind, "scope_key": scope_key})
 
         lines = []
         for e in items:
@@ -180,10 +168,14 @@ class TeamMemoryReadTool(Tool):
             if e.toolchain:
                 structured.append(f"toolchain={','.join(e.toolchain[:5])}")
             structured_txt = f"  [{'; '.join(structured)}]" if structured else ""
-            lines.append(f"• [{e.source}] {e.content}{tag_txt}{structured_txt}")
+            score = f" score={e.score:.3f}" if e.score is not None else ""
+            lines.append(f"• [{e.source}] (id={e.id} revision={e.revision}{score}) {e.content}{tag_txt}{structured_txt}")
         return ToolResult(
             title=f"team_memory_read ({len(items)} 条)",
             output="\n".join(lines),
+            metadata={"count": len(items), "scope": scope_kind, "scope_key": scope_key,
+                      "items": [dict(id=e.id, content=e.content, expires_at=e.expires_at,
+                                     previous_revision=e.previous_revision, **public_fields(e)) for e in items]},
         )
 
     @classmethod

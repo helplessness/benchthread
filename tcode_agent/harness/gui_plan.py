@@ -101,6 +101,7 @@ class Route:
     program: str = ""
     inputs: tuple[flow.Ref, ...] = ()
     read: str = ""
+    prepare_window: bool = False
 
     @property
     def query(self):
@@ -305,7 +306,12 @@ def bind_plan(text, atoms, raw) -> tuple[Route, ...]:
         if key in seen:
             return ()
         seen.add(key)
-        routes.append(replace(route, inputs=inputs))
+        # A scalar can change a page number or tab label, never the app or
+        # document. Only those typed transfers permit an early read. Preserve
+        # explicit serial order and any additional model-proposed barriers.
+        prepare_window = bool(a.kind == "app" and inputs and not serial and not _ORDER.search(a.before)
+                              and deps == set(a.waits).union(ref.source for ref in inputs))
+        routes.append(replace(route, inputs=inputs, prepare_window=prepare_window))
     by_id = {r.index: r for r in routes}
     for route in routes:
         for ref in route.inputs:

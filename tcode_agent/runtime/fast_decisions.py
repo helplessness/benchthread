@@ -14,7 +14,8 @@ import httpx
 
 from ..config.manager import ConfigManager
 from ..config.options import resolve_option_value
-from ..providers.base import ChatMessage, ChatResponse, is_deepseek_v4
+from ..providers.base import ChatMessage, ChatResponse
+from ..providers.request_options import features
 from ..session.usage import normalize_usage
 from ..types import Usage
 
@@ -128,6 +129,8 @@ class Jev:
         return self.protocol
 
     async def chat(self, *, state, questions):
+        from ..providers.go_profile import require_normal
+        require_normal()
         local = self.protocol == "vjev"
         if not valid_jev(self.protocol, self.model) or (local and self.key) or (not local and not self.key):
             raise ValueError("invalid decision configuration")
@@ -142,6 +145,9 @@ class Jev:
             reply = await client.post(base + route, headers=headers, json=body)
             reply.raise_for_status()
             data = json.loads(reply.content, object_pairs_hook=duplicate_free)
+        return self.parse(data, questions, local)
+
+    def parse(self, data, questions, local):
         usage = _jev_usage(data.get("usage")) if isinstance(data, dict) else None
         try:
             if local and data.get("model") != self.model:
@@ -158,12 +164,43 @@ class Jev:
                             usage=usage)
 
 
+@dataclass(frozen=True)
+class GoDecision:
+    profile: object
+    name: str = "opencode-go"
+
+    @property
+    def model(self):
+        return self.profile.decision
+
+    async def chat(self, *, state, questions):
+        from ..providers.go_metering import new_attempt
+        validate_input(state, questions)
+        payload = {"model": self.model, "state": state,
+                   "questions": {name: {"type": "noul", "instructions": q} for name, q in questions.items()}}
+        async with httpx.AsyncClient(timeout=12, trust_env=False, follow_redirects=False) as client:
+            key, meters = await self.profile.preflight_async(client, kind="decision")
+            with new_attempt(self.profile, "decision", "", "fast_decision", meters) as attempt:
+                response = await client.post(attempt.url, headers=attempt.headers(key), json=payload,
+                                             extensions={"trace": attempt.trace_async})
+                attempt.start(response.status_code, response.headers)
+                data = json.loads(response.content, object_pairs_hook=duplicate_free)
+                attempt.verify(data.get("usage"), data.get("model"))
+        return Jev(self.name, self.model, "").parse(data, questions, True)
+
+
 def configured_jev(workdir, *, goal_rsi=False):
     """Only an explicit, trusted desktop setting may introduce another recipient.
 
     Do not let a workspace override redirect an existing key or opt into Jev.
     A missing selection means the very same planner instance, not auto-discovery.
     """
+    from ..providers import go_profile, subscriptions
+    if subscriptions.selected() in subscriptions.NO_AUXILIARY:
+        return None
+    if go_profile.active():
+        profile = go_profile.current_profile()
+        return GoDecision(profile) if profile.decision and not goal_rsi else None
     if os.environ.get("TCODE_DESKTOP_MANAGED") != "1":
         return None
     if goal_rsi and not os.environ.get("TCODE_CONFIG_ROOT", "").strip():
@@ -208,9 +245,8 @@ def configured_jev(workdir, *, goal_rsi=False):
 
 
 def primary_options(provider):
-    if getattr(provider, "provider_id", "") == "deepseek" or is_deepseek_v4(getattr(provider, "model_ref", "")):
-        # DeepSeek's Responses endpoint can spend the entire small output
-        # budget on reasoning. Keep this override local to short text calls.
+    ref = getattr(provider, "model_ref", "") or getattr(provider, "_model", "")
+    if features(ref).shared_output_budget:
         return {"api_mode": "chat_completions", "extra_body": {"thinking": {"type": "disabled"}}}
     return {}
 

@@ -16,6 +16,7 @@ from .grep import GrepTool
 from .import_resource import ImportResourceTool
 from .task import TaskTool, TaskWaitTool
 from .subagent_guide import SubagentGuideTool
+from .relay_to_main import RelayToMainTool
 from .question import QuestionTool
 from .todo import TodoTool
 from .memory_write import MemoryWriteTool
@@ -23,6 +24,7 @@ from .memory_read import MemoryReadTool
 from .memory import MemoryTool
 from .memory_cleanup import MemoryCleanupTool
 from .session_search import SessionSearchTool
+from .session_activity import SessionListTool, SessionStatusTool
 from .result_item_read import ResultItemReadTool
 from .context_expand import ContextExpandTool
 from .structure_view import StructureViewTool
@@ -48,7 +50,6 @@ from .research_read import ResearchReadTool
 from .knowledge_search import KnowledgeSearchTool
 from .research_workspace import ResearchWorkspaceTool
 from .research_action_commit import ResearchActionCommitTool
-from .protein_candidate import ProteinCandidateTool
 from .capability_catalog import CapabilityCatalogTool
 from .internet_content import InternetContentTool
 from .ontology_query import OntologyQueryTool
@@ -107,6 +108,7 @@ _TOOLS = [
     TaskTool,
     TaskWaitTool,
     SubagentGuideTool,
+    RelayToMainTool,
     QuestionTool,
     TodoTool,
     MemoryTool,
@@ -114,6 +116,8 @@ _TOOLS = [
     MemoryReadTool,
     MemoryCleanupTool,
     SessionSearchTool,
+    SessionListTool,
+    SessionStatusTool,
     ResultItemReadTool,
     ContextExpandTool,
     StructureViewTool,
@@ -139,7 +143,6 @@ _TOOLS = [
     KnowledgeSearchTool,
     ResearchWorkspaceTool,
     ResearchActionCommitTool,
-    ProteinCandidateTool,
     CapabilityCatalogTool,
     InternetContentTool,
     OntologyQueryTool,
@@ -158,3 +161,19 @@ _TOOLS = [
 # Default export - register all tools when imported
 for tool_class in _TOOLS:
     tool_class.register()
+
+
+def _register_run_extensions():
+    from ...plugins.host_extensions import run_extensions
+    from ..capabilities import _CAPABILITY_MAP
+    from ..registry import ToolRegistry
+
+    for expected, adapter in run_extensions():
+        tool, capability = adapter.tool_definition()
+        if tool.id != expected or capability.tool_id != expected or expected in _CAPABILITY_MAP:
+            raise ValueError("Invalid run tool registration")
+        _CAPABILITY_MAP[expected] = capability
+        ToolRegistry.register(tool)
+
+
+_register_run_extensions()

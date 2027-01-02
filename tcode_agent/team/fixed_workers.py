@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from ..session.manager import SessionManager
 from .registry import WorkerRegistry
+from .team_config import WORKER_PARENT_LENGTH
 
 
 @dataclass
@@ -29,7 +30,7 @@ class FixedWorkerSpec:
 
     @property
     def session_id(self) -> str:
-        return f"{self.session_prefix}-{self.team_id[:12]}-{self.name}"
+        return f"{self.session_prefix}-{self.team_id[:WORKER_PARENT_LENGTH]}-{self.name}"
 
     @property
     def title(self) -> str:

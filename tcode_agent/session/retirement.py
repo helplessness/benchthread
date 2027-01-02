@@ -81,17 +81,28 @@ def erase_deleted_history(workdir, context, generation, session_ids):
         raise SessionEventIntegrityError("workspace_not_fenced")
     owner = (context.tenant_id, context.user_id, context.workspace_id)
     scope = (*owner, generation if desktop_scope.managed() else None)
-    base = Path(workdir).resolve() / ".tcode"
     for sid in sorted(set(session_ids) | preflight.retired_ids(workdir, scope)):
-        if not sid or sid in {".", ".."} or Events._safe_session_id(sid) != sid:
-            raise SessionEventIntegrityError("unsafe_session_id")
-        with state_thread_lock(_LOCK), Events._process_lock(sid, workdir=workdir):
-            events = Events._read_raw(sid, workdir=workdir)
-            if preflight.retirement_scope(events) != scope or not Events._project_events(sid, events)["deleted"]:
-                raise SessionEventIntegrityError("unverified_session_retirement")
-            path = Events.path_for(sid, workdir=workdir, create=False)
-            _replace_history(path, sid, events, scope[-1])
-            for revision in (False, True):
-                root = base / ("session_revisions" if revision else "session_events")
-                _archives(root, sid, owner, revisions=revision)
-            preflight.check(sid, workdir)
+        _erase_retired(workdir, scope, sid)
+
+
+def _erase_retired(workdir, scope, sid, *, expected_stamp=None):
+    """The same permanent marker survives both individual and workspace cleanup."""
+    if not sid or sid in {".", ".."} or Events._safe_session_id(sid) != sid:
+        raise SessionEventIntegrityError("unsafe_session_id")
+    base = Path(workdir).resolve() / ".tcode"
+    path = Events.path_for(sid, workdir=workdir, create=False)
+    if path.resolve() != base / "session_events" / (sid + ".jsonl"):
+        raise SessionEventIntegrityError("linked_session_history")
+    with state_thread_lock(_LOCK), Events._process_lock(sid, workdir=workdir):
+        stamp = preflight._stamp(path)
+        if expected_stamp is not None and stamp != expected_stamp:
+            raise SessionEventIntegrityError("session_changed")
+        events = Events._read_raw(sid, workdir=workdir)
+        if preflight.retirement_scope(events) != scope or not Events._project_events(sid, events)["deleted"]:
+            raise SessionEventIntegrityError("unverified_session_retirement")
+        _replace_history(path, sid, events, scope[-1])
+        for revision in (False, True):
+            root = base / ("session_revisions" if revision else "session_events")
+            _archives(root, sid, scope[:3], revisions=revision)
+        preflight.check(sid, workdir)
+        return preflight._stamp(path)[2]

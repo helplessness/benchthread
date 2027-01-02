@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from ..runtime.registrations import RegistrationDisposer, RegistrationToken
@@ -190,6 +190,9 @@ class TeamCatalogEntry:
     disabled_worker_names: tuple[str, ...] = ()
     session_prefixes: tuple[str, ...] = ()
     workers: tuple[TeamWorkerCatalogEntry, ...] = ()
+    aliases: tuple[str, ...] = ()
+    manager_commands: tuple[str, ...] = ()
+    follow_up_commands: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         runtime = str(self.runtime_agent or "").strip()
@@ -273,6 +276,9 @@ class TeamCatalogEntry:
             ]
         )
         self.session_prefixes = _dedupe_names(self.session_prefixes)
+        self.aliases = _dedupe_names(self.aliases)
+        self.manager_commands = _dedupe_names(self.manager_commands)
+        self.follow_up_commands = _dedupe_names(self.follow_up_commands)
 
     def matches_agent_name(self, agent_name: str) -> bool:
         normalized = str(agent_name or "").strip().lower()
@@ -307,6 +313,8 @@ class TeamCatalogEntry:
         }
 
     def to_api_dict(self, *, available: bool) -> dict[str, Any]:
+        from .team_config import worker_session_prefixes
+
         return {
             "key": self.key,
             "display_name": self.display_name,
@@ -328,7 +336,8 @@ class TeamCatalogEntry:
             "worker_names": list(self.worker_names),
             "resident_worker_names": list(self.resident_worker_names),
             "disabled_worker_names": list(self.disabled_worker_names),
-            "session_prefixes": list(self.session_prefixes),
+            "session_prefixes": [prefix + "-" for prefix in worker_session_prefixes(self)],
+            "aliases": list(self.aliases),
             "workers": [worker.to_api_dict() for worker in self.workers],
             "available": available,
         }
@@ -346,34 +355,6 @@ class TeamCatalog(metaclass=WorkspaceRegistryMeta):
     _plugin_sources: dict[str, str] = {}
     _plugin_registrations: dict[str, RegistrationToken] = {}
     _manager_agent_names = {"manager"}
-
-    _builtin_entries: dict[str, TeamCatalogEntry] = {
-        "protein": TeamCatalogEntry(
-            key="protein",
-            display_name="蛋白设计团队",
-            runtime_agent="protein_orchestrator",
-            visible_agent_name="protein_orchestrator",
-            slug="protein",
-            source="builtin",
-            delegation_reason="识别到蛋白设计/结构/序列类任务",
-            mode_hint_visible="固定专家团队模式：自动使用预置蛋白设计专家协作，不需要手动建团队。",
-            mode_hint_runtime="固定专家团队模式：自动使用预置蛋白设计专家协作，不需要手动建团队。",
-            worker_names=(
-                "generalist",
-                "requirements",
-                "paper_generalist",
-                "design",
-                "structure",
-                "scoring",
-                "experiment",
-                "risk",
-                "verifier",
-                "report",
-            ),
-            resident_worker_names=("generalist",),
-            session_prefixes=("protein-",),
-        )
-    }
 
     @classmethod
     def register(
@@ -452,61 +433,21 @@ class TeamCatalog(metaclass=WorkspaceRegistryMeta):
 
     @classmethod
     def _all_entries(cls) -> list[TeamCatalogEntry]:
-        merged = {**cls._dynamic_builtin_entries(), **cls._plugin_entries}
+        merged = {**cls._packaged_entries(), **cls._plugin_entries}
         return [merged[key] for key in sorted(merged.keys())]
 
     @classmethod
-    def _dynamic_builtin_entries(cls) -> dict[str, TeamCatalogEntry]:
-        entries = dict(cls._builtin_entries)
-        protein = entries.get("protein")
-        if protein is not None:
-            try:
-                from .protein_team_config import load_protein_team_config
-
-                config = load_protein_team_config()
-                workers = []
-                for item in config.get("workers", []) or []:
-                    if not isinstance(item, dict):
-                        continue
-                    name = str(item.get("name", "") or "").strip().lower()
-                    if not name:
-                        continue
-                    workers.append(
-                        TeamWorkerCatalogEntry.from_config(
-                            {
-                                "name": name,
-                                "agent_name": str(item.get("agent_name") or f"worker_{name}"),
-                                "role": str(item.get("role") or name),
-                                "enabled": item.get("enabled", True),
-                                "visible": item.get("visible", True),
-                                "resident": item.get(
-                                    "resident",
-                                    bool(item.get("resident_generalist", False)),
-                                ),
-                            }
-                        )
-                    )
-                workers = [worker for worker in workers if worker is not None]
-                if workers:
-                    entries["protein"] = replace(
-                        protein,
-                        worker_names=tuple(
-                            worker.name
-                            for worker in workers
-                            if worker.enabled and worker.visible
-                        ),
-                        resident_worker_names=tuple(
-                            worker.name
-                            for worker in workers
-                            if worker.enabled and worker.visible and worker.resident
-                        ),
-                        disabled_worker_names=tuple(
-                            worker.name for worker in workers if not worker.enabled
-                        ),
-                        workers=tuple(workers),
-                    )
-            except Exception:
-                pass
+    def _packaged_entries(cls) -> dict[str, TeamCatalogEntry]:
+        from .team_config import fixed_teams
+        entries = {}
+        for source, entry, config in fixed_teams():
+            workers = tuple({**worker,
+                             "agent_name": "worker_" + worker["name"],
+                             "resident": worker.get("resident", worker.get("resident_generalist", False))}
+                            for worker in config["workers"])
+            entries[entry["key"]] = TeamCatalogEntry(**entry, workers=workers,
+                disabled_worker_names=tuple(w["name"] for w in workers if not w.get("enabled", True)),
+                source="package:" + source)
         return entries
 
     @classmethod
@@ -559,6 +500,18 @@ class TeamCatalog(metaclass=WorkspaceRegistryMeta):
         return None
 
     @classmethod
+    def resolve_alias(cls, requested: str) -> str:
+        from ..agent.agents import BuiltinAgents
+        requested = str(requested or "").strip()
+        if not requested or BuiltinAgents.get(requested):
+            return requested
+        targets = {e.runtime_agent for e in cls.list(available_only=True)
+                   if requested.lower() in {s.lower() for s in e.aliases}}
+        if len(targets) > 1:
+            raise ValueError("Ambiguous team alias")
+        return next(iter(targets), requested)
+
+    @classmethod
     def get_by_agent_name(
         cls, agent_name: str, *, available_only: bool = False
     ) -> Optional[TeamCatalogEntry]:
@@ -592,19 +545,36 @@ class TeamCatalog(metaclass=WorkspaceRegistryMeta):
         return None
 
     @classmethod
+    def worker_prefixes(cls, *, historical: bool = False) -> dict[str, str]:
+        """Keep the delimiter and the most specific registered prefix when names overlap."""
+        from .team_config import HISTORICAL_PREFIXES, worker_session_prefixes
+
+        prefixes = {}
+        for entry in cls.list(available_only=False):
+            for name in worker_session_prefixes(entry):
+                prefixes.setdefault(name.lower() + "-", entry.key.lower())
+        if historical:
+            for key, names in HISTORICAL_PREFIXES.items():
+                for name in names:
+                    prefixes.setdefault(name.lower(), key)
+        return dict(sorted(prefixes.items(), key=lambda item: -len(item[0])))
+
+    @classmethod
+    def worker_team_key(cls, session_id: str, *, historical: bool = False) -> str:
+        normalized = str(session_id or "").strip().lower()
+        if not normalized:
+            return ""
+        return next((key for prefix, key in cls.worker_prefixes(historical=historical).items()
+                     if normalized.startswith(prefix)), "")
+
+    @classmethod
     def get_worker_by_session(
         cls,
         session_id: str,
         worker_name: str,
     ) -> Optional[TeamWorkerCatalogEntry]:
-        normalized_session = str(session_id or "").strip().lower()
-        if not normalized_session:
-            return None
-        for entry in cls.list(available_only=False):
-            for prefix in entry.session_prefixes or ():
-                if normalized_session.startswith(str(prefix or "").strip().lower()):
-                    return cls.get_worker(entry.key, worker_name)
-        return None
+        key = cls.worker_team_key(session_id)
+        return cls.get_worker(key, worker_name) if key else None
 
     @classmethod
     def worker_is_enabled(cls, team_key: str, worker_name: str) -> bool:

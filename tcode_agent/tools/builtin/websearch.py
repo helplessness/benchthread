@@ -150,7 +150,6 @@ Use this when the task needs search engine retrieval by keywords."""
             [
                 "科学",
                 "科研",
-                "研究",
                 "进展",
                 "研究进展",
                 "科学进展",
@@ -181,12 +180,8 @@ Use this when the task needs search engine retrieval by keywords."""
             ],
             7,
         )
+        boost("science", ["研究"], 4)
         boost("general", ["官网", "教程", "文档", "guide", "docs", "documentation"], 2)
-
-        # 化合物/蛋白/药物类问题，如果同时带有科研表达，优先偏向 science。
-        if any(token in text for token in ["素", "酸", "酶", "蛋白", "分子", "化合物", "药物", "daphnetin"]):
-            if any(token in text for token in ["科学", "研究", "进展", "药理", "机制", "论文", "综述"]):
-                scores["science"] += 8
 
         best = max(scores.items(), key=lambda item: item[1])
         return best[0] if best[1] > 0 else "general"

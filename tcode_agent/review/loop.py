@@ -327,7 +327,8 @@ async def _run_structured_review(
                 ChatMessage(role="user", content=prompt)]
             input_chars = sum(len(item.content) for item in messages)
             model = str(getattr(provider, "_model", "") or getattr(provider, "model", ""))
-            deepseek_v4 = model.lower().rsplit("/", 1)[-1].startswith("deepseek-v4-")
+            from ..providers.request_options import features
+            traits = features(model)
             # Thinking and the final verdict share the output budget. Keep the
             # provider's normal thinking allowance, and request actual JSON.
             from ..runtime.verification import verification_policy, verification_chat
@@ -336,8 +337,8 @@ async def _run_structured_review(
                 role=agent_name,
                 session_id=parent_session_id, workdir=workdir, mode=verification_mode or "",
                 messages=messages, tools=None, temperature=0,
-                reasoning_effort="low", max_tokens=budget.get("max_tokens", 65536 if deepseek_v4 else 16384),
-                **({"response_format": {"type": "json_object"}} if deepseek_v4 else {}))
+                reasoning_effort="low", max_tokens=budget.get("max_tokens", 65536 if traits.shared_output_budget else 16384),
+                **traits.review_format())
             response = await asyncio.wait_for(call, timeout=budget["timeout"]) if verification_mode else await call
             if response.tool_calls or str(response.finish_reason or "").lower() not in {"stop", "end_turn"}:
                 raise ValueError(f"Independent review incomplete: finish_reason={response.finish_reason!r}, "
@@ -693,11 +694,22 @@ async def run_tool_retry_review(
 
 请返回严格 JSON。"""
 
+    # A revoked or unavailable reviewer cannot clear an earlier rejection.
+    # Do not lose the tool history, try another provider or retry the same call.
+    from ..providers.subscriptions import SubscriptionBlocked
+    try:
+        provider = create_provider(workdir=workdir)
+    except (ValueError, SubscriptionBlocked):
+        return {
+            "decision": "stop", "model_review_skipped": True, "reason_code": "review_provider_unavailable",
+            "summary": "当前模型不可用，已阻止重复执行。",
+            "recommended_next_step": "保留原有失败记录，核对模型授权及工具权限后再继续。",
+        }
+
     if verification_mode is not None:
         from ..runtime.verification import verification_policy, verification_chat
         from ..providers.base import ChatMessage
         policy = verification_policy(verification_mode)
-        provider = create_provider(workdir=workdir)
         try:
             response = await asyncio.wait_for(verification_chat(provider,
                 source="automatic_retry_review", session_id=parent_session_id,
@@ -717,7 +729,6 @@ async def run_tool_retry_review(
             await _close_review_provider(provider)
 
     agent_info = _review_agent_info(BuiltinAgents.get("critic"))
-    provider = create_provider(workdir=workdir)
     agent = Agent(
         agent_info=agent_info,
         provider=provider,

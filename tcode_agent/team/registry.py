@@ -27,10 +27,10 @@ class WorkerInfo:
     created_at: float
     current_task: Optional[str] = None
     result_summary: Optional[str] = None
-    deletable: bool = True   # False = fixed worker (e.g. protein team), cannot be removed
+    deletable: bool = True   # False = fixed worker, cannot be removed
     last_task: Optional[str] = None
     task_count: int = 0
-    memory_key: Optional[str] = None  # Fixed key for cross-session worker memory, e.g. 'protein_orchestrator:requirements'
+    memory_key: Optional[str] = None  # Fixed key for cross-session worker memory, usually runtime:member
     success_count: int = 0
     failure_count: int = 0
     avg_latency_sec: float = 0.0

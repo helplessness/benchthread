@@ -137,6 +137,8 @@ async def run_wave(batch, gui):
             lane = gui.pending[call.call_id][0]
             result.metadata["gui_lane"] = {"index": list(gui.lanes).index(lane.route.index) + 1,
                                            "width": len(calls), "kind": lane.route.kind}
+            if call.tool_name == "computer_discover" and lane.prepared_at is not None:
+                result.metadata["gui_lane"]["phase"] = "prepare"
             if lane.route.after:
                 positions = {key: n for n, key in enumerate(gui.lanes, 1)}
                 result.metadata["gui_lane"].update(

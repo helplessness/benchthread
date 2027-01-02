@@ -7,6 +7,7 @@ import json
 from ...browser.fallback import desktop_public_read
 from ...runtime.computer import is_computer_tool
 from ...types import Message, ToolCall, ToolResult, ToolState
+from ..tools import loop_guard
 from . import observations, recovery, sources
 from .policy import _ACCEPTED_WORK_HINT, _PUBLIC_QUEUE_RECEIPT, _ordinary_queue_receipt
 from .state import Receipt, ToolBatch
@@ -66,7 +67,7 @@ async def _dispatch(batch: ToolBatch, tool_call: ToolCall, *, checkpointed=False
     turn, step, assistant_msg = batch.turn, batch.step, batch.assistant
     engine = turn.engine
     print(f"└─ 工具: {tool_call.tool_name}")
-    if not is_computer_tool(tool_call.tool_name):
+    if not getattr(engine, "approved_context", False) and not is_computer_tool(tool_call.tool_name):
         print(f"参数: {json.dumps(tool_call.arguments, ensure_ascii=False)[:100]}...")
     intercepted = (
         engine._tool_call_limit_result(tool_call, limit=turn.max_tools)
@@ -174,9 +175,11 @@ async def commit(batch, tool_index, tool_call, result, intercepted, origin):
 
     observations.record_timing(turn, step, tool_call, result)
     turn.progress.gui_rounds.record(tool_call.tool_name, result, first=tool_index == 0)
-    result = engine._apply_tool_loop_policy(
+    result = loop_guard.apply_policy(
+        engine,
         tool_call,
         result,
+        retries=turn.retries,
         consecutive_failures=turn.consecutive_failures,
         turn_start_index=turn.start,
     )
@@ -187,7 +190,7 @@ async def commit(batch, tool_index, tool_call, result, intercepted, origin):
             print(
                 "[Computer timing] " + json.dumps(result.metadata["computer_timing"], separators=(",", ":"))
             )
-    else:
+    elif not getattr(engine, "approved_context", False):
         print(engine._tool_result_console_line(result))
 
     allow_preparation = _ordinary_queue_receipt(engine.agent, tool_call, result)
@@ -211,6 +214,9 @@ async def commit(batch, tool_index, tool_call, result, intercepted, origin):
         parent_id=assistant_msg.id,
     )
     tool_result_msg.tool_calls = [tool_call]
+    if not intercepted and not allow_preparation:
+        from ...presentation.comparison_data import record_receipt
+        record_receipt(tool_result_msg, tool_call, result)
     engine.agent.messages.append(tool_result_msg)
     turn.recovery.last_failure = (result, tool_call, tool_result_msg.id) if recovery_boundary else None
     await engine._persist_turn_state(

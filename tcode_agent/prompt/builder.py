@@ -24,5 +24,9 @@ class ProjectPromptAssembler:
         manager = MemoryProviderManager.from_agent(self.agent)
         return manager.build_prompt_sections(goal=goal)
 
+    async def build_memory_sections_async(self, goal: str, *, rules=None) -> list[tuple[str, str, str]]:
+        manager = MemoryProviderManager.from_agent(self.agent)
+        return await manager.build_prompt_sections_async(goal=goal, rules=rules)
+
     def build_learning_sections(self, goal: str) -> list[tuple[str, str, str]]:
         return LearningManager.build_prompt_sections(self.agent, goal)

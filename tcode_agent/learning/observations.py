@@ -12,10 +12,12 @@ import re
 from collections import Counter
 from typing import Any
 
+from ..message_context import SESSION_ACTIVITY_READERS
 from ..runtime.source_receipts import checked_citations, observed_source_records
 from ..runtime.task_runtime import task_runtime_status_for_tool_result
 
 CONTROL = frozenset({
+    *SESSION_ACTIVITY_READERS,
     "question", "goal_checkpoint", "plan_enter", "plan_exit", "todo", "todowrite",
     "todoread", "scheduled_task", "capability_catalog", "task_wait",
 })

@@ -1,6 +1,7 @@
 """Glob tool - Find files by pattern"""
 
 import glob as glob_module
+import re
 from pathlib import Path
 from typing import Any
 
@@ -80,10 +81,16 @@ class GlobTool(Tool):
                      or Path(match).resolve().is_relative_to(path))
             ]
 
+            metadata = {"count": len(display_matches), **decision.metadata}
+            if not display_matches and pattern not in {".", ".."} and re.fullmatch(r"[\w.-]{1,120}", pattern):
+                metadata.update(ok=True, public_progress={
+                    "finding": f"这次搜索的范围内没有找到 {pattern}。",
+                    "source_refs": ["$call"], "epistemic_status": "unknown",
+                })
             return ToolResult(
                 title=f"Glob: {pattern}",
                 output="\n".join(display_matches),
-                metadata={"count": len(display_matches), **decision.metadata},
+                metadata=metadata,
             )
         except Exception as e:
             return ToolResult(

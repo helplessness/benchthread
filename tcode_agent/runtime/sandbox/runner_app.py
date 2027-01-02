@@ -456,7 +456,7 @@ def create_runner_app() -> FastAPI:
                 reaper_task = None
 
     runner = FastAPI(
-        title="TCode Sandbox Runner",
+        title="BenchThread Sandbox Runner",
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,

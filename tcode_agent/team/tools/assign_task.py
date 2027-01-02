@@ -11,25 +11,7 @@ from ...types import ToolResult
 from ...runtime.resource_import import normalize_resource_argument
 from ..registry import WorkerRegistry
 from ..coordinator import assign_worker_task, run_worker_task_inline
-from ...workflow.protein_design import resolve_approved_protein_design_brief
-from ...workflow.router import is_protein_design_brainstorm_mode
-
-
-def protein_design_assign_gate_error(context: ToolContext) -> str:
-    """Return a blocking reason when assign_task must wait for brainstorm approval."""
-
-    agent_name = str(getattr(context, "agent", "") or "").strip().lower()
-    if not is_protein_design_brainstorm_mode(agent_name):
-        return ""
-
-    workdir = ""
-    if isinstance(getattr(context, "extra", None), dict):
-        workdir = str(context.extra.get("workdir") or "").strip()
-    _, error = resolve_approved_protein_design_brief(
-        workdir=workdir or None,
-        brief_path="protein_design_brief.md",
-    )
-    return str(error or "").strip()
+from ...workflow.approval import delegation_refusal
 
 
 class AssignTaskParameters(ParameterSchema):
@@ -155,11 +137,6 @@ class AssignTaskTool(Tool):
                 "附件",
                 "本地",
                 "落盘",
-                "位点",
-                "突变",
-                "活性",
-                "动力学",
-                "底物",
             )
         )
 
@@ -169,98 +146,20 @@ class AssignTaskTool(Tool):
         parsed: AssignTaskParameters,
         resource_context: dict[str, Any],
         raw_args: dict[str, Any],
+        worker_name: str = "",
     ) -> str | list[str]:
-        if "allowed_tools" in (raw_args or {}) and parsed.allowed_tools not in (None, ""):
-            return parsed.allowed_tools
-
-        worker_name = str(parsed.worker_name or "").strip().lower()
-        has_local_files = self._has_file_backed_execution_context(
-            parsed.task,
-            resource_context,
-        )
-        if (
-            worker_name == "paper_generalist"
-            and has_local_files
-            and self._looks_like_pdf_or_file_task(parsed.task, resource_context)
-        ):
-            # 对 paper_generalist 的本地 PDF/文件执行任务，自动收窄到确定性的本地工具集合。
-            # 这样它会更像 build：直接用 skill + bash 完成本地执行，而不是绕去 webfetch(file://...)。
-            return [
-                "skill",
-                "skill_run",
-                "question",
-                "bash",
-                "read",
-                "memory_read",
-                "team_memory_read",
-                "team_memory_write",
-                "paper_prepare_workspace",
-                "paper_collect_helper_results",
-                "paper_library_lookup_pdf",
-                "paper_library_ingest_pdf",
-                "paper_library_get_record",
-                "paper_save_cards",
-                "paper_write_artifact",
-            ]
-        if worker_name == "paper_generalist" and has_local_files:
-            return [
-                "skill",
-                "skill_run",
-                "question",
-                "bash",
-                "read",
-                "glob",
-                "memory_read",
-                "team_memory_read",
-                "team_memory_write",
-                "paper_prepare_workspace",
-                "paper_collect_helper_results",
-                "paper_library_lookup_pdf",
-                "paper_library_ingest_pdf",
-                "paper_library_get_record",
-                "paper_save_cards",
-                "paper_write_artifact",
-            ]
-        if worker_name == "paper_generalist" and self._looks_like_execution_task(parsed.task, resource_context):
-            # 杂活默认走直执行模式：保留必要工具，但仍以执行落地为主，而不是团队规划。
-            return [
-                "skill",
-                "skill_run",
-                "question",
-                "bash",
-                "read",
-                "glob",
-                "webfetch",
-                "memory_read",
-                "team_memory_read",
-                "team_memory_write",
-                "paper_prepare_workspace",
-                "paper_collect_helper_results",
-                "paper_library_lookup_pdf",
-                "paper_library_ingest_pdf",
-                "paper_library_get_record",
-                "paper_save_cards",
-                "paper_write_artifact",
-            ]
-        if worker_name == "paper_library_manager":
-            return [
-                "memory_read",
-                "team_memory_read",
-                "team_memory_write",
-                "paper_library_lookup_pdf",
-                "paper_library_ingest_pdf",
-                "paper_library_get_record",
-            ]
-        if worker_name == "paper_library_retriever":
-            return [
-                "read",
-                "glob",
-                "memory_read",
-                "team_memory_read",
-                "paper_library_query",
-                "paper_library_get_record",
-            ]
-        return "all"
+        from ...plugins.packaged import lookup
+        name = (worker_name or parsed.worker_name).strip().lower()
+        limits = lookup("worker_limits", name, {})
+        local = self._has_file_backed_execution_context(parsed.task, resource_context)
+        ceiling = limits.get("local" if local else "default", limits.get("default"))
+        if "allowed_tools" in raw_args and parsed.allowed_tools not in (None, ""):
+            requested = self._resolve_allowed_tools(parsed.allowed_tools)
+            if ceiling is None:
+                return requested
+            if requested != "all":
+                return [tool for tool in requested if tool in ceiling]
+        return list(ceiling) if ceiling is not None else "all"
 
     @staticmethod
     def _resolve_allowed_tools(raw: Any) -> str | list[str]:
@@ -282,47 +181,6 @@ class AssignTaskTool(Tool):
             count += int(paper_inputs.get("input_count", 0) or 0)
         return count
 
-    def _looks_like_pdf_or_file_task(self, task: str, resource_context: dict[str, Any]) -> bool:
-        text = str(task or "").lower()
-        if any(
-            keyword in text
-            for keyword in (
-                "pdf",
-                "论文",
-                "表格",
-                "图片",
-                "原文",
-                "突变",
-                "活性",
-                "动力学",
-                "底物",
-                "文件",
-                "附件",
-            )
-        ):
-            return True
-
-        for item in list(resource_context.get("uploaded_files") or []):
-            if not isinstance(item, dict):
-                continue
-            path = str(item.get("path") or "").strip().lower()
-            kind = str(item.get("kind") or "").strip().lower()
-            if path.endswith(".pdf") or kind == "pdf":
-                return True
-
-        paper_inputs = resource_context.get("paper_inputs")
-        if isinstance(paper_inputs, dict):
-            if int(paper_inputs.get("pdf_count", 0) or 0) > 0:
-                return True
-            for item in list(paper_inputs.get("inputs") or []):
-                if not isinstance(item, dict):
-                    continue
-                path = str(item.get("path") or "").strip().lower()
-                kind = str(item.get("kind") or "").strip().lower()
-                if path.endswith(".pdf") or kind == "pdf":
-                    return True
-        return False
-
     def _infer_wait_mode(
         self,
         *,
@@ -337,10 +195,7 @@ class AssignTaskTool(Tool):
             return False
         if self._task_requests_background_execution(parsed.task):
             return False
-        if not (
-            self._looks_like_pdf_or_file_task(parsed.task, resource_context)
-            or self._looks_like_execution_task(parsed.task, resource_context)
-        ):
+        if not self._looks_like_execution_task(parsed.task, resource_context):
             return False
         # 对携带本地资源的执行任务默认同步等待，避免结果停留在后台。
         # 如果 manager 明确传 wait=false 或任务文本明确要求后台执行，则尊重该决策。
@@ -438,22 +293,9 @@ class AssignTaskTool(Tool):
 
     async def execute(self, args: dict[str, Any], context: ToolContext) -> ToolResult:
         parsed = AssignTaskParameters(**args)
-        gate_error = protein_design_assign_gate_error(context)
-        if gate_error:
-            return ToolResult(
-                title=f"assign_task → {parsed.worker_name.strip().lower() or 'worker'}",
-                output=(
-                    "蛋白设计模式在 BRAINSTORM 通过前禁止调用 assign_task。\n"
-                    f"{gate_error}\n"
-                    "请先完成头脑风暴并写入 protein_design_brief.md，且第一行为 "
-                    "'status: BRAINSTORM APPROVED'。"
-                ),
-                metadata={
-                    "error": "brainstorm_approval_required",
-                    "required_file": "protein_design_brief.md",
-                    "required_marker": "status: BRAINSTORM APPROVED",
-                },
-            )
+        refusal = delegation_refusal(context, f"assign_task → {parsed.worker_name}")
+        if refusal:
+            return refusal
 
         team_id = context.session_id
         workdir = (context.extra or {}).get("workdir", "") or ""
@@ -530,6 +372,7 @@ class AssignTaskTool(Tool):
         )
         allowed_tools = self._resolve_allowed_tools(
             self._infer_allowed_tools(
+                worker_name=worker_name,
                 parsed=parsed,
                 resource_context=merged_resources,
                 raw_args=args,

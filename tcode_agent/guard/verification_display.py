@@ -15,6 +15,8 @@ def readable_verification_text(value, fallback="现有信息还不足以确认�
         return "回答的格式与要求不一致。"
     if re.search(r"artifact.*(missing|not.*exist)|file.*not.*found", lowered):
         return "需要的文件或报告还没有找到。"
+    if "forbidden_source_observed" in lowered:
+        return "读取了本次要求明确排除的文件。"
     if re.search(r"semantic_pending|semantic.*unavailable|验证.*不可用", lowered):
         return "这部分检查尚未完成，暂时无法判断。"
     if re.search(r"source_coverage_missing|缺少.*来源", lowered):

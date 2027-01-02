@@ -12,11 +12,11 @@ from typing import Any
 from ..session.manager import SessionManager
 from ..types import Message
 from .channel import TeamChannel
-from .protein_team_config import get_peer_policy
+from .team_config import get_peer_policy
 from .registry import WorkerRegistry
 
 
-PEER_ENABLED_KEY = "protein_peer_communication_enabled"
+PEER_ENABLED_KEY = "team_peer_communication_enabled"
 _peer_tasks: dict[str, asyncio.Task] = {}
 
 
@@ -62,10 +62,17 @@ def _update_thread(team_id: str, workdir: str, request_id: str, update: dict[str
 
 
 async def get_team_peer_settings(team_id: str) -> dict[str, Any]:
-    policy = get_peer_policy()
+    from .catalog import TeamCatalog
+    from ..plugins.packaged import installed
     session = await SessionManager.get(team_id)
+    team = TeamCatalog.get_by_agent_name(getattr(session, "agent_name", ""), available_only=False)
+    policy = get_peer_policy(team)
     metadata = getattr(session, "metadata", {}) if session else {}
     enabled = metadata.get(PEER_ENABLED_KEY)
+    if enabled is None and team and team.source.startswith("package:"):
+        old = installed().get(team.source.removeprefix("package:"), {}).get("peer_metadata_legacy")
+        if old:
+            enabled = metadata.get(old)
     if not isinstance(enabled, bool):
         enabled = bool(policy["enabled_default"])
     return {

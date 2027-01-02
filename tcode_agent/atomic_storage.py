@@ -25,6 +25,30 @@ def file_transaction(path):
 
 
 @contextmanager
+def publish_directory(staged: Path, destination: Path, *, replace=False):
+    """Hold the prior tree until its caller has committed the registration file.
+
+    Caller owns the install lock. Both paths must be on the same filesystem.
+    """
+    backup = staged.with_name("previous")
+    # Windows rename already refuses existing destinations.
+    move = os.rename if sys.platform == "win32" else rename_exclusive
+    if replace:
+        move(destination, backup)
+    try:
+        move(staged, destination)
+        try:
+            yield
+        except BaseException:
+            move(destination, staged)
+            raise
+    except BaseException:
+        if replace:
+            move(backup, destination)
+        raise
+
+
+@contextmanager
 def atomic_output(path, *, binary=False, mode=None):
     """Stream a replacement beside its destination and publish after a successful write."""
     path = Path(path)

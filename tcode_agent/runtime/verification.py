@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from ..providers.base import is_deepseek_v4
+from ..providers.request_options import features
 from ..session.events import SessionEventStore
 from ..sqlite_runtime import SQLITE_CONNECTION_LOCK, connect
 
@@ -75,19 +75,19 @@ def _call_rows(session: Any, payload: dict | None = None) -> list[dict]:
             conn.close()
 
 
-def verification_policy(mode: str, *, model: str = "", deepseek_source_review: bool = False) -> dict:
+def verification_policy(mode: str, *, model: str = "", source_review: bool = False) -> dict:
     policy = dict(VERIFICATION_POLICIES[mode])
-    # DeepSeek V4 counts thinking and the final JSON in the same output cap.
+    # Some adapters count reasoning and the verdict in a shared output cap.
     # Use the existing independent-review allowance unless explicitly capped.
-    deepseek_source_review = deepseek_source_review and mode != 'light'
-    thinking_output = is_deepseek_v4(model) or deepseek_source_review
+    source_review = source_review and mode != 'light'
+    thinking_output = features(model).shared_output_budget or source_review
     if thinking_output:
         policy["max_tokens"] = 65536
     # Only the final multi-source judge uses thinking for reconciliation.
     # Honour an explicit longer operator timeout there without extending
     # the defaults or any worker, retry, or light-mode budget.
     timeout_default = 90
-    if deepseek_source_review:
+    if source_review:
         timeout_default = policy["timeout"]
         policy["timeout"] = 180
         policy["max_tokens"] = 8192
@@ -130,8 +130,8 @@ def effective_verification_settings(settings: dict) -> dict:
     state = "disabled" if not enabled else "enabled" if all(item["enabled"] for item in eligible) else "partial"
     policy = verification_policy(mode)
     if stages["guard"]["enabled"] and mode != "light":
-        limits = verification_policy(mode, deepseek_source_review=True)
-        policy["deepseek_v4_source_review"] = {k: limits[k] for k in ("max_tokens", "timeout")}
+        limits = verification_policy(mode, source_review=True)
+        policy["source_review"] = {k: limits[k] for k in ("max_tokens", "timeout")}
     return {"state": state, "stages": stages, "policy": policy,
             "workflow_condition": "requires_explicit_confirmation",
             "advisory": True, "worker_execution_retries": 0}
@@ -219,10 +219,16 @@ async def tool_usage_session(context):
 
 
 async def verification_chat(provider: Any, *, source: str, session: Any = None,
-                            session_id: str = "", workdir: str = "", mode: str = "", role: str = "", **kwargs):
+                            session_id: str = "", workdir: str = "", mode: str = "", role: str = "",
+                            decision_timeout: float | None = None, **kwargs):
+    if (decision_timeout is not None and not callable(kwargs.get("on_text_delta"))
+            and getattr(provider, "supports_admission_timeout", False) is True):
+        kwargs["admission_timeout"] = decision_timeout
+        decision_timeout = None
     async with VerificationCall(provider, source=source, session=session,
             session_id=session_id, workdir=workdir, mode=mode, role=role) as call:
-        call.response = await provider.chat(**kwargs)
+        async with asyncio.timeout(decision_timeout):
+            call.response = await provider.chat(**kwargs)
         return call.response
 
 

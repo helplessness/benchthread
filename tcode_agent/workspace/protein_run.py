@@ -1,4 +1,4 @@
-"""Protein-domain run workspace backend.
+"""Durable run workspaces. Historical manifests retain the protein_run strategy ID.
 
 Scientific inputs are snapshotted when reasonably small and exposed as
 read-only mounts otherwise.  Generated files live in a task-scoped run
@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from .run_files import read_run_file, write_run_json
 from ..runtime.resource_import import (
     attachment_kind,
     container_path_for_workspace_relative,
@@ -46,7 +47,11 @@ def _jsonable(value: Any, *, depth: int = 0) -> Any:
         return str(value)
     if isinstance(value, dict):
         return {
-            str(key): _jsonable(item, depth=depth + 1)
+            # Already bounded and redacted by _safe_tool_provenance. A second
+            # depth limit from the manifest root used to stringify file handles,
+            # lists and nested objects in the middle of a saved argument.
+            str(key): _jsonable(item, depth=0 if depth == 3 and key == "arguments"
+                                 and "arguments_sha256" in value else depth + 1)
             for key, item in list(value.items())[:200]
         }
     if isinstance(value, (list, tuple, set)):
@@ -55,15 +60,7 @@ def _jsonable(value: Any, *, depth: int = 0) -> Any:
 
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(
-        f".{path.name}.{os.getpid()}.{id(payload)}.tmp"
-    )
-    temporary.write_text(
-        json.dumps(_jsonable(payload), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
+    write_run_json(path.parent, path, _jsonable(payload))
 
 
 def _sha256_file(path: Path) -> str:
@@ -437,6 +434,7 @@ def initialize_run(
     workspace.manifest_path = (root / "manifest.json").as_posix()
     workspace.resource_context = mapped
     workspace.resource_context["_workspace"]["workspace_id"] = workspace.workspace_id
+    workspace.resource_context["_workspace"]["domain"] = workspace.domain
     workspace.input_resources = inputs
     workspace.checkpoint_state = {
         "schema": "tcode.protein-run-checkpoint.v1",
@@ -456,7 +454,8 @@ def _load_json_dict(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        with read_run_file(path.parent, path) as source:
+            payload = json.load(source)
     except (OSError, TypeError, ValueError):
         return {}
     return dict(payload) if isinstance(payload, dict) else {}
@@ -530,6 +529,7 @@ def resume_run(workspace: Any) -> None:
     marker = workspace.resource_context.get("_workspace")
     if isinstance(marker, dict):
         marker["workspace_id"] = workspace.workspace_id
+        marker["domain"] = workspace.domain
         marker["run_root"] = root.as_posix()
         marker["inputs_dir"] = workspace.inputs_dir
         marker["outputs_dir"] = workspace.outputs_dir
@@ -540,9 +540,11 @@ def resume_run(workspace: Any) -> None:
     workspace.checkpoint_state["status"] = "resumed"
     workspace.checkpoint_state["resumed_at"] = _utc_now()
     workspace.checkpoint_state["resume_count"] = workspace.resume_count
-    workspace.provenance = dict(
-        _load_json_dict(root / "manifest.json").get("provenance") or workspace.provenance or {}
-    )
+    saved = _load_json_dict(root / "manifest.json")
+    workspace.provenance = dict(saved.get("provenance") or workspace.provenance or {})
+    summary = saved.get("candidate_registry") or workspace.checkpoint_state.get("candidate_registry")
+    if isinstance(summary, dict):
+        workspace.candidate_registry = dict(summary)
     _protect_input_tree(root / "inputs")
     inspect_run(workspace)
     write_checkpoint(
@@ -568,9 +570,10 @@ def _generated_files(workspace: Any) -> list[dict[str, Any]]:
         ):
             continue
         try:
-            size = int(path.stat().st_size)
-            sha256 = _sha256_file(path)
-        except OSError:
+            with read_run_file(root, path) as handle:
+                size = os.fstat(handle.fileno()).st_size
+                sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
+        except (ValueError, OSError):
             continue
         records.append(
             {
@@ -586,23 +589,17 @@ def _generated_files(workspace: Any) -> list[dict[str, Any]]:
 
 
 def inspect_run(workspace: Any) -> tuple[bool, list[str], list[dict[str, Any]]]:
-    from .protein_candidates import candidate_manifest_summary, sync_candidate_index
+    from ..plugins.host_extensions import run_index
 
     outputs = _generated_files(workspace)
-    candidate_index = sync_candidate_index(
-        workspace.workspace_root,
-        input_resources=list(workspace.input_resources or []),
-    )
-    workspace.candidate_registry = candidate_manifest_summary(
-        workspace.workspace_root,
-        candidate_index,
-    )
+    if index := run_index(workspace):
+        workspace.candidate_registry = index.summarize(workspace, inspect=True)
     changed = [str(item["relative_path"]) for item in outputs]
     return bool(changed), changed, outputs
 
 
 def write_manifest(workspace: Any, *, outputs: Optional[list[dict[str, Any]]] = None) -> None:
-    from .protein_candidates import candidate_manifest_summary
+    from ..plugins.host_extensions import run_index
 
     path = Path(workspace.manifest_path or Path(workspace.workspace_root) / "manifest.json")
     biosafety = {}
@@ -636,13 +633,15 @@ def write_manifest(workspace: Any, *, outputs: Optional[list[dict[str, Any]]] = 
         "contract": {
             key: contract.get(key)
             for key in ("goal", "deliverable", "stop_when", "allowed_tools",
-                        "research_experiment_id", "source_protein_run_id")
+                        "research_experiment_id", "source_protein_run_id",
+                        "research_round_revision", "research_target_revision", "requires_new_review")
             if key in contract
         },
         "biosafety": biosafety,
         "inputs": list(workspace.input_resources or []),
         "outputs": list(outputs or []),
-        "candidate_registry": candidate_manifest_summary(workspace.workspace_root),
+        "candidate_registry": (index.summarize(workspace) if (index := run_index(workspace))
+                               else dict(getattr(workspace, "candidate_registry", {}) or {})),
         "provenance": dict(getattr(workspace, "provenance", {}) or {}),
         "checkpoint": dict(getattr(workspace, "checkpoint_state", {}) or {}),
         "resume_count": max(0, int(getattr(workspace, "resume_count", 0) or 0)),
@@ -810,6 +809,9 @@ def hydrate_persisted_state(workspace: Any) -> None:
     manifest = _load_json_dict(root / "manifest.json")
     if checkpoint:
         workspace.checkpoint_state = checkpoint
+    summary = manifest.get("candidate_registry") or checkpoint.get("candidate_registry")
+    if isinstance(summary, dict):
+        workspace.candidate_registry = dict(summary)
     provenance = manifest.get("provenance") if isinstance(manifest, dict) else None
     if isinstance(provenance, dict) and provenance:
         workspace.provenance = dict(provenance)
@@ -1335,7 +1337,7 @@ def execution_prompt_hint(workspace: Any) -> str:
     if str(getattr(workspace, "strategy", "")) != "protein_run":
         return ""
     lines = [
-        "# Protein Run Workspace",
+        "# Run Workspace",
         f"- Run root: {workspace.execution_workdir}",
         f"- Inputs are read-only: {workspace.inputs_dir}",
         f"- Write generated artifacts under: {workspace.outputs_dir}",
@@ -1343,8 +1345,10 @@ def execution_prompt_hint(workspace: Any) -> str:
         f"- Reproducibility manifest: {workspace.manifest_path}",
         "- Prefer the remapped /workspace/inputs/... paths listed in Session Resources.",
         "- Never overwrite source uploads or files in inputs/.",
-        "- Use protein_candidate to register metrics, compare candidates, and create evidence-gated promotions.",
     ]
+    from ..plugins.host_extensions import run_index
+    if index := run_index(workspace):
+        lines.append(index.HINT)
     if workspace.input_resources:
         lines.append("Available inputs:")
         for item in list(workspace.input_resources)[:16]:

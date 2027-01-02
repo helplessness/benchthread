@@ -152,8 +152,11 @@ class ServerState:
         if workdir:
             cls.sessions[session_id]["workdir"] = str(workdir)
         if model:
+            from ..providers import subscriptions
             normalized_model = str(model).strip()
-            if str(cls.sessions[session_id].get("model") or "").strip() != normalized_model:
+            if (str(cls.sessions[session_id].get("model") or "").strip() != normalized_model
+                    or normalized_model.partition("/")[0] in subscriptions.PROVIDERS and subscriptions.active()
+                    and getattr(cls.providers.get(session_id), "profile", None) != subscriptions.current_profile()):
                 # A task snapshot intentionally freezes runtime configuration.
                 # A user-confirmed model switch must create a fresh snapshot;
                 # otherwise the old snapshot silently wins over the request and
@@ -224,6 +227,12 @@ class ServerState:
         ).strip()
         cached_workdir = str(getattr(cached_agent, "workdir", "") or "").strip()
         cached_model_ref = str(getattr(cached_agent, "_model_ref", "") or "").strip()
+        from ..providers import subscriptions
+        previous = getattr(cls.providers.get(session_id), "profile", None)
+        subscription_changed = (
+            (subscriptions.active() and previous != subscriptions.current_profile())
+            or (not subscriptions.active() and getattr(cls.providers.get(session_id), "provider_id", "") in subscriptions.PROVIDERS)
+        )
         should_recreate_agent = bool(
             cached_agent is not None
             and cached_name
@@ -231,6 +240,7 @@ class ServerState:
                 cached_name != target_agent_name
                 or not _same_resolved_workdir(cached_workdir, execution_workdir)
                 or cached_model_ref != session_model_ref
+                or subscription_changed
             )
         )
         if should_recreate_agent:
@@ -364,7 +374,10 @@ class ServerState:
     def get_turn_task(cls, session_id: str) -> Optional[asyncio.Task]:
         task = cls.turn_tasks.get(session_id)
         if task and task.done():
-            cls.turn_tasks.pop(session_id, None)
+            if session_id in cls.active_chat_request_ids:
+                cls.finish_chat_turn(session_id, task)
+            else:
+                cls.turn_tasks.pop(session_id, None)
             return None
         return task
 
@@ -435,7 +448,9 @@ class ServerState:
         normalized_session_id = str(session_id or "").strip()
         if not normalized_session_id:
             return False
-        current_task = cls.get_turn_task(normalized_session_id)
+        # A cancelled task can reach its done callback before its coroutine
+        # starts. Match the original claim even though the task is now done.
+        current_task = cls.turn_tasks.get(normalized_session_id)
         if current_task is not task:
             return False
 
@@ -454,7 +469,7 @@ class ServerState:
         return True
 
     @classmethod
-    async def cancel_session(cls, session_id: str, *, clear_guidance: bool = False):
+    async def cancel_session(cls, session_id: str, *, clear_guidance: bool = False, preserve_paused: bool = False):
         if session_id in cls.agents:
             agent = cls.agents[session_id]
             if hasattr(agent, "_abort_event"):
@@ -482,7 +497,7 @@ class ServerState:
             cls.guidance_tasks.pop(session_id, None)
             session = await SessionManager.get(session_id)
             if session is not None:
-                await _clear_session_guidance(session)
+                await _clear_session_guidance(session, preserve_paused=preserve_paused)
 
     @classmethod
     async def cleanup_session(cls, session_id: str, cleanup_tmp_dir: bool = True):

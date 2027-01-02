@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import re
+from dataclasses import replace
 from typing import Any, Literal
 
 from pydantic import ConfigDict, Field
@@ -14,6 +15,7 @@ from pydantic import ConfigDict, Field
 from ...agent.agents import BuiltinAgents
 from ...mcp.agent_specific_mcp import AgentSpecificMCPManager
 from ...mcp.manager_auto import MCPManager
+from ...runtime.execution_profile import profile_allows_tool
 from ...runtime.workspace_registry import registry_workspace
 from ...skill.manager import SkillManager
 from ...skill.runtime_binding import skill_allowed_for_agent
@@ -29,12 +31,30 @@ CapabilityKind = Literal["tools", "skills", "mcp", "teams", "workflows"]
 
 _CATALOG_PAGE_MAX_CHARS = 8_000
 
-# Narrow bilingual vocabulary for recurrent capability names, not query rewriting
-# by another model. Phrases in a group describe the same operation.
-_SEARCH_ALIASES = (
-    ("assay conditions", "measurement methodology", "measurement conditions", "实验条件", "测量口径", "检测条件"),
-    ("citation check", "check citations", "citation support", "quoted provenance", "cross-check cited sources", "引文核实", "核对引用", "引文有没有原文依据"),
-)
+
+def _search_vocabulary() -> tuple[dict[str, str], list[list[str]]]:
+    """Search terms affect ranking only, after visibility and permission filtering."""
+    from ...plugins.packaged import contributions
+
+    tags = {
+        "local_fs": "本地 文件 读取 写入 检查",
+        "web": "网页 联网 搜索",
+        "research": "研究",
+        "evidence": "证据 核实",
+        "planning": "计划 待办",
+        "orchestration": "协作 子代理 任务",
+        "memory": "记忆 历史",
+        "environment": "运行环境 缺包 安装依赖 系统包 requirements wheel Python node npm package-lock devcontainer deb",
+    }
+    groups = []
+    for _, vocabulary in contributions("catalog_search"):
+        for tag, words in vocabulary.get("tags", {}).items():
+            tags[tag] = f"{tags.get(tag, tag)} {words}"
+        for group in vocabulary.get("synonyms", ()):
+            terms = [term.strip().lower() for term in group if isinstance(term, str) and term.strip()]
+            if len(terms) > 1:
+                groups.append(terms)
+    return tags, groups
 
 
 class CapabilityCatalogParameters(ParameterSchema):
@@ -161,6 +181,7 @@ class CapabilityCatalogTool(Tool):
         with registry_workspace(workdir):
             items: list[dict[str, Any]] = []
             kinds = list(dict.fromkeys(parsed.kinds))
+            tag_terms, synonyms = _search_vocabulary()
             if "tools" in kinds:
                 getter = extra.get("__tool_discovery_catalog__")
                 current = _current_tool_ids(context)
@@ -169,13 +190,9 @@ class CapabilityCatalogTool(Tool):
                         continue
                     from ..capabilities import get_tool_capability
                     tags = list(get_tool_capability(tool.name).tags)
-                    aliases = {"structure": "蛋白 三维结构 残基 选区 颜色 测距", "local_fs": "本地 文件 读取 写入 检查",
-                               "web": "网页 联网 搜索", "research": "研究 文献", "evidence": "证据 核实",
-                               "planning": "计划 待办", "orchestration": "协作 子代理 任务", "memory": "记忆 历史",
-                               "environment": "运行环境 缺包 安装依赖 系统包 requirements wheel Python node npm package-lock devcontainer deb"}
                     item = {"kind": "tool", "id": tool.name, "name": tool.name,
                             "summary": tool.description, "available": True,
-                            "tags": tags, "search_terms": " ".join(aliases.get(tag, tag) for tag in tags),
+                            "tags": tags, "search_terms": " ".join(tag_terms.get(tag, tag) for tag in tags),
                             "loaded": tool.name in current,
                             "execution_route": "direct",
                             "activate_via": {"tool": self.id, "arguments": {
@@ -207,7 +224,7 @@ class CapabilityCatalogTool(Tool):
                 return [str(item.get(key) or "").lower() for key in ("id", "name", "summary", "search_terms")]
 
             texts = {id(item): " ".join(fields(item)) for item in items}
-            aliases = [group for group in _SEARCH_ALIASES if any(term in needle for term in group)]
+            aliases = [group for group in synonyms if any(term in needle for term in group)]
             weights = {word: math.log1p((len(items) + 1) /
                        (1 + sum(word in text for text in texts.values()))) for word in words}
 
@@ -318,44 +335,44 @@ class CapabilityCatalogTool(Tool):
     async def _mcp(
         self, context: ToolContext, detail: str, include_unavailable: bool
     ) -> list[dict[str, Any]]:
-        if not MCPManager.is_initialized():
+        from ...mcp.site_targets import current_catalog
+
+        site = current_catalog()
+        if not MCPManager.is_initialized() and site is None:
             return []
+        agent = BuiltinAgents.get(context.agent)
+        if agent is None:
+            return []
+        extra = context.extra if isinstance(context.extra, dict) else {}
+        # A delegated invocation can only narrow its registered role.
+        scopes = extra.get("__agent_tool_scopes__") or ()
+        layers = extra.get("__agent_permission_layers__") or ()
+        if scopes or layers:
+            agent = replace(agent, tool_scopes=(*agent.tool_scopes, *scopes),
+                            permission_layers=(*agent.permission_layers, *layers))
+        profile = extra.get("execution_profile")
         status = await MCPManager.get_status()
         tools = await MCPManager.get_tools()
-        agent = BuiltinAgents.get(context.agent)
-        filter_manager = AgentSpecificMCPManager()
-        admitted_tools = []
-        if agent is not None:
-            from ...mcp.agent_integration import MCPTool
-
-            adapters = [
-                MCPTool(
-                    str(value.get("server") or ""),
-                    str(value.get("tool") or ""),
-                    str(value.get("description") or ""),
-                    value.get("inputSchema") or {},
-                    value.get("_meta") or {},
-                )
-                for value in tools.values()
-            ]
-            admitted_tools = filter_manager._filter_tools_by_agent(agent, adapters)
-        admitted_ids = {tool.id for tool in admitted_tools}
+        manager = AgentSpecificMCPManager()
         current = _current_tool_ids(context)
         result: list[dict[str, Any]] = []
-        for tool_id, value in tools.items():
-            if tool_id not in admitted_ids:
+        for adapter in manager.admitted_definitions(agent, tools):
+            tool_id = adapter.id
+            if not profile_allows_tool(profile, tool_id) or _permission_action(context, tool_id) == "deny":
                 continue
-            server = str(value.get("server") or "")
+            server = adapter.server_name
             route = MCPManager.get_server_route_info(server)
-            connected = str(getattr(status.get(server), "status", "")) == "connected"
+            site_tool = site is not None and bool(adapter._metadata.get("siteTurn"))
+            connected = site_tool or getattr(status.get(server), "status", "") == "connected"
             if not connected and not include_unavailable:
                 continue
-            callable_now = connected and bool(route.get("user_callable"))
+            direct = site_tool or bool(route.get("user_callable"))
+            callable_now = connected and direct
             item = {
                 "kind": "mcp_tool",
                 "id": tool_id,
-                "name": str(value.get("tool") or tool_id),
-                "summary": str(value.get("description") or ""),
+                "name": adapter._tool_name,
+                "summary": adapter.description,
                 "source": f"mcp:{server}",
                 "registered": True,
                 "connected": connected,
@@ -363,53 +380,39 @@ class CapabilityCatalogTool(Tool):
                 "callable": callable_now and tool_id in current,
                 "available": connected,
                 "loaded": tool_id in current,
-                "execution_route": "direct" if route.get("user_callable") else "async_submission",
-                "route_mode": route.get("route_mode"),
-                "submit_via": route.get("submit_via"),
+                "execution_route": "direct" if direct else "async_submission",
+                "route_mode": "direct" if site_tool else route.get("route_mode"),
+                "submit_via": None if site_tool else route.get("submit_via"),
                 "call_via": {"tool": tool_id} if callable_now else None,
                 "detail_loader": self._detail_loader("mcp", tool_id),
             }
             if detail == "full":
-                item["parameters"] = _schema_parameters(value.get("inputSchema"))
+                item["parameters"] = _schema_parameters(adapter._input_schema)
             result.append(item)
 
         if include_unavailable:
-            visible_servers = {
-                str(item.get("source") or "").removeprefix("mcp:")
-                for item in result
-            }
-            configured = filter_manager._configured_allowed_tools(context.agent)
-            may_see_all = configured == "all" or (
-                configured is None and not context.agent.lower().startswith("worker_")
-            )
-            allowed = configured if isinstance(configured, list) else []
-            for server, server_status in status.items():
-                if server in visible_servers:
+            # Do not reintroduce a denied tool as an empty server. With no
+            # published method, only an explicit server-wide scope can match.
+            published = {info.get("server") for info in tools.values()}
+            missing = (server for server in status if server not in published)
+            for server, route in manager.unavailable_servers(agent, missing):
+                scope = f"mcp_{server}_*"
+                if not profile_allows_tool(profile, scope) or _permission_action(context, scope) == "deny":
                     continue
-                normalized = filter_manager._normalize_tool_key(server)
-                allowed_server = may_see_all or any(
-                    filter_manager._normalize_tool_key(value) in {normalized, f"{normalized}-mcp"}
-                    or filter_manager._normalize_tool_key(value) in normalized
-                    for value in allowed
-                )
-                if not allowed_server:
-                    continue
-                route = MCPManager.get_server_route_info(server)
-                result.append(
-                    {
-                        "kind": "mcp_server",
-                        "id": server,
-                        "name": server,
-                        "summary": "Configured MCP service without currently visible tools.",
-                        "source": f"mcp:{server}",
-                        "registered": True,
-                        "connected": str(server_status.status) == "connected",
-                        "visible": True,
-                        "callable": False,
-                        "route_mode": route.get("route_mode"),
-                        "submit_via": route.get("submit_via"),
-                    }
-                )
+                result.append({
+                    "kind": "mcp_server",
+                    "id": server,
+                    "name": server,
+                    "summary": "Configured MCP service without currently visible tools.",
+                    "source": f"mcp:{server}",
+                    "registered": True,
+                    "connected": status[server].status == "connected",
+                    "visible": True,
+                    "available": False,
+                    "callable": False,
+                    "route_mode": route.get("route_mode"),
+                    "submit_via": route.get("submit_via"),
+                })
         return result
 
     async def _teams(

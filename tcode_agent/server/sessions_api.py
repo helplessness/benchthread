@@ -3,14 +3,13 @@
 Routes retain their original paths and are registered by app.py.
 """
 
+from .row_sync import compact
 from contextlib import suppress
 from dataclasses import replace
-from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import asyncio
 import hashlib
 import json
-import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -24,8 +23,10 @@ from ..message_context import is_real_user_message
 from ..protocol import SessionUsageSummary as ProtocolSessionUsageSummary
 from ..providers.base import ChatMessage
 from ..providers.factory import clone_provider
+from ..runtime.fast_decisions import primary_options
 from ..runtime import RuntimeArtifactManager, SessionArchiveManager
 from ..runtime.telemetry import redact_telemetry_text
+from ..runtime.verification import VerificationCall
 from ..session.manager import Session, SessionManager
 from ..session.transcript import without_legacy_native_agui_user_echoes
 from ..session.usage import build_session_usage_tree
@@ -36,6 +37,7 @@ from ..session.revision_archive import RevisionArchiveStore
 from ..session.store_sqlite import SessionSQLiteStore
 from ..team.registry import WorkerRegistry
 from . import harness_api
+from .input_limits import composer_text
 from . import workdirs as workdir_utils
 from . import site_history
 from ._shared import (
@@ -48,13 +50,17 @@ from ._shared import (
 from .workspace_scope import (
     _runtime_session_matches_context,
     _session_owner_kwargs,
+    _session_owner_kwargs_from_session,
     _workdir_name_from_path,
     _workspace_context_from_request,
 )
 from .session_presenter import (
     _public_frontend_message_metadata,
     _serialize_frontend_tool_call,
+    latest_composer_reply,
     public_process_note,
+    safe_composer_suggestion,
+    serialize_session_summary,
 )
 from .agent_selection import normalize_primary_agent_name
 from .session_lifecycle import (
@@ -65,7 +71,6 @@ from .session_lifecycle import (
     _schedule_session_delete,
 )
 from ..research.citations import project_knowledge_citations
-from .session_presenter import serialize_session_summary
 from .state import ServerState
 from .workspaces_api import _record_targets_hidden_workspace, _record_targets_workspace
 from ..workspace.manager import AgentWorkspaceError, AgentWorkspaceManager
@@ -79,9 +84,12 @@ _PREDICTION_PROMPT = (
     "只有能推断出具体而自然的下一句时才给出建议，尽量不超过 60 个字。"
     '只返回 {"suggestion":"一句可直接发送的话"}；判断不出时返回 {"suggestion":null}。'
 )
-_COMPOSER_ATTACHMENT = re.compile(
-    r"^(?:#{1,6}[ \t]+(?:File|Artifact):|File:[^\n]*\n[ \t]*Path:|固定结构位点引用[（(])",
-    re.MULTILINE,
+_SIDE_PREDICTION_PROMPT = (
+    "当前输入框是侧边聊天。用户可以在这里追问，也可以明确让你把讨论中的具体问题、纠正或约束转达给主线程。"
+    "如果刚发现需要主线程调整计划的问题，优先预测一句简短的转达请求，例如「把这个问题告诉主线程」。"
+    "尽量在 24 个字以内，讨论中已有具体内容时用指代，不复述背景或添加条件。"
+    "普通讨论应预测具体追问。已经转达过、用户只想私下讨论或要求暂不转达时，不建议重复转达。"
+    "不要代用户扩大权限或承诺执行。"
 )
 _pending_predictions: set[tuple[str, str, str, str]] = set()
 
@@ -103,10 +111,11 @@ def _prediction_context(session: Session, message_id: str) -> list[dict[str, str
         if not recent:
             metadata = message.metadata or {}
             if (message.id != message_id or message.role != "assistant"
-                    or metadata.get("source_runtime_id") != "tcode-native" or not metadata.get("completed_at")):
+                    or metadata.get("source_runtime_id") != "tcode-native" or not metadata.get("completed_at")
+                    or metadata.get("skip_composer_prediction") is True):
                 return []
         if message.role == "user":
-            content = _COMPOSER_ATTACHMENT.split(content, maxsplit=1)[0].strip()
+            content = composer_text(content)
         if content:
             if len(content) > 2000:
                 content = f"{content[:800]}\n…\n{content[-1197:]}"
@@ -133,7 +142,9 @@ async def session_model_calls(
     runtime = ServerState.sessions.get(session_id)
     messages = await asyncio.to_thread(SessionManager.visible_messages, session)
     if runtime and _runtime_session_matches_context(runtime, context, include_workspace=True):
-        messages.extend(getattr(ServerState.agents.get(session_id), "messages", None) or [])
+        pending = getattr(ServerState.agents.get(session_id), "messages", None) or []
+        if _runtime_matches_history(session, pending):
+            messages.extend(pending)
     if site_history.configured() and (not site_history.private(session) or site_history.mixed_messages(messages)):
         raise HTTPException(404, "Session not found")
     if not any(getattr(m, "id", None) == user_message_id and is_real_user_message(m)
@@ -151,7 +162,12 @@ async def composer_prediction(session_id: str, payload: ComposerPredictionReques
         raise HTTPException(404, "Session not found")
 
     from .desktop_inference import auxiliary_context
-    epoch = auxiliary_context(session)
+    from .side_chat_relay import allow_relay_hint, direct_side_parent
+    side_chat = bool((session.metadata or {}).get("side_question"))
+    selection = await direct_side_parent(session) if side_chat else session
+    if selection is None:
+        return {"suggestion": None}
+    epoch = await auxiliary_context(selection)
     if epoch is None:
         return {"suggestion": None}
     runtime = ServerState.sessions.get(session_id)
@@ -174,24 +190,45 @@ async def composer_prediction(session_id: str, payload: ComposerPredictionReques
         provider = clone_provider(source_provider)
         if provider is source_provider:
             return {"suggestion": None}
-        result = await asyncio.wait_for(provider.chat(
-            [
-                ChatMessage("system", _PREDICTION_PROMPT),
-                ChatMessage("user", json.dumps(recent, ensure_ascii=False)),
-            ],
-            tools=None,
-            max_tokens=256,
-        ), timeout=8)
-        if auxiliary_context(session) != epoch:
+        prompt = _PREDICTION_PROMPT
+        delivered = False
+        if side_chat:
+            prompt += _SIDE_PREDICTION_PROMPT
+            receipt = next(((m.metadata or {}).get("side_chat_relay") for m in reversed(session.messages)
+                            if m.id == payload.message_id), None)
+            delivered = isinstance(receipt, dict) and receipt.get("state") in {"sent", "saved"}
+            if delivered:
+                prompt += "这条转达已受理。只预测新的具体追问，无法判断就返回 null。"
+            elif ServerState.get_turn_task(session.parent_id):
+                prompt += "主线程正在运行，可以在当前轮接入。"
+            else:
+                prompt += "主线程空闲，转达将留在对话中，不会启动执行。"
+        # Meter only an actual auxiliary call, in the requesting chat (never
+        # its parent). A null suggestion can still consume model tokens.
+        async with VerificationCall(
+            provider, source="composer_prediction", session=session if session.workdir else None,
+        ) as call:
+            call.response = result = await asyncio.wait_for(provider.chat(
+                [
+                    ChatMessage("system", prompt),
+                    ChatMessage("user", json.dumps(recent, ensure_ascii=False)),
+                ],
+                tools=None,
+                max_tokens=256,
+                **primary_options(provider),
+            ), timeout=8)
+        if (session_id in _SESSION_DELETE_PENDING or selection.id in _SESSION_DELETE_PENDING
+                or ServerState.agents.get(session_id) is not agent or agent.provider is not source_provider
+                or await auxiliary_context(selection) != epoch):
             return {"suggestion": None}
         candidate = json.loads(result.content)
         suggestion = candidate.get("suggestion") if isinstance(candidate, dict) and set(candidate) == {"suggestion"} else None
-        if isinstance(suggestion, str):
-            suggestion = suggestion.strip()
-            if (0 < len(suggestion) <= 160 and suggestion.isprintable()
-                    and not suggestion.startswith(("/", "```"))
-                    and redact_telemetry_text(suggestion) == suggestion):
-                return {"suggestion": suggestion}
+        suggestion = safe_composer_suggestion(suggestion)
+        if suggestion and side_chat:
+            last_user = next(item["content"] for item in reversed(recent) if item["role"] == "user")
+            if not allow_relay_hint(last_user, suggestion, delivered):
+                return {"suggestion": None}
+        return {"suggestion": suggestion}
     except Exception:
         # Timeout, provider failure, or an invalid reply leaves the composer empty.
         pass
@@ -269,6 +306,7 @@ class SessionResearchBindingRequest(BaseModel):
 
 class SessionForkRequest(BaseModel):
     message_id: str = Field(min_length=1, max_length=256)
+    parent_session_id: str = Field(default="", max_length=256)
 
 
 @router.post('/api/sessions/{session_id}/messages/{message_id}/rewind')
@@ -278,43 +316,107 @@ async def rewind_user_message(session_id: str, message_id: str, request: Request
     source = await SessionManager.get(session_id, **owner)
     if source is None or source.parent_id:
         raise HTTPException(404, 'Session not found')
+    saved = await _rewind_history(source, message_id, owner)
+    # A missing model definition must never turn a saved rewind into an error.
+    try:
+        usage = await harness_api.context_usage_for_session(saved, harness_api.harness_projection_for_session(saved))
+    except Exception:
+        usage = None
+    return {'ok': True, 'message_id': message_id,
+            'context_generation': saved.metadata['context_generation'], 'context_usage': usage}
+
+
+async def _rewind_history(source, message_id, owner, *, side_updates=None):
+    """Called only after checking the main session or authenticated direct side chat."""
+    session_id = source.id
     if _is_chat_session_busy(session_id):
         raise HTTPException(409, '请等待当前任务结束后再编辑')
     harness = (source.metadata or {}).get('harness') or {}
     if harness.get('runtime_id', 'tcode-native') != 'tcode-native':
         raise HTTPException(409, '当前外部运行环境不支持改写历史消息')
-    cutoff = next((i for i, m in enumerate(source.messages) if m.id == message_id), -1)
+    history = SessionManager.visible_messages(source)
+    cutoff = next((i for i, m in enumerate(history)
+                   if m.id == message_id and not _is_internal_frontend_message(m)), -1)
     if cutoff < 0:
         raise HTTPException(404, 'Message not found')
-    if source.messages[cutoff].role != 'user':
+    if not is_real_user_message(history[cutoff]) or (side_updates is not None and (
+            history[cutoff].presentation == "outcome_confirmation" or (history[cutoff].metadata or {}).get("guidance"))):
         raise HTTPException(400, '只能编辑用户发送的消息')
-    prefix = list(source.messages[:cutoff])
+    prefix = list(history[:cutoff])
+    revision = source.current_revision
     task = asyncio.current_task()
     if ServerState.claim_chat_turn(session_id, f'edit-{uuid.uuid4()}', task) != 'accepted':
         raise HTTPException(409, '请等待当前任务结束后再编辑')
     try:
-        metadata = deepcopy(source.metadata or {})
-        metadata['edited_out_message_ids'] = list(dict.fromkeys([
-            *metadata.get('edited_out_message_ids', []),
-            *(m.id for m in source.messages[cutoff:]),
-        ]))
-        await SessionManager.update(session_id, messages=prefix, metadata=metadata, **owner)
-        runtime = ServerState.sessions.get(session_id)
-        if runtime is not None:
-            runtime['messages'] = list(prefix)
-        agent = ServerState.agents.get(session_id)
-        if agent is not None:
-            agent.messages = list(prefix)
+        def rewind(live):
+            if live.current_revision != revision:
+                raise HTTPException(409, '会话已更新，请刷新后再编辑')
+            removed = {m.id for m in history[cutoff:]}
+            metadata = dict(live.metadata or {})
+            if side_updates is not None:
+                metadata["side_chat_context"] = side_updates["metadata"]["side_chat_context"]
+                if (metadata.get("delivery_acceptance") or {}).get("message_id") in removed:
+                    metadata.pop("delivery_acceptance", None)
+                live.agent_name = side_updates.get("agent_name", live.agent_name)
+                if not any(is_real_user_message(m) for m in prefix):
+                    live.title = side_updates["title"]
+            metadata['edited_out_message_ids'] = list(dict.fromkeys([
+                *metadata.get('edited_out_message_ids', []), *(m.id for m in history[cutoff:]),
+            ]))
+            for key in ('context_compactions', 'active_turn', 'last_turn'):
+                metadata.pop(key, None)
+            metadata['context_generation'] = int(metadata.get('context_generation') or 0) + 1
+            if 'side_chat_imports' in metadata:
+                metadata['side_chat_imports'] = {
+                    key: record for key, record in (metadata['side_chat_imports'] or {}).items()
+                    if record.get('id') not in removed
+                }
+            live.metadata = metadata
+            live.messages = prefix
+            live.display_messages = []
+            live.compaction_count = live.total_tokens_saved = 0
+            live.last_compacted_at = None
+            return live
+
+        saved = await SessionManager.mutate(session_id, rewind, isolate=True, **owner)
+        if saved is None:
+            raise HTTPException(404, 'Session not found')
     finally:
+        if source.current_revision != revision:
+            _sync_session_context(source)
         ServerState.finish_chat_turn(session_id, task)
-    return {'ok': True, 'message_id': message_id}
+    return saved
+
+
+def _runtime_matches_history(session: Session, messages: list) -> bool:
+    """Ignore a stale agent snapshot after a rewind or a replacement summary."""
+    removed = set((session.metadata or {}).get("edited_out_message_ids") or ())
+    if removed and any(getattr(m, "id", None) in removed for m in messages):
+        return False
+    if not (session.metadata or {}).get("context_generation"):
+        return True
+
+    def summary_id(items):
+        return next((m.id for m in items if getattr(m, "summary", False)), None)
+
+    return summary_id(messages) == summary_id(session.messages)
+
+
+def _sync_session_context(session: Session) -> None:
+    runtime = ServerState.sessions.get(session.id)
+    if runtime is not None:
+        runtime['messages'] = list(session.messages)
+    agent = ServerState.agents.get(session.id)
+    if agent is not None:
+        agent.messages = list(session.messages)
+        agent._existing_session = session
 
 
 @router.post('/api/sessions/{session_id}/compact')
 async def compact_session(session_id: str, request: Request):
     """Manually compact native context, keeping the original canonical archive."""
     from ..providers import create_provider
-    from ..session.compaction import SessionCompaction, CompactionConfig
+    from ..session.compaction import SessionCompaction, CompactionConfig, CompactionConflict
     from ..runtime.workspace_registry import registry_workspace
 
     context = _workspace_context_from_request(request)
@@ -323,48 +425,46 @@ async def compact_session(session_id: str, request: Request):
     if session is None:
         raise HTTPException(404, 'Session not found')
     from .desktop_inference import require_local_model
-    require_local_model(session)
+    await require_local_model(session)
     projection = harness_api.harness_projection_for_session(session)
     if projection.get('runtime_id', 'tcode-native') != 'tcode-native':
         raise HTTPException(409, '当前 Harness 不支持手动压缩')
+    if (session.metadata or {}).get('scheduled_task_session'):
+        raise HTTPException(409, '定时任务的每轮检查使用独立上下文')
     if _is_chat_session_busy(session_id):
         raise HTTPException(409, '请等待当前任务完成后压缩')
     task = asyncio.current_task()
     if ServerState.claim_chat_turn(session_id, f'compact-{uuid.uuid4()}', task) != 'accepted':
         raise HTTPException(409, '当前会话正在运行或压缩')
     provider = None
+    initial_count = session.compaction_count
     try:
-        if len(session.messages) < 2:
-            return {'status': 'skipped', 'original_tokens': 0, 'compressed_tokens': 0, 'tokens_saved': 0}
-        # Summarize a copy: provider failure must not mutate the live session
-        # or cached Agent. Persistence still uses the normal session store.
-        working = replace(session, messages=deepcopy(session.messages), metadata=deepcopy(session.metadata))
+        config = CompactionConfig.from_env()
         with registry_workspace(session.workdir):
             provider = create_provider(workdir=session.workdir, model_ref=projection.get('model_id') or session.metadata.get('model') or None)
-            result = await SessionCompaction.process(working, provider, auto=False, config=CompactionConfig.from_env(), raise_on_provider_error=True)
-        if result.status == 'success' and result.tokens_saved <= 0:
-            result.status = 'skipped'
-        if result.status == 'success':
-            # Archive the original audit chain before replacing hot context.
-            SessionEventStore.compact(session_id, snapshot=SessionManager._serialize_session(session),
-                owner={'tenant_id': session.tenant_id, 'user_id': session.user_id, 'workspace_id': session.workspace_id})
-            await SessionManager.update(session_id, **owner, messages=working.messages,
-                compaction_count=session.compaction_count + 1,
-                last_compacted_at=datetime.now(timezone.utc).timestamp(),
-                total_tokens_saved=session.total_tokens_saved + max(0, result.tokens_saved))
-            agent = ServerState.agents.get(session_id)
-            if agent is not None:
-                agent.messages = list(working.messages)
-            runtime = ServerState.sessions.get(session_id)
-            if runtime is not None:
-                runtime['messages'] = list(working.messages)
+            limit = config.context_limit(provider)
+            result = await SessionCompaction.compact(session, provider, limit=limit, config=config)
+        if result.status == 'failed':
+            if result.reason == 'summary_length':
+                raise HTTPException(502, '模型摘要达到输出上限，自动重试一次后仍不完整。原对话已保留。')
+            if result.reason == 'summary_budget':
+                raise HTTPException(409, '模型窗口不足以生成摘要。请切换到上下文窗口更大的模型，原对话已保留。')
+            raise HTTPException(502, '模型没有返回完整摘要。原对话未改动，请稍后重试。')
         return {'status': result.status, 'original_tokens': result.original_tokens,
-                'compressed_tokens': result.compressed_tokens, 'tokens_saved': result.tokens_saved}
+                'compressed_tokens': result.compressed_tokens, 'tokens_saved': result.tokens_saved,
+                'reason': result.reason, 'receipt': result.receipt,
+                'context_generation': session.metadata.get('context_generation', 0),
+                'context_usage': config.usage(session.messages, limit)}
+    except CompactionConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(502, '上下文压缩失败，请检查模型连接或会话存储后重试；原始历史归档不会被删除') from exc
     finally:
+        # A cancelled request can still have completed its shielded disk write.
+        if session.compaction_count != initial_count:
+            _sync_session_context(session)
         ServerState.finish_chat_turn(session_id, task)
         if provider is not None:
             close = getattr(provider, 'close', None)
@@ -451,6 +551,8 @@ class ForkFileRequest(BaseModel):
 
 
 class UndoFileRequest(BaseModel):
+    review: bool = False
+    turn_user: str | None = Field(default=None, min_length=1, max_length=256)
     receipt: int | None = Field(default=None, gt=0)
     confirmation: str | None = Field(default=None, min_length=64, max_length=64)
 
@@ -466,7 +568,7 @@ async def session_direct_changes(session_id: str, payload: UndoFileRequest, requ
     try:
         return await asyncio.to_thread(direct_changes, (context.tenant_id, context.user_id, context.workspace_id, session_id),
                                        session.workdir, receipt=payload.receipt, confirmation=payload.confirmation,
-                                       desktop_scope=context)
+                                       desktop_scope=context, turn_user=payload.turn_user, review=payload.review)
     except (ValueError, OSError) as exc:
         raise HTTPException(409, str(exc) if isinstance(exc, ValueError) else "文件无法安全访问") from exc
 
@@ -595,7 +697,8 @@ def _sessions_with_runtime_usage_overlay(
                 status=str((runtime or {}).get("status") or persisted.status or "active"),
                 workdir=str((runtime or {}).get("workdir") or persisted.workdir or ""),
                 last_active_at=now_ts if ServerState.is_running(session_id) else persisted.last_active_at,
-                messages=runtime_messages or list(getattr(persisted, "messages", []) or []),
+                messages=(runtime_messages if runtime_messages and _runtime_matches_history(persisted, runtime_messages)
+                          else list(persisted.messages)),
             )
             continue
 
@@ -646,12 +749,17 @@ async def get_session_usage_summary(
         include_archived=bool(include_archived),
     )
     summary = build_session_usage_tree(sessions)
+    from ..providers import subscriptions
     payload = {
         "tenant_id": workspace_context.tenant_id,
         "user_id": workspace_context.user_id,
         "workspace_id": filter_workspace or "",
         **summary,
     }
+    if source := subscriptions.selected():
+        # Never expose the host's account-wide ledger to workspace users.
+        payload["go_subscription_only"] = source == subscriptions.GO
+        payload["subscription_source"] = subscriptions.provider_id(source)
     return ProtocolSessionUsageSummary.model_validate(payload).model_dump(
         mode="json",
         exclude_unset=True,
@@ -821,12 +929,22 @@ async def list_sessions(
         "workspace_id": filter_workspace or "",
         "sessions": _serialize_session_page(sorted(root_by_id.values(), key=_sort_key))
     }
+    if include_archive_counts and not archived and not configured():
+        from ..research.config import load_research_settings
+        from ..research.finding_feedback import pending_requests
+        settings = load_research_settings()
+        if settings.knowledge_links_active:
+            result.update(await asyncio.to_thread(
+                pending_requests, list(root_by_id.values()), settings, dict(ServerState.active_chat_request_ids)))
     if include_archive_counts:
         archive_counts: dict[str, int] = {}
         for session in root_sessions:
             if session.workspace_id and SessionManager.is_archived_session(session):
                 archive_counts[session.workspace_id] = archive_counts.get(session.workspace_id, 0) + 1
         result["archived_workspace_counts"] = archive_counts
+    if not site_history.configured():
+        return await compact(request, result, "sessions", (workspace_context.tenant_id, workspace_context.user_id,
+                       filter_workspace, bool(archived), include_archive_counts), list_sessions)
     return result
 
 
@@ -841,27 +959,51 @@ async def fork_session(
     workspace_context = _workspace_context_from_request(request)
     session_owner = _session_owner_kwargs(workspace_context)
     source = await SessionManager.get(session_id, **session_owner)
-    if source is None or source.parent_id:
+    if source is None:
         raise HTTPException(404, "Session not found")
+    parent = None
+    if source.parent_id or (source.metadata or {}).get("side_question") or payload.parent_session_id:
+        from .side_chat_relay import direct_side_parent
+
+        parent = await direct_side_parent(source)
+        if not parent or parent.id != payload.parent_session_id:
+            raise HTTPException(404, "Side chat not found")
     if _is_chat_session_busy(session_id):
         raise HTTPException(409, "Cannot fork a running session")
 
+    history = SessionManager.visible_messages(source)
+    if parent:
+        # A side fork is a new chat, not an injection or a clone of the
+        # private run. Never carry over the parent's hidden context snapshot.
+        removed = set((source.metadata or {}).get("edited_out_message_ids") or ())
+        history = [
+            item for item in history
+            if item.id not in removed and item.role != "system"
+            and not (item.metadata or {}).get("side_chat_context")
+            and not (item.metadata or {}).get("superseded_by_guidance")
+            and item.presentation != "async_hidden_prompt"
+            and not _is_internal_frontend_message(item)
+        ]
     cutoff = next(
         (
             index
-            for index, message in enumerate(source.messages)
-            if str(getattr(message, "id", "") or "") == payload.message_id
+            for index, message in enumerate(history)
+            if str(getattr(message, "id", "") or "") == payload.message_id and not _is_internal_frontend_message(message)
         ),
         -1,
     )
     if cutoff < 0:
         raise HTTPException(404, "Message not found")
-    if str(getattr(source.messages[cutoff], "role", "") or "") != "assistant":
+    if str(getattr(history[cutoff], "role", "") or "") != "assistant":
         raise HTTPException(400, "A chat can only be forked from an assistant response")
+    if parent and (history[cutoff].presentation in {
+            "commentary", "workflow_narration", "outcome_confirmation", "model_output", "async_completion",
+    } or not (str(history[cutoff].content or "").strip() or history[cutoff].content_blocks)):
+        raise HTTPException(400, "请从侧聊的最终回答创建分支")
 
     cloned_messages = []
     message_ids: dict[str, str] = {}
-    for message in source.messages[: cutoff + 1]:
+    for message in history[: cutoff + 1]:
         data = SessionManager._message_to_dict(message)
         original_id = str(data.get("id") or "")
         cloned_id = str(uuid.uuid4())
@@ -869,6 +1011,13 @@ async def fork_session(
             message_ids[original_id] = cloned_id
         data["id"] = cloned_id
         metadata = dict(data.get("metadata") or {})
+        if parent:
+            for key in ("side_chat_relay", "native_chat_request_id", "side_chat_context"):
+                metadata.pop(key, None)
+            # Files remain in the source run. New messages in the branch do
+            # not inherit that scope or the original delivery contract.
+            metadata["side_origin_id"] = source.id
+            data["verification"] = {}
         if original_id:
             metadata["forked_from_message_id"] = original_id
         data["metadata"] = metadata
@@ -878,14 +1027,24 @@ async def fork_session(
         parent_id = str(getattr(message, "parent_id", "") or "")
         if parent_id in message_ids:
             message.parent_id = message_ids[parent_id]
+        elif parent and parent_id:
+            message.parent_id = None
 
-    metadata = dict(getattr(source, "metadata", {}) or {})
+    metadata = {} if parent else dict(getattr(source, "metadata", {}) or {})
+    if parent:
+        metadata.update(forked_from_side_session_id=source.id, forked_from_side_parent_id=parent.id)
     for key in (
         "archived_at",
         "archived_by_user",
         "archive_cause",
         "archive_locked",
         "async_completion_events",
+        "context_compactions",
+        "context_generation",
+        "active_turn",
+        "last_turn",
+        "edited_out_message_ids",
+        "side_chat_imports",
         "goal_mode",
         "goal_notebooks",
         "past_goal_messages",
@@ -894,14 +1053,15 @@ async def fork_session(
     ):
         metadata.pop(key, None)
     new_session_id = str(uuid.uuid4())
-    source_workspace = dict((source.metadata or {}).get("agent_workspace") or {})
+    project = parent or source
+    source_workspace = {} if parent else dict((source.metadata or {}).get("agent_workspace") or {})
     source_execution_workdir = str(
         source_workspace.get("execution_workdir") or ""
     ).strip()
     control_workdir = (
         source_execution_workdir
         if source_execution_workdir and Path(source_execution_workdir).is_dir()
-        else str(source.workdir or ServerState.get_workdir())
+        else str(project.workdir or ServerState.get_workdir())
     )
     strategy = (
         "git_worktree"
@@ -944,7 +1104,7 @@ async def fork_session(
             session_id=new_session_id,
             title=title[:240],
             agent_name=source.agent_name,
-            workdir=source.workdir,
+            workdir=project.workdir,
             tenant_id=source.tenant_id,
             user_id=source.user_id,
             workspace_id=source.workspace_id,
@@ -967,7 +1127,7 @@ async def fork_session(
         AgentWorkspaceManager.cleanup(workspace, force=True)
         raise HTTPException(500, f"Failed to persist forked session: {exc}") from exc
 
-    source_runtime = ServerState.sessions.get(session_id, {})
+    source_runtime = ServerState.sessions.get(project.id, {})
     runtime = ServerState.get_or_create_session(
         created.id,
         agent_name=created.agent_name,
@@ -976,6 +1136,7 @@ async def fork_session(
         workdir=str(created.workdir or ServerState.get_workdir()),
     )
     runtime["messages"] = list(cloned_messages)
+    runtime.update(_session_owner_kwargs_from_session(created))
     runtime["control_workdir"] = control_workdir
     runtime["agent_workspace_id"] = workspace.workspace_id
     runtime["agent_execution_workdir"] = workspace.execution_workdir
@@ -990,6 +1151,8 @@ async def list_async_completions(
     request: Request,
     session_id: str = Query(""),
     unread_only: bool = Query(False),
+    include_research: bool = False,
+    research_workspace: str = "",
 ):
     from ..runtime.async_completion import list_completion_events
 
@@ -999,7 +1162,25 @@ async def list_async_completions(
         unread_only=bool(unread_only),
         **_session_owner_kwargs(workspace_context),
     )
+    extra = {}
+    phone = getattr(getattr(request.state, "desktop_gate", None), "phone", None)
+    if phone and phone.change and (phone.user.user_id, phone.user.tenant_id) == (
+            workspace_context.user_id, workspace_context.tenant_id):
+        extra["phone_change"] = phone.change
+    if include_research:
+        from ..research.config import load_research_settings
+        if load_research_settings().enabled:
+            from . import research_access
+            try:
+                control = research_access.account(request)
+                extra["research"] = await asyncio.to_thread(
+                    research_access.notice_hint, control, research_workspace or workspace_context.workspace_id
+                )
+            except Exception:
+                # Failure of optional preferences must not suppress task receipts.
+                extra["research"] = None
     return {
+        **extra,
         "events": events,
         "unread_count": sum(
             1 for event in events if not str(event.get("read_at") or "").strip()
@@ -1609,27 +1790,11 @@ async def get_session(session_id: str, request: Request):
 
     persisted_messages = list(getattr(session, "messages", []) or [])
 
-    # Smart message selection:
-    # 1. If session is actively running, prefer runtime (it may have uncommitted new messages)
-    # 2. If runtime is empty/shorter, always use persisted (never regress message history)
-    # 3. If runtime is longer/equal and has content, use runtime
-    # 4. Fall back to persisted if available
-    if not runtime_messages:
-        # No runtime messages, always use persisted
-        response_messages = persisted_messages
-    elif ServerState.is_running(session_id):
-        # Session actively running: runtime has uncommitted progress, use it
-        response_messages = runtime_messages
-    elif len(runtime_messages) >= len(persisted_messages):
-        # Runtime is longer or equal, use it
-        response_messages = runtime_messages
-    else:
-        # Runtime is shorter (e.g., after agent restart), use persisted
-        # This prevents message loss on page refresh
-        response_messages = persisted_messages
-
-    # Keep runtime field overrides aligned with the selected message source.
-    use_runtime_messages = response_messages is runtime_messages
+    # A stream may be ahead of persistence, but a longer discarded branch is stale.
+    use_runtime_messages = bool(runtime_messages) and (
+        ServerState.is_running(session_id) or len(runtime_messages) >= len(persisted_messages)
+    ) and _runtime_matches_history(session, runtime_messages)
+    response_messages = runtime_messages if use_runtime_messages else persisted_messages
     response_messages = without_legacy_native_agui_user_echoes(
         response_messages,
         session_metadata=getattr(session, "metadata", {}),
@@ -1665,8 +1830,12 @@ async def get_session(session_id: str, request: Request):
     past_receipts = {"msg-async-continuation-" + event["identifier"]
                      for event in matching_events(session, past_runs, past_jobs)}
 
+    latest_reply = latest_composer_reply(response_messages)
+
     def message_metadata(message):
-        metadata = _public_frontend_message_metadata(message, session_metadata=session.metadata) or {}
+        metadata = _public_frontend_message_metadata(
+            message, session_metadata=session.metadata, include_hint=message is latest_reply,
+        ) or {}
         if message.role == "assistant" and message.id in stage_message_ids:
             return {**metadata, "goal_stage_result": True}
         if (message.role == "assistant" and message.id in goal_completions
@@ -1703,6 +1872,8 @@ async def get_session(session_id: str, request: Request):
     )
     archived_at = SessionManager.archived_at(session)
     response_metadata = dict(getattr(session, "metadata", {}) or {})
+    response_metadata.pop("context_usage", None)
+    response_metadata.pop("edited_out_message_ids", None)
     if (site_history.configured() and getattr(getattr(request, "state", None), "site_principal", None)
             and session and site_history.private(session)):
         from . import site_turns
@@ -1722,12 +1893,13 @@ async def get_session(session_id: str, request: Request):
         response_metadata["harness"] = harness_api.harness_projection_for_session(
             session
         )
+        response_metadata["context_usage"] = await harness_api.context_usage_for_session(session, response_metadata["harness"])
     except Exception:
         # Session history remains readable if the auxiliary handoff projection
         # is temporarily unavailable.
         pass
 
-    return {
+    result = {
         "session_id": session.id,
         "parent_id": session.parent_id,
         "title": site_history.display_title(session),
@@ -1801,3 +1973,8 @@ async def get_session(session_id: str, request: Request):
             )
         ],
     }
+    if not site_history.configured():
+        result["current_revision"] = session.current_revision
+        return await compact(request, result, "messages", (session.tenant_id, session.user_id,
+                              session.workspace_id, session.id), get_session)
+    return result

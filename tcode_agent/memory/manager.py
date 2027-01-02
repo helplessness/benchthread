@@ -10,22 +10,23 @@ This version supports both:
 import json
 import os
 import uuid
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 from ..atomic_storage import atomic_write_json, file_transaction
 
 from .filters import apply_memory_filters
-from .budget import enforce_memory_budget
+from .budget import compact_once, delete_record, enforce_memory_budget, load_bounded, publish_records
+from .retention import collect, publication_guard
 from .indexing import (
     ensure_vector_index,
-    hydrate_embeddings,
     persistent_memory_record,
-    rank_with_vector_index,
-    records_contain_embeddings,
+    store_version,
 )
-from .levels import build_l0_summary, build_l1_overview, build_l2_detail, choose_memory_level
+from .levels import build_l0_summary, build_l1_overview, build_l2_detail, project_level
+from .recall import index_text_getter, select
+from .usage import prune
 from .retriever import build_search_text
 from . import lineage
 from .schema import STRUCTURED_MEMORY_KEYS, normalize_structured_fields
@@ -53,6 +54,10 @@ class MemoryEntry:
     l1_overview: str = ""
     l2_detail: str = ""
     revision_ref: str = ""
+    idempotency_digests: list[str] = field(default_factory=list)
+
+    expires_at: str = ""
+    previous_revision: str = ""
 
     def __post_init__(self):
         if self.constraints is None:
@@ -63,22 +68,9 @@ class MemoryEntry:
             self.embedding = []
 
 
-
-
-def cosine_similarity_local(left: list[float], right: list[float]) -> float:
-    import math
-    if not left or not right:
-        return 0.0
-    size = min(len(left), len(right))
-    dot = sum(float(left[i]) * float(right[i]) for i in range(size))
-    na = math.sqrt(sum(v * v for v in left))
-    nb = math.sqrt(sum(v * v for v in right))
-    return dot / (na * nb) if na * nb else 0.0
-
-
 def _memory_max_entries() -> int:
     try:
-        return max(100, int(os.environ.get("TCODE_MEMORY_MAX_ENTRIES", "1000") or "1000"))
+        return max(2, min(100_000, int(os.environ.get("TCODE_MEMORY_MAX_ENTRIES", "1000") or "1000")))
     except Exception:
         return 1000
 
@@ -116,26 +108,14 @@ class MemoryManager:
     def _locked_save(cls, memories: list[MemoryEntry], workdir: Optional[str]):
         cls._ensure_store(workdir)
         path = cls._memory_path(workdir)
-        with file_transaction(path):
+        with file_transaction(path), publication_guard(workdir):
             lineage.visible(memories, path, workdir, strict=True)
+            memories = cls._compact_to_limit(memories, workdir)
             memories = enforce_memory_budget(memories, path)
             data = [persistent_memory_record(m) for m in memories]
             atomic_write_json(path, data)
-        return memories
-
-    @classmethod
-    def _maybe_repair_index(cls, memories: list[MemoryEntry], workdir: Optional[str]):
-        try:
-            return ensure_vector_index(
-                memories,
-                base_path=cls._vector_base_path(workdir),
-                workdir=workdir,
-                id_getter=lambda item: item.id,
-                text_getter=lambda item: item.search_text or item.content,
-            )
-        finally:
-            for item in memories:
-                item.embedding = []
+            prune(path, memories)
+            return memories, store_version(path)
 
     @classmethod
     def _deserialize(cls, raw: list) -> list[MemoryEntry]:
@@ -163,6 +143,9 @@ class MemoryManager:
                         l0_summary=str(item.get("l0_summary", "")),
                         l1_overview=str(item.get("l1_overview", "")),
                         revision_ref=str(item.get("revision_ref") or ""),
+                        expires_at=str(item.get("expires_at") or ""),
+                        previous_revision=str(item.get("previous_revision") or ""),
+                        idempotency_digests=list(item.get("idempotency_digests") or []),
                         l2_detail=str(item.get("l2_detail", "")),
                     )
                 )
@@ -175,36 +158,25 @@ class MemoryManager:
         cls._ensure_store(workdir)
         path = cls._memory_path(workdir)
         with file_transaction(path):
-            raw = json.loads(Path(path).read_text(encoding="utf-8"))
-            if not isinstance(raw, list):
-                raise ValueError("Memory store is damaged; refusing to overwrite existing data")
-            parsed = cls._deserialize(raw)
-            if len(parsed) != len(raw):
-                raise ValueError("Invalid memory record; refusing to overwrite existing data")
-            valid = lineage.visible(parsed, path, workdir)
-            original = [persistent_memory_record(item) for item in parsed]
-            final = valid if len(valid) < len(parsed) else enforce_memory_budget(parsed, path)
-            bounded = [persistent_memory_record(item) for item in final]
-            if len(valid) != len(parsed):
-                pass  # keep quarantined rows in the original file
-            elif bounded != original:
-                atomic_write_json(path, bounded)
-            elif records_contain_embeddings(raw):
-                atomic_write_json(path, [persistent_memory_record(item) for item in raw])
-        cls._maybe_repair_index(final, workdir)
+            final = load_bounded(cls, path, workdir, "global", lambda rows: cls._compact_to_limit(rows, workdir))
+            version = store_version(path)
+        cls._rebuild_vector_index(final, workdir, expected_version=version)
         return final
 
     @classmethod
-    def save(cls, memories: list[MemoryEntry], workdir: Optional[str] = None):
-        # Compact if over limit (auto-merge similar entries, no data loss)
+    def _compact_to_limit(cls, memories, workdir):
         if _memory_auto_compact_enabled():
             while len(memories) > _memory_max_entries():
                 compacted = cls._maybe_compact(memories, workdir)
                 if len(compacted) >= len(memories):
                     break
                 memories = compacted
-        memories = cls._locked_save(memories, workdir)
-        cls._rebuild_vector_index(memories, workdir)
+        return memories
+
+    @classmethod
+    def save(cls, memories: list[MemoryEntry], workdir: Optional[str] = None):
+        memories, version = cls._locked_save(memories, workdir)
+        cls._rebuild_vector_index(memories, workdir, expected_version=version)
 
     @classmethod
     def _maybe_compact(
@@ -216,96 +188,79 @@ class MemoryManager:
         if len(memories) <= max_entries:
             return memories
 
-        hydrate_embeddings(
-            memories,
-            workdir=workdir,
-            text_getter=lambda item: item.search_text or item.content,
-        )
+        return compact_once(memories, cls._memory_path(workdir), workdir, cls._merge_pair)
 
-        # Always retain a deterministic fallback pair so the configured cap is
-        # enforced even when all vectors are orthogonal or unavailable.
-        best_sim = float("-inf")
-        best_pair: tuple[int, int] = (0, 1)
-        for i in range(len(memories)):
-            if not memories[i].embedding:
-                continue
-            for j in range(i + 1, len(memories)):
-                if not memories[j].embedding:
-                    continue
-                sim = cosine_similarity_local(
-                    memories[i].embedding,
-                    memories[j].embedding,
-                )
-                if sim > best_sim:
-                    best_sim = sim
-                    best_pair = (i, j)
-
-        # Merge the pair
-        a, b = best_pair[0], best_pair[1]
-        merged_content = (
-            f"{memories[a].content}\n"
-            f"[merged from {memories[a].id[:8]} + {memories[b].id[:8]}] "
-            f"{memories[b].content}"
+    @classmethod
+    def _merge_pair(cls, left: MemoryEntry, right: MemoryEntry, *, workdir: str) -> MemoryEntry:
+        merged_content = left.content if left.content == right.content else (
+            f"{left.content}\n"
+            f"[merged from {left.id[:8]} + {right.id[:8]}] "
+            f"{right.content}"
         )
-        merged_tags = list(set(memories[a].tags + memories[b].tags))
+        merged_tags = list(dict.fromkeys(left.tags + right.tags))
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        search_text = build_search_text(
-            content=merged_content,
-            tags=merged_tags,
-            fields={
-                "task_type": memories[a].task_type or memories[b].task_type,
-                "goal": memories[a].goal or memories[b].goal,
-                "source": f"{memories[a].source},{memories[b].source}",
-            },
-        )
         merged = MemoryEntry(
             id=str(uuid.uuid4()),
             content=merged_content,
             tags=merged_tags,
-            created_at=memories[a].created_at,
+            created_at=left.created_at,
             updated_at=now,
-            source=f"{memories[a].source},{memories[b].source}",
-            task_type=memories[a].task_type or memories[b].task_type,
-            goal=memories[a].goal or memories[b].goal,
-            constraints=list(dict.fromkeys(memories[a].constraints + memories[b].constraints)),
-            decision="\n".join(dict.fromkeys(filter(None, [memories[a].decision, memories[b].decision]))),
-            outcome="\n".join(dict.fromkeys(filter(None, [memories[a].outcome, memories[b].outcome]))),
-            confidence=min(memories[a].confidence, memories[b].confidence),
-            toolchain=list(dict.fromkeys(memories[a].toolchain + memories[b].toolchain)),
-            failure_reason="\n".join(dict.fromkeys(filter(None, [memories[a].failure_reason, memories[b].failure_reason]))),
+            source=f"{left.source},{right.source}",
+            task_type=left.task_type or right.task_type,
+            goal=left.goal or right.goal,
+            constraints=list(dict.fromkeys(left.constraints + right.constraints)),
+            decision="\n".join(dict.fromkeys(filter(None, [left.decision, right.decision]))),
+            outcome="\n".join(dict.fromkeys(filter(None, [left.outcome, right.outcome]))),
+            confidence=min(left.confidence, right.confidence),
+            toolchain=list(dict.fromkeys(left.toolchain + right.toolchain)),
+            failure_reason="\n".join(dict.fromkeys(filter(None, [left.failure_reason, right.failure_reason]))),
             embedding=[],
-            search_text=search_text,
+            idempotency_digests=list(dict.fromkeys(lineage.idempotency_keys(left) + lineage.idempotency_keys(right))),
             l0_summary=build_l0_summary(
-                task_type=memories[a].task_type or memories[b].task_type,
-                goal=memories[a].goal or memories[b].goal,
+                task_type=left.task_type or right.task_type,
+                goal=left.goal or right.goal,
                 outcome=merged_content[:200],
-                confidence=min(memories[a].confidence, memories[b].confidence),
+                confidence=min(left.confidence, right.confidence),
                 failure_reason="",
             ),
-            l1_overview="\n".join(filter(None, [memories[a].l1_overview, memories[b].l1_overview])),
             l2_detail=merged_content,
         )
-        merged.search_text = build_search_text(content=merged.content, tags=merged.tags, fields=asdict(merged))
+        merged.search_text = build_search_text(content=merged.content, tags=merged.tags, fields={key: getattr(merged, key) for key in STRUCTURED_MEMORY_KEYS})
         merged.l1_overview = build_l1_overview(
             constraints=merged.constraints, decision=merged.decision,
             toolchain=merged.toolchain, tags=merged.tags, source=merged.source,
         )
 
-        # Replace the pair with merged entry
-        result = [m for i, m in enumerate(memories) if i not in best_pair]
-        result.append(lineage.merge(merged, memories[a], memories[b], workdir))
-        return result
+        return lineage.merge(merged, left, right, workdir)
 
     @classmethod
     def _compact_now(cls, workdir: Optional[str] = None) -> int:
-        """Force a compaction cycle. Returns how many entries were merged."""
-        memories = cls.load(workdir)
-        before = len(memories)
-        compacted = cls._maybe_compact(memories, workdir)
-        if len(compacted) < before:
-            compacted = cls._locked_save(compacted, workdir)
-            cls._rebuild_vector_index(compacted, workdir)
-        return before - len(compacted)
+        """Force one compaction without a read/modify/write race."""
+        def compact(items):
+            compacted = cls._maybe_compact(items, workdir)
+            return compacted, len(items) - len(compacted)
+
+        return cls.maintain(workdir, compact)
+
+    @classmethod
+    def maintain(cls, workdir, transform):
+        """Hold one data lock for manual merge/archive, including validation and publication."""
+        path = Path(cls._memory_path(workdir))
+        with file_transaction(path), publication_guard(workdir):
+            raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+            parsed = cls._deserialize(raw)
+            if not isinstance(raw, list) or len(parsed) != len(raw):
+                raise ValueError("Invalid memory store, refusing maintenance")
+            active, quarantined = lineage.partition(parsed, path, workdir)
+            updated, report = transform(active)
+            if updated == active:
+                return report
+            lineage.visible(updated, path, workdir, strict=True)
+            updated = enforce_memory_budget(updated, path)
+            publish_records(path, updated, parsed, raw, quarantined)
+            version = store_version(path)
+        cls._rebuild_vector_index(updated, workdir, expected_version=version)
+        return report
 
     @classmethod
     def _rebuild_vector_index(
@@ -314,6 +269,7 @@ class MemoryManager:
         workdir: Optional[str] = None,
         *,
         force: bool = False,
+        expected_version: tuple[int, int, int, int] | None = None,
     ):
         try:
             return ensure_vector_index(
@@ -321,8 +277,8 @@ class MemoryManager:
                 base_path=cls._vector_base_path(workdir),
                 workdir=workdir,
                 id_getter=lambda item: item.id,
-                text_getter=lambda item: item.search_text or item.content,
-                force=force,
+                text_getter=index_text_getter(workdir),
+                force=force, expected_version=expected_version,
             )
         finally:
             for item in memories:
@@ -338,6 +294,19 @@ class MemoryManager:
         structured: Optional[dict] = None,
         *, _transfer=None,
     ) -> MemoryEntry:
+        entry, _ = cls._publish(content, tags, workdir, source, structured, _transfer=_transfer)
+        return entry
+
+    @classmethod
+    def _publish(
+        cls,
+        content: str,
+        tags: Optional[list[str]] = None,
+        workdir: Optional[str] = None,
+        source: str = "agent",
+        structured: Optional[dict] = None,
+        *, _transfer=None, _idempotency_digest="", _edit=None, expires_at="", _explicit=False,
+    ) -> tuple[MemoryEntry, bool]:
         text = (content or "").strip()
         if not text:
             raise ValueError("Memory content cannot be empty")
@@ -353,6 +322,8 @@ class MemoryManager:
             created_at=now,
             updated_at=now,
             source=source,
+            idempotency_digests=[_idempotency_digest] if _idempotency_digest else [],
+            expires_at=lineage.normalize_expiry(expires_at),
             task_type=normalized["task_type"],
             goal=normalized["goal"],
             constraints=normalized["constraints"],
@@ -380,9 +351,14 @@ class MemoryManager:
             l2_detail=build_l2_detail(content=text, outcome=normalized["outcome"] or text),
         )
 
-        cls._ensure_store(workdir)
         path = cls._memory_path(workdir)
-        with file_transaction(path):
+        if _edit is None:
+            cls._ensure_store(workdir)
+        elif not Path(path).is_file():
+            raise ValueError("memory_revision_changed")
+        with file_transaction(path), publication_guard(workdir):
+            if _edit is not None and not Path(path).is_file():
+                raise ValueError("memory_revision_changed")
             with open(path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
             if not isinstance(raw, list):
@@ -391,24 +367,34 @@ class MemoryManager:
             parsed = cls._deserialize(records)
             if len(parsed) != len(records):
                 raise ValueError("Invalid memory record")
-            memories = lineage.visible(parsed, path, workdir)
-            isolated = [x for x in parsed if x not in memories] if len(parsed) != len(memories) else []
+            memories, isolated = lineage.partition(parsed, path, workdir)
+            if _explicit:
+                from .conventions import convention, matches, plain_entry
+                rule = convention(text)
+                candidates = [item for item in memories if matches(item, rule, text)]
+                expected = [_edit["id"]] if _edit else []
+                # Cover concurrent inserts and hooks that filtered a conflicting
+                # row from the earlier read. prepare_edit checks the revision.
+                if [item.id for item in candidates] != expected:
+                    raise ValueError("memory_revision_changed")
+                if any(lineage.is_linked(item) or item.expires_at or not plain_entry(item) for item in candidates):
+                    raise ValueError("memory_lifetime_mismatch")
+            if _idempotency_digest:
+                for previous in memories:
+                    if _idempotency_digest in lineage.idempotency_keys(previous):
+                        return previous, False
             if _transfer and any(item.id == _transfer["target"] for item in parsed):
                 raise ValueError("memory_target_unavailable")
-            memories.append(lineage.bind(entry, path, workdir, transfer=_transfer))
-            if not _transfer and _memory_auto_compact_enabled():
-                while len(memories) > _memory_max_entries():
-                    compacted = cls._maybe_compact(memories, workdir)
-                    if len(compacted) >= len(memories):
-                        break
-                    memories = compacted
+            previous = lineage.prepare_edit(memories, entry, _edit, path=path, workdir=workdir)
+            memories.append(lineage.bind(entry, path, workdir, transfer=_transfer, previous=previous))
+            memories = cls._compact_to_limit(memories, workdir)
             memories = enforce_memory_budget(memories, path)
-            atomic_write_json(
-                path,
-                [persistent_memory_record(item) for item in [*memories, *isolated]],
-            )
-        cls._rebuild_vector_index(memories, workdir)
-        return next((item for item in memories if item.id == entry.id), entry)
+            saved = next(item for item in memories if item.id == entry.id)
+            publish_records(path, memories, parsed, raw, isolated)
+            version = store_version(path)
+        cls._rebuild_vector_index(memories, workdir, expected_version=version)
+        collect(workdir)
+        return saved, previous is None
 
     @classmethod
     def add_structured(
@@ -440,16 +426,9 @@ class MemoryManager:
     ) -> list[MemoryEntry]:
         memories = cls.load(workdir)
         memories = apply_memory_filters(memories, filters)
-        memories.reverse()  # newest first
-
-        if query:
-            q = query.lower().strip()
-            memories = cls._query_semantic(memories, q, workdir=workdir)
-        else:
-            memories.sort(key=lambda m: (m.updated_at, m.created_at), reverse=True)
-
-        safe_limit = max(1, min(limit or 20, 200))
-        return cls._apply_level(memories[:safe_limit], level)
+        ranked = select(cls, memories, query, limit,
+                        base=cls._vector_base_path(workdir), workdir=workdir)
+        return project_level(ranked, level)
 
     @classmethod
     def query_related(
@@ -471,55 +450,22 @@ class MemoryManager:
             ]
         memories = apply_memory_filters(memories, filters)
         query_text = " ".join([part for part in [task_type or "", goal or "", query or ""] if part]).strip()
-        ranked = cls._query_semantic(memories, query_text, workdir=workdir)
-        safe_limit = max(1, min(limit or 10, 200))
-        return cls._apply_level(ranked[:safe_limit], level)
+        ranked = select(cls, memories, query_text, limit,
+                        base=cls._vector_base_path(workdir), workdir=workdir)
+        return project_level(ranked, level)
 
-    @classmethod
-    def _apply_level(cls, memories: list[MemoryEntry], level: str) -> list[MemoryEntry]:
-        normalized = str(level or "l1").strip().lower()
-        if normalized not in {"l0", "l1", "l2"}:
-            normalized = "l1"
-        result: list[MemoryEntry] = []
-        for item in memories:
-            clone = MemoryEntry(**asdict(item))
-            clone.content = choose_memory_level(normalized, item)
-            result.append(clone)
-        return result
-
-    @classmethod
-    def _query_semantic(
-        cls,
-        memories: list[MemoryEntry],
-        query: str,
-        *,
-        workdir: Optional[str] = None,
-    ) -> list[MemoryEntry]:
-        return rank_with_vector_index(
-            memories,
-            query=query,
-            base_path=cls._vector_base_path(workdir),
-            workdir=workdir,
-            id_getter=lambda item: item.id,
-            text_getter=lambda item: item.search_text or item.content,
-        )
+    _apply_level = staticmethod(project_level)
 
     @classmethod
     def delete(cls, memory_id: str, workdir: Optional[str] = None) -> bool:
         cls._ensure_store(workdir)
         path = cls._memory_path(workdir)
-        with file_transaction(path):
-            with open(path, encoding="utf-8") as stream:
-                raw = json.load(stream)
-            if not isinstance(raw, list):
-                raise ValueError("Memory store is damaged; refusing to overwrite existing data")
-            before = len(raw)
-            raw = [item for item in raw if str(item.get("id", "")) != memory_id]
-            if len(raw) == before:
-                return False
-            lineage.revoke(workdir, path, memory_id)
-            atomic_write_json(path, [persistent_memory_record(item) for item in raw])
-        cls._rebuild_vector_index(cls.load(workdir), workdir)
+        with file_transaction(path), publication_guard(workdir):
+            active = delete_record(cls, path, workdir, memory_id)
+            version = store_version(path)
+        if active is None:
+            return False
+        cls._rebuild_vector_index(active, workdir, expected_version=version)
         return True
 
     @classmethod

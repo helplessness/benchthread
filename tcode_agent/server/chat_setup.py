@@ -33,6 +33,12 @@ def _persist_model_selection_for_workdir(
         raise HTTPException(400, "Invalid model format, expected provider/model")
 
     provider_id, model_id = parsed
+    from ..providers import subscriptions
+    if subscriptions.active() or provider_id in subscriptions.PROVIDERS:
+        if not subscriptions.active() or normalized != subscriptions.current_profile().ref:
+            raise HTTPException(409, "请在本机订阅与模型设置中选择已授权的模型。")
+        # Subscription choices are never persisted to the user's project defaults.
+        return normalized
     if f"{provider_id}/{model_id}" in TEMPLATE_MODEL_REFS:
         raise HTTPException(400, TEMPLATE_MODEL_SETUP_HINT)
     target_workdir = str(workdir or ServerState.get_workdir()).strip() or ServerState.get_workdir()

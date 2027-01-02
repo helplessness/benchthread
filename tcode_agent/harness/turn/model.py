@@ -8,8 +8,11 @@ from contextlib import nullcontext
 from typing import Any
 
 from ...browser import fallback
+from ...context.builder import UserDirectiveBudgetExceeded
+from ...presentation.public_progress import private_note
 from ...providers.base import (
     ChatResponse,
+    ContextLimitError,
     ModelOutputBudgetError,
     ProviderConnectionError,
     ProviderRequestError,
@@ -19,13 +22,21 @@ from ...runtime.goal_source_followup import followup_arguments
 from ...runtime.guidance import GuidanceSafePoint
 from ...types import Message
 from ..model.invocation import ModelResult
+from ..model.images import ImageAnswer, answering_image
+from ..model.response import coalesce_file_reads
 from .policy import _PUBLIC_QUEUE_RECEIPT, _model_output_budget_partial
+from .memory import requested_save
 from .state import Iteration, Reply, TurnState
 
 
 def _host_decision(turn: TurnState, step: Iteration) -> ModelResult | None:
     """Build a synthetic proposal only. Normal recording and tool checks still follow."""
     engine = turn.engine
+    if step.image_request:
+        return "", [{
+            "id": turn.image_call_id,
+            "function": {"name": "look_at", "arguments": step.image_request},
+        }], ChatResponse(content="")
     if step.browser_route:
         action = (
             {"action": "open", "url": turn.sources.desktop_read.url}
@@ -117,6 +128,8 @@ async def prepare(turn: TurnState, step: Iteration) -> Any:
         and not engine._browser_loop.disabled
     )
     phase = "Browser step" if step.browser_step else "Desktop step" if step.desktop_fast else "Calling LLM"
+    if step.image_request:
+        phase = "Preparing image read"
     print(
         f"[Agent] {phase}: session={engine.agent.session_id}, "
         f"iteration={turn.iteration}, provider={provider_name}, "
@@ -131,30 +144,61 @@ async def prepare(turn: TurnState, step: Iteration) -> Any:
     step.stream_id = engine.agent._generate_id()
     step.decision_start = time.monotonic()
     previous_text_delta_handler = getattr(engine.agent, "_llm_text_delta_handler", None)
+    tail = ""
+    defer_text = False
 
     async def emit_text_delta(delta: str) -> None:
+        nonlocal tail, defer_text
         text = str(delta or "")
-        if not text:
+        if not text or defer_text:
             return
         step.streamed = True
+        # Tool-capable streams can start with unclassified prose. Avoid
+        # flashing a private path or credential before the tool call arrives.
+        # A real final answer is still published in full by recording.record.
+        if step.tools and not step.image_answer:
+            sample = tail + text
+            if private_note(sample):
+                defer_text = True
+                return
+            tail = sample[-96:]
         await engine._emit_model_output_event(
             status="streaming",
             iteration=turn.iteration,
             message_id=step.stream_id,
             delta=text,
+            presentation="image_answer" if step.image_answer else "model_output",
         )
 
+    async def emit_public_note(raw: str) -> None:
+        from ...presentation.action_commentary import action_update
+
+        if step.streamed or step.image_answer or getattr(engine, "approved_context", False):
+            return
+        text, _ = action_update(engine.agent.messages[turn.start:], [], prose=raw, structured="")
+        if text and text != step.phase_shown:
+            step.phase_shown = text
+            await engine._emit_model_output_event(
+                status="completed", iteration=turn.iteration, message_id=step.stream_id + "-progress",
+                content=text, presentation="commentary",
+            )
+
     step.goal_chat = engine._goal_has_chat_deliverable(turn.contract)
+    step.memory_request = requested_save(turn, step)
+    if step.memory_request:
+        step.tools = [t for t in step.tools if t.name == "memory" and t.provider_id == "tcode.builtin"]
     stream_to_frontend = (
         # A station receipt summary must be checked before showing the first
         # draft. Normal chat, progress and completion answers still stream.
         not turn.station_receipts
+        and not step.memory_request
         and not (step.goal_chat or step.lookup_active and not turn.sources.page_read)
         and bool(getattr(engine.agent, "_frontend_stream", False))
         and callable(getattr(engine.agent, "_agent_event_emitter", None))
     )
     if stream_to_frontend:
         engine.agent._llm_text_delta_handler = emit_text_delta
+        engine.agent._llm_public_note_handler = emit_public_note
     return previous_text_delta_handler
 
 
@@ -183,23 +227,35 @@ async def decide(
             llm_result = _host_decision(turn, step)
             if llm_result is None:
                 step.model_call_active = True
-                llm_result, claimed_during_model = await engine._call_llm_with_guidance_race(
-                    step.tools,
-                    iteration=turn.iteration,
-                    turn_id=turn.turn_id,
-                    stream_message_id=step.stream_id,
-                )
+                image = None
+                if step.image_answer:
+                    image = ImageAnswer(id(engine.agent), turn.user.id, direct=not turn.image_call_id)
+                scope = answering_image.set(image)
+                try:
+                    llm_result, claimed_during_model = await engine._call_llm_with_guidance_race(
+                        step.tools,
+                        iteration=turn.iteration,
+                        turn_id=turn.turn_id,
+                        stream_message_id=step.stream_id,
+                    )
+                finally:
+                    answering_image.reset(scope)
                 step.model_call_active = False
             if call is not None and llm_result is not None:
                 call.response = llm_result[2]
 
     finally:
         engine.agent._llm_text_delta_handler = previous_text_delta_handler
+        engine.agent._llm_public_note_handler = None
+        turn.refresh_start()
     if claimed_during_model:
         return None, await turn.claimed(claimed_during_model)
     if llm_result is None:
         return None, []
     content, calls, response = llm_result
+    if (calls and len(calls) > 1
+            and getattr(engine.agent.provider, "coalesce_duplicate_file_reads", False) is True):
+        calls = coalesce_file_reads(calls, step.tools)
     step.decision_end = time.monotonic()
     step.desktop_decision = (
         dict(engine._computer_loop.decision)
@@ -245,6 +301,13 @@ async def decide(
 async def recover(turn: TurnState, step: Iteration, exc: Exception) -> Message | None:
     """Return a final fallback if supported. The caller re-raises unhandled failures."""
     engine = turn.engine
+    if isinstance(exc, (ContextLimitError, UserDirectiveBudgetExceeded)):
+        await engine._persist_turn_state(
+            turn_id=turn.turn_id, state="failed", user_message_id=turn.user.id,
+            iteration=turn.iteration, clear_active=True, error=str(exc),
+            extra={"code": "context_length_exceeded"},
+        )
+        return None
     if turn.text_repair:
         await engine._persist_turn_state(
             turn_id=turn.turn_id,

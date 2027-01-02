@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ...runtime.guidance import GuidanceSafePoint
 from ...types import Message
@@ -13,12 +13,14 @@ from .state import Iteration, Reply, TurnState
 
 if TYPE_CHECKING:
     from ...guard.outcome_guard import OutcomeValidationResult
+    from ..engine import AgentHarnessEngine
 
 
 @dataclass(slots=True)
 class Candidate:
     has_model_answer: bool
     validation: OutcomeValidationResult
+    state: str
 
 
 async def _queue_repair(
@@ -214,8 +216,9 @@ async def evaluate(
     ):
         return None, await _queue_repair(turn, assistant_msg, validation)
 
-    turn.completion_state = _completion_state(turn, step, reply, assistant_msg, validation)
-    candidate = Candidate(has_model_answer, validation)
+    candidate = Candidate(
+        has_model_answer, validation, _completion_state(turn, step, reply, assistant_msg, validation)
+    )
     if assistant_msg.content != previous_content:
         await engine._persist_turn_state(
             turn_id=turn.turn_id,
@@ -229,7 +232,10 @@ async def evaluate(
     return candidate, []
 
 
-def mark_goal_candidate(turn: TurnState, reply: Reply, assistant_msg: Message, candidate: Candidate) -> None:
+def accept(turn: TurnState, reply: Reply, assistant_msg: Message, candidate: Candidate) -> None:
+    """Only a fenced answer can supply a successful completion or goal marker."""
+    turn.accepted_answer = assistant_msg
+    turn.completion_state = candidate.state
     engine = turn.engine
     if (
         candidate.has_model_answer
@@ -245,27 +251,52 @@ def mark_goal_candidate(turn: TurnState, reply: Reply, assistant_msg: Message, c
         assistant_msg._goal_chat_candidate = True
 
 
-async def finish(turn: TurnState) -> None:
-    """Drain the last assistant after a normal break or abort, without fabricating a new yield."""
+def _incomplete_reply(turn: TurnState, *, replan: bool) -> Message:
+    """Never promote a withdrawn answer or progress note on budget exhaustion."""
+    agent = turn.engine.agent
+    aborted = agent._abort_event.is_set()
+    turn.completion_state = "cancelled" if aborted else "blocked"
+    source = "guidance_replan_incomplete" if replan else "turn_incomplete"
+    reason = ("本轮已停止，" if aborted else "本轮调用额度已用完，") + (
+        "未能按追加指令生成新结果。" if replan else "尚未生成最终结果。"
+    )
+    output_format = getattr(agent, "_output_format", None)
+    if contract_requires_json(turn.contract) or (
+        isinstance(output_format, dict) and output_format.get("type") == "json_schema"
+    ):
+        reason = json.dumps({"error": source, "details": [reason]}, ensure_ascii=False)
+    agent._last_outcome_validation = {}
+    agent._last_proof_pack = {}
+    message = Message(
+        role="assistant", content=reason, parent_id=turn.user.id, id=agent._generate_id(),
+        metadata={"completion_source": source},
+    )
+    agent.messages.append(message)
+    return message
+
+
+async def finish(turn: TurnState) -> Message | None:
+    """Return only a newly created terminal message. Accepted answers already streamed."""
     engine = turn.engine
-    last_assistant = None
-    for msg in reversed(engine.agent.messages[turn.start :]):
-        if msg.role == "assistant":
-            last_assistant = msg
-            break
-    if (
+    last_assistant = turn.accepted_answer or turn.last_assistant
+    replacement = None
+    if last_assistant is not None and last_assistant.metadata.get("superseded_by_guidance"):
+        last_assistant = replacement = _incomplete_reply(turn, replan=True)
+    elif (
         turn.preparing_local
         and last_assistant
         and last_assistant.tool_calls
         and not engine.agent._abort_event.is_set()
     ):
-        last_assistant = Message(
+        last_assistant = replacement = Message(
             role="assistant",
             content=(_PUBLIC_QUEUE_RECEIPT + "前台准备步骤已结束。"),
             parent_id=turn.user.id,
             id=engine.agent._generate_id(),
         )
         engine.agent.messages.append(last_assistant)
+    elif last_assistant is not None and (last_assistant.presentation == "commentary" or last_assistant.tool_calls):
+        last_assistant = replacement = _incomplete_reply(turn, replan=False)
     engine.agent._emit_agent_hook(
         "message.stream.end",
         {
@@ -276,3 +307,79 @@ async def finish(turn: TurnState) -> None:
 
     if last_assistant:
         await turn.finalize(last_assistant, turn.completion_state)
+    return replacement
+
+
+def collect_downloaded_pdf_paths(engine: AgentHarnessEngine, *, turn_start_index: int) -> list[str]:
+    paths: list[str] = []
+    seen: set[str] = set()
+    for msg in engine.agent.messages[turn_start_index:]:
+        if str(getattr(msg, "role", "") or "") != "tool":
+            continue
+        for tool_call in getattr(msg, "tool_calls", []) or []:
+            metadata = dict(getattr(tool_call, "metadata", {}) or {})
+            raw_paths = metadata.get("downloaded_pdf_paths")
+            if isinstance(raw_paths, str):
+                candidates = [raw_paths]
+            elif isinstance(raw_paths, list):
+                candidates = raw_paths
+            else:
+                candidates = []
+            for item in candidates:
+                normalized = str(item or "").strip()
+                if not normalized or normalized in seen:
+                    continue
+                seen.add(normalized)
+                paths.append(normalized)
+    return paths
+
+
+def contract_requires_json(contract: Any = None) -> bool:
+    for deliverable in getattr(contract, "deliverables", []) or []:
+        if (
+            bool(getattr(deliverable, "required", True))
+            and str(getattr(deliverable, "kind", "") or "").strip().lower() == "json"
+        ):
+            return True
+    return False
+
+
+def append_downloaded_pdf_paths(
+    engine: AgentHarnessEngine,
+    content: str,
+    *,
+    turn_start_index: int,
+    contract: Any = None,
+) -> str:
+    if (
+        isinstance(engine.agent._output_format, dict)
+        and engine.agent._output_format.get("type") == "json_schema"
+    ):
+        return content
+    if engine._contract_requires_json(contract):
+        return str(content or "").strip()
+
+    downloaded_paths = engine._collect_downloaded_pdf_paths(
+        turn_start_index=turn_start_index,
+    )
+    if not downloaded_paths:
+        return content
+
+    base = str(content or "").strip()
+    missing_paths = [path for path in downloaded_paths if path not in base]
+    if not missing_paths:
+        return base
+
+    path_lines: list[str] = []
+    if len(missing_paths) == 1:
+        path_lines.append(f"下载完成的 PDF 绝对路径: {missing_paths[0]}")
+    else:
+        path_lines.append("下载完成的 PDF 绝对路径:")
+        for path in missing_paths[:10]:
+            path_lines.append(f"- {path}")
+        if len(missing_paths) > 10:
+            path_lines.append(f"- 其余 {len(missing_paths) - 10} 个路径见 candidate_papers.json")
+
+    if not base:
+        return "\n".join(path_lines)
+    return f"{base}\n\n" + "\n".join(path_lines)

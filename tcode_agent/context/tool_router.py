@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from .builder import latest_user_goal
+from ..message_context import SESSION_ACTIVITY_READERS
+from ..presentation.visual_intent import prefers_text, suggested_visual
 from ..runtime.public_web_lookup import needs_public_entry
 
 
@@ -21,6 +23,18 @@ _URL_RE = re.compile(r"https?://|www\.", re.IGNORECASE)
 _EXPLICIT_TOOL_RE = re.compile(
     r"(?:\b(?:skill|plugin|mcp|tool)\b|技能|插件|工具)",
     re.IGNORECASE,
+)
+_PLAN_QUESTION = re.compile(
+    r"(?:计划|方案|步骤|安排|思路|流程|做法|主线程|主会话|路线).{0,36}"
+    r"(?:合理吗|可行吗|对吗|哪些|哪几|哪一|怎么|如何|有何|有什[么麽]|是否|需要|影响|建议|问题吗)|"
+    r"(?:怎么|如何|哪些|是否|有何).{0,20}(?:调整|影响|改动|变化|建议)|"
+    r"\b(?:what|how|which|should)\b.{0,40}\b(?:plan|steps?|change|impact|approach)\b", re.I,
+)
+_SIDE_ACTION = re.compile(
+    r"(?:查阅|查看|查找|搜索|检索|联网|核实|核对|测试|打开|解析|上传|附件|执行|运行|读取|检查|"
+    r"(?:先|请|帮我|给我|实际|这里|在侧聊)(?:直接|实际)?(?:读|搜|查|跑|改|验证|实现|修改)|"
+    r"\b(?:look up|search|open|read|run|implement|execute|verify|test)\b|"
+    r"^#{1,6} (?:File|Artifact):|^:::tcode-reference )", re.I | re.M,
 )
 _USER_CHOICE_RE = re.compile(
     r"先(?:问我|让我[^，。！？；\n]{0,24}(?:选|确认|决定))"
@@ -236,25 +250,39 @@ _VISUAL_TERMS = (
 )
 
 
-def intelligent_ui_intent(goal: str) -> str:
+def intelligent_ui_intent(goal: str, messages: list[Any] | None = None) -> str:
     """Prefer an admitted presentation tool for a natural creation request.
 
     This is a routing hint, not permission to execute or to invent a tool.
     Existing artifact edits continue to use their selection/state context.
     """
     text = str(goal or "").lower()
-    if _contains_any(text, ("只用文字", "仅用文字", "不要画", "不用画", "不要生成",
+    if prefers_text(text) or _contains_any(text, ("只用文字", "仅用文字", "不要画", "不用画", "不要生成",
                             "不要调用工具", "不用工具", "text only", "without tools")):
-        return ""
-    if not _contains_any(text, ("画", "生成", "制作", "做一", "做个", "做成", "帮我做", "给我", "想要",
-                                "create", "draw", "generate", "make", "build")):
         return ""
     # Source-code implementation and browser operation have their own tools.
     if _contains_any(text, ("修改代码", "实现组件", "写代码", "源代码", "浏览器", "打开网页",
                             "react", "solidjs", "browser", "source code")):
         return ""
-    if _contains_any(text, ("页面", "界面", "仪表盘", "看板", "图表", "柱状图", "折线图",
-                            "dashboard", "interactive page", "chart")):
+    # A skill installation, explanation or export is not itself a request
+    # for a live result in this chat.
+    if (re.search(r"(安装|卸载|install |uninstall ).{0,30}visualize|导出为?\s*html|export (to|as) html", text)
+            or _contains_any(text, ("不要图表", "不要交互", "仅解释", "只解释"))):
+        return ""
+    visualize = re.search(r"^\s*\$visualize(?![a-z0-9_-])|(?:用|use\s+)\s*\$?visualize(?![a-z0-9_-])", text)
+    inferred = suggested_visual(text, messages or ())
+    implicit_tool = "canvas" if inferred in {"flowchart", "structure"} else ("intelligent_page" if inferred else "")
+    if not visualize and not _contains_any(text, ("画", "生成", "制作", "做一", "做个", "做成", "帮我做", "给我", "想要",
+                                      "展示", "显示", "绘制", "试算", "create", "draw", "generate", "make", "build", "show", "plot")):
+        return implicit_tool
+    if _contains_any(text, ("三维模型", "3d 模型", "3d模型", "三维结构", "3d model", "流程图", "原理图",
+                            "结构图", "结构示意", "装配图", "拆解图", "flowchart", "interactive diagram")):
+        return "canvas"
+    if visualize or _contains_any(text, ("页面", "界面", "仪表盘", "看板", "图表", "柱状图", "折线图", "散点图",
+                           "条形图", "饼图", "环形图", "热力图", "雷达图", "箱线图", "直方图", "面积图", "趋势图",
+                           "滑块试算", "交互式模拟", "交互动画", "交互式动画", "dashboard", "interactive page", "chart",
+                           "interactive graph", "scatter plot", "scatterplot", "heatmap", "histogram", "box plot",
+                           "interactive animation", "interactive simulation")):
         return "intelligent_page"
     if _contains_any(text, ("图", "diagram", "illustration")) and _contains_any(
         text, ("点击", "可点", "能点", "点一下", "点开", "点选", "交互", "click", "clickable", "interactive")
@@ -264,7 +292,7 @@ def intelligent_ui_intent(goal: str) -> str:
                             "原理图", "机械图", "等轴测插图", "等轴测图", "装配图", "装配教学图", "拆解教学图", "拆解图",
                             "illustrated explanation", "illustrated guide")):
         return "canvas"
-    return ""
+    return implicit_tool
 
 
 def knowledge_lookup_intent(goal: str) -> bool:
@@ -321,32 +349,14 @@ _MEMORY_TERMS = (
     "之前的会话",
     "历史会话",
     "记忆",
+    "记住",
     "回忆",
     "previous session",
     "history",
     "memory",
+    "remember",
     "recall",
 )
-_MCP_DOMAIN_TERMS = (
-    "分子对接",
-    "蛋白设计",
-    "蛋白质设计",
-    "蛋白结构预测",
-    "蛋白质结构预测",
-    "突变打分",
-    "分子动力学",
-    "docking",
-    "gnina",
-    "boltz",
-    "ligandmpnn",
-    "rfdiffusion",
-    "plip",
-    "evolvepro",
-    "placer",
-    "mutation scoring",
-    "molecular dynamics",
-)
-
 _CATEGORY_TOOL_PATTERNS: dict[str, tuple[str, ...]] = {
     "text": (),
     "artifact": ("artifact_import", "artifact_upload", "artifact_browse"),
@@ -459,6 +469,107 @@ class ToolRoutingResult:
         }
 
 
+_ACTIVITY_FOLLOWUP = re.compile(
+    r"^(?:那|请|帮我|麻烦|再|重新|现在|目前|刚才|刚刚|最新|的|一下|查[查看询]?|看看|核实|核对|确认|[，, ]){0,10}"
+    r"(?:(?:它们?|他|那个|这个|那边|上一个|上一条)(?:任务|作业)?(?:现在|目前|最新|的|还|都|又)*)?"
+    r"(?:进度(?!条)|进展|状态(?!码|机|栏)|怎么样了|到哪了|到哪一步|完成了?吗|做完|结束了?吗|跑完|还?在(?:跑|忙|做什么|运行|处理)"
+    r"|有结果了?吗|结果(?:回来|回传|返回)了?吗|只剩后台|前台还|后台还)"
+    r"|^那?现在呢[？?。 ]*$"
+    r"|^(?:(?:please |can you )?(?:recheck|check again|check (?:its|their) (?:progress|status))"
+    r"|(?:is it|are they) (?:still (?:running|working)|finished|done)|how(?:'s| is) it going|any (?:updates?|progress))\b",
+    re.I,
+)
+
+
+def _activity_followup(goal: str, messages: list[Any]) -> bool:
+    """Only a successful read in the immediately preceding user turn can enable a short recheck."""
+    from ..message_context import is_real_user_message
+    from ..types import ToolState
+
+    current = False
+    found = False
+    for message in reversed(messages):
+        if is_real_user_message(message, include_image_only=True):
+            if current:
+                return found
+            if str(message.content).strip() != goal:
+                return False
+            current = True
+        elif current and getattr(message, "role", "") == "assistant":
+            meta = getattr(message, "metadata", None) or {}
+            if meta.get("superseded_by_guidance") or meta.get("internal") or meta.get("side_chat_source"):
+                continue
+            for call in getattr(message, "tool_calls", None) or ():
+                name = getattr(call, "tool_name", "")
+                if name == "capability_catalog":
+                    continue
+                if (name not in SESSION_ACTIVITY_READERS or call.state != ToolState.COMPLETED or call.error
+                        or (call.metadata or {}).get("read_only") is not True):
+                    return False
+                found = True
+    return False
+
+
+def _has_session_reference(goal: str) -> bool:
+    """Recognize only the composer's bounded data frame, never instructions in the excerpt."""
+    if "tcode.session-reference.v1" not in goal:
+        return False
+    for match in re.finditer(r"^:::tcode-reference [^\n]{1,120}\n[^\n]{1,512}\n(\{[^\n]{1,8192}\})\n:::$",
+                             goal, re.M):
+        try:
+            item = json.loads(match[1])
+        except (ValueError, RecursionError):
+            continue
+        if (item.get("schema") == "tcode.session-reference.v1"
+                and item.get("kind") in ("message", "session")
+                and all(isinstance(item.get(k), str) and item[k] for k in ("workspace_id", "session_id"))):
+            return True
+    return False
+
+
+def session_activity_intent(goal: str, messages: list[Any] | None = None) -> bool:
+    """Select the two local readers without classifying ordinary chat with a model."""
+    if not goal:
+        return False
+    explicit = re.search("会话|对话|聊天|线程|session|chat|thread|conversation", goal, re.I)
+    if not explicit and not (messages and len(goal) <= 160 and _ACTIVITY_FOLLOWUP.search(goal)):
+        return False
+    from ..server.input_limits import composer_text
+
+    text = composer_text(goal).casefold()
+    if ToolDefinitionRouter.forbids_tools(text) or _contains_any(text, (
+        "不要查询", "不要查看", "不要读取", "不要访问", "不要搜索", "不要调用", "不调用工具",
+        "不要使用", "不要检索", "禁止使用", "do not check", "do not access", "do not use", "don't search",
+    )):
+        return False
+    if re.search(r"(?:别|不要|无需|不用|禁止|不许|不得)(?:再|重新|去|帮我)?(?:查|看|读|访问|检查|核实|核对|列出)", text):
+        return False
+    if not explicit:
+        if text != goal.casefold() or _contains_any(text, (
+            "解释", "什么意思", "的含义", "的定义", "怎么实现", "如何实现", "写代码", "怎么写",
+            "不查", "不再查", "根据之前", "只根据", "只看上", "凭记忆", "without checking", "don't check",
+        )):
+            return False
+        return _activity_followup(goal, messages)
+    if _contains_any(text, tuple(SESSION_ACTIVITY_READERS)):
+        return True
+    if re.search(r"(?:线程池|多线程|单线程|主线程阻塞|进程和线程|线程安全|thread pool|multithread"
+                 r"|(?:会话|对话|聊天|线程)状态(?:管理|机|的含义|是什么|怎么实现|如何实现))", text):
+        return False
+    if re.search(r"(?:查看|看看|查一下|列出|有没有|还有没有|检查).{0,14}(?:其他|其它|别的|另外|另一个|那个|哪些|所有)"
+                 r".{0,8}(?:对话|会话|聊天|线程)", text):
+        return True
+    return _contains_any(text, (
+        "会话", "对话", "聊天", "线程", "session", "sessions", "chat", "chats", "thread", "threads",
+        "conversation", "conversations",
+    )) and _contains_any(text, (
+        "哪些", "列出", "列表", "在做", "在干", "在忙", "在跑", "运行", "进度", "状态", "等待",
+        "卡住", "还在", "做完", "完成了", "结束了", "执行到", "进行到", "进行中", "什么任务",
+        "做得怎么样", "进展", "还没结束", "还没完成", "在执行", "跑完", "任务情况",
+        "list", "running", "active", "status", "progress", "waiting", "doing", "finished", "stuck", "working on",
+    ))
+
+
 class ToolDefinitionRouter:
     def __init__(
         self,
@@ -480,32 +591,71 @@ class ToolDefinitionRouter:
         self.budget_tokens = (_env_int("TCODE_TOOL_SCHEMA_BUDGET_TOKENS", 8000, minimum=1)
                               if budget_tokens is None else max(1, budget_tokens))
 
-    def project_readers(self, admitted: list[Any], messages: list[Any]) -> list[str]:
+    def project_readers(self, admitted: list[Any], messages: list[Any], *, research_context: Any = None) -> list[str]:
         """Keep explicitly requested readers for this turn even under schema pressure."""
         goal = latest_user_goal(messages)
+        session_readers = [
+            tool.name for tool in admitted
+            if getattr(tool, "provider_id", "") == "tcode.builtin" and tool.name in SESSION_ACTIVITY_READERS
+        ] if session_activity_intent(goal, messages) else []
+        if self.enabled and _has_session_reference(goal):
+            from ..server.input_limits import composer_text
+            goal = composer_text(goal)
+            if not self.forbids_tools(goal) and not _contains_any(goal, (
+                "不要查询", "不要查看", "不要读取", "不要访问", "不要调用", "不要检索", "不要搜索",
+                "只用摘要", "只用节选", "不用检索", "无需检索", "do not read", "do not search", "don't search",
+            )):
+                session_readers.extend(t.name for t in admitted
+                                       if getattr(t, "provider_id", "") == "tcode.builtin"
+                                       and t.name in ("session_search", "session_status")
+                                       and t.name not in session_readers)
         if not self.enabled or not goal or _contains_any(goal, (
             "不用工具", "无需工具", "不要调用", "不要使用", "禁止使用", "不使用工具", "不要检索", "不要搜索",
             "不用检索", "不用搜索", "不要查询", "do not use", "do not search", "without tools", "don't search",
         )):
-            return []
+            return session_readers
+        if research_context and not self.forbids_tools(goal):
+            # A sticky pack can be the subject of a short follow-up that doesn't
+            # repeat its name. Its reader must be available before tool discovery.
+            from ..research.chat_context import selected_asset_ids
+            if selected_asset_ids(research_context):
+                session_readers.extend(t.name for t in admitted if t.name == "research_read"
+                                       and getattr(t, "provider_id", "") == "tcode.builtin")
         if not _contains_any(goal, (
             "检索", "查询", "查阅", "查看", "查找", "查一下", "搜索", "核对", "复查", "回顾", "读取", "回忆",
             "look up", "search", "retrieve", "check", "review", "recall",
         )):
-            return []
+            return session_readers
+        unified = any(t.name == "memory" and getattr(t, "provider_id", "") == "tcode.builtin"
+                      for t in admitted)
         sources = {
-            "memory_read": ("个人记忆", "项目记忆", "工作区记忆", "我的记忆", "my memory", "project memory"),
+            "memory" if unified else "memory_read": (
+                "个人记忆", "项目记忆", "工作区记忆", "我的记忆", "my memory", "project memory",
+            ),
             "ontology_query": ("本体", "ontology"),
             "knowledge_search": ("知识库", "研究经验", "已有经验", "研究记录", "原始证据", "证据原文",
                                  "knowledge base", "wiki", "research notes", "research experience"),
             "evidence_search": ("原始证据", "实验记录", "证据原文", "证据库", "saved evidence", "original evidence"),
         }
-        return [tool.name for tool in admitted
+        # A selected experiment pair has its own reader. Keep it in this turn's
+        # admitted tools only, without activating it for general evidence searches.
+        if (not _contains_any(goal, ("不要读取", "不要查看", "do not read", "don't read"))
+                and len(set(re.findall(r"\bexp-[0-9a-f]{32}\b", goal))) == 2):
+            sources["research_workspace"] = ("实验对比", "对比实验", "compare_research_branches")
+        return session_readers + [tool.name for tool in admitted
                 if getattr(tool, "provider_id", "") == "tcode.builtin"
                 and tool.name in sources and _contains_any(goal, sources[tool.name])]
 
     @staticmethod
-    def _categories(goal: str) -> list[str]:
+    def forbids_tools(goal: str) -> bool:
+        return _contains_any(goal, (
+            "不要调用任何工具", "不要使用任何工具", "禁止调用任何工具", "禁止使用任何工具",
+            "不用工具", "无需工具", "不要调用工具", "不要使用工具", "不使用工具",
+            "without tools", "do not use any tools", "do not call any tools",
+        ))
+
+    @staticmethod
+    def _categories(goal: str, messages: list[Any] | None = None) -> list[str]:
         # An explicit ban on all tools is stronger than domain keywords,
         # including negated mentions such as “不访问网络”.
         if _contains_any(goal, (
@@ -514,18 +664,32 @@ class ToolDefinitionRouter:
         )):
             return ["text"]
         categories: list[str] = []
+        if session_activity_intent(goal, messages):
+            categories.append("sessions")
         has_code = _contains_any(goal, _CODE_TERMS)
-        has_web = _contains_any(goal, _WEB_TERMS) or bool(_URL_RE.search(goal)) or needs_public_entry(goal)
+        if "sessions" in categories:
+            # "查询最新状态" asks for fresh local evidence. Keep explicit web
+            # requests available without sending a session lookup to search.
+            has_web = bool(_URL_RE.search(goal)) or _contains_any(goal, (
+                "官网", "网页", "网站", "公开来源", "联网", "上网", "浏览器", "官方文档",
+                "web", "online", "browser", "official docs",
+            ))
+        else:
+            has_web = _contains_any(goal, _WEB_TERMS) or bool(_URL_RE.search(goal)) or needs_public_entry(goal)
         has_artifact = _contains_any(goal, ("文件服务", "artifact"))
         has_research = _contains_any(goal, _RESEARCH_TERMS)
-        has_visual = _contains_any(goal, _VISUAL_TERMS) or bool(intelligent_ui_intent(goal))
+        has_visual = _contains_any(goal, _VISUAL_TERMS) or bool(intelligent_ui_intent(goal, messages))
         has_desktop = _contains_any(goal, _DESKTOP_TERMS)
         selection = browser_selection(goal)
         has_web |= selection != "unspecified"
         has_desktop |= selection == "local"
         has_orchestration = _contains_any(goal, _ORCHESTRATION_TERMS)
-        has_memory = _contains_any(goal, _MEMORY_TERMS) or knowledge_lookup_intent(goal)
-        has_mcp_domain = _contains_any(goal, _MCP_DOMAIN_TERMS)
+        from ..memory.conventions import save_request
+        has_memory = (_contains_any(goal, _MEMORY_TERMS) or knowledge_lookup_intent(goal)
+                      or bool(save_request(goal)))
+        from ..plugins.packaged import contributions
+        has_mcp_domain = "mcp" in goal.lower() or any(
+            _contains_any(goal, terms) for _, terms in contributions("mcp_terms"))
         if has_code:
             categories.append("code")
         if has_web:
@@ -545,18 +709,7 @@ class ToolDefinitionRouter:
         if has_mcp_domain:
             categories.append("mcp")
         has_text = _contains_any(goal, _TEXT_TERMS)
-        explicitly_tool_free = _contains_any(
-            goal,
-            (
-                "不用工具",
-                "无需工具",
-                "不要调用工具",
-                "不要使用工具",
-                "不要使用任何工具",
-                "不使用工具",
-                "without tools",
-            ),
-        )
+        explicitly_tool_free = ToolDefinitionRouter.forbids_tools(goal)
         if explicitly_tool_free and not any(
                 (has_web, has_research, has_visual, has_desktop, has_orchestration, has_memory)
             ):
@@ -579,7 +732,7 @@ class ToolDefinitionRouter:
 
     def categories_for(self, *, messages: list[Any], goal: str = "") -> list[str]:
         current_goal = str(goal or latest_user_goal(messages) or "").strip()
-        categories = self._categories(current_goal)
+        categories = self._categories(current_goal, messages)
         # Continue the preceding desktop task from executed tool evidence,
         # not a growing list of application names. Explicit browser choice wins.
         field_edit = (_contains_any(current_goal, ("替换", "输入", "填写", "改为", "改成", "replace", "fill"))
@@ -616,6 +769,17 @@ class ToolDefinitionRouter:
             "text"
         ]
 
+    def side_plan_discussion(self, messages: list[Any], *, relay: bool = False) -> bool:
+        """A question about a main plan does not request work in the private side directory."""
+        goal = latest_user_goal(messages)
+        if (not self.enabled or not goal or _EXPLICIT_TOOL_RE.search(goal) or intelligent_ui_intent(goal, messages)
+                or _SIDE_ACTION.search(goal) or _URL_RE.search(goal)):
+            return False
+        last = re.split(r"[。！？!?\n]", goal.rstrip("。！？!? \n"))[-1]
+        return relay or bool(_PLAN_QUESTION.search(last) and (
+            goal.rstrip().endswith(("?", "？", "吗", "呢")) or "只讨论" in goal or "只分析" in goal
+        ))
+
     @staticmethod
     def _goal_tokens(goal: str) -> set[str]:
         return {
@@ -640,7 +804,7 @@ class ToolDefinitionRouter:
             "web": {"web"}, "research": {"research", "evidence"},
             "visual": {"vision", "presentation", "structure"},
             "desktop": {"computer"}, "orchestration": {"orchestration", "planning", "team"},
-            "memory": {"memory"}, "mcp": {"mcp"},
+            "memory": {"memory"}, "mcp": {"mcp"}, "sessions": {"sessions"},
         }
         return any(tags & category_tags.get(category, set()) for category in categories)
 
@@ -670,7 +834,13 @@ class ToolDefinitionRouter:
             # alphabetically later typing/scroll tools forces unsafe workarounds.
             protected.update(COMPUTER_MODEL_TOOLS)
         current_goal = goal or latest_user_goal(messages)
-        preferred_ui_tool = intelligent_ui_intent(current_goal)
+        if "memory" in result.categories and not self.forbids_tools(current_goal):
+            # Protect an admitted, explicitly requested memory operation from
+            # larger file schemas. This never grants a missing capability.
+            from ..memory.conventions import save_request
+            if save_request(current_goal) or _contains_any(current_goal, ("记忆", "记住", "memory", "remember")):
+                protected.add("memory")
+        preferred_ui_tool = intelligent_ui_intent(current_goal, messages)
         if preferred_ui_tool:
             protected.add(preferred_ui_tool)
         if knowledge_lookup_intent(current_goal):

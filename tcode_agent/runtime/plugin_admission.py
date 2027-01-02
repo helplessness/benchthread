@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 from typing import Any
 
 
 TRUSTED_ALLOWLIST_ENV = "TCODE_PLUGIN_TRUSTED_ALLOWLIST"
-_OFFICIAL_PLUGIN_DIRECTORIES = {
-    "enzyme-entity-discovery-demo": "enzyme_entity_discovery_demo",
-    "enzyme-reaction-discovery": "enzyme_reaction_discovery",
-    "example-plugin": "example_plugin",
-    "paper-research-workflow": "paper_research_workflow",
-    "protein-research": "protein_research",
-}
+# Kept distinct from desktop packaging. A shipping decision cannot
+# turn a user plugin or an optional package into a trusted host plugin.
+_OFFICIAL_PLUGIN_DIRECTORIES = json.loads(
+    (Path(__file__).resolve().parents[1] / "plugins" / "host_admission.json").read_bytes()
+)
 
 
 def _plugin_names(value: Any) -> frozenset[str]:
@@ -45,9 +44,14 @@ def official_plugin_admitted(name: str, package_root: str | Path) -> bool:
     directory = _OFFICIAL_PLUGIN_DIRECTORIES.get(normalized)
     if directory is None:
         return False
-    repository_root = Path(__file__).resolve().parents[2]
-    expected = (repository_root / "plugins" / directory).resolve()
-    return Path(package_root).resolve() == expected
+    from ..plugins.packaged import package_root as installed_root
+    try:
+        expected = installed_root(normalized)
+        requested = Path(package_root)
+        return (expected.name == directory and requested.absolute() == expected
+                and not requested.is_symlink() and requested.resolve(strict=True) == expected)
+    except (ValueError, OSError, RuntimeError, AttributeError):
+        return False
 
 
 def plugin_execution_mode(

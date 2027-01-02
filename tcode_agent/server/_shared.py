@@ -52,7 +52,7 @@ from ..agent import Agent
 from ..agent.agents import BuiltinAgents
 from ..types import AgentMode, Message
 from ..team.catalog import TeamCatalog
-from ..team.routing import TeamRouteRequest, TeamRouteRule, TeamRoutingPolicy
+from ..team.routing import TeamRouteRequest, TeamRoutingPolicy, matches_command
 from ..team.registry import WorkerRegistry
 from ..team.channel import TeamChannel as TeamChannel
 from ..team.peer_comm import get_team_peer_settings, list_peer_threads, set_team_peer_enabled
@@ -122,8 +122,8 @@ from ..workflow import (
     WorkflowTemplateRegistry,
     WorkflowVersionConflictError,
     detect_workflow_route,
-    guard_protein_design_brainstorming_route,
-    is_protein_design_brainstorm_mode,
+    guard_approval_route,
+    agent_requires_approval,
     should_auto_route_workflow_follow_up,
     workflow_routing_cards,
     parse_workflow_markers,
@@ -274,7 +274,6 @@ from .message_resources import (
     _count_pdfs_in_zip as _count_pdfs_in_zip,
     _extract_attachment_paths as _extract_attachment_paths,
     _extract_structured_file_ref_paths as _extract_structured_file_ref_paths,
-    _inspect_local_paper_inputs as _inspect_local_paper_inputs,
     _normalize_attachment_path as _normalize_attachment_path,
     _resolve_existing_attachment_path as _resolve_existing_attachment_path,
     _resolve_workspace_file_reference as _resolve_workspace_file_reference,
@@ -283,6 +282,7 @@ from .message_resources import (
 
 from .issue_records import (
     _is_terminal_issue_state as _is_terminal_issue_state,
+    _issue_has_session_binding,
     _issue_lookup_key as _issue_lookup_key,
     _issue_matches_session as _issue_matches_session,
     _issue_matches_workspace as _issue_matches_workspace,
@@ -301,7 +301,9 @@ from .linear_client import (
     _linear_project_slug as _linear_project_slug,
 )
 
+from .input_limits import allows_inline_suggestion
 from .session_presenter import (
+    attach_composer_suggestion,
     _subagent_integration_message,
     _extract_subagent_display_name,
     _extract_subagent_details,
@@ -336,7 +338,7 @@ def _load_runtime_env_file() -> None:
 # Direct ASGI startup reads the file at lifespan entry, never at import.
 
 
-app = FastAPI(title="Tcode Agent API")
+app = FastAPI(title="BenchThread Agent API")
 
 @app.exception_handler(StateLockBusy)
 async def state_lock_busy_response(request: Request, exc: StateLockBusy):
@@ -491,19 +493,6 @@ _TEXT_PREVIEW_SUFFIXES = {
     ".xml",
 }
 _HTML_PREVIEW_SUFFIXES = {".html", ".htm"}
-_FIXED_TEAM_SESSION_PREFIXES: dict[str, tuple[str, ...]] = {
-    "paper": ("research-",),
-    "protein": ("protein-",),
-}
-_PAPER_FIXED_WORKER_NAMES = {
-    "paper_generalist",
-    "paper_library_manager",
-    "paper_library_retriever",
-    "paper_search",
-    "paper_reader",
-    "paper_synthesis",
-    "paper_review",
-}
 _STRUCTURE_SUFFIXES = {".pdb", ".cif", ".sdf"}
 _DEFAULT_USER_WORKDIRS = workdir_utils.DEFAULT_USER_WORKDIRS
 
@@ -594,13 +583,14 @@ def _guidance_owner_scope_from_session(session: Session) -> OwnerScope:
     )
 
 
-async def _clear_session_guidance(session: Session) -> None:
+async def _clear_session_guidance(session: Session, *, preserve_paused: bool = False) -> None:
     from .site_history import basic_project_reads
     if not _maintenance.background_allowed() and not basic_project_reads():
         return
     await _migrate_session_guidance_v2(session)
     await asyncio.to_thread(
         GuidanceSQLiteStore.cancel_all_for_session,
+        preserve_paused=preserve_paused,
         session_id=session.id,
         owner=_guidance_owner_scope_from_session(session),
         workdir=_guidance_store_workdir(),
@@ -952,6 +942,8 @@ def _public_outcome_validation(value: Any) -> dict[str, Any]:
 
 
 def _is_internal_frontend_message(message: Any) -> bool:
+    if SessionManager._is_compaction_context_message(message):
+        return True
     if bool(getattr(message, "_hide_from_frontend", False)) or bool(
         getattr(message, "_internal", False)
     ):
@@ -964,195 +956,6 @@ def _is_internal_frontend_message(message: Any) -> bool:
         ("[OUTCOME VALIDATION REPAIR]", "[OUTCOME REVISION CONFIRMATION]")
     )
 
-
-_LITERATURE_INTENT_PATTERNS = [
-    r"文献",
-    r"综述",
-    r"参考文献",
-    r"研究进展",
-    r"最新工作",
-    r"论文检索",
-    r"论文调研",
-    r"paper\s+survey",
-    r"literature\s+review",
-    r"related\s+work",
-    r"research\s+progress",
-    r"state\s+of\s+the\s+art",
-    r"papers?\s+about",
-]
-
-_PAPER_IDENTIFIER_PATTERNS = [
-    r"\bpmid\s*[:：]?\s*\d{5,}\b",
-    r"\bpmcid\s*[:：]?\s*(?:pmc)?\d+\b",
-    r"\bdoi\s*[:：]?\s*10\.\S+",
-    r"pubmed\.ncbi\.nlm\.nih\.gov",
-    r"europepmc\.org",
-    r"pmc\.ncbi\.nlm\.nih\.gov",
-]
-
-_SINGLE_PAPER_DOCUMENT_PATTERNS = [
-    r"目标论文",
-    r"论文",
-    r"文献",
-    r"\bpaper\b",
-    r"\barticle\b",
-    r"\bjournal\b",
-    r"\bfull\s*text\b",
-]
-
-_SINGLE_PAPER_ACTION_PATTERNS = [
-    r"抽取",
-    r"提取",
-    r"解析",
-    r"读取",
-    r"证据",
-    r"原文",
-    r"表格",
-    r"\bextract(?:ion)?\b",
-    r"\bread(?:ing)?\b",
-    r"\bparse\b",
-    r"\bevidence\b",
-    r"\btable\s*\d+\b",
-    r"\bfigure\s*\d+\b",
-    r"\benzyme\b",
-    r"\bkinetic(?:s)?\b",
-    r"\bbenchmark\b",
-]
-
-_FULL_RESEARCH_INTENT_PATTERNS = [
-    r"综述",
-    r"研究空白",
-    r"研究进展",
-    r"共识",
-    r"分歧",
-    r"recommended[_\s-]*next[_\s-]*queries",
-    r"theme[_\s-]*summary",
-    r"systematic\s+review",
-    r"literature\s+review",
-    r"related\s+work",
-    r"state\s+of\s+the\s+art",
-]
-
-_PAPER_AUTO_ROUTE_FALLBACK_AGENTS = {
-    "",
-    "manager",
-    "build",
-    "general",
-    "explore",
-}
-
-_PAPER_TEAM_EXPLICIT_PATTERNS = [
-    r"paper\s*auto",
-    r"paper\s*team",
-    r"paper\s*workflow",
-    r"paper\s*coordinator",
-    r"paper\s*团队",
-    r"paper\s*研究",
-    r"文献自动协作",
-    r"文献团队",
-    r"论文团队",
-    r"存入库",
-    r"入库",
-    r"导入\s*pdf",
-    r"导入\s*文献",
-    r"导入\s*论文",
-    r"团队编排",
-    r"进入团队",
-    r"交给团队",
-    r"协同调研",
-]
-
-_PAPER_TEAM_COORDINATION_HINTS = [
-    "多篇",
-    "批量",
-    "筛选",
-    "候选",
-    "归纳",
-    "对比",
-    "并行",
-    "协调",
-    "协作",
-    "review",
-    "survey",
-    "synthesis",
-    "screening",
-    "compare",
-]
-
-_PAPER_LIBRARY_META_QUERY_PATTERNS = [
-    r"文献库",
-    r"本地文献库",
-    r"本地库",
-    r"paper[_\s-]*library",
-    r"library",
-]
-
-_PAPER_LIBRARY_COUNT_PATTERNS = [
-    r"几篇",
-    r"多少篇",
-    r"数量",
-    r"统计",
-    r"count",
-    r"stats?",
-]
-
-_PAPER_LIBRARY_LIST_PATTERNS = [
-    r"所有文献",
-    r"全部文献",
-    r"文献标题",
-    r"论文标题",
-    r"文献列表",
-    r"文献清单",
-    r"文献信息",
-    r"标题等信息",
-    r"列出.*文献",
-    r"列出.*标题",
-    r"doc[_\s-]*id",
-    r"doi",
-    r"pdf\s*path",
-]
-
-_PAPER_TEAM_FOLLOW_UP_HINTS = (
-    "继续",
-    "接着",
-    "上面",
-    "以上",
-    "前面",
-    "刚才",
-    "刚刚",
-    "这些",
-    "它们",
-    "整理",
-    "导出",
-    "返回",
-    "列表",
-    "清单",
-    "详情",
-    "明细",
-    "markdown",
-    "md",
-    "表格",
-)
-
-_NON_PAPER_FOLLOW_UP_BLOCKERS = (
-    "代码",
-    "bug",
-    "报错",
-    "函数",
-    "文件",
-    "python",
-    "javascript",
-    "typescript",
-    "测试",
-    "编译",
-    "仓库",
-    "git",
-    "sqlite",
-    "session",
-    "tool",
-    "mcp",
-    "agent",
-)
 
 _DELEGATED_TEAM_METADATA_KEY = "delegated_team_agent"
 _DELEGATED_AGENT_METADATA_KEY = "delegated_agent"
@@ -1170,34 +973,6 @@ def _delegated_session_lock(key: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         _DELEGATED_SESSION_LOCKS[normalized] = lock
     return lock
-_PROTEIN_TASK_KEYWORDS = [
-    "protein",
-    "enzyme",
-    "ligand",
-    "pdb",
-    "sdf",
-    "sequence",
-    "mutation",
-    "binding",
-    "affinity",
-    "docking",
-    "fold",
-    "protein design",
-    "ligandmpnn",
-    "boltz",
-    "rfdiffusion",
-    "蛋白",
-    "酶",
-    "序列",
-    "突变",
-    "结构",
-    "对接",
-    "结合",
-    "亲和力",
-    "折叠",
-]
-
-
 async def _cleanup_fixed_team_state(session_id: str, *, owner_kwargs=None) -> dict[str, Any]:
     """Detach the outgoing team without deleting user history or unrelated child runs."""
     owner = dict(owner_kwargs or {})
@@ -1238,18 +1013,6 @@ async def _cleanup_fixed_team_state(session_id: str, *, owner_kwargs=None) -> di
     }
 
 
-def _fixed_team_key_from_session_prefix(session_id: str) -> str:
-    normalized = str(session_id or "").strip().lower()
-    for entry in TeamCatalog.list(available_only=False):
-        for prefix in getattr(entry, "session_prefixes", ()) or ():
-            if normalized.startswith(str(prefix or "").strip().lower()):
-                return str(entry.key or "").strip().lower()
-    for team_key, prefixes in _FIXED_TEAM_SESSION_PREFIXES.items():
-        if any(normalized.startswith(prefix.lower()) for prefix in prefixes):
-            return team_key
-    return ""
-
-
 def _fixed_team_worker_names(team_key: str) -> set[str]:
     normalized = str(team_key or "").strip().lower()
     entry = TeamCatalog.get_by_key(normalized, available_only=False)
@@ -1264,20 +1027,6 @@ def _fixed_team_worker_names(team_key: str) -> set[str]:
         }
         if names:
             return names
-    if normalized == "paper":
-        return set(_PAPER_FIXED_WORKER_NAMES)
-    if normalized == "protein":
-        try:
-            from ..team.protein_team_config import load_protein_team_config
-
-            config = load_protein_team_config()
-            return {
-                str(item.get("name", "")).strip().lower()
-                for item in (config.get("workers") or [])
-                if str(item.get("name", "")).strip()
-            }
-        except Exception:
-            return set()
     return set()
 
 
@@ -1319,142 +1068,11 @@ def _session_matches_active_fixed_team(
     if normalized_agent_name.startswith("worker_"):
         return normalized_agent_name.removeprefix("worker_") in fixed_worker_names
 
-    inferred_team_key = _fixed_team_key_from_session_prefix(normalized_session_id)
+    inferred_team_key = TeamCatalog.worker_team_key(normalized_session_id, historical=True)
     if inferred_team_key:
         return inferred_team_key == normalized_team_key
 
     return True
-
-
-def _matches_any_pattern(text: str, patterns: list[str]) -> bool:
-    return any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns)
-
-
-def _looks_like_single_paper_task(message: str) -> bool:
-    text = str(message or "").strip().lower()
-    if not text:
-        return False
-    if _matches_any_pattern(text, _PAPER_IDENTIFIER_PATTERNS):
-        return True
-
-    has_paper_document = _matches_any_pattern(text, _SINGLE_PAPER_DOCUMENT_PATTERNS)
-    has_pdf = bool(re.search(r"\bpdf\b", text, re.IGNORECASE))
-    has_action = _matches_any_pattern(text, _SINGLE_PAPER_ACTION_PATTERNS)
-    has_scientific_or_table_context = _matches_any_pattern(
-        text,
-        [
-            r"\btable\s*\d+\b",
-            r"\bfigure\s*\d+\b",
-            r"\benzyme\b",
-            r"\bkinetic(?:s)?\b",
-            r"\bbenchmark\b",
-            r"酶",
-            r"动力学",
-        ],
-    )
-    return (has_paper_document and has_action) or (
-        has_pdf and has_action and has_scientific_or_table_context
-    )
-
-
-def _looks_like_literature_task(message: str) -> bool:
-    text = str(message or "").strip().lower()
-    if not text:
-        return False
-    return _matches_any_pattern(text, _LITERATURE_INTENT_PATTERNS) or _looks_like_single_paper_task(text)
-
-
-def _looks_like_full_paper_research_task(message: str) -> bool:
-    text = str(message or "").strip().lower()
-    if not text:
-        return False
-    return _matches_any_pattern(text, _FULL_RESEARCH_INTENT_PATTERNS)
-
-
-def _looks_like_paper_team_orchestration_task(message: str) -> bool:
-    text = str(message or "").strip().lower()
-    if not text:
-        return False
-    if _matches_any_pattern(text, _PAPER_TEAM_EXPLICIT_PATTERNS):
-        return True
-    if _looks_like_single_paper_task(text):
-        return True
-    if "wiki" in text and any(verb in text for verb in ("纠正", "更正", "修正", "更新", "补充", "勘误", "correct", "update")):
-        return True
-    # Route manager to paper team for paper-library meta queries (count/stats/listing)
-    # so it won't repeatedly call restricted paper tools under plain manager.
-    if _looks_like_paper_library_meta_query(text):
-        return True
-    if _looks_like_full_paper_research_task(text):
-        return True
-    return _looks_like_literature_task(text) and any(
-        hint in text for hint in _PAPER_TEAM_COORDINATION_HINTS
-    )
-
-
-def _looks_like_paper_library_meta_query(message: str) -> bool:
-    text = str(message or "").strip().lower()
-    if not text:
-        return False
-    has_library_context = any(
-        re.search(pattern, text, re.IGNORECASE)
-        for pattern in _PAPER_LIBRARY_META_QUERY_PATTERNS
-    )
-    if not has_library_context and _looks_like_literature_task(text):
-        has_library_context = True
-    if not has_library_context:
-        return False
-    wants_count = any(
-        re.search(pattern, text, re.IGNORECASE)
-        for pattern in _PAPER_LIBRARY_COUNT_PATTERNS
-    )
-    wants_listing = any(
-        re.search(pattern, text, re.IGNORECASE)
-        for pattern in _PAPER_LIBRARY_LIST_PATTERNS
-    )
-    return wants_count or wants_listing
-
-
-def _looks_like_paper_follow_up_message(message: str) -> bool:
-    text = str(message or "").strip().lower()
-    if not text:
-        return False
-    if _looks_like_paper_library_meta_query(text) or _looks_like_literature_task(text):
-        return True
-    has_follow_up_hint = any(hint in text for hint in _PAPER_TEAM_FOLLOW_UP_HINTS)
-    if not has_follow_up_hint:
-        return False
-    if any(blocker in text for blocker in _NON_PAPER_FOLLOW_UP_BLOCKERS):
-        return False
-    return True
-
-
-# Backward-compatible name for integrations that imported the pre-contract helper.
-from .delegation_routing import (  # noqa: E402 - compatibility exports
-    build_permission_delegation_message as _build_permission_delegation_message,
-    pick_permission_denied_delegate as _pick_permission_denied_delegate,
-)
-
-_pick_permission_denied_team_delegate = _pick_permission_denied_delegate
-
-
-def _looks_like_protein_team_task(message: str) -> bool:
-    text = str(message or "").strip().lower()
-    if not text:
-        return False
-    decision = detect_workflow_route(text)
-    if decision.should_start:
-        template = WorkflowTemplateRegistry.get(decision.template_key)
-        # A newly registered non-protein workflow must not be sent to a protein
-        # team by this legacy team-specific caller.
-        return bool(template and template.domain in {"protein", "protein-design", "protein_design"})
-    signals = dict(decision.signals or {})
-    if int(signals.get("meta_hits", 0) or 0) and not (
-        int(signals.get("receptor_candidates", 0) or 0)
-        or int(signals.get("ligand_candidates", 0) or 0)
-    ):
-        return False
-    return any(keyword in text for keyword in _PROTEIN_TASK_KEYWORDS)
 
 
 def _message_input_images(
@@ -1577,113 +1195,17 @@ def _merge_resource_context(
     return merged
 
 
-def _resolve_paper_workflow_agent(
-    *,
-    requested_agent_name: str,
-    requested_execution_profile: str,
-    message: str,
-) -> tuple[str, dict[str, Any]]:
-    requested = str(requested_agent_name or "").strip()
-    
-    # Apply paper team aliases before catalog lookup
-    _paper_team_aliases = {
-        "paper_auto": "paper_auto_coordinator",
-        "paper_team": "paper_auto_coordinator",
-        "paper_workflow": "paper_auto_coordinator",
-    }
-    if requested in _paper_team_aliases:
-        requested = _paper_team_aliases[requested]
-    
-    paper_team = TeamCatalog.get_by_key("paper", available_only=True)
-    requested_team_entry = TeamCatalog.get_by_agent_name(requested, available_only=True)
-    inspection = _inspect_local_paper_inputs(message)
-    pdf_count = int(inspection.get("pdf_count", 0) or 0)
-    requires_ingest = bool(inspection.get("requires_ingest"))
-    wants_team_orchestration = _looks_like_paper_team_orchestration_task(message)
-    requested_lower = requested.lower()
-
-    if paper_team and requested_team_entry and requested_team_entry.key == paper_team.key:
-        if BuiltinAgents.get(paper_team.runtime_agent):
-            return paper_team.runtime_agent, inspection
-        return requested, inspection
-
-    if (
-        paper_team
-        and (wants_team_orchestration or pdf_count > 0)
-        and requested_lower in _PAPER_AUTO_ROUTE_FALLBACK_AGENTS
-        and BuiltinAgents.get(paper_team.runtime_agent)
-    ):
-        return paper_team.runtime_agent, inspection
-
-    if requested_execution_profile == "orchestrated" and requested in {"", "manager"}:
-        if pdf_count > 0 or requires_ingest:
-            if paper_team and BuiltinAgents.get(paper_team.runtime_agent):
-                return paper_team.runtime_agent, inspection
-        if (
-            not (pdf_count > 0 or requires_ingest)
-            and wants_team_orchestration
-        ):
-            if paper_team and BuiltinAgents.get(paper_team.runtime_agent):
-                return paper_team.runtime_agent, inspection
-
-    return requested, inspection
-
-
-def _legacy_protein_auto_route_request_allows(requested_agent_name: str) -> bool:
-    """Legacy team-switch guard, never an admission rule for new workflows."""
-    normalized = str(requested_agent_name or "").strip().lower()
-    if not normalized:
-        return True
-    team_entry = TeamCatalog.get_by_agent_name(normalized, available_only=False)
-    if team_entry and team_entry.key == "protein":
-        return True
-    return normalized in {
-        "build",
-        "general",
-        "manager",
-        "protein_orchestrator",
-        "protein-design",
-    }
-
-
-def _protein_route_should_switch_agent(
-    *,
-    requested_agent_name: str,
-    requested_execution_profile: str,
-    decision: WorkflowRouteDecision,
-) -> bool:
-    if not bool(decision.should_delegate_to_recommended_agent):
-        return False
-    normalized = str(requested_agent_name or "").strip().lower()
-    team_entry = TeamCatalog.get_by_agent_name(normalized, available_only=False)
-    requested_protein_team = bool(
-        team_entry and team_entry.key == "protein"
-    ) or normalized in {
-        "protein_orchestrator",
-        "protein-design",
-    }
-    if requested_protein_team:
-        return True
-    if bool(decision.should_start):
-        return True
-    if (
-        str(requested_execution_profile or "").strip().lower() == "orchestrated"
-        and normalized in {"", "manager"}
-    ):
-        return True
-    return False
-
-
 async def _refine_workflow_route_with_model(
     *, workdir: str, session_id: str, message: str, requested_agent_name: str,
     heuristic_decision: WorkflowRouteDecision, resource_context=None, usage_session=None,
+    classify_advice: bool = False,
 ) -> WorkflowRouteDecision:
     """Select from registered capabilities; execution still requires approval."""
     from ..workflow.discovery import discover_workflow
     from ..workflow.input_bindings import bind_workflow_request
     from ..workflow.clarifications import missing_required_fields_from_contract
 
-    if heuristic_decision.should_start or is_protein_design_brainstorm_mode(requested_agent_name):
+    if heuristic_decision.should_start or agent_requires_approval(requested_agent_name):
         return heuristic_decision
     active = _active_workflow_run_for_session(session_id=session_id, workdir=workdir)
     if active is not None and should_auto_route_workflow_follow_up(message, active):
@@ -1695,7 +1217,10 @@ async def _refine_workflow_route_with_model(
     provider = None
     try:
         provider = create_provider(workdir=workdir)
-        discovery = await discover_workflow(message, provider=provider, usage_session=usage_session)
+        discovery = await discover_workflow(
+            message, provider=provider, usage_session=usage_session,
+            classify_advice=classify_advice and active is None,
+        )
     except Exception:
         discovery = await discover_workflow(message, provider=None)
     finally:
@@ -1748,18 +1273,6 @@ def _active_workflow_run_for_session(
     return None
 
 
-def _protein_design_resume_execution_mode(
-    decision: WorkflowRouteDecision,
-) -> str:
-    signals = dict(decision.signals or {})
-    if not bool(signals.get("protein_design_resume_approved")):
-        return ""
-    mode = str(signals.get("protein_design_execution_mode") or "").strip().lower()
-    if mode not in {"direct", "agent_loop", "workflow_loop"}:
-        return ""
-    return mode
-
-
 def _workflow_auto_route_needs_confirmation(
     decision: WorkflowRouteDecision,
 ) -> bool:
@@ -1771,7 +1284,7 @@ def _workflow_auto_route_needs_confirmation(
     if requested_template_key and requested_template_key == decision.template_key:
         return False
 
-    return _protein_design_resume_execution_mode(decision) != "workflow_loop"
+    return (decision.signals or {}).get("approved_mode") != "workflow_loop"
 
 
 def _select_or_create_auto_workflow_run(
@@ -1892,20 +1405,16 @@ def _workflow_recommended_primary_agent(
     *,
     fallback: str = "build",
 ) -> str:
-    """按模板领域与 Agent Stage 所有者选择 Workflow 的主会话 Agent。
-
-    Protein 模板继续进入固定蛋白团队。其他模板优先使用第一个声明为
-    ``call_type=agent`` 且可作为主 Agent 的 owner，避免社区 Workflow 因
-    通用 ``workflow`` 关键词被错误切换到 Protein 团队。
-    """
+    """优先选择模板声明的可用团队，再检查阶段所有者和回退角色。"""
 
     metadata = dict(getattr(run, "metadata", {}) or {})
     snapshot = metadata.get("template_snapshot")
     snapshot = dict(snapshot or {}) if isinstance(snapshot, dict) else {}
-    domain = str(metadata.get("domain") or snapshot.get("domain") or "").strip().lower()
-    if domain in {"protein", "protein-design", "protein_design"}:
-        if BuiltinAgents.get("protein_orchestrator"):
-            return "protein_orchestrator"
+    key = (snapshot.get("metadata") or {}).get("worker_team")
+    if key:
+        team = TeamCatalog.get_by_key(key, available_only=True)
+        if team:
+            return team.runtime_agent
 
     for stage in snapshot.get("stages", []) or []:
         if not isinstance(stage, dict):
@@ -2092,8 +1601,7 @@ def _inject_workflow_declined_direct_instruction(
             marker,
             f"系统曾建议启动 {decision.template_key or 'workflow'} workflow，但用户选择否。",
             "本轮不要调用 workflow_run，也不要启动固定 workflow 模板。",
-            "请由当前 agent 自主分析并解决：可自行规划步骤，按需使用已有工具、paper/protein team 能力或 subagent，但最终回答要说明采用了哪些步骤、产物和阻塞项。",
-            "如果任务包含已上传文献或 PDF，必须优先让 paper_generalist 或 paper_auto_coordinator 判断用户是否要保存到本地文献库；保存意图不明确时先用 question 询问，确认后再入库，否则只做临时解析和证据抽取。",
+            "请由当前 Agent 在原授权范围内处理请求。附件不代表委派或持久保存授权。",
             f"原始路由原因：{decision.reason}",
         ]
     )
@@ -2106,78 +1614,11 @@ def _inject_workflow_declined_direct_instruction(
     )
 
 
-def _inject_protein_direct_execution_instruction(
-    agent: Agent,
-    *,
-    decision: WorkflowRouteDecision,
-) -> None:
-    marker = "[protein-direct-execution-route]"
-    if any(marker in str(getattr(item, "content", "") or "") for item in agent.messages):
-        return
-    tool_hints = [
-        str(item or "").strip()
-        for item in (decision.requested_tool_hints or [])
-        if str(item or "").strip()
-    ]
-    hint_text = "、".join(tool_hints) if tool_hints else "未显式指定工具"
-    content = "\n".join(
-        [
-            marker,
-            "系统分析：当前请求更像蛋白领域的单阶段执行需求，而不是完整多阶段 workflow。",
-            f"route_confidence: {decision.confidence:.3f}",
-            f"route_reason: {decision.reason}",
-            f"用户显式提到的工具线索: {hint_text}",
-            "请先判断用户是否只是想单独运行某个工具、skill 或 MCP 服务，或只完成一个明确阶段。",
-            "如果是单阶段需求，优先直接满足当前执行目标，不要默认调用 workflow_run。",
-            "只有当用户明确要求候选生成、多阶段筛选、top N、复核、报告，或确实需要跨角色长期编排时，才升级为 workflow_run。",
-            "如果用户没有点名具体工具，请基于目标、输入文件和现有团队能力自行判断最合适的现有工具或 Worker。",
-        ]
-    )
-    agent.messages.append(
-        Message(
-            role="system",
-            content=content,
-            id=str(uuid.uuid4()),
-        )
-    )
-
-
-def _inject_protein_design_resume_instruction(
-    agent: Agent,
-    *,
-    decision: WorkflowRouteDecision,
-) -> None:
-    mode = _protein_design_resume_execution_mode(decision)
-    if mode not in {"direct", "agent_loop"}:
-        return
-    marker = f"[protein-design-approved-resume:{mode}]"
-    if any(marker in str(getattr(item, "content", "") or "") for item in agent.messages):
-        return
-    mode_instruction = (
-        "按简报直接完成交付，不创建 Agent Loop 或 Workflow Loop。"
-        if mode == "direct"
-        else (
-            "加载 protein-design-execution-loop skill，按简报使用 "
-            "assign_task(wait=true) 恢复轻量 Agent Loop。"
-        )
-    )
-    content = "\n".join(
-        [
-            marker,
-            "工作区中的 protein_design_brief.md 已通过 BRAINSTORM APPROVED 门禁。",
-            f"approved_execution_mode: {mode}",
-            "本轮是同一需求的继续或恢复，不要重新进入头脑风暴，也不要重复询问简报中已批准的内容。",
-            mode_instruction,
-            "只有阻塞、安全或合规风险、不可逆操作、显著新增成本，或必须修改已批准范围时才暂停询问用户。",
-        ]
-    )
-    agent.messages.append(
-        Message(
-            role="system",
-            content=content,
-            id=str(uuid.uuid4()),
-        )
-    )
+def _inject_approved_resume(agent: Agent, *, decision: WorkflowRouteDecision) -> None:
+    from ..workflow.approval import resume_guidance
+    guidance = resume_guidance(decision)
+    if guidance:
+        agent.messages.append(Message(role="system", id=str(uuid.uuid4()), content=guidance))
 
 
 def _build_websocket_question_handler(
@@ -2506,14 +1947,10 @@ async def _attempt_server_side_workflow_auto_route(
 def _pick_manager_team_delegate(
     message: str,
 ) -> Optional[dict[str, Any]]:
-    inspection = _inspect_local_paper_inputs(message)
     route_request = TeamRouteRequest(
         message=message,
         requested_agent_name="manager",
         requested_execution_profile="orchestrated",
-        metadata={
-            "paper_inspection": inspection,
-        },
     )
     decision = TeamRoutingPolicy.route(route_request, available_only=True)
     return decision.to_payload() if decision else None
@@ -2625,10 +2062,7 @@ async def _pick_sticky_manager_team_delegate(
     if not remembered_team:
         return None
 
-    if remembered_team.key == "paper" and not _looks_like_paper_follow_up_message(message):
-        return None
-
-    if remembered_team.key == "protein" and not _looks_like_protein_team_task(message):
+    if not matches_command(message, remembered_team.follow_up_commands):
         return None
 
     return _sticky_team_delegate_payload(
@@ -2647,60 +2081,6 @@ async def _pick_manager_team_delegate_for_session(
     if direct:
         return direct
     return await _pick_sticky_manager_team_delegate(session_id, message)
-
-
-def _route_manager_to_paper_team(request: TeamRouteRequest) -> Optional[dict[str, Any]]:
-    inspection = dict(request.metadata.get("paper_inspection") or {})
-    if inspection.get("pdf_count") or inspection.get("requires_ingest"):
-        return {
-            "metadata": {
-                "inspection": inspection,
-                "matched_intent": "paper_local_input_context",
-            }
-    }
-    if (
-        not (inspection.get("pdf_count") or inspection.get("requires_ingest"))
-        and _looks_like_paper_team_orchestration_task(request.message)
-    ):
-        return {
-            "metadata": {
-                "inspection": inspection,
-                "matched_intent": "paper_team_orchestration",
-            }
-        }
-    return None
-
-
-def _route_manager_to_protein_team(request: TeamRouteRequest) -> Optional[dict[str, Any]]:
-    if not _looks_like_protein_team_task(request.message):
-        return None
-    return {
-        "metadata": {
-            "matched_intent": "protein_team_task",
-        }
-    }
-
-
-TeamRoutingPolicy.register_rule(
-    TeamRouteRule(
-        name="manager_paper_team",
-        team_key="paper",
-        resolver=_route_manager_to_paper_team,
-        priority=200,
-        source="builtin",
-    ),
-    source="builtin",
-)
-TeamRoutingPolicy.register_rule(
-    TeamRouteRule(
-        name="manager_protein_team",
-        team_key="protein",
-        resolver=_route_manager_to_protein_team,
-        priority=150,
-        source="builtin",
-    ),
-    source="builtin",
-)
 
 
 async def _bootstrap_fixed_team_workers(session_id: str, agent_name: str) -> int:
@@ -2767,7 +2147,7 @@ async def _bootstrap_fixed_team_workers(session_id: str, agent_name: str) -> int
         try:
             from ..team.session_bootstrap import ensure_session_team_workers
 
-            if team_entry.key == "protein":
+            if any(w.peer_whitelist for w in team_entry.workers):
                 session["peer_communication_enabled"] = (
                     await get_team_peer_settings(session_id)
                 )["enabled"]
@@ -3571,6 +2951,11 @@ async def _submit_job_action(
             "当前任务缺少原始 submit_job 输入，通常是旧任务记录不完整，无法自动重试。",
         )
 
+    from .job_replay import replay_denial
+    denial = await asyncio.to_thread(replay_denial, job, workspace, issue, submit_input)
+    if denial:
+        raise HTTPException(409, denial)
+
     snapshot_dir = _snapshot_job_state(
         job_id=job_id,
         workspace=workspace,
@@ -3781,7 +3166,9 @@ async def _job_action_diagnostics(
     if not submit_input:
         submit_reason = "当前任务缺少原始 submit_job 输入，通常是旧任务记录不完整，无法自动重试。"
 
-    retry_reason = active_reason or submit_reason
+    from .job_replay import replay_denial
+    retry_reason = active_reason or submit_reason or await asyncio.to_thread(
+        replay_denial, job, workspace, issue, submit_input)
     if not retry_reason:
         try:
             await MCPManager.initialize(ServerState.get_workdir())
@@ -4034,12 +3421,21 @@ def _build_review_resume_message(
 
 
 def _approved_proxy_access_denial(context: ToolContext, server_name: str, tool_name: str) -> tuple[str, str] | None:
+    agent = ServerState.get_or_create_agent(context.session_id, hydrate=False)
+    return _proxy_policy_denial(context, server_name, tool_name, agent=agent)
+
+
+def _proxy_policy_denial(context: ToolContext, server_name: str, tool_name: str, *,
+                         agent: Agent | None, recorded=None) -> tuple[str, str] | None:
+    """Shared route checks. Historical reads can only narrow a pinned, approved route."""
     from ..agent.agents import BuiltinAgents
     from ..mcp.custom_targets import configured_alias
-    from ..mcp.route_permissions import get_agent_allowed_routed_servers
+    from ..mcp.route_permissions import allows_mcp_tool, allows_submission, get_agent_allowed_routed_servers
+    from ..runtime.execution_profile import profile_allows_tool
 
     submit_tool = "mcp_job-protocol-mcp_submit_job"
-    agent = ServerState.get_or_create_agent(context.session_id, hydrate=False)
+    if agent is None and recorded is None:
+        return "permission_unavailable", "无法核对任务权限"
     workdir = str(context.extra.get("workdir") or ServerState.get_workdir())
     name = context.agent
     try:
@@ -4050,12 +3446,26 @@ def _approved_proxy_access_denial(context: ToolContext, server_name: str, tool_n
     rules = (mcp or {}).get("permission", (current or {}).get("permission"))
     # A new deny must take effect without unpinning the running Agent or granting
     # anything its existing execution policy already refuses.
-    if (agent._resolve_permission_action(submit_tool) == "deny"
+    pinned = ()
+    if recorded is not None:
+        if recorded.tool_scopes and not recorded.permits_tool_name(submit_tool):
+            return "permission_denied", "原任务无权使用该工具"
+        pinned = (recorded.permission, *recorded.permission_layers, (current or {}).get("permission"))
+    if ((agent is not None and agent._resolve_permission_action(submit_tool) == "deny")
+            or any(isinstance(layer, dict) and Agent._configured_permission_action(submit_tool, layer) == "deny"
+                   for layer in pinned)
             or (isinstance(rules, dict) and Agent._configured_permission_action(submit_tool, rules) == "deny")):
         return "permission_denied", "当前工具权限明确拒绝提交，审核不能绕过该拒绝"
     alias = configured_alias(server_name, context)
+    if (isinstance(mcp, dict) and "allowed_tools" in mcp and not allows_submission(mcp)
+            and not allows_mcp_tool(mcp["allowed_tools"], alias, tool_name)):
+        return "permission_denied", "当前工具授权不包含该提交，未执行"
+    current_role = getattr(agent, "agent_info", None)
+    if (not profile_allows_tool(getattr(agent, "_execution_profile", None), submit_tool)
+            or (getattr(current_role, "tool_scopes", ()) and not current_role.permits_tool_name(submit_tool))):
+        return "permission_denied", "当前执行配置或委派范围不允许提交"
     targets = {f"mcp_{name}_{tool_name}" for name in (server_name, alias)}
-    for source in (rules, getattr(getattr(agent, "agent_info", None), "permission", None)):
+    for source in (rules, getattr(getattr(agent, "agent_info", None), "permission", None), *pinned):
         if not isinstance(source, dict):
             continue
         # A direct-tool default deny does not disable an admitted queue route.
@@ -4063,7 +3473,7 @@ def _approved_proxy_access_denial(context: ToolContext, server_name: str, tool_n
         explicit = {pattern: action for pattern, action in source.items() if pattern != "*"}
         if any(Agent._configured_permission_action(target, explicit) == "deny" for target in targets):
             return "target_tool_permission_denied", "当前权限明确拒绝该目标工具，未提交"
-    allowed = get_agent_allowed_routed_servers(context)
+    allowed = get_agent_allowed_routed_servers(context, (alias, tool_name))
     if allowed is not None and alias.lower() not in allowed:
         return "target_server_not_allowed", "当前 Agent 已无权执行该计算，未提交"
     return None
@@ -4100,7 +3510,8 @@ async def _enqueue_approved_proxy_review(
         tool_args = review.get("tool_args")
     if not isinstance(tool_args, dict):
         tool_args = {}
-    if not server_name or not tool_name or (not tool_args and 'custom_mcp_read_grants' not in review_data):
+    if not server_name or not tool_name or (not tool_args and review_data.get("trigger") != "routed_submission" and not any(
+            key in review_data for key in ("custom_mcp_read_grants", "experiment_run", "input_file_contract"))):
         return {
             "status": "failed",
             "error": "approved review is missing target server, tool, or arguments",
@@ -4167,6 +3578,10 @@ async def _enqueue_approved_proxy_review(
         # Goal computation has already performed this preflight under its
         # own durable authorization and budget checks. Ordinary review also
         # needs to recheck present-day policy before restoring or uploading inputs.
+        context._approved_review = {
+            "identifier": str(review.get("identifier") or review.get("id") or ""),
+            "status": "approved", "single_use": True,
+        }
         ordinary_review = not review_data.get("goal_computation")
         if ordinary_review:
             from ..governance.biosafety import evaluate_tool_call
@@ -4179,7 +3594,7 @@ async def _enqueue_approved_proxy_review(
             existing_admission = admission
 
             @asynccontextmanager
-            async def checked_admission():
+            async def checked_admission(**_queue_identity):
                 async with existing_admission() if existing_admission is not None else nullcontext():
                     ensure_routed_access()
                     yield
@@ -4190,9 +3605,6 @@ async def _enqueue_approved_proxy_review(
             )
             if not safety.allowed:
                 return {"status": "failed", "error": safety.reason or "安全检查未通过，未提交"}
-        if isinstance(review_data.get("boltz_research"), dict):
-            context.extra["boltz_research"] = review_data["boltz_research"]
-
         if "custom_mcp_read_grants" in review_data:
             from ..mcp.custom_targets import restore_review_inputs
             await restore_review_inputs(context, server_name, tool_name, tool_args, review_data['custom_mcp_read_grants'],
@@ -4200,14 +3612,27 @@ async def _enqueue_approved_proxy_review(
         if "input_file_contract" in review_data:
             from ..workspace.input_resources import pin_input_file_contract
             pin_input_file_contract(context, server_name, tool_name, review_data["input_file_contract"])
-        if ordinary_review:
+        from ..research.experiment_rounds import is_round_review, restore_review
+        if "input_reads" in review_data:
+            if "custom_mcp_read_grants" in review_data or not isinstance(review_data["input_reads"], dict):
+                raise ValueError("读取授权冲突")
+            context._approved_reads = review_data["input_reads"]
+            if not is_round_review(review_data):
+                from ..mcp.custom_targets import restore_read_bindings
+                restore_read_bindings(context, server_name, tool_name, tool_args,
+                                      context._approved_reads["grants"], context._approved_reads["bindings"])
+        if is_round_review(review_data):
+            await restore_review(context, server_name, tool_name, tool_args, review_data)
+
+        if ordinary_review or getattr(context, "_experiment_run", None):
             from ..mcp._proxy import _validate_target_args_contract
             invalid = await _validate_target_args_contract(
                 target_server=server_name, target_tool=tool_name, tool_args=tool_args, context=context,
             )
             if invalid is not None:
                 return {"status": "failed", "error": invalid.error or "获批参数不符合当前工具契约，未提交"}
-            ensure_routed_access()
+            if ordinary_review:
+                ensure_routed_access()
         tool_args, upload_bindings = await prepare_mcp_artifact_arguments(
             server_name, tool_name, tool_args, context,
         )
@@ -4241,6 +3666,9 @@ async def _enqueue_approved_proxy_review(
             return {**confirmed_receipt, "interrupted_after_acceptance": True}
         return {"status": "submission_unknown", "error": "审批执行已中断，未取得受理回执；不会自动重投"}
     except Exception as exc:
+        if confirmed_receipt:
+            # Bookkeeping can fail after the queue has already committed.
+            return {**confirmed_receipt, "interrupted_after_acceptance": True}
         return {"status": "failed", "error": str(exc)}
 
     queued_identifier = str(queued.get("identifier", "") or "").strip()
@@ -4259,6 +3687,8 @@ async def _enqueue_approved_proxy_review(
                 workdir=workdir,
                 task_context=task_context,
                 origin_turn_id=str(task_context.get('message_id') or ''),
+                **({"origin_request_id": review_data.get("origin_request_id", "")}
+                   if review_data.get("goal_computation") else {}),
             )
             await start_watcher(workdir=workdir)
         except asyncio.CancelledError:
@@ -4881,6 +4311,14 @@ async def _resume_session_after_human_review(
         return {"started": False, "status": "skipped", "reason": "review_resume_outcome_unknown",
                 "session_id": session_id, "approved_action": approved_action_result}
 
+    from ..research.experiment_rounds import is_round_review
+    if approved_action_result is not None and is_round_review(review_data):
+        # A reference never authorizes an additional foreground turn or a second submission.
+        if approved_action_result.get("status") == "revision_requested":
+            return {"started": False, "status": "skipped", "reason": "revision_requested", "session_id": session_id}
+        return {"started": False, "status": "completed" if approved_action_result.get("identifier") else "failed",
+                "session_id": session_id, "approved_action": approved_action_result}
+
     from .goal_mode import owns_async_result
     if (getattr(persisted_root, 'metadata', {}) or {}).get('transport') == 'feishu' and approved_action_result is not None:
         # Approval authorizes this exact submission, not an unrestricted agent turn.
@@ -4904,6 +4342,15 @@ async def _resume_session_after_human_review(
         decision=decision,
         approved_action_result=approved_action_result,
     )
+    local_receipt = (
+        approved_action_result
+        and approved_action_result.get("status") in {"queued", "deduped"}
+        and str(approved_action_result.get("identifier") or "").startswith("LOCAL-")
+    )
+    if local_receipt:
+        # The approved submission already ran. Its watcher owns collection and the next
+        # continuation. A model-generated acknowledgement must not poll or resubmit.
+        resume_message += "\nReport only the local queue receipt now. Wait for the completion event. No tools."
 
     try:
         ServerState.set_running(session_id, True)
@@ -4915,7 +4362,16 @@ async def _resume_session_after_human_review(
         await MCPManager.initialize(resume_workdir)
         await SkillManager.load(workdir=resume_workdir)
 
-        result = await agent.run(resume_message)
+        if local_receipt:
+            from ..agent.agents import BuiltinAgents
+            original_role = agent.agent_info
+            try:
+                agent.agent_info = BuiltinAgents.apply_allowed_tools(original_role, [])
+                result = await agent.run(resume_message)
+            finally:
+                agent.agent_info = original_role
+        else:
+            result = await agent.run(resume_message)
 
         await SessionManager.update(
             session_id,
@@ -4963,14 +4419,15 @@ async def _resume_session_after_human_review(
         ServerState.set_running(session_id, False)
 
 
-def _workflow_background_task_active(session_id: str) -> bool:
+def _workflow_background_task_active(session_id: str, *, prune: bool = True) -> bool:
     runtime = ServerState.sessions.get(session_id)
     if not isinstance(runtime, dict):
         return False
     task = runtime.get("workflow_auto_continue_task")
     if isinstance(task, asyncio.Task):
         if task.done():
-            runtime.pop("workflow_auto_continue_task", None)
+            if prune:
+                runtime.pop("workflow_auto_continue_task", None)
             return False
         return True
     return False
@@ -4988,7 +4445,10 @@ async def _cleanup_disconnected_chat_session(
     session deletion, workspace teardown, or a later idle disconnect.
     """
 
-    if _workflow_background_task_active(session_id):
+    # The disconnect belongs to one socket, not to the next owner of the
+    # session. In particular a phone may have taken over on the same loop.
+    if (ServerState.get_turn_task(session_id) or ServerState.get_guidance_task(session_id)
+            or _workflow_background_task_active(session_id)):
         return False
     await ServerState.cleanup_session(
         session_id,
@@ -4997,8 +4457,12 @@ async def _cleanup_disconnected_chat_session(
     return True
 
 
-def _direct_session_turn_active(session_id: str) -> bool:
-    """Return live turn state and discard orphaned in-memory running flags."""
+def _direct_session_turn_active(session_id: str, *, prune: bool = True) -> bool:
+    """Return live turn state. Cross-session observers never reconcile handles."""
+
+    if not prune:
+        task = ServerState.turn_tasks.get(session_id)
+        return task is not None and not task.done()
 
     turn_task = ServerState.get_turn_task(session_id)
     if turn_task is not None:
@@ -5055,6 +4519,7 @@ def _chat_runtime_status_payload(
     session_id: str,
     *,
     descendant_ids: list[str] | None = None,
+    include_descendants: bool = True,
     direct_running_override: Optional[bool] = None,
 ) -> dict[str, Any]:
     direct_running = (
@@ -5074,7 +4539,8 @@ def _chat_runtime_status_payload(
         except Exception:
             harness_running = False
         workflow_background_active = _workflow_background_task_active(session_id)
-        child_session_active = _descendant_session_active(session_id, descendant_ids)
+        if include_descendants:
+            child_session_active = _descendant_session_active(session_id, descendant_ids)
     if _maintenance.background_allowed() or (ServerState.sessions.get(session_id) or {}).get("site_chat_run"):
         guidance_counts = GuidanceSQLiteStore.active_counts(
             session_id=session_id, workdir=_guidance_store_workdir(),
@@ -5217,10 +4683,9 @@ def _resolve_subagent_display_status(
 
 
 def _is_chat_session_busy(session_id: str) -> bool:
-    runtime = _chat_runtime_status_payload(session_id)
-    return _is_runtime_status_busy({
-        **runtime, "running": runtime.get("chat_running", runtime.get("running")),
-    })
+    # The parent composer is independent of child runs. In particular, editing
+    # a message must not take journal locks for every other conversation.
+    return _is_runtime_status_busy(_chat_runtime_status_payload(session_id, include_descendants=False))
 
 
 async def _update_worker_runtime_state(
@@ -5278,11 +4743,19 @@ async def _get_or_create_subagent_runtime_agent(
             persisted_resource_context,
         )
 
+    from .desktop_inference import side_model
+    from ..providers import subscriptions
+    side_choice = await side_model(sub_session)
+    # A reauthorization may change the account or auxiliary grants without
+    # changing the display name of the selected model.
+    side_profile = subscriptions.current_profile() if side_choice and subscriptions.active() else None
     cached_agent = ServerState.agents.get(sub_session.id)
     cached_name = str(
         getattr(getattr(cached_agent, "agent_info", None), "name", "") or ""
     ).strip()
-    if cached_agent is not None and cached_name and cached_name != sub_session.agent_name:
+    if cached_agent is not None and ((cached_name and cached_name != sub_session.agent_name)
+            or session.get("side_model") != side_choice
+            or (side_profile and getattr(cached_agent.provider, "profile", None) != side_profile)):
         provider = ServerState.providers.pop(sub_session.id, None)
         ServerState.agents.pop(sub_session.id, None)
         if provider is not None:
@@ -5298,14 +4771,25 @@ async def _get_or_create_subagent_runtime_agent(
     if sub_session.id not in ServerState.agents:
         parent_provider = ServerState.providers.get(parent_session_id)
         parent_runtime = ServerState.sessions.get(parent_session_id) or {}
-        provider = (
-            clone_provider(parent_provider)
-            if parent_provider
-            else create_provider(
+        snapshot = None
+        if side_choice:
+            # A side chat originally inherits its parent's frozen config.
+            # An explicit choice must bind its own provider AND memory
+            # configuration, even when switching away from a site model.
+            from ..config.task_snapshot import TaskConfigSnapshotStore
+            snapshot = await asyncio.to_thread(
+                TaskConfigSnapshotStore.capture, side_choice[0], task_id=sub_session.id,
+                force=True, runtime_overrides={"model": side_choice[1]},
+            )
+            with ConfigManager.bind_snapshot(snapshot.snapshot_id, snapshot.runtime_config, workdir=snapshot.workdir):
+                provider = create_provider(workdir=side_choice[0], model_ref=side_choice[1], session_id=sub_session.id)
+        elif parent_provider:
+            provider = clone_provider(parent_provider)
+        else:
+            provider = create_provider(
                 workdir=sub_session.workdir or parent_runtime.get("workdir") or ServerState.get_workdir(),
                 model_ref=parent_runtime.get("model") or None,
             )
-        )
         agent = Agent(
             agent_info=agent_info,
             provider=provider,
@@ -5313,6 +4797,9 @@ async def _get_or_create_subagent_runtime_agent(
             workdir=sub_session.workdir or ServerState.get_workdir(),
             existing_session=sub_session,
         )
+        if snapshot:
+            agent.bind_config_snapshot(snapshot)
+        session["side_model"] = side_choice
         ServerState.agents[sub_session.id] = agent
         ServerState.providers[sub_session.id] = provider
 
@@ -5388,12 +4875,15 @@ async def _run_subagent_turn_background(
     trace_context: Optional[dict[str, Any]] = None,
     owner_kwargs: Optional[dict[str, str]] = None,
     input_images: Optional[list[dict[str, Any]]] = None,
-    public_progress_handler: Any = None,
     public_commentary_handler: Any = None,
     desktop_permissions: Any = None,
     direct_side_chat: bool = False,
+    reasoning_effort: str | None = None,
+    selected_skills: list[str] | None = None,
     side_chat_request_id: str = "",
+    inline_prediction: bool = False,
     desktop_draft_message_id: str | None = None,
+    side_chat_relay=None,
 ) -> dict[str, Any]:
     owner = dict(owner_kwargs or {})
     sub_session = await SessionManager.get(session_id, **owner)
@@ -5532,6 +5022,12 @@ async def _run_subagent_turn_background(
             event["conversation_with"] = details.get("conversation_with")
         if "context" not in event and details.get("context"):
             event["context"] = details.get("context")
+        if public_commentary_handler is not None:
+            # Workflow owns the public reply. The worker's prompt and raw
+            # result remain available to its validators, not the parent feed.
+            event.pop("last_response", None)
+            context = details.get("context") or {}
+            event["context"] = {key: context[key] for key in ("message_count", "tool_call_count") if key in context}
         await ServerState.send_session_event(session_id if side_chat else parent_session_id, event)
 
     async def _subagent_agent_event_emitter(payload: Dict[str, Any]) -> None:
@@ -5539,11 +5035,9 @@ async def _run_subagent_turn_background(
         if side_chat and str(event.get("kind") or "").startswith("model_output"):
             await _emit_subagent_event_to_parent(event)
             return
-        if public_commentary_handler is not None and event.get("kind") == "model_output":
-            # Only classified public tool-call text belongs in the parent reply.
-            # Unclassified deltas may instead be a structured stage result.
-            if event.get("status") == "completed" and event.get("presentation") == "commentary":
-                await public_commentary_handler(event)
+        if public_commentary_handler is not None and str(event.get("kind") or "").startswith("model_output"):
+            # Publish the classified Message once below, not a draft that might
+            # turn out to be the actor's private structured stage result.
             return
         if not _should_persist_subagent_agent_event(event):
             await _emit_subagent_event_to_parent(event)
@@ -5565,9 +5059,12 @@ async def _run_subagent_turn_background(
 
     if desktop_permissions is None and os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
         from .desktop_permissions import turn_permissions
-        desktop_permissions = turn_permissions(sub_session, use_chat_setting=False)
+        desktop_permissions = turn_permissions(
+            sub_session, use_chat_setting=bool(direct_side_chat and side_chat and desktop_draft_message_id)
+        )
     agent.desktop_permissions = desktop_permissions
-    agent.set_permission_handler(getattr(parent_agent, "_permission_handler", None) or prior_permission_handler)
+    agent.set_permission_handler(prior_permission_handler if direct_side_chat and side_chat else
+                                 getattr(parent_agent, "_permission_handler", None) or prior_permission_handler)
     agent.set_question_handler(_bridge_question_to_parent)
     agent.set_agent_event_emitter(_subagent_agent_event_emitter)
     previous_trace_context = dict(
@@ -5583,9 +5080,11 @@ async def _run_subagent_turn_background(
             merged_trace_context[str(key)] = value
     agent._active_tool_trace_context = merged_trace_context
 
+    from ..tools.builtin.relay_to_main import active_relay
+    relay = side_chat_relay if direct_side_chat and side_chat else None
+    relay_token = active_relay.set(relay)
     result: Optional[Message] = None
     seen_tool_call_keys: set[tuple[str, str]] = set()
-    seen_completed_tool_keys: set[tuple[str, str]] = set()
 
     def _subagent_tool_call_key(tool_call: Any) -> tuple[str, str]:
         call_id = str(getattr(tool_call, "call_id", "") or "").strip()
@@ -5621,8 +5120,17 @@ async def _run_subagent_turn_background(
         await MCPManager.initialize(ServerState.get_workdir())
         await SkillManager.load(workdir=ServerState.get_workdir())
         agent.set_next_user_input_images(input_images)
-        if direct_side_chat and desktop_draft_message_id:
-            agent.set_next_user_message_context(metadata={}, message_id=desktop_draft_message_id)
+        if direct_side_chat and side_chat:
+            if reasoning_effort:
+                agent.set_reasoning_effort(reasoning_effort)
+            agent._next_selected_skills = selected_skills or []
+        inline_prediction = bool(inline_prediction and direct_side_chat and side_chat and side_chat_request_id)
+        if direct_side_chat and (desktop_draft_message_id or inline_prediction):
+            ask_hint = inline_prediction and not output_format and not relay and allows_inline_suggestion(message)
+            agent.set_next_user_message_context(
+                metadata={"_composer_prediction": "side"} if ask_hint else {},
+                message_id=desktop_draft_message_id or "",
+            )
         # Only the authenticated side-chat API can pass a direct user request.
         agent._next_computer_task_text = message if computer_turn_id else ""
         async for item in agent.run_stream(
@@ -5630,16 +5138,14 @@ async def _run_subagent_turn_background(
             output_format=output_format,
             outcome_contract=outcome_contract,
         ):
+            if public_commentary_handler is not None and isinstance(item, Message) and item.presentation == "commentary":
+                try:
+                    await public_commentary_handler(item)
+                except Exception:
+                    # Display failure cannot interrupt an approved action.
+                    logging.getLogger(__name__).warning("Workflow commentary unavailable")
             for tool_call in getattr(item, "tool_calls", []) or []:
                 key = _subagent_tool_call_key(tool_call)
-                state = getattr(getattr(tool_call, "state", None), "value", "")
-                if public_progress_handler is not None and state in {"completed", "error"} and key not in seen_completed_tool_keys:
-                    seen_completed_tool_keys.add(key)
-                    try:
-                        await public_progress_handler(tool_call)
-                    except Exception:
-                        # Optional presentation must never interrupt execution.
-                        pass
                 if key in seen_tool_call_keys:
                     continue
                 seen_tool_call_keys.add(key)
@@ -5652,7 +5158,7 @@ async def _run_subagent_turn_background(
                         "tool_call": _serialize_frontend_tool_call(tool_call),
                     }
                 )
-            if isinstance(item, Message) and item.role == "assistant":
+            if isinstance(item, Message) and item.role == "assistant" and item.presentation != "commentary":
                 result = item
             await _persist_current_messages()
 
@@ -5666,6 +5172,8 @@ async def _run_subagent_turn_background(
                 "completed_at": int(datetime.now().timestamp() * 1000),
                 "native_chat_request_id": side_chat_request_id,
             }
+            if inline_prediction:
+                attach_composer_suggestion(result, side_user=message)
         await _persist_current_messages()
         details = _extract_subagent_details(sub_session)
         from .workflow_runtime import collect_workflow_tool_receipts
@@ -5807,6 +5315,9 @@ async def _run_subagent_turn_background(
             "error": str(e),
         }
     finally:
+        if relay:
+            relay.closed = True
+        active_relay.reset(relay_token)
         agent.agent_info = original_agent_info
         agent._frontend_stream = previous_frontend_stream
         agent.desktop_permissions = None
@@ -6015,6 +5526,7 @@ async def _run_external_session_turn_background(
     model_id: str = "",
     expected_switch_version: Optional[int] = None,
     guidance_id: str = "",
+    guidance_mode: GuidanceMode = GuidanceMode.QUEUE,
     guidance_source_run_id: str = "",
     before_reserve: Optional[Callable[[], None]] = None,
 ) -> dict[str, Any]:
@@ -6093,7 +5605,7 @@ async def _run_external_session_turn_background(
         {
             "guidance": {
                 "id": guidance_id,
-                "mode": "steer",
+                "mode": guidance_mode.value,
                 "applied_safe_point": "after_recovery",
             }
         }
@@ -6260,6 +5772,7 @@ async def _run_session_turn_background(
     model_id: str = "",
     harness_switch_version: Optional[int] = None,
     guidance_id: str = "",
+    guidance_mode: GuidanceMode = GuidanceMode.QUEUE,
     guidance_source_run_id: str = "",
     before_reserve: Optional[Callable[[], None]] = None,
     desktop_user_queue: bool = False,
@@ -6300,6 +5813,7 @@ async def _run_session_turn_background(
         model_id=model_id,
         expected_switch_version=harness_switch_version,
         guidance_id=guidance_id,
+        guidance_mode=guidance_mode,
         guidance_source_run_id=guidance_source_run_id,
         before_reserve=before_reserve,
     )
@@ -6408,7 +5922,12 @@ async def _drain_session_guidance_v2(session_id: str) -> None:
                     runtime_session["tenant_id"] = owner_scope.tenant_id
                     runtime_session["user_id"] = owner_scope.user_id
                     runtime_session["workspace_id"] = owner_scope.workspace_id
-                    agent = ServerState.get_or_create_agent(session_id)
+                    if persisted.parent_id and (persisted.metadata or {}).get("side_question"):
+                        # Attach the queue receipt to the same isolated agent
+                        # that will consume it, including after a cold restart.
+                        agent, _ = await _get_or_create_subagent_runtime_agent(persisted.parent_id, persisted)
+                    else:
+                        agent = ServerState.get_or_create_agent(session_id)
                     controller = guidance_runtime.controller(
                         workdir=workdir,
                         owner=owner_scope,
@@ -6450,6 +5969,7 @@ async def _drain_session_guidance_v2(session_id: str) -> None:
                         model_id=applying.model_id,
                         harness_switch_version=applying.harness_switch_version,
                         guidance_id=applying.id,
+                        guidance_mode=applying.mode,
                         desktop_user_queue=applying.desktop_user_queue,
                         **({
                             "guidance_source_run_id": applying.source_run_id,
@@ -6536,6 +6056,7 @@ async def _drain_session_guidance_v2(session_id: str) -> None:
                     session_id=session_id,
                     owner=owner_scope,
                     workdir=workdir,
+                    background_only=True,
                 )
                 if (
                     counts.get("pending_queue_count", 0) > 0
@@ -6544,6 +6065,11 @@ async def _drain_session_guidance_v2(session_id: str) -> None:
                     f"{owner_scope.tenant_id}:{owner_scope.user_id}", session_id
                 ) is None:
                     _ensure_session_guidance_drain_v2(session_id)
+                if persisted.parent_id and (persisted.metadata or {}).get("side_question"):
+                    # The last streamed reply was sent while the worker still
+                    # held the queue. Release the side composer immediately.
+                    from .subagents_api import _side_chat_snapshot
+                    await ServerState.send_session_event(session_id, _side_chat_snapshot(persisted))
         except Exception:
             pass
 
@@ -6917,6 +6443,10 @@ def _read_visible_symphony_issues(
     stores: dict | None = None,
 ) -> tuple[list[TrackerIssue], int]:
     visible: list[TrackerIssue] = []
+    # Resolve team declarations once per board read, not for every historical row.
+    worker_prefixes = (
+        tuple(TeamCatalog.worker_prefixes(historical=True)) if normalized_session or filter_session_ids else ()
+    )
 
     for index, workdir in enumerate(candidate_workdirs):
         store = stores[workdir] if stores and workdir in stores else _load_symphony_memory_issue_store(workdir)
@@ -6930,7 +6460,7 @@ def _read_visible_symphony_issues(
                 for issue in issues
                 if isinstance(issue, dict)
                 and (
-                    _issue_matches_session(issue, normalized_session)
+                    _issue_matches_session(issue, normalized_session, worker_prefixes=worker_prefixes)
                     or _issue_matches_workspace(issue, candidate_workdirs)
                 )
             ]
@@ -6994,7 +6524,7 @@ def _read_visible_symphony_issues(
             item
             for item in ordered
             if any(
-                _issue_matches_session(item.issue, candidate)
+                _issue_matches_session(item.issue, candidate, worker_prefixes=worker_prefixes)
                 for candidate in normalized_filter_sessions
             )
         ]
@@ -7215,24 +6745,22 @@ async def _cancel_symphony_issue_by_identifier(
 
 
 async def _cancel_symphony_issues_for_session(
-    session_id: str,
+    session_id: str, *, owner_kwargs: dict[str, str],
 ) -> dict[str, list[str] | int]:
-    if not session_id:
+    if not session_id or not all(owner_kwargs.get(k) for k in ("tenant_id", "user_id", "workspace_id")):
         return {"count": 0, "identifiers": []}
+    context = workdir_utils.WorkspaceContext(**owner_kwargs)
     identifiers: list[str] = []
     changed = False
     seen_keys: set[str] = set()
 
-    for workdir in await _candidate_local_issue_store_workdirs(session_id):
-        store = _load_symphony_memory_issue_store(workdir)
-        issues = store.get("issues", [])
-        if not isinstance(issues, list):
-            continue
-
-        for issue in issues:
-            if not isinstance(issue, dict):
+    for workdir in await _candidate_local_issue_store_workdirs(session_id, context):
+        # Use tracker columns before any display hydration from text or artifacts.
+        store = await asyncio.to_thread(SharedTracker.load_issue_store, workdir)
+        for issue in store.get("issues", []):
+            if not isinstance(issue, dict) or not _issue_has_session_binding(issue, session_id):
                 continue
-            if not _issue_matches_session(issue, session_id):
+            if not _issue_matches_workspace_context(issue, context, store_workdir=workdir):
                 continue
             issue_key = _issue_lookup_key(issue)
             if issue_key and issue_key in seen_keys:
@@ -7618,6 +7146,14 @@ async def root():
         return Response(page.replace("<head>", '<head><meta name="tcode-site" content="1">', 1),
                         media_type="text/html")
     return _web_index_response(frontend_dist / "index.html")
+
+
+@app.api_route("/favicon.ico", methods=["GET", "HEAD"], include_in_schema=False)
+async def favicon():
+    icon = frontend_dist / "favicon.ico"
+    if not icon.is_file() or icon.is_symlink():
+        raise HTTPException(404, "Site icon is not built")
+    return FileResponse(icon, media_type="image/x-icon", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/desktop.html")

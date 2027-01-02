@@ -449,7 +449,12 @@ class OutcomeContractRevisionPlanner:
             "required, verifier_refs, expected_artifacts, and parameters. Use only these "
             "verifier refs: "
             + ", ".join(sorted(_ADMITTED_REFS))
-            + ". The latest user guidance wins where it conflicts with the old goal. "
+            + ". Pair source_coverage with semantic. For a required complete workspace file read, "
+            "set parameters.allowed_source to the exact relative path and optionally forbidden_source "
+            "to one explicitly excluded path. Use one criterion per required file. For other file "
+            "operations use semantic with tool_success. Use semantic for the requested order and content. "
+            "The latest user guidance wins where it conflicts with the old goal. "
+            "Do not turn changes into retroactive prohibitions on actions already performed. "
             "Use GOAL_REPLACEMENT only when the fundamental objective or primary "
             "deliverable changes; use SCOPE_CHANGE when the same objective only changes "
             "scope, constraints, format, or acceptance criteria. "

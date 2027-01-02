@@ -10,6 +10,7 @@ from ...types import ToolCall, ToolResult, ToolState
 
 if TYPE_CHECKING:
     from ..engine import AgentHarnessEngine
+    from ..tool_executor import ToolInterruptResult
 
 ORCHESTRATION_TOOLS = frozenset({"task", "assign_task"})
 _REASON = "Superseded by newer user guidance."
@@ -83,6 +84,50 @@ def retain_background_task(
     )
 
 
+async def run_body(active: asyncio.Task[ToolResult]) -> ToolResult:
+    """Forward one cancellation and retain ownership until the tool finishes closing."""
+    try:
+        await asyncio.wait({active})
+    except asyncio.CancelledError:
+        if not active.done() and not active.cancelling():
+            active.cancel()
+        while not active.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait({active})
+        if not active.cancelled():
+            active.exception()  # Retrieve any cleanup failure without masking the caller's cancellation.
+        raise
+    # Read the original result, including the tool's own CancelledError instance.
+    return active.result()
+
+
+async def wait_for_stop(active: asyncio.Task[ToolResult], *, timeout: float = 10.0) -> ToolInterruptResult:
+    """Wait without forwarding cancellation of this waiter to the tool's cleanup."""
+    from ..tool_executor import ToolInterruptResult
+
+    # asyncio.wait reports child termination in done. A CancelledError here
+    # belongs to the caller and must escape without creating a stop receipt.
+    done, _ = await asyncio.wait({active}, timeout=timeout)
+    if not done:
+        return ToolInterruptResult(
+            outcome="failed", confirmed_stopped=False, side_effect_state="possible",
+            detail=f"Tool cleanup did not finish within {timeout:g} seconds.",
+        )
+    if active.cancelled():
+        return ToolInterruptResult(
+            outcome="cancelled_side_effect_possible", confirmed_stopped=True,
+            side_effect_state="possible", detail="Tool cleanup completed after cancellation.",
+        )
+    if (error := active.exception()) is not None:
+        return ToolInterruptResult(
+            outcome="failed", confirmed_stopped=False, side_effect_state="possible",
+            detail=str(error)[:500],
+        )
+    return ToolInterruptResult(
+        outcome="completed_before_interrupt", confirmed_stopped=True, side_effect_state="possible",
+    )
+
+
 async def interrupt_process(
     engine: AgentHarnessEngine,
     tool_call: ToolCall,
@@ -112,8 +157,9 @@ async def interrupt_process(
         session_id=str(getattr(engine.agent, "session_id", "") or ""),
     )
     if interrupt.outcome.startswith("cancelled_"):
-        with suppress(asyncio.CancelledError):
-            await execution_task
+        await asyncio.wait({execution_task})
+        if not execution_task.cancelled():
+            execution_task.result()
         guidance_ids = [item.id for item in claimed]
         tool_call._guidance_claimed_items = claimed
         tool_call.state = ToolState.INTERRUPTED

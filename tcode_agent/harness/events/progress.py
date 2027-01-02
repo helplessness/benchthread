@@ -97,7 +97,7 @@ async def emit_model_output_event(
     }
     if delta:
         payload["delta"] = str(delta)
-    if content:
+    if content or (status == "completed" and presentation == "commentary"):
         payload["content"] = str(content)
     with suppress(Exception):
         await _send(emitter, payload)
@@ -142,8 +142,6 @@ def tool_commentary(
     turn_start_index: int,
 ) -> Message | None:
     """Project new topics only. The owning turn persists them before publishing."""
-    if dict(getattr(agent, "_active_tool_trace_context", {}) or {}).get("workflow_run_id"):
-        return None
     from ...presentation.public_progress import tool_public_progress
 
     updates = tool_public_progress(tool_call)
@@ -153,12 +151,18 @@ def tool_commentary(
         for entry in dict(getattr(message, "metadata", {}) or {}).get("public_commentary", [])
         if isinstance(entry, dict)
     ]
-    updates = [
-        entry for entry in updates if not any(prior.get("topic") == entry.get("topic") for prior in known)
-    ]
     if not updates or len(known) >= 6:
         return None
-    updates = updates[:2]
+    seen = {entry.get("topic") for entry in known}
+    fresh = []
+    for entry in updates:
+        if entry["topic"] in seen or entry["text"] == assistant_msg.content:
+            continue
+        fresh.append(entry)
+        seen.add(entry["topic"])
+    updates = fresh[:min(2, 6 - len(known))]
+    if not updates:
+        return None
     commentary_key = json.dumps(
         [assistant_msg.id, str(tool_call.call_id or ""), [entry.get("topic") for entry in updates]],
         ensure_ascii=False,

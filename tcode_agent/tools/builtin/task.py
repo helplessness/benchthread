@@ -42,26 +42,7 @@ from ...swarm.outcomes import group_status, member_reports, member_status, merge
 from ...team.registry import WorkerRegistry
 from ...providers import create_provider, clone_provider
 from ...workspace import AgentWorkspaceManager
-from ...workflow.protein_design import resolve_approved_protein_design_brief
-from ...workflow.router import is_protein_design_brainstorm_mode
-
-
-def protein_design_task_gate_error(context: ToolContext) -> str:
-    """Return a blocking reason when protein-design task execution must wait for brainstorm approval."""
-
-    agent_name = str(getattr(context, "agent", "") or "").strip().lower()
-    if not is_protein_design_brainstorm_mode(agent_name):
-        return ""
-
-    workdir = ""
-    if isinstance(getattr(context, "extra", None), dict):
-        workdir = str(context.extra.get("workdir") or "").strip()
-
-    _, error = resolve_approved_protein_design_brief(
-        workdir=workdir or None,
-        brief_path="protein_design_brief.md",
-    )
-    return str(error or "").strip()
+from ...workflow.approval import delegation_refusal
 
 
 class TaskParameters(ParameterSchema):
@@ -89,6 +70,22 @@ class TaskWaitParameters(ParameterSchema):
 
 
 _BACKGROUND_SUBAGENT_TASKS: dict[str, dict[str, Any]] = {}
+
+
+def live_background_children() -> set[tuple[str, str]]:
+    """Only expose parent/child membership, never collect a task or its result."""
+    return {(item["parent_session_id"], item["session_id"])
+            for item in _BACKGROUND_SUBAGENT_TASKS.values()
+            if item.get("parent_session_id") and item.get("session_id")
+            and item.get("task") and not item["task"].done()}
+
+
+def _with_task_extras(context: ToolContext, **updates: Any) -> ToolContext:
+    """Carry the dispatch decision across task copies without putting it in plugin extras."""
+    child = replace(context, extra={**(context.extra or {}), **updates})
+    if hasattr(context, "_auto_memory_goal"):
+        child._auto_memory_goal = context._auto_memory_goal
+    return child
 
 
 def track_background_completion(task_id: str, parent_session_id: str, workdir: str) -> None:
@@ -120,9 +117,11 @@ def track_background_completion(task_id: str, parent_session_id: str, workdir: s
 
 
 class TaskTool(Tool):
-    _MCP_SERVER_PATTERN = re.compile(
-        r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9][A-Za-z0-9_-]*-mcp)"
-        r"(?![A-Za-z0-9_-])"
+    _MCP_REFERENCE = re.compile(
+        r"""(?<![a-z0-9_.-])"""
+        r"""(?P<label>(?:["']?target_server["']?\s*[:=]\s*|mcp(?:\s+server)?(?:\s*[:=]\s*|\s+))["']?)?"""
+        r"""(?P<name>[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)""",
+        re.IGNORECASE | re.ASCII,
     )
 
     @staticmethod
@@ -1243,13 +1242,6 @@ class TaskTool(Tool):
         if declared:
             return declared
 
-        # 2. Fallback: hardcoded context-specific defaults
-        if context.agent == "protein_orchestrator":
-            return [
-                name
-                for name in BuiltinAgents.protein_design_team_names()
-                if name != "protein_orchestrator"
-            ]
         return ["general"]
 
     def _infer_subagents_from_text(self, text: str) -> list[str]:
@@ -1351,17 +1343,12 @@ class TaskTool(Tool):
         else:
             return []
         tool_names = set(items)
-        if not any(name.startswith("paper_library_") for name in tool_names):
-            return []
-
-        extraction_tools = {"skill", "skill_run", "read", "bash", "glob"}
-        if tool_names & extraction_tools and BuiltinAgents.get("paper_generalist"):
-            return ["paper_generalist"]
-        if BuiltinAgents.get("paper_library_manager"):
-            return ["paper_library_manager"]
-        if BuiltinAgents.get("paper_generalist"):
-            return ["paper_generalist"]
-        return []
+        from ...plugins.packaged import contributions
+        # Only a unique provider-declared match can be a delegation hint.
+        matches = {agent for _, declared in contributions("delegation_tools")
+                   for agent, tools in declared.items() if tool_names.intersection(tools)
+                   and BuiltinAgents.get(agent)}
+        return list(matches) if len(matches) == 1 else []
 
     def _resolve_subagent_list(
         self,
@@ -1427,12 +1414,10 @@ class TaskTool(Tool):
                 return self._default_subagents_for_context(context)
             return self._default_subagents_for_context(context)
 
-        if raw in {"protein_team", "protein_design_team"}:
-            return [
-                name
-                for name in BuiltinAgents.protein_design_team_names()
-                if name != "protein_orchestrator"
-            ]
+        from ...plugins.packaged import lookup
+        group = lookup("group_aliases", raw)
+        if group:
+            return _filter_allowed([name for name in group if BuiltinAgents.get(name)])
 
         candidates = [_normalize_candidate(part) for part in raw.split(",") if part.strip()]
         if not candidates:
@@ -1448,13 +1433,17 @@ class TaskTool(Tool):
 
     @classmethod
     def _requested_mcp_target_servers(cls, text: Any) -> list[str]:
+        from ...mcp.manager_auto import MCPManager
+        published = MCPManager.published_async_servers()
         targets: list[str] = []
-        for match in cls._MCP_SERVER_PATTERN.finditer(str(text or "")):
-            server = str(match.group(1) or "").strip().lower()
-            if server in {"job-protocol-mcp", "paper-search-mcp", "paper-download-mcp"}:
+        for match in cls._MCP_REFERENCE.finditer(str(text or "")):
+            name = match["name"].lower()
+            if name not in published or name in targets:
                 continue
-            if server and server not in targets:
-                targets.append(server)
+            # A plain word such as "read" needs an explicit MCP reference.
+            # Existing service IDs with separators remain valid in prose.
+            if match["label"] or any(char in name for char in "_.-"):
+                targets.append(name)
         return targets
 
     def _route_subagents_for_mcp_targets(
@@ -1470,37 +1459,20 @@ class TaskTool(Tool):
             return list(candidates), [], False
 
         workdir = self._control_workdir(context)
-        allowed_sets = [
-            set(agents_allowed_to_route_server(target, workdir))
-            for target in targets
-        ]
-        common = set.intersection(*allowed_sets) if allowed_sets else set()
+        choices = [agents_allowed_to_route_server(target, workdir) for target in targets]
+        common = set.intersection(*(set(names) for names in choices))
         authorized_requested = [name for name in candidates if name in common]
         if authorized_requested:
             return authorized_requested, targets, False
 
-        ordered = agents_allowed_to_route_server(targets[0], workdir)
-        authorized_fallback = [name for name in ordered if name in common]
+        authorized_fallback = [name for name in choices[0] if name in common]
         return authorized_fallback[:1], targets, bool(authorized_fallback)
 
     async def execute(self, args: dict[str, Any], context: ToolContext) -> ToolResult:
         parsed = TaskParameters(**args)
-        gate_error = protein_design_task_gate_error(context)
-        if gate_error:
-            return ToolResult(
-                title=parsed.description or "Task",
-                output=(
-                    "蛋白设计模式在 BRAINSTORM 通过前禁止调用 task。\n"
-                    f"{gate_error}\n"
-                    "请先完成头脑风暴并写入 protein_design_brief.md，且第一行为 "
-                    "'status: BRAINSTORM APPROVED'。"
-                ),
-                metadata={
-                    "error": "brainstorm_approval_required",
-                    "required_file": "protein_design_brief.md",
-                    "required_marker": "status: BRAINSTORM APPROVED",
-                },
-            )
+        refusal = delegation_refusal(context, parsed.description or "Task")
+        if refusal:
+            return refusal
 
         # Routing is a one-time decision over caller-authored input.  Contract
         # text, resource hints, recovery checkpoints, and scheduler wrappers
@@ -1509,7 +1481,7 @@ class TaskTool(Tool):
         if (context.extra or {}).get("__host_team_request__") is True:
             # Keep the original scope apart from the designer's role labels,
             # peer feedback and workdir hints added later.
-            context = replace(context, extra={**context.extra, "__team_brief__": original_prompt})
+            context = _with_task_extras(context, __team_brief__=original_prompt)
         program = (context.extra or {}).get("__browser_program__")
         turn_page = None
         if program and not parsed.wait:
@@ -1896,16 +1868,17 @@ class TaskTool(Tool):
                     raise asyncio.CancelledError
                 roles = dict(zip(selected_subagents, assignments))
                 result = await self._execute_chain_or_swarm(
-                    parsed=parsed, context=replace(context, extra={**context.extra, "__designed_roles__": roles}),
+                    parsed=parsed, context=_with_task_extras(context, __designed_roles__=roles),
                     provider=provider, scheduler_mode="swarm", contract=contract,
                     selected_subagents=selected_subagents,
                 )
                 result.metadata = {
                     **(result.metadata or {}), "scheduler_mode": "auto_swarm_builder",
-                    "team_designer": "swarms_auto_swarm_builder", "team_executor": "swarm",
+                    "team_designer": design.get("engine", "swarms_auto_swarm_builder"), "team_executor": "swarm",
                     "built_roles": {key: item["role"] for key, item in roles.items()},
                 }
-                result.output = "Swarms 已设计分工，TCode 蜂群按授权执行。\n" + result.output
+                designer = {"local_model": "本机模型", "codex_chatgpt": "Codex", "opencode_go": "OpenCode Go"}.get(design.get("engine")) or "Swarms"
+                result.output = f"{designer} 已设计分工，BenchThread 蜂群按授权执行。\n" + result.output
                 return result
             return await self._fallback_swarm(parsed, context, provider, contract, selected_subagents, reason)
 
@@ -1956,7 +1929,7 @@ class TaskTool(Tool):
                     error=str(claim_validation.get("reason") or "异步提交声明缺少工具证据。"),
                     metadata={
                         "scheduler_mode": "auto_swarm_builder",
-                        "engine": "swarms_auto_swarm_builder",
+                        "engine": payload.get("engine", "swarms_auto_swarm_builder"),
                         "contract": contract,
                         "status": "failed",
                         "result_status": "failed",
@@ -1996,7 +1969,7 @@ class TaskTool(Tool):
                 output="\n".join(output_lines),
                 metadata={
                     "scheduler_mode": "auto_swarm_builder",
-                    "engine": "swarms_auto_swarm_builder",
+                    "engine": payload.get("engine", "swarms_auto_swarm_builder"),
                     "contract": contract,
                     "status": status,
                     "result_status": status,
@@ -2174,6 +2147,41 @@ class TaskTool(Tool):
                 is_resume=is_resume, background_task_id=background_task_id,
             )
 
+    @staticmethod
+    async def _remember_task_summary(context, content, agent_name, child_id, goal):
+        """Collect a validated child result once, without affecting task success."""
+        try:
+            from ...memory.scoped import auto_memory_enabled, collect_global_memory
+            from ...memory.conventions import transient_request
+            from ...message_context import latest_user_goal
+            from ...task.summary_schema import SubagentSummaryValidator
+
+            if not auto_memory_enabled() or not SubagentSummaryValidator.validate_raw_output(content).get("valid"):
+                return
+            # A background child can finish after the next user request. None
+            # records an explicit opt-out. Older callers only have a transcript.
+            origin = (context._auto_memory_goal if hasattr(context, "_auto_memory_goal")
+                      else latest_user_goal(context.messages))
+            if origin is None or transient_request(origin or str(goal or "")):
+                return
+            data = json.loads(content.strip())
+            if not isinstance(data, dict):
+                return
+            await collect_global_memory(
+                agent=context.agent,
+                workdir=(context.extra or {}).get("workdir"),
+                source=f"subagent:{agent_name}",
+                tags=["subagent_result", str(agent_name or "")],
+                idempotency_key=(f"task:{context.session_id}:{context.message_id}:{child_id}" if child_id else ""),
+                task_type="subagent",
+                goal=str(goal or "")[:200],
+                outcome=str(data.get("summary") or "")[:500],
+                confidence=float(data.get("confidence", 0.5)),
+                decision=str(data.get("verdict") or ""),
+            )
+        except Exception:
+            return
+
     async def _run_supervisor_session(
         self, session, parsed: TaskParameters, context: ToolContext, provider, contract: dict[str, Any],
         *, is_resume: bool, background_task_id: str,
@@ -2277,36 +2285,10 @@ class TaskTool(Tool):
             },
         )
 
-        # Auto-memory: capture subagent result to team memory
-        try:
-            import os as _os
-            _am_enabled = str(_os.environ.get("TCODE_AUTO_MEMORY_ENABLED", "1") or "1").strip().lower()
-            if _am_enabled not in {"0", "false", "no", "off"}:
-                from ...memory.manager import MemoryManager
-                from ...task.summary_schema import SubagentSummaryValidator
-                validation = SubagentSummaryValidator.validate_raw_output(result_content)
-                if validation.get("valid"):
-                    import json as _json
-                    try:
-                        data = _json.loads(result_content.strip())
-                        if isinstance(data, dict):
-                            summary = data.get("summary", result_content[:200])
-                            verdict = data.get("verdict", "pass")
-                            conf = float(data.get("confidence", 0.5) or 0.5)
-                            MemoryManager.add_structured(
-                                workdir=context.extra.get("workdir") if context.extra else None,
-                                source=f"subagent:{session.agent_name}",
-                                tags=["subagent_result", str(session.agent_name or "")],
-                                task_type="subagent",
-                                goal=str(contract.get("goal", "") or parsed.description or "")[:200],
-                                outcome=str(summary or "")[:500],
-                                confidence=conf,
-                                decision=str(verdict or ""),
-                            )
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+        await self._remember_task_summary(
+            context, result_content, session.agent_name, session.id,
+            contract.get("goal") or parsed.description,
+        )
 
         artifact_paths = self._write_task_artifacts(
             session_id=context.session_id,
@@ -2527,9 +2509,10 @@ class TaskTool(Tool):
         # peer review. Track only children we create, never IDs from the model.
         temporary: dict[str, str] = {}
         trace: dict[str, Any] = {}
-        context = replace(context, extra={**extra, "__delegation_identity__": identity,
-                                          "__delegation_members__": tuple(subagents),
-                                          "__temporary_children__": temporary, "__swarm_trace__": trace})
+        context = _with_task_extras(
+            context, __delegation_identity__=identity, __delegation_members__=tuple(subagents),
+            __temporary_children__=temporary, __swarm_trace__=trace,
+        )
         started_at = time.monotonic()
         result_status = "failed"
         try:
@@ -2650,43 +2633,11 @@ class TaskTool(Tool):
                 ]
             )
 
-        # Auto-memory: capture subagent result to team memory
-        try:
-            import os as _os
-            _am_enabled = str(_os.environ.get("TCODE_AUTO_MEMORY_ENABLED", "1") or "1").strip().lower()
-            if _am_enabled not in {"0", "false", "no", "off"}:
-                from ...memory.manager import MemoryManager
-                from ...task.summary_schema import SubagentSummaryValidator
-                import json as _json
-                for item in successful:
-                    result_content = str(item.get("content") or "")
-                    validation = SubagentSummaryValidator.validate_raw_output(
-                        result_content
-                    )
-                    if not validation.get("valid"):
-                        continue
-                    try:
-                        data = _json.loads(result_content.strip())
-                        if not isinstance(data, dict):
-                            continue
-                        summary = data.get("summary", result_content[:200])
-                        verdict = data.get("verdict", "pass")
-                        conf = float(data.get("confidence", 0.5) or 0.5)
-                        agent_name = str(item.get("agent") or "subagent")
-                        MemoryManager.add_structured(
-                            workdir=context.extra.get("workdir") if context.extra else None,
-                            source=f"subagent:{agent_name}",
-                            tags=["subagent_result", agent_name],
-                            task_type="subagent",
-                            goal=str(contract.get("goal", "") or parsed.description or "")[:200],
-                            outcome=str(summary or "")[:500],
-                            confidence=conf,
-                            decision=str(verdict or ""),
-                        )
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+        for item in successful:
+            await self._remember_task_summary(
+                context, str(item.get("content") or ""), str(item.get("agent") or "subagent"),
+                item.get("session_id"), contract.get("goal") or parsed.description,
+            )
 
         delegated_environment = next(
             (
@@ -2938,13 +2889,11 @@ class TaskTool(Tool):
         topology = self._resolve_swarm_topology(context)
         # One invocation only. All members finish before peer exchange, so a
         # planner flag from any assignment also protects the review phase.
-        context = replace(context, extra={**(context.extra or {}), "__member_risks__": {}})
+        context = _with_task_extras(context, __member_risks__={})
         peer_communication = self._resolve_swarm_peer_communication(context, parsed)
         communication_rounds = self._resolve_swarm_communication_rounds(context, parsed)
         if not peer_communication or communication_rounds == 0:
-            context = replace(context, extra={
-                **(context.extra or {}), "external_swarm_rounds": 1, "external_swarm_communication_mode": "none",
-            })
+            context = _with_task_extras(context, external_swarm_rounds=1, external_swarm_communication_mode="none")
         first_round = await self._run_swarm_first_round(
             description=description,
             prompt=prompt,
@@ -3187,7 +3136,7 @@ class TaskTool(Tool):
                     prompt=comm_prompt,
                     provider=provider,
                     is_resume=True,
-                    event_context=replace(context, extra={**(context.extra or {}), "__peer_review_brief__": prompt}),
+                    event_context=_with_task_extras(context, __peer_review_brief__=prompt),
                     event_payload={
                         "kind": "subagent",
                         "scheduler_mode": "swarm",
@@ -3634,7 +3583,7 @@ class TaskTool(Tool):
                 prompt=peer_prompt,
                 provider=provider,
                 is_resume=True,
-                event_context=replace(context, extra={**(context.extra or {}), "__peer_review_brief__": prompt}),
+                event_context=_with_task_extras(context, __peer_review_brief__=prompt),
                 event_payload={
                     "kind": "subagent",
                     "scheduler_mode": "swarm",

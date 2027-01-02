@@ -20,6 +20,7 @@ _BASH_SOURCE_DIR = re.compile(
     r'^\$\(cd "\$\(dirname "\$\{BASH_SOURCE\[0\]\}"\)" && pwd\)/(.+)$'
 )
 _BASH_SOURCE_PARENT_DIR = '$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)'
+_DESKTOP_LOCAL_ENV = '$(dirname "${BASH_SOURCE[0]}")/local.env'
 
 
 def resolve_env_path(value: str | Path, *, base: str | Path) -> Path:
@@ -109,7 +110,11 @@ def load_env_file(
         if line.startswith("source ") or line.startswith(". "):
             directive = line[len("source ") :] if line.startswith("source ") else line[2:]
             raw_source_value = _unquote(directive.strip())
-            if _BASH_SOURCE_DIR.fullmatch(raw_source_value):
+            if raw_source_value == _DESKTOP_LOCAL_ENV:
+                # Exact include from desktop.env.example. Never evaluate the
+                # shell substitution or accept a command supplied as a path.
+                source_path = path.parent / "local.env"
+            elif _BASH_SOURCE_DIR.fullmatch(raw_source_value):
                 source_path = _source_path(
                     raw_source_value, env=env, base=path.parent
                 )

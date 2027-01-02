@@ -39,28 +39,9 @@ def _worker_id() -> str:
 
 
 def _allowed_servers() -> list[str]:
-    """Use enabled execution configs; route/worker lists can only narrow them."""
-    from tcode_agent.mcp.executor_config import executor_config_candidates, broker_servers
+    from tcode_agent.mcp.executor_config import bridge_allowed_servers
 
-    configured: dict[str, dict] = {}
-    for path in executor_config_candidates(workdir=os.environ.get("TCODE_WORKDIR"), include_foreground=False):
-        try:
-            values = json.loads(path.read_text())
-        except (OSError, ValueError):
-            continue
-        if isinstance(values, dict):
-            for name, entry in values.items():
-                if isinstance(entry, dict):
-                    configured.setdefault(name, entry)
-    allowed = {name for name, entry in configured.items()
-               if not name.startswith("$") and name not in broker_servers()
-               and entry.get("enabled", True) is not False
-               and entry.get("invocation_mode") != "direct"}
-    for key in ("SYMPHONY_ROUTED_MCP_SERVERS", "TCODE_BRIDGE_ALLOWED_SERVERS"):
-        restriction = {item.strip() for item in str(os.environ.get(key) or "").split(",") if item.strip()}
-        if restriction:
-            allowed.intersection_update(restriction)
-    return sorted(allowed)
+    return bridge_allowed_servers()
 
 
 def _poll_interval() -> float:
@@ -187,16 +168,17 @@ async def _claim_next(session: aiohttp.ClientSession) -> Optional[dict[str, Any]
     plugin_enabled = os.environ.get('TCODE_PLUGIN_ASYNC_ENABLED', '1') != '0'
     if plugin_enabled or os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"):
         try:
-            from tcode_agent.plugins.async_targets import gateway
+            from tcode_agent.plugins.async_targets import gateway, registration_key
             catalog = await asyncio.wait_for(gateway('GET', '/api/v1/target-registrations'), timeout=2)
-            allowed = sorted(set(allowed) | {name for name in catalog.get('servers', []) if name.startswith('plugin-')})
+            registered = {registration_key(name) for name in catalog.get("servers", [])} if plugin_enabled else set()
+            allowed = sorted(set(allowed) | registered)
             if os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"):
                 configured = set(catalog.get("configured_servers", []))
                 for key in ("SYMPHONY_ROUTED_MCP_SERVERS", "TCODE_BRIDGE_ALLOWED_SERVERS"):
                     restriction = {name.strip() for name in os.environ.get(key, "").split(",") if name.strip()}
                     if restriction:
                         configured.intersection_update(restriction)
-                allowed = sorted(configured | (set(catalog.get("servers", [])) if plugin_enabled else set()))
+                allowed = sorted(configured | registered)
         except Exception:
             if os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"):
                 return None  # Do not claim an old target the local gateway cannot execute.
@@ -386,6 +368,48 @@ def _personal_workspace(workspace, scope, cwd):
     return directory
 
 
+async def _registered_submission(submit):
+    """A prefix reserves a name. Only the host registry can bind it to a job."""
+    from tcode_agent.plugins.async_targets import gateway, registration_key, reserved_name
+
+    server = submit.get("target_server")
+    if not reserved_name(server):
+        return False
+    identifier = registration_key(server)
+    if os.environ.get("TCODE_PLUGIN_ASYNC_ENABLED", "1") == "0":
+        raise PermissionError("插件任务未启用")
+    record = await asyncio.wait_for(gateway("GET", f"/api/v1/target-registrations/{identifier}"), timeout=10)
+    user, tenant = submit.get("user_id"), submit.get("tenant_id")
+    if (not user or not tenant or record.get("owner") != f"{tenant}/{user}"
+            or record.get("server") != identifier or not record.get("version")
+            or submit.get("target_version", record["version"]) != record["version"]
+            or not any(t.get("name") == submit.get("target_tool") for t in record.get("tools", []))):
+        raise PermissionError("任务注册、所有者或版本已变化，未派发")
+    return True
+
+
+async def _validate_submission(submit, approved):
+    """Check the exact post-transport wire arguments, without authorizing new reads."""
+    from tcode_agent.mcp._proxy import _extract_contract_payload, _target_contract_validation_enabled
+
+    if not approved and not _target_contract_validation_enabled():
+        return
+    server, tool = submit["target_server"], submit["target_tool"]
+    request = {"target_server": server, "target_tool": tool, "arguments": submit["arguments"],
+               "detail": "compact", "fields": [],
+               **{k: submit[k] for k in ("issuer", "subject", "tenant_id", "user_id", "workspace_id") if k in submit}}
+    raw = await asyncio.wait_for(MCPManager.call_tool(
+        "job-protocol-mcp", "describe_target_tool", {"input": request}), timeout=15)
+    result = _extract_contract_payload(raw)
+    validation = result.get("validation")
+    if (result.get("ok") is not True or not isinstance(validation, dict) or validation.get("valid") is not True
+            or (result.get("target_server", server), result.get("target_tool", tool)) != (server, tool)
+            or (submit.get("target_version") and submit["target_version"] != result.get("target_version"))
+            or any(approved.get(k) and result.get(k) != approved[k] for k in (
+                "files_hash", "schema_hash", "binding_fingerprint", "target_version", "literal_arguments"))):
+        raise ValueError("提交参数与当前工具契约或获批绑定不符，未派发")
+
+
 async def _run_task(session: aiohttp.ClientSession, task: dict[str, Any]) -> None:
     task_id = str(task.get("task_id", "") or task.get("id", "") or "").strip()
     claim_token = str(task.get("claim_token", "") or "").strip()
@@ -443,12 +467,12 @@ async def _run_task(session: aiohttp.ClientSession, task: dict[str, Any]) -> Non
                    **({key: scope[key] for key in ("tenant_id", "user_id", "workspace_id")} if personal else {})},
         )
         arguments = dict(submit_input.get('arguments') or {})
-        if not str(submit_input.get('target_server') or '').startswith('plugin-'):
-            from tcode_agent.workspace.async_protein_run import saved_submission_bindings, remap_submission_arguments
+        if not await _registered_submission(submit_input):
+            from tcode_agent.workspace.async_protein_run import queued_submission_inputs
             run_link = workspace.get("protein_run")
-            bindings = saved_submission_bindings(run_link) if isinstance(run_link, dict) and run_link else None
-            if bindings is not None:
-                arguments = remap_submission_arguments(run_link, arguments)
+            bindings = None
+            if isinstance(run_link, dict) and run_link:
+                arguments, bindings = queued_submission_inputs(run_link, task)
             legacy_declarations = False
             if bindings is not None and (workspace.get("input_file_contract") or {}).get("binding_fingerprint"):
                 from tcode_agent.workspace.input_resources import pin_input_file_contract
@@ -469,19 +493,7 @@ async def _run_task(session: aiohttp.ClientSession, task: dict[str, Any]) -> Non
                 arguments, context, saved_bindings=bindings, legacy_declarations=legacy_declarations,
             )
         submit_input = {**submit_input, "arguments": arguments}
-        # Pilot the final wire check on the strict demo contract, without
-        # changing Protein Run bindings or other targets' preflight behavior.
-        if submit_input.get("target_server") == "simple-demo-mcp" and submit_input.get("target_tool") in {"echo_text", "sleep_then_echo"}:
-            from tcode_agent.mcp._proxy import _validate_target_args_contract
-
-            invalid = await _validate_target_args_contract(
-                target_server=submit_input["target_server"],
-                target_tool=submit_input["target_tool"],
-                tool_args=arguments,
-                context=context,
-            )
-            if invalid is not None:
-                raise ValueError(invalid.error)
+        await _validate_submission(submit_input, workspace.get("input_file_contract") or {})
         submit_kwargs = {}
         if os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"):
             if not _local_worker_token:

@@ -121,6 +121,22 @@ class AcpProtocolError(RuntimeError):
     pass
 
 
+async def read_acp_frame(process: asyncio.subprocess.Process) -> dict[str, Any]:
+    if process.stdout is None:
+        raise AcpProtocolError("ACP stdout is unavailable")
+    line = await asyncio.wait_for(process.stdout.readline(), timeout=300)
+    if not line:
+        raise AcpProtocolError(f"ACP process exited with code {process.returncode}")
+    if len(line) > 2_000_000:
+        raise AcpProtocolError("ACP message exceeds line limit")
+    try:
+        value = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise AcpProtocolError("ACP emitted invalid newline JSON-RPC") from exc
+    if not isinstance(value, dict) or value.get("jsonrpc") != "2.0":
+        raise AcpProtocolError("ACP message is not a JSON-RPC 2.0 object")
+    return value
+
 class AcpStdioDriver:
     def __init__(
         self,
@@ -215,7 +231,7 @@ class AcpStdioDriver:
                         "fs": {"readTextFile": False, "writeTextFile": False},
                         "terminal": False,
                     },
-                    "clientInfo": {"name": "TCode", "version": __version__},
+                    "clientInfo": {"name": "BenchThread", "version": __version__},
                 },
             )
             if int(initialized.get("protocolVersion") or 0) != ACP_PROTOCOL_VERSION:
@@ -557,22 +573,7 @@ class AcpStdioDriver:
             resolution=resolution,
         )
 
-    @staticmethod
-    async def _read_message(process: asyncio.subprocess.Process) -> dict[str, Any]:
-        if process.stdout is None:
-            raise AcpProtocolError("ACP stdout is unavailable")
-        line = await asyncio.wait_for(process.stdout.readline(), timeout=300)
-        if not line:
-            raise AcpProtocolError(f"ACP process exited with code {process.returncode}")
-        if len(line) > 2_000_000:
-            raise AcpProtocolError("ACP message exceeds line limit")
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise AcpProtocolError("ACP emitted invalid newline JSON-RPC") from exc
-        if not isinstance(value, dict) or value.get("jsonrpc") != "2.0":
-            raise AcpProtocolError("ACP message is not a JSON-RPC 2.0 object")
-        return value
+    _read_message = staticmethod(read_acp_frame)
 
     @staticmethod
     async def _drain_stderr(process: asyncio.subprocess.Process) -> bytes:
@@ -594,4 +595,5 @@ __all__ = [
     "ACP_SCHEMA_VERSION",
     "AcpProtocolError",
     "AcpStdioDriver",
+    "read_acp_frame",
 ]

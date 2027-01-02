@@ -559,12 +559,13 @@ class LearningManager:
     @classmethod
     def _infer_task_type(cls, *, agent_name: str, goal: str, toolchain: list[str]) -> str:
         text = f"{agent_name}\n{goal}".lower()
-        if any(token in text for token in ("pdf", "论文", "表格", "图片", "ocr", "figure", "table")):
-            return "paper_pdf"
-        if any(token in text for token in ("paper", "pubmed", "arxiv", "文献", "检索", "综述")):
-            return "paper_research"
-        if any(token in text for token in ("protein", "ligand", "dock", "gnina", "rfdiffusion", "蛋白", "配体", "对接")):
-            return "protein_pipeline"
+        from ..plugins.packaged import contributions
+        for _, topics in contributions("learning_topics"):
+            for label, terms in topics.items():
+                if any(term in text for term in terms):
+                    return label
+        if any(token in text for token in ("pdf", "表格", "图片", "ocr", "figure", "table")):
+            return "document"
         if any(token in text for token in ("bug", "test", "refactor", "代码", "文件", "脚本")):
             return "coding"
         if "bash" in toolchain or "read" in toolchain or "skill" in toolchain:

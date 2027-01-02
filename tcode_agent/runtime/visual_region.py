@@ -92,3 +92,46 @@ def inspect_region(data, area):
     if stream.tell() > limit:
         raise ValueError("region too large for visual reader")
     return Inspection(stream.getvalue(), "image/png", key, tuple(area))
+
+
+def change_requested(question, task=""):
+    """Only a request about the changed region can narrow a full-frame read."""
+    pattern = (r"(?:仅|只)(?:需)?\s*(?:看|读取?|识别|检查|发送|截取)\s*(?:和上次相比|本次|刚才|发生)?"
+               r"(?:变化|改变|变动|更新|新增)(?:的)?(?:部分|区域|内容|文字)|"
+               r"\bonly (?:read |inspect |send |show )?(?:the )?(?:changed|updated) (?:area|region|text|content)\b")
+    return any(re.search(pattern, text or "", re.I) for text in (question, task))
+
+
+def changed_region(previous: bytes, current: bytes, question: str, *, task="", within=None):
+    """Use exact, already redacted pixels. A stream grid cannot certify a crop."""
+    from PIL import Image, ImageChops
+
+    if not question or _COORDINATES.search(question) or _COORDINATES.search(task):
+        raise ValueError("whole-window evidence required")
+    with Image.open(BytesIO(previous), formats=["PNG", "JPEG"]) as before, \
+            Image.open(BytesIO(current), formats=["PNG", "JPEG"]) as after:
+        w, h = after.size
+        if (before.size != after.size or w * h > 12_000_000
+                or any(getattr(im, "n_frames", 1) != 1 for im in (before, after))):
+            raise ValueError("incompatible frames")
+        left, top, right, bottom = _box(within) if within is not None else (0, 0, 1, 1)
+        bounds = math.ceil(w * left), math.ceil(h * top), math.floor(w * right), math.floor(h * bottom)
+        if bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
+            raise ValueError("empty comparison area")
+        def pixels(im):
+            # Use the same white background as inspect_region. Alpha-only
+            # changes can affect visible text even with identical RGB bytes.
+            crop = im.crop(bounds).convert("RGBA")
+            canvas = Image.new("RGB", crop.size, "white")
+            canvas.paste(crop, mask=crop.getchannel("A"))
+            return canvas
+
+        box = ImageChops.difference(pixels(before), pixels(after)).getbbox()
+    if not box:
+        raise ValueError("no changed pixels")
+    left, top, right, bottom = box
+    # Never widen an explicit change-only request to include nearby fields.
+    if min(right - left, bottom - top) < 8 or (right - left) * (bottom - top) > w * h * 0.4:
+        raise ValueError("ambiguous change region")
+    return ((bounds[0] + left) / w, (bounds[1] + top) / h,
+            (bounds[0] + right) / w, (bounds[1] + bottom) / h)

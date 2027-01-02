@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,6 +11,27 @@ from typing import Any
 _DEFAULT_MAX_FRAME_CHARS = 1_000_000
 _DEFAULT_MAX_MESSAGE_CHARS = 262_144
 _DEFAULT_MAX_LINE_CHARS = 65_536
+
+# The composer appends reference blocks after the user's own words. Neither
+# action authorization nor a next-message prediction may come from those blocks.
+_COMPOSER_ATTACHMENT = re.compile(
+    r"^(?:#{1,6}[ \t]+(?:File|Artifact):|File:[^\n]*\n[ \t]*Path:|固定结构位点引用[（(]"
+    r"|:::tcode-reference |引用的(?:文件片段|实验批次快照)（仅供核对)",
+    re.MULTILINE,
+)
+
+
+def composer_text(message: str) -> str:
+    return _COMPOSER_ATTACHMENT.split(message, maxsplit=1)[0].strip()
+
+
+def allows_inline_suggestion(message: str) -> bool:
+    """Reference blocks and literal examples must not be read as composer hints."""
+    text = message.strip()
+    return bool(text) and composer_text(text) == text and "<tcode-next" not in text.lower()
+
+
+COMPOSER_CREDENTIAL = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[\w-]{20,}|eyJ[\w-]{8,}\.[\w-]+\.[\w-]+")
 
 
 def _bounded_env_int(

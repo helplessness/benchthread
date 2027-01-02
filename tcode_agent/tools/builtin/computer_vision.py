@@ -8,12 +8,13 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import time
 
 from ...providers.base import ChatMessage, ProviderConnectionError
 from ...providers.factory import create_provider
 from ...runtime.computer import COMPUTER_OBSERVATION_REF_PATTERN
 from ...vision import configured_model_supports_images
-from ...runtime.visual_region import inspect_region
+from ...runtime.visual_region import changed_region, inspect_region
 
 
 def reader_for(config, provider, primary: str) -> str:
@@ -62,13 +63,54 @@ class TurnVision:
     def __init__(self):
         self.reader = self.scope = self.last = None
         self.busy = False
+        self.sources = {}
 
     async def close(self):
+        self.sources.clear()
+        await self.reset_reader()
+
+    async def reset_reader(self):
         reader, self.reader = self.reader, None
         self.scope = self.last = None
         if reader is not None:
             with contextlib.suppress(Exception):
                 await reader.close()
+
+
+def prior_capture(context, root, reader, revision, view, image, audit):
+    """Remember only references to broker-owned sanitized files, never their bytes."""
+    extra = context.extra or {}
+    state = extra.get("__computer_turn_vision__")
+    intent = extra.get("computer_task_intent") or {}
+    target = view.get("target_ref")
+    if not isinstance(state, TurnVision) or not target:
+        return
+    old = state.sources.pop(target, None)
+    if (not root or not reader or not revision or not image.get("path") or not intent.get("turn_id")
+            or not re.fullmatch(COMPUTER_OBSERVATION_REF_PATTERN, str(view.get("observation_ref") or ""))
+            or not all(type(view.get(k)) is int and view[k] > 0 for k in
+                       ("pid", "window_id", "screenshot_width", "screenshot_height"))
+            or intent.get("task_id") != context.session_id or context.session_id != audit.get("task_id")
+            or audit.get("operation") != "observe" or audit.get("status") != "completed_known"
+            or view.get("screenshot_service_authorized") != reader.split("/", 1)[0]
+            or view.get("screenshot_frame_valid") is not True or view.get("capture_privacy") == "withheld"
+            or not all(type(audit.get(k)) is int for k in ("epoch", "generation"))
+            or os.getenv("TCODE_COMPUTER_REUSE_VISION", "1") == "0"):
+        return
+    scope = (root, reader, revision, context.session_id, intent["turn_id"], audit["epoch"], audit["generation"],
+             view.get("pid"), view.get("window_id"), view.get("screenshot_width"), view.get("screenshot_height"))
+    if len(state.sources) >= 8:
+        state.sources.pop(next(iter(state.sources)))
+    stamp = time.monotonic()
+    state.sources[target] = (scope, stamp, {k: image.get(k) for k in ("path", "size", "sha256", "mime_type")})
+    if old and old[0] == scope and stamp - old[1] < 60:
+        return old[2]
+
+
+def capture_change(previous, image, root, question, task, within=None):
+    if not previous:
+        raise ValueError("no trusted comparison frame")
+    return changed_region(_capture(previous, root), _capture(image, root), question, task=task, within=within)
 
 
 async def read_frame(*, workdir, context, ref, image, root, view, target, question, audit=None, revision=None, region=None):
@@ -109,7 +151,7 @@ async def read_frame(*, workdir, context, ref, image, root, view, target, questi
     state.busy = True
     try:
         if state.scope != scope:
-            await state.close()
+            await state.reset_reader()
             state.scope = scope
         if state.reader is None:
             state.reader = create_provider(workdir, ref, single_attempt=True, session_id=context.session_id)
@@ -134,9 +176,8 @@ async def read_frame(*, workdir, context, ref, image, root, view, target, questi
         ]
         # OCR only. Long reasoning can consume the entire answer budget before
         # any visible text is returned. The main planner remains unchanged.
-        options = {}
-        if ref.rsplit("/", 1)[-1].lower().startswith("kimi-k2.6"):
-            options["extra_body"] = {"thinking": {"type": "disabled"}}
+        from ...providers.request_options import features
+        options = features(ref).vision_options()
         attempts = 0
 
         async def recognize():

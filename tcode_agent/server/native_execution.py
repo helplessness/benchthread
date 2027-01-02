@@ -42,7 +42,18 @@ def prepare_async_artifacts(persisted, session, agent, run_input):
     goal = (persisted.metadata or {}).get('goal_mode') or {}
     goal_turn = run_input.run_id in goal.get('run_ids', [])
     prompt = run_input.latest_user_text()
-    for event in (persisted.metadata or {}).get('async_completion_events', []):
+    events = (persisted.metadata or {}).get('async_completion_events', [])
+    pinned = {}
+    if goal_turn:
+        from .goal_jobs import accepted_ids, validated_goal_events
+        # For goal jobs only use the checked manifest. A sparse replay or a
+        # local "completed" flag cannot authorize an unchecked file import.
+        pinned = {e['identifier']: e for e in validated_goal_events(persisted, goal)}
+        job_ids = accepted_ids(goal) | set(goal.get('job_receipts') or {})
+        other = (e for e in events if isinstance(e, dict) and e.get('identifier') not in job_ids
+                 and e.get('origin_request_id') not in goal.get('run_ids', []))
+        events = [*pinned.values(), *other]
+    for event in events:
         if not isinstance(event, dict) or event.get('session_id') != persisted.id or event.get('status') != 'completed':
             continue
         root = Path(str(event.get('output_abs_path') or event.get('output_path') or ''))
@@ -50,7 +61,7 @@ def prepare_async_artifacts(persisted, session, agent, run_input):
             continue
         if not root.is_absolute():
             root = control / root
-        if not ((goal_turn and event.get('origin_request_id') in goal.get('run_ids', []))
+        if not (event.get('identifier') in pinned
                 or (event.get('identifier') and event['identifier'] in prompt)
                 or (root.is_relative_to(control) and root != control and root.relative_to(control).as_posix() in prompt)):
             continue

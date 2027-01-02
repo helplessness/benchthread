@@ -118,12 +118,10 @@ class EventArchiveStore:
     def status(cls, *, workdir: Optional[str] = None) -> dict[str, int]:
         paths = {cls._relative(path, workdir) for path in (cls._root(workdir) / "archive").glob("*/*.jsonl.gz")}
         indexed = set()
-        if (cls._root(workdir) / "archive_index.sqlite3").exists():
-            connection = cls._connect(workdir)
-            try:
+        index = cls._root(workdir) / "archive_index.sqlite3"
+        if index.exists():
+            with preflight.read_archive_index(index) as connection:
                 indexed = {str(row[0]) for row in connection.execute("SELECT DISTINCT archive_path FROM events")}
-            finally:
-                connection.close()
         return {"archive_count": len(paths), "indexed_archive_count": len(paths & indexed), "unindexed_archive_count": len(paths - indexed)}
 
     @classmethod
@@ -151,14 +149,12 @@ class EventArchiveStore:
         from ..server.server_discovery import configured
         if not configured():
             params.append(min(200, max(1, int(limit))))
-        connection = cls._connect(workdir)
-        try:
+        with preflight.read_archive_index(cls._root(workdir) / "archive_index.sqlite3") as connection:
+            connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 f"SELECT e.* FROM events e{join} WHERE {' AND '.join(clauses)} ORDER BY e.created_at DESC,e.sequence DESC"
                 + ("" if configured() else " LIMIT ?"), params
             ).fetchall()
-        finally:
-            connection.close()
         if configured():
             visible = []
             for row in rows:
@@ -182,11 +178,9 @@ class EventArchiveStore:
             value = str((owner or {}).get(field) or "").strip()
             if value:
                 clauses.append(f"{field} = ?"); params.append(value)
-        connection = cls._connect(workdir)
-        try:
+        with preflight.read_archive_index(cls._root(workdir) / "archive_index.sqlite3") as connection:
+            connection.row_factory = sqlite3.Row
             row = connection.execute(f"SELECT * FROM events WHERE {' AND '.join(clauses)}", params).fetchone()
-        finally:
-            connection.close()
         if row is None:
             return None
         root = cls._root(workdir).resolve(); path = (root / str(row["archive_path"])).resolve()
@@ -209,63 +203,54 @@ class EventArchiveStore:
         owner: Optional[dict[str, Any]] = None,
         workdir: Optional[str] = None,
     ) -> list[dict[str, Any]]:
-        """Recover the transcript immediately before the first physical compaction."""
+        """Recover from the last intact transcript and every subsequent hot tail.
 
-        preflight.check(session_id, workdir)
-        index_path = cls._root(workdir) / "archive_index.sqlite3"
-        if not index_path.exists():
-            return []
-        clauses, params = ["session_id = ?"], [session_id]
-        for field in ("tenant_id", "user_id", "workspace_id"):
-            value = str((owner or {}).get(field) or "").strip()
-            if value:
-                clauses.append(f"{field} = ?")
-                params.append(value)
-        connection = cls._connect(workdir)
-        try:
-            row = connection.execute(
-                f"""
-                SELECT archive_path, MIN(created_at) AS first_event_at
-                FROM events
-                WHERE {' AND '.join(clauses)}
-                GROUP BY archive_path
-                ORDER BY first_event_at ASC
-                LIMIT 1
-                """,
-                params,
-            ).fetchone()
-        finally:
-            connection.close()
-        if row is None:
-            return []
+        Older installations sometimes rotated *after* recording a summary and
+        sometimes wrote the visible prefix as a full field. Only replay events
+        verified against the archive index, session ID and requested owner.
+        """
+        from .events import SessionEventStore
+        from .manager import SessionManager
+        from ..server import site_history
 
-        root = cls._root(workdir).resolve()
-        path = (root / str(row["archive_path"])).resolve()
-        if root not in path.parents:
-            raise RuntimeError("invalid session event archive path")
-
-        messages: list[dict[str, Any]] = []
-        with gzip.open(path, "rt", encoding="utf-8") as handle:
-            for line in handle:
-                if not line.strip():
+        kinds = frozenset({"session.baseline", "session.snapshot", "session.patch", "session.deleted"})
+        events = SessionEventStore.list_by_type(session_id, kinds, workdir=workdir)
+        snapshot = {}
+        visible: dict[str, dict[str, Any]] = {}
+        for event in events:
+            if event["event_type"] == "session.deleted":
+                return []
+            event_owner = event.get("owner") or {}
+            if any((owner or {}).get(k) and event_owner.get(k) != owner[k]
+                   for k in ("tenant_id", "user_id", "workspace_id")):
+                return []
+            if not site_history.archive_allowed(event, session_id, owner):
+                return []
+            payload = event["payload"]
+            if event["event_type"] == "session.baseline":
+                snapshot = (payload.get("projection") or {}).get("session") or {}
+            elif event["event_type"] == "session.snapshot":
+                snapshot = payload.get("session") or {}
+            else:
+                snapshot = SessionEventStore.apply_session_patch(snapshot, payload)
+                if not any(k in payload or k in (payload.get("fields") or {})
+                           for k in ("messages", "display_messages")):
                     continue
-                event = json.loads(line)
-                if event.get("checksum") != cls._checksum(event):
-                    raise RuntimeError("session event archive checksum mismatch")
-                payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
-                event_type = str(event.get("event_type") or "")
-                if event_type == "session.snapshot":
-                    snapshot = payload.get("session")
-                    if isinstance(snapshot, dict):
-                        messages = list(snapshot.get("messages") or [])
-                elif event_type == "session.baseline":
-                    projection = payload.get("projection")
-                    snapshot = projection.get("session") if isinstance(projection, dict) else None
-                    if isinstance(snapshot, dict):
-                        messages = list(snapshot.get("messages") or [])
-                elif event_type == "session.patch" and "messages_from" in payload:
-                    start = max(0, int(payload.get("messages_from", 0) or 0))
-                    tail = payload.get("messages")
-                    if isinstance(tail, list):
-                        messages = [*messages[:start], *tail]
-        return [message for message in messages if isinstance(message, dict)]
+            if snapshot.get("id", session_id) != session_id or any(
+                snapshot.get(k) and snapshot[k] != event_owner.get(k)
+                for k in ("tenant_id", "user_id", "workspace_id")
+            ):
+                return []
+            tail = snapshot.get("messages") or []
+            prefix = snapshot.get("display_messages") or []
+            # A full transcript (including an explicit clear/rewind) supersedes
+            # every prior branch. A summary alone cannot replace that history.
+            if prefix or not any(SessionManager._is_compaction_context_message(m) for m in tail):
+                visible.clear()
+            for message in (*prefix, *tail):
+                if not isinstance(message, dict) or SessionManager._is_compaction_context_message(message):
+                    continue
+                message_id = message.get("id")
+                if message_id:
+                    visible.setdefault(message_id, message)
+        return list(visible.values())

@@ -1336,7 +1336,7 @@ class BrowserTool(Tool):
     @property
     def description(self) -> str:
         if os.environ.get("TCODE_DESKTOP_MANAGED") == "1":
-            return """Control Tcode's own isolated Chromium browser window, never the user's local browser.
+            return """Control BenchThread's own isolated Chromium browser window, never the user's local browser.
 Supported actions: open/navigate (url required), observe/snapshot/screenshot, fill/type (text plus selector or ref), click (selector or ref), press (key), scroll (delta_y), back/forward/reload, close.
 For a known delayed result on a public page pass wait_for_text on click, press, open, navigate, observe or wait. Use one literal text fragment. Check wait_text_matched, which proves presence only. On timeout observe without repeating the action.
 For login-protected reads, pass verify_selector and verify_text on open/navigate when you know a visible, target-specific content marker; never use generic headers, credentials or guessed text as evidence. After manual return, missing or mismatched evidence stops the read.

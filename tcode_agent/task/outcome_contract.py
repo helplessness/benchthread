@@ -15,10 +15,52 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 
+# A later reply can have a different format. Only scope the implicit format
+# check; the planner, model and subsequent turns still receive the full goal.
+_ROUND = r"(?:第|前)[一二两三四五六七八九十百\d]+轮|最后一轮"
+_REPLY_SCOPE = re.compile(
+    rf"(?P<now>(?:本轮|这(?:一)?轮|本次|这次|当前|现在)(?!之后|结束后)(?:是|为)?(?:{_ROUND})?"
+    r"|\b(?:this turn|for now|right now)\b)"
+    rf"|(?P<phase>{_ROUND})(?=\s*[，,：:]?\s*(?:请|再|才|先|只|仅|用|输出|返回|回复|回答))"
+    r"|(?:下一?(?:轮|次|回合)(?=请|我|你|再|才|只|仅|用|输出|返回|回复|回答|[\s，,：:。])"
+    r"|后续(?:轮次|回合)|(?:回复|回答|完成)后(?:请)?(?:停下)?等我"
+    r"|(?:当|待|等(?:待|到)?)我(?:再|下次)?(?:说|发|确认|回复)|我(?:再)?说[「“\"']?继续[」”\"']?(?:时|后)"
+    r"|\b(?:next turn|next reply|when i (?:say|confirm|reply)|wait for (?:me|my reply))\b)"
+)
+
+
+def _current_reply_text(text: str) -> str:
+    """Exclude deferred format clauses but keep current instructions on either side."""
+    parts = []
+    start = 0
+    phase = None
+    for boundary in _REPLY_SCOPE.finditer(text):
+        if boundary.group("now"):
+            if start is None:
+                start = boundary.start()
+            phase = boundary.group()
+            continue
+        if boundary.group("phase") and (not phase or phase.endswith(boundary.group())):
+            phase = boundary.group()
+            continue
+        if re.search(
+            r"(?:不要|不必|不用|无需|不需要|\bdo not|\bdon't|\bno need to)\s*(?:再|等到)?\s*$",
+            text[max(0, boundary.start() - 24):boundary.start()],
+        ):
+            continue
+        if start is not None:
+            parts.append(text[start:boundary.start()])
+            start = None
+    if start is not None:
+        parts.append(text[start:])
+    return "\n".join(parts)
+
+
 def _message_requests_json(user_message: str, *, file_delivery: bool = False) -> bool:
     text = str(user_message or "").strip().lower()
-    if not text:
+    if "json" not in text:
         return False
+    text = _current_reply_text(text)
     # An omission constraint is not a delivery request. Remove only the negated
     # format phrase, keeping independent positive requests in the same message.
     # “不要 JSON 外的解释” excludes prose, not JSON, so leave that phrase intact.

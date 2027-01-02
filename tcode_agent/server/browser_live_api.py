@@ -155,7 +155,7 @@ def _write_confirmation_decision(paths, *, confirmation_id: str, approved: bool)
 async def websocket_browser_live(websocket: WebSocket):
     """Stream the latest CDP screencast frame for an owned workspace session.
 
-    Frames stay inside the authenticated TCode connection.  The browser
+    Frames stay inside the authenticated BenchThread connection.  The browser
     container's CDP endpoint is never exposed to the client.
     """
     if not await authorize_socket_command(websocket):
@@ -282,7 +282,7 @@ async def websocket_browser_live(websocket: WebSocket):
                 return
             action = str(message.get("action") or "").strip()
             if state.get("desktop_browser") is True:
-                await websocket.send_json({"type": "browser_control_error", "error": "请在 Tcode 浏览器窗口中操作；此面板展示每次动作后的页面观察。"})
+                await websocket.send_json({"type": "browser_control_error", "error": "请在 BenchThread 浏览器窗口中操作；此面板展示每次动作后的页面观察。"})
                 continue
             if action not in _CONTROL_ACTIONS:
                 await websocket.send_json({"type": "browser_control_error", "error": "unsupported action"})

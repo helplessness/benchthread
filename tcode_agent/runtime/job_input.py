@@ -9,6 +9,16 @@ from .output_budget import skip_whitespace
 _JSON_DECODER = json.JSONDecoder()
 
 
+def same_arguments(left: Any, right: Any) -> bool:
+    """Compare complete JSON objects, including value types, for stored approvals."""
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    try:
+        return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
 def decode_json_object(value: Any) -> Any:
     """Decode a complete JSON object supplied as text, preserving other values."""
     if not isinstance(value, str):

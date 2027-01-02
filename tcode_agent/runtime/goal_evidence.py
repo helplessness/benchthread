@@ -6,6 +6,7 @@ import json
 import re
 from pathlib import Path
 
+from ..mcp.research_roles import recorded
 from .read_material import MAX_MATERIAL, NamedReads, extra_goal_context, local_receipt_path, partial_read
 
 _OPEN = re.compile(r'(?im)^\s*<goal_evidence\b[^>\n]*>')
@@ -19,6 +20,11 @@ _INLINE = re.compile(
     r'|(?<![\*\\A-Za-z0-9_])\*\*([^\*\r\n]+)\*\*(?![\*A-Za-z0-9_])'
 )
 _JSON_FIELD = re.compile(r'^"(?:[^"\\]|\\.)*"\s*:')
+_JOB_REF = re.compile(r'(?<![A-Za-z0-9_-])LOCAL-[\w-]{1,100}(?![\w-])')
+_MEASUREMENT = re.compile(
+    r'(?<![A-Za-z0-9_.-])([a-zA-Z_][a-zA-Z0-9_-]{0,63})\s*=\s*'
+    r'(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=$|[\s,，、。;；|）)\]])'
+)
 
 
 def _rendered_text(text):
@@ -109,9 +115,56 @@ def is_observed_record(call) -> bool:
             and metadata.get('semantic_disposition') != 'superseded_neutral')
 
 
-def resolve_goal_evidence(candidate, rows, messages, *, requested_reads=()):
+def measurement_sources(candidate, entries, existing=0):
+    """Quote one unique source row for explicitly labelled values on a single job line.
+
+    Never infer a job from position, a rounded number, a comparison or another line.
+    The ordinary resolver must still check the claim and quote against the ledger.
+    """
+    if not entries or 'LOCAL-' not in candidate:
+        return [], False
+    from .async_completion import compact_job_result
+
+    tables = {}
+    for entry in entries:
+        if (entry.status != 'completed' or entry.truncated or not entry.references.get('async_result')
+                or entry.tool_name != 'mcp_job-protocol-mcp_collect_job_result'):
+            continue
+        data = json.loads(entry.content_preview).get('rows')
+        if not isinstance(data, list) or not data or not all(isinstance(r, dict) for r in data):
+            continue
+        keys = {k for row in data for k, value in row.items() if type(value) in (int, float)}
+        if len(keys) >= 2:
+            tables[entry.call_id] = data, keys
+    if not tables:
+        return [], False
+    hints, mismatch = [], False
+    for line in candidate.splitlines():
+        refs = set(_JOB_REF.findall(line))
+        if len(refs) != 1 or (ref := refs.pop()) not in tables:
+            continue
+        data, keys = tables[ref]
+        fields = [m for m in _MEASUREMENT.finditer(_rendered_text(line)) if m[1] in keys]
+        if len(fields) < 2 or len({m[1] for m in fields}) != len(fields):
+            continue
+        matches = [row for row in data if all(
+            type(row.get(m[1])) in (int, float) and json.dumps(row[m[1]]) == m[2] for m in fields)]
+        if len(matches) != 1:
+            mismatch = True
+            continue
+        quote = compact_job_result(matches[0])
+        if 24 <= len(quote) <= 480:
+            for field in fields:
+                hint = dict(claim=field[0], call_id=ref, quote=quote)
+                if existing + len(hints) < _MAX_ROWS and hint not in hints:
+                    hints.append(hint)
+    return hints, mismatch
+
+
+def resolve_goal_evidence(candidate, rows, messages, *, requested_reads=(), async_results=()):
     """Resolve only against this goal's preserved, successful tool results."""
-    records = {}
+    records = {entry.call_id: (entry, entry.content_preview, '') for entry in async_results
+               if entry.status == 'completed' and not entry.truncated and entry.references.get('async_result')}
     for message in messages:
         if message.role != 'tool':
             continue
@@ -143,7 +196,9 @@ def resolve_goal_evidence(candidate, rows, messages, *, requested_reads=()):
             # Quoting "count":1 must not match "count":12 or "count":true.
             claim = row['claim'].strip()
             matches = _contains_json_field(fields, claim)
-        elif not matches and fields is None and (title or call.tool_name == 'read'):
+        elif not matches and fields is None:
+            # Bold labels and inline code are presentation, independent of
+            # which tool supplied the evidence. The quote itself stays exact.
             plain = _rendered_text(row['claim'])
             matches = bool(plain and plain in rendered)
             # The same clause may end with a full stop in the citation and a
@@ -173,7 +228,7 @@ def resolve_goal_evidence(candidate, rows, messages, *, requested_reads=()):
         if not title_claim and not numbered_read and quote not in normalize(body):
             invalid = True
             continue
-        args = call.arguments or {}
+        args = getattr(call, 'arguments', None) or {}
         # A section index is not source prose. Abstract bindings may support
         # abstract-level claims; the verifier must not treat them as body text.
         section = str(args.get('section') or '')[:256] if call.tool_name == 'webfetch' else ''
@@ -253,10 +308,29 @@ def repair_source_covered(source, bindings, *, ledger=None):
     return isinstance(payload, (dict, list)) and bool(payload) and complete(1, len(full) - 1)
 
 
-def verified_repair_sources(rows, messages, *, requested_reads=()):
+def _paper_excerpt(call, quote):
+    """A repair hint must come from one title or abstract, never the envelope or another hit."""
+    meta = call.metadata or {}
+    result = meta.get('structuredContent')
+    raw = meta.get('raw_mcp_result')
+    if (meta.get('isError') or isinstance(raw, dict) and raw.get('isError')
+            or not isinstance(result, dict) or result.get('ok') is not True):
+        return False
+    papers = result.get('papers') if recorded(call) == 'search' else [result.get('paper')]
+    return isinstance(papers, list) and any(
+        quote in ' '.join(field.split())
+        for paper in papers if isinstance(paper, dict) and paper.get('title')
+        for field in (paper.get('title'), paper.get('abstract')) if isinstance(field, str)
+    )
+
+
+def verified_repair_sources(rows, messages, *, requested_reads=(), async_results=()):
     """A review hint is not evidence: recover every quoted omission or decline."""
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 4:
+    if not isinstance(rows, list) or not 1 <= len(rows) <= _MAX_ROWS:
         return []
+    # A single table can need more than four claim bindings. Only allow
+    # that for the already bounded set of attested Job Protocol results.
+    async_ids = {entry.call_id for entry in async_results if entry.references.get('async_result')}
     sources = []
     for row in rows:
         if (not isinstance(row, dict) or row.keys() != {'call_id', 'quote'}
@@ -264,14 +338,26 @@ def verified_repair_sources(rows, messages, *, requested_reads=()):
                            for k, limit in (('call_id', 160), ('quote', 480)))):
             return []
         found, bad = resolve_goal_evidence(row['quote'], [dict(row, claim=row['quote'])], messages,
-                                           requested_reads=requested_reads)
-        if bad or not found or found[0]['source_tool'] not in {'read', 'webfetch', 'task'}:
+                                           requested_reads=requested_reads, async_results=async_results)
+        if bad or not found:
+            return []
+        if row['call_id'] in async_ids and found[0]['source_tool'] == 'mcp_job-protocol-mcp_collect_job_result':
+            if row not in sources:
+                sources.append(dict(row))
+            continue
+        if len(rows) > 4:
             return []
         matches = [call for msg in messages if msg.role == 'tool' for call in msg.tool_calls or []
                    if call.call_id == row['call_id']]
         if len(matches) != 1 or matches[0].compacted_at or (matches[0].metadata or {}).get('synthetic'):
             return []
         if matches[0].tool_name == 'task' and not isinstance((matches[0].metadata or {}).get('public_browser_evidence'), dict):
+            return []
+        if found[0]['source_tool'] != matches[0].tool_name:
+            return []
+        if matches[0].tool_name not in {'read', 'webfetch', 'task'} and (
+            recorded(matches[0]) not in {'search', 'resolve'} or not _paper_excerpt(matches[0], found[0]['quote'])
+        ):
             return []
         sources.append({key: found[0][key] for key in ('call_id', 'quote')})
     return sources
@@ -576,12 +662,16 @@ def _attach_reads(ledger, reads, *, eof_reads=None):
     return frozenset(reads)
 
 
-def missing_reply_sources(goal, checkpoint, validation, messages, root):
-    """Recover a premature terminal checkpoint only for a self-contained read-only chat result."""
-    if (checkpoint.get('state') != 'complete' or validation.get('validator') != 'semantic'
-            or validation.get('verdict') not in {'repair', 'partial'} or not validation.get('missing_deliverables')
-            or any(validation.get(k) for k in ('needs_user_confirmation', 'unsupported_claims', 'superseded'))):
-        return []
+def premature_checkpoint(checkpoint, validation):
+    """A terminal checkpoint alone is not the promised chat answer."""
+    return (checkpoint.get('state') == 'complete' and validation.get('validator') == 'semantic'
+            and validation.get('verdict') in {'repair', 'partial'} and bool(validation.get('missing_deliverables'))
+            and not any(validation.get(k) for k in ('needs_user_confirmation', 'confirmation_requested',
+                                                     'unsupported_claims', 'superseded')))
+
+
+def missing_reply_sources(goal, messages, root):
+    """Recover a self-contained read-only chat result."""
     reads = _requested_reads(goal, messages, root)
     if not reads:
         return []

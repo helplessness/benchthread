@@ -99,7 +99,7 @@ def read_public_channel(channel: str, action: str, value: str = "", limit: int =
         return failure("CHANNEL_DISABLED")
     if browser_action:
         return {**failure("BROWSER_REQUIRED"),
-                "instruction": "Delegate to agent-browser for the existing TCode browser; do not use upstream browser or cookies."}
+                "instruction": "Delegate to agent-browser for the existing BenchThread browser; do not use upstream browser or cookies."}
     backend, needs_value, accepts_limit = spec
     value = value.strip()
     if bool(value) != needs_value or len(value) > 512 or any(ord(c) < 32 for c in value) or not 1 <= limit <= 20:
@@ -199,6 +199,6 @@ def read_public_channel(channel: str, action: str, value: str = "", limit: int =
 if __name__ == "__main__":
     from fastmcp import FastMCP
 
-    server = FastMCP("TCode Agent Reach — public read only")
+    server = FastMCP("BenchThread Agent Reach — public read only")
     server.tool(read_public_channel)
     server.run()

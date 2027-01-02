@@ -13,6 +13,7 @@ from uuid import uuid4
 
 _job_scope = ContextVar("background_model_call_scope", default=None)
 _observation = ContextVar("model_provider_observation", default=None)
+call_context: ContextVar[dict | None] = ContextVar("model_call_context", default=None)
 
 
 @dataclass
@@ -21,8 +22,19 @@ class ProviderObservation:
 
     started: int = field(default_factory=monotonic_ns)
     first_response_ms: int | None = None
+    first_text_ms: int | None = None
+    connection_ms: int = 0
+    connections: int = 0
+    reused: int = 0
     http_requests: int = 0
     retry_count: int | None = 0
+    request_started: bool = False
+    connect_failure: str = ""
+
+    def can_reconnect(self) -> bool:
+        """Only a traced, pre-send failure of the very first transport attempt."""
+        return bool(self.connect_failure and not self.request_started and self.http_requests == 1
+                    and self.retry_count == 0 and self.first_response_ms is None and self.first_text_ms is None)
 
     def elapsed(self) -> int:
         return (monotonic_ns() - self.started) // 1_000_000
@@ -31,21 +43,30 @@ class ProviderObservation:
         metrics = {"elapsed_ms": self.elapsed()}
         if self.first_response_ms is not None:
             metrics["first_response_ms"] = self.first_response_ms
+        if self.first_text_ms is not None:
+            metrics["first_text_ms"] = self.first_text_ms
+        if self.connections or self.reused:
+            metrics.update(new_connections=self.connections, reused_connections=self.reused,
+                           connection_ms=self.connection_ms)
         if self.http_requests:
             metrics["http_requests"] = self.http_requests
+            if self.connect_failure:
+                metrics["connect_failure"] = self.connect_failure
             if self.retry_count is not None:
                 metrics["retry_count"] = self.retry_count
         return metrics
 
 
 @contextmanager
-def observe_provider_call():
+def observe_provider_call(record=None):
+    context_token = call_context.set(record)
     observation = ProviderObservation()
     token = _observation.set(observation)
     try:
         yield observation
     finally:
         _observation.reset(token)
+        call_context.reset(context_token)
 
 
 def observe_model_response() -> None:
@@ -53,6 +74,13 @@ def observe_model_response() -> None:
     current = _observation.get()
     if current is not None and current.first_response_ms is None:
         current.first_response_ms = current.elapsed()
+
+
+def observe_model_text() -> None:
+    """First nonempty public text chunk. Never infer it from a nonstreamed reply."""
+    current = _observation.get()
+    if current is not None and current.first_text_ms is None:
+        current.first_text_ms = current.elapsed()
 
 
 def observe_http_attempt(retry_index: int | None) -> None:
@@ -67,11 +95,46 @@ def observe_http_attempt(retry_index: int | None) -> None:
 
 
 async def _sdk_request(request) -> None:
-    if _observation.get() is None:
+    current = _observation.get()
+    extensions = getattr(request, "extensions", None)
+    if current is None or (isinstance(extensions, dict) and extensions.get("gui_preconnect")):
         return
     # Count actual retries only. A separate fallback request also starts at 0.
     count = request.headers.get("x-stainless-retry-count", "")
     observe_http_attempt(int(count) if count.isascii() and count.isdigit() and len(count) < 10 else None)
+    if not isinstance(extensions, dict) or "trace" in extensions:
+        return
+    # httpcore supplies lifecycle events on the existing transport. Do not
+    # export URLs, headers, connection objects, or change other trace hooks.
+    started = None
+    sent = False
+    tunnel = False
+
+    async def trace(event, info):
+        nonlocal started, sent, tunnel
+        if event.endswith(".connect_tcp.started"):
+            current.connections += 1
+            started = current.elapsed()
+        elif event.endswith(".connect_tcp.failed"):
+            current.connect_failure = "tcp"
+        elif event.endswith(".start_tls.failed"):
+            current.connect_failure = "tls"
+        elif tunnel and event == "http11.receive_response_headers.failed":
+            current.connect_failure = "proxy"
+        elif event in ("http11.send_request_headers.started", "http2.send_request_headers.started") and not sent:
+            # A proxy CONNECT sets up the tunnel. Only the following request
+            # carries the model input. Unknown methods conservatively count as sent.
+            tunnel = getattr((info or {}).get("request"), "method", None) == b"CONNECT"
+            if tunnel:
+                return
+            current.request_started = True
+            sent = True
+            if started is None:
+                current.reused += 1
+            else:
+                current.connection_ms += current.elapsed() - started
+
+    extensions["trace"] = trace
 
 
 def observe_sdk_retries(sdk) -> None:
@@ -110,7 +173,7 @@ def finish_model_call(call, response=None, error=None, *, elapsed_ms=None):
     metadata = getattr(response, "response_metadata", None) or {}
     reported = getattr(response, "reported_model", None) or metadata.get("model_name") or metadata.get("model")
     usage = getattr(response, "usage", None)
-    counters = {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+    counters = {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_prompt_tokens")
                 if isinstance(usage, dict) and type(usage.get(key)) is int and usage[key] >= 0}
     return {**call, "timestamp": datetime.now(timezone.utc).isoformat(),
             "status": "failed" if error is not None else "completed",
@@ -152,10 +215,16 @@ def turn_model_calls(session_id: str, user_message_id: str, owner: dict[str, str
             continue
         calls[call_id] = {
             "status": status,
+            **({"stage": "look_at"} if record.get("stage") == "look_at" else {}),
             **{key: label(record.get(key)) for key in
                ("provider", "requested_model", "reported_model", "error_type")},
             **{key: counter(record.get(key)) for key in
                ("elapsed_ms", "first_response_ms", "http_requests", "retry_count")},
+            **{key: counter(record[key]) for key in
+               ("first_text_ms", "new_connections", "reused_connections", "connection_ms",
+                "preconnect_ms", "preconnect_requests") if key in record},
+            **({"cached_prompt_tokens":counter(record["usage"]["cached_prompt_tokens"])}
+               if isinstance(record.get("usage"),dict) and "cached_prompt_tokens" in record["usage"] else {}),
         }
     return list(calls.values())
 

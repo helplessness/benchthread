@@ -64,6 +64,8 @@ async def workflow_delivery(batch: ToolBatch, index: int, receipt: Receipt) -> M
 def should_end(batch: ToolBatch, index: int, receipt: Receipt) -> bool:
     turn, step = batch.turn, batch.step
     engine = turn.engine
+    if step.memory_request:
+        return True
     should_end_turn = engine._should_end_turn_for_tool_result(
         receipt.call,
         receipt.result,
@@ -104,6 +106,8 @@ def requires_fence(batch: ToolBatch, receipt: Receipt, terminal_metadata: dict[s
 
 
 async def queue_error_summary(batch: ToolBatch, receipt: Receipt, terminal_metadata: dict[str, Any]) -> bool:
+    if batch.step.memory_request:
+        return False
     turn, assistant_msg = batch.turn, batch.assistant
     engine = turn.engine
     result = receipt.result
@@ -142,6 +146,13 @@ async def deliver(batch: ToolBatch, receipt: Receipt, terminal_metadata: dict[st
     turn, step, assistant_msg = batch.turn, batch.step, batch.assistant
     engine = turn.engine
     tool_call, result, blocked_open = receipt.call, receipt.result, receipt.blocked_open
+    if step.memory_request and not terminal_metadata.get("human_review_required"):
+        from .memory import confirmation
+        text, verified = confirmation(step.memory_request, receipt)
+        final_msg = Message(role="assistant", content=text, id=engine.agent._generate_id(),
+                            parent_id=turn.user.id, metadata={"memory_verified": verified})
+        engine.agent.messages.append(final_msg)
+        return await turn.finalize(final_msg, "completed" if verified else "blocked")
     final_msg = engine._goal_checkpoint_chat_delivery(
         assistant_msg,
         tool_call,
@@ -163,6 +174,9 @@ async def deliver(batch: ToolBatch, receipt: Receipt, terminal_metadata: dict[st
     )
     if blocked_open and final_msg.content == blocked_open:
         engine.agent._blocked_browser_open = (engine._browser_loop.request, blocked_open)
+    relay = terminal_metadata.get("side_chat_relay") if tool_call.tool_name == "relay_to_main" else None
+    if relay:
+        final_msg.metadata["side_chat_relay"] = relay
     engine.agent.messages.append(final_msg)
 
     completed = not result.error and (
@@ -171,6 +185,7 @@ async def deliver(batch: ToolBatch, receipt: Receipt, terminal_metadata: dict[st
             and terminal_metadata.get("computer_local_wait") == "matched"
         )
         or (tool_call.tool_name == "goal_checkpoint" and terminal_metadata.get("goal_checkpoint"))
+        or (relay and relay.get("state") in {"saved", "sent"})
         or step.browser_route == "browser"
     )
     await turn.finalize(final_msg, "completed" if completed else "blocked")

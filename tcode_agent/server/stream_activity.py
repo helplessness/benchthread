@@ -10,9 +10,65 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from contextlib import contextmanager
 from collections.abc import AsyncIterator, Callable
 from typing import Any, Optional
+
+
+class ReplyWait:
+    """Offer a one-turn stop only while this socket is waiting for its own stream.
+
+    Interrupt the shield, never the socket task or a session-wide worker. The
+    socket's existing cancellation handler reaps the iterator before moving on.
+    """
+
+    _waiting: dict[tuple, ReplyWait] = {}
+
+    @staticmethod
+    def _scope(session):
+        return (session.tenant_id, session.user_id, session.workspace_id,
+                (session.metadata or {}).get("workspace_generation"), session.id, session.created_at)
+
+    def __init__(self, session, *, native_text_agent=None):
+        self.scope = self._scope(session) if session is not None else None
+        self.id = uuid.uuid4().hex
+        self.stopped = False
+        self.native_text_agent = native_text_agent
+        self.followup = None
+        self.handed_over = False
+        self.released = asyncio.Event()
+
+    def release(self) -> bool:
+        """Wake an admitted foreground follow-up *after* releasing stream, tools and turn."""
+        self.released.set()
+        return self.followup is not None and not self.followup.done()
+
+    @classmethod
+    def current(cls, session):
+        wait = cls._waiting.get(cls._scope(session)) if session is not None else None
+        if wait and not wait.shield.done() and not wait.item.done() and not wait.stopped:
+            return wait
+        return None
+
+    @classmethod
+    def stop(cls, session, observed: str) -> bool:
+        wait = cls.current(session)
+        if not wait or wait.id != observed or wait.shield.get_loop() is not asyncio.get_running_loop():
+            return False
+        wait.stopped = wait.shield.cancel()
+        return wait.stopped
+
+    async def next(self, item, timeout):
+        self.item = item
+        self.shield = asyncio.shield(item)
+        if self.scope:
+            self._waiting[self.scope] = self
+        try:
+            return await asyncio.wait_for(self.shield, timeout=timeout)
+        finally:
+            if self._waiting.get(self.scope) is self:
+                del self._waiting[self.scope]
 
 
 class StreamActivityTracker:

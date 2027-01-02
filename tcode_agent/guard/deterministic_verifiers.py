@@ -613,11 +613,27 @@ def _source_coverage_checks(
         "research_grounding",
         "sources",
     }
-    source_entries = [
-        entry
-        for entry in ledger.entries
-        if source_keys.intersection(entry.references)
-    ]
+    observed = [entry for entry in ledger.entries
+                if entry.status == "completed" and not entry.references.get("execution_skipped")]
+    source_entries = [entry for entry in observed if source_keys.intersection(entry.references)]
+    params = criterion.parameters
+    if "allowed_source" in params or "forbidden_source" in params:
+        # A general document receipt cannot prove a specific workspace read.
+        # A partial read still observes a forbidden source. Repeated reads of
+        # a single file never satisfy a multiple-source requirement.
+        allowed, forbidden = params.get("allowed_source"), params.get("forbidden_source", "")
+        if not isinstance(allowed, str) or not allowed or not isinstance(forbidden, str):
+            return [{"status": "fail", "reason_code": "source_coverage_missing"}]
+        def relative(value):
+            return value.removeprefix("/workspace/").removeprefix("./")
+
+        reads = [entry for entry in observed if entry.tool_name == "read"
+                 and entry.call_id and entry.references.get("workspace_read")]
+        blocked = [entry.call_id for entry in reads if entry.references["workspace_read"] == relative(forbidden)]
+        if blocked:
+            return [{"status": "fail", "reason_code": "forbidden_source_observed", "call_ids": blocked}]
+        source_entries = [entry for entry in reads if entry.references["workspace_read"] == relative(allowed)
+                          and entry.references.get("complete_read") is True][:1]
     try:
         minimum = max(1, int(criterion.parameters.get("min_sources", 1)))
     except Exception:
@@ -920,7 +936,7 @@ def ensure_core_verifiers() -> None:
                     required_capabilities=(),
                     isolation_policy="host-core",
                     aliases=aliases,
-                    description=f"TCode core {kind} verifier",
+                    description=f"BenchThread core {kind} verifier",
                 ),
                 handler,
                 source="tcode.core",

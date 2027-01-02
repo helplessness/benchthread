@@ -4,10 +4,10 @@ from __future__ import annotations
 import re
 from urllib.parse import quote, unquote, urlsplit
 
+from ..mcp.research_roles import recorded
 
 LABELS = {"metadata": "题录", "abstract": "摘要", "body": "正文片段",
           "excerpt": "网页摘录", "index": "章节目录"}
-_PAPER_TOOLS = {"mcp_paper-search-mcp_search_papers", "mcp_paper-search-mcp_resolve_paper"}
 DELEGATED_SOURCE_TOOLS = {"task", "task_wait", "assign_task"}
 _DOI = re.compile(r"10\.\d{4,9}/[A-Za-z0-9._;:/+()\-]{1,180}", re.I)
 _CITATION = re.compile(r"\[(" + "|".join(LABELS.values()) + r")\]\((https?://[^\s()<>{}]{1,512})\)")
@@ -61,8 +61,12 @@ def observed_source_records(call, *, limit: int = 12) -> list[dict]:
                     })
         return list(records.values())[:limit]
     structured = meta.get("structuredContent")
-    if tool in _PAPER_TOOLS and isinstance(structured, dict) and structured.get("ok") is not False:
-        papers = structured.get("papers", [structured.get("paper")])
+    role = recorded(call)
+    raw = meta.get("raw_mcp_result")
+    if (role in {"search", "resolve"} and not meta.get("isError")
+            and not (isinstance(raw, dict) and raw.get("isError"))
+            and isinstance(structured, dict) and structured.get("ok") is not False):
+        papers = structured.get("papers") if role == "search" else [structured.get("paper")]
         records = []
         for row in papers[:limit] if isinstance(papers, list) else ():
             if not isinstance(row, dict) or not isinstance(row.get("title"), str):

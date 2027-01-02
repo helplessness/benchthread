@@ -13,10 +13,14 @@ MARKER = "[Computer timing] "
 BROWSER_MARKER = "[Browser timing] "
 _BROWSER_ACTIONS = {"open", "navigate", "observe", "scroll", "press", "fill", "type", "click",
                     "get", "wait", "snapshot", "screenshot", "text", "back", "forward", "reload"}
-_BROWSER_FLAGS = ("early_read", "early_link", "link_rechecked", "fonts_pending", "scroll_restored")
-_BROWSER_COUNTS = ("deferred_reads", "prepared_reads", "queued_assets")
+_BROWSER_FLAGS = ("early_read", "early_link", "link_rechecked", "fonts_pending", "scroll_restored",
+                  "target_verified", "viewport_verified", "scroll_seeded", "offset_corrected", "images_pending",
+                  "saw_pending_fonts", "layout_shift", "scroll_budget_elapsed",
+                  "continued_scroll", "early_position", "scroll_rechecked", "settled_inline")
+_BROWSER_COUNTS = ("deferred_reads", "prepared_reads", "queued_assets", "startup_waits",
+                   "promoted_fonts", "scroll_samples", "scroll_requests")
 _BROWSER_PHASES = ("total_ms", "host_ms", "dispatch_ms", "settle_ms", "observation_ms", "target_wait_ms",
-                   "search_recovery_ms", "link_recovery_ms", "capture_ms",
+                   "search_recovery_ms", "link_recovery_ms", "capture_ms", "scroll_probe_ms", "reflow_wait_ms", "scroll_document_wait_ms",
                    "first_byte_ms", "response_end_ms", "interactive_ms", "dom_ready_ms")
 DEFAULT_LOG = Path.home() / "Library/Application Support/TCode Desktop/logs/backend.log"
 _OPERATIONS = {
@@ -25,11 +29,12 @@ _OPERATIONS = {
     "status", "release_control",
 }
 _SOURCES = {"planner", "stream", "conditional", "decision", "finish", "handoff", "host",
-            "read_sequence", "read_summary", "read_stop"}
+            "read_sequence", "read_summary", "read_stop", "local_control_proof"}
 _PHASES = ("observed_cycle_ms", "between_tools_ms", "cycle_ms", "setup_ms", "tool_setup_ms",
            "model_step_ms", "first_text_ms", "first_command_ms",
            "decision_ms", "dispatch_overhead_ms", "total_ms")
-_STEPS = ("elapsed_ms", "host_ms", "approval_ms", "preflight_ms", "dispatch_ms", "change_wait_ms", "vision_ms")
+_STEPS = ("elapsed_ms", "host_ms", "approval_ms", "preflight_ms", "dispatch_ms", "change_wait_ms", "vision_ms",
+          "navigation_ax_ms", "navigation_surface_ms", "navigation_enumerate_ms", "page_ax_ms")
 
 
 def timing_rows(lines, *, browser=False):

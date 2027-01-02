@@ -64,12 +64,6 @@ def preparing_process_message() -> str:
     return "我在扫一眼可用技能、运行状态和已有上下文。"
 
 
-def context_check_process_message(*, iteration: int) -> str:
-    if iteration <= 1:
-        return "先看看上下文有没有需要压缩、补齐或避开的地方。"
-    return "上一轮结果已经进来，我重新校准一下上下文再继续。"
-
-
 def tool_preparation_process_message() -> str:
     return "我在整理可用工具，保证下一步能选对入口。"
 

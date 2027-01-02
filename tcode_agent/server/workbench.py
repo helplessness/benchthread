@@ -71,6 +71,25 @@ class DirectTools(Strict):
     action: Literal["direct_tools"]
 
 
+class Storage(Strict):
+    action: Literal["storage"]
+
+
+class ReviewChats(Strict):
+    action: Literal["review_chats"]
+
+
+class RemoveChat(Project):
+    action: Literal["remove_chat"]
+    session_id: Identifier
+    confirmation_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class CleanHistory(Strict):
+    action: Literal["clean_history"]
+    confirmation_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class Jobs(Strict):
     action: Literal["jobs"]
     after: int = Field(ge=0, lt=2**53)
@@ -114,7 +133,7 @@ class Lookup(Selection):
 
 
 Command = TypeAdapter(Annotated[Union[Draft, Save, Lookup, NewSession, NewProject, Jobs, DirectTools, Attachment, FromResult,
-                                    ReviewProject, ChangeProject, Organize],
+                                    ReviewProject, ChangeProject, Organize, Storage, CleanHistory, ReviewChats, RemoveChat],
                                 Field(discriminator="action")])
 
 
@@ -343,6 +362,22 @@ def _organize(actor, cmd):
 
 async def _perform(request, actor, cmd):
     user = actor.user
+    if isinstance(cmd, (Storage, CleanHistory, ReviewChats, RemoveChat)):
+        from .storage import storage
+        principal = await asyncio.to_thread(site_identity.check_workspace, request)
+        def check():
+            require(not principal.device or _workspace_granted(principal), 403)
+            return principal.check()
+
+        binding = [site().instance, principal.device, principal.context]
+        if isinstance(cmd, (ReviewChats, RemoveChat)):
+            from .storage_chats import storage_chats
+            result = await storage_chats(current().root, principal.user, cmd, binding=binding, check=check)
+        else:
+            result = await storage(str(current().root), principal.user, getattr(cmd, "confirmation_token", None),
+                                   binding=binding, check=check)
+        await asyncio.to_thread(check)
+        return result
     if isinstance(cmd, DirectTools):
         from .direct_mcp import definitions
         tools = await asyncio.to_thread(definitions, actor, "listing")
@@ -411,7 +446,7 @@ async def command(request: Request):
     # The device tree can manage projects and list task summaries. Draft text requires an authenticated
     # Web page and a verified context, including in the installed application.
     if actor.device:
-        require(isinstance(cmd, (NewProject, NewSession, Jobs, ReviewProject, ChangeProject, Organize)), 403)
+        require(isinstance(cmd, (NewProject, NewSession, Jobs, ReviewProject, ChangeProject, Organize, Storage, CleanHistory, ReviewChats, RemoveChat)), 403)
     try:
         result = await _perform(request, actor, cmd)
     except site_turns.Conflict as exc:

@@ -84,6 +84,7 @@ class GuidanceItem:
     harness_switch_version: int = 0
     source_run_id: str = ""
     desktop_user_queue: bool = False
+    side_chat_source: Optional[dict[str, Any]] = None
     claimed_safe_point: str = ""
     claim_owner: str = ""
     claim_token: str = ""
@@ -101,6 +102,13 @@ class GuidanceItem:
     @property
     def terminal(self) -> bool:
         return self.status in TERMINAL_GUIDANCE_STATUSES
+
+    def editable_text(self) -> bool:
+        return (self.mode is GuidanceMode.QUEUE and self.status is GuidanceStatus.PENDING
+                and not self.claim_token and not self.file_refs and not self.side_chat_source
+                and not self.output_format and not self.outcome_contract and not self.contract_revision
+                and not self.source_run_id.startswith(("site-chat:", "phone:"))
+                and self.descendant_policy == "preserve" and self.runtime_id == "tcode-native")
 
     def public_projection(self, *, include_preview: bool = True) -> dict[str, Any]:
         projection: dict[str, Any] = {
@@ -124,6 +132,8 @@ class GuidanceItem:
         }
         if include_preview:
             projection["message_preview"] = self.message[:240]
+        if self.side_chat_source:
+            projection["source"] = "side_chat"
         return projection
 
 

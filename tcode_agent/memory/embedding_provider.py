@@ -119,6 +119,14 @@ class EmbeddingProvider:
     def get_config(cls, workdir: Optional[str] = None) -> dict[str, Any]:
         ConfigManager.load(workdir)
         cfg = dict(ConfigManager.get_embeddings())
+        from ..providers import go_profile, subscriptions
+        if subscriptions.selected() in subscriptions.NO_AUXILIARY:
+            return {"enabled": False}
+        if go_profile.active():
+            if (cfg.get("provider") != go_profile.PROVIDER
+                    or (cfg.get("options") or {}).get("goRevision") != go_profile.current_profile().revision):
+                raise go_profile.GoBlocked("Go 嵌入模型授权已变化，请重新打开会话。")
+            return cfg
         if cls.strategy() == "model_first":
             cfg["enabled"] = True
         # A model explicitly chosen in desktop settings wins over inherited
@@ -163,6 +171,8 @@ class EmbeddingProvider:
     @classmethod
     def embed(cls, text: str, workdir: Optional[str] = None) -> list[float]:
         cfg = cls.get_config(workdir)
+        if cfg.get("provider") == "opencode-go":
+            return cls._embed_go([text], cfg)[0]
         provider = str(cfg.get("provider", "ollama") or "ollama").strip().lower()
         if provider == 'openai_compatible':
             return cls._embed_openai([text], cfg)[0]
@@ -172,6 +182,32 @@ class EmbeddingProvider:
         if cls._is_temporarily_unavailable(provider_key):
             raise RuntimeError("Embedding provider temporarily unavailable")
         return cls._embed_ollama(text, cfg)
+
+    @classmethod
+    def _embed_go(cls, texts, cfg, *, stage="memory_embedding"):
+        from ..providers.go_metering import request_json
+        from ..providers.go_profile import current_profile, GoBlocked
+        profile = current_profile()
+        if cls.local_embedding_enabled():
+            raise GoBlocked("当前只允许本地向量处理，未发送 Go 嵌入请求。")
+        if (not profile.embedding or cfg.get("model") != profile.embedding
+                or (cfg.get("options") or {}).get("goRevision") != profile.revision):
+            raise GoBlocked("Go 嵌入模型未启用或授权已变更。")
+        # Deduplicate exact strings in this invocation only. Never cache text or
+        # vectors across grants, workspaces, tool calls or permission checks.
+        indexes = {text: i for i, text in enumerate(dict.fromkeys(texts))}
+        if not indexes:
+            return []
+        data = request_json(profile, "embedding", {"input": list(indexes), "encoding_format": "float"},
+                            stage=stage, timeout=30)
+        entries = data.get("data", [])
+        if (data.get("model", profile.embedding) != profile.embedding
+                or sorted(e.get("index", -1) for e in entries) != list(range(len(indexes)))):
+            raise ValueError("Go embedding response mismatch")
+        vectors = [cls._parse_vector(e["embedding"]) for e in sorted(entries, key=lambda e: e["index"])]
+        if len({len(v) for v in vectors}) != 1 or any(len(v) > 8192 for v in vectors):
+            raise ValueError("Go embedding dimension mismatch")
+        return [vectors[indexes[text]].copy() for text in texts]
 
     @classmethod
     def _embed_openai(cls, texts, cfg):
@@ -215,6 +251,8 @@ class EmbeddingProvider:
         if not materialized:
             return []
         cfg = cls.get_config(workdir)
+        if cfg.get("provider") == "opencode-go":
+            return cls._embed_go(materialized, cfg)
         provider = str(cfg.get("provider", "ollama") or "ollama").strip().lower()
         if provider == 'openai_compatible':
             return cls._embed_openai(materialized, cfg)

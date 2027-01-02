@@ -126,7 +126,7 @@ class WorkerScoper:
 
     @classmethod
     def build_from_config(cls, worker_cfg: dict, workdir: Optional[str] = None) -> AgentInfo:
-        """Build an AgentInfo from a worker config dict (from protein_team.json).
+        """Build an AgentInfo from a fixed team worker declaration.
 
         If the config specifies an `agent_name` that matches a builtin agent,
         that agent's prompt/description are reused but mode is forced to WORKER
@@ -168,10 +168,6 @@ class WorkerScoper:
                 "\n收到协作请求时，只能调用 answer_peer_question 回复一次结构化答复。"
                 "\n通信会自动抄送给 Manager，并受到白名单、轮次、超时限制。"
                 "\n不要把它当作聊天功能，不要发送寒暄或无推进价值的信息。"
-                "\n\n发起示例："
-                "\nask_peer_question(target_worker='structure', reason='need_review', question='请判断候选A的局部构象是否存在明显折叠风险，并给出下一步建议。')"
-                "\n\n答复示例："
-                "\nanswer_peer_question(request_id='...', summary='候选A在loop区域存在局部拥挤风险，但整体折叠仍可能成立。', confidence=0.74, next_action='建议先缩小loop突变幅度后再进入评分。', blockers=['缺少更高分辨率结构证据'])"
             )
         final_prompt += cls._build_mcp_tool_advisory(agent_name, workdir=workdir)
 

@@ -10,6 +10,7 @@ MEMORY_FILTER_FIELDS = frozenset(
     {
         "id",
         "content",
+        "convention_key",
         "source",
         "task_type",
         "goal",
@@ -19,6 +20,7 @@ MEMORY_FILTER_FIELDS = frozenset(
         "failure_reason",
         "created_at",
         "updated_at",
+        "expires_at",
         "tags",
         "constraints",
         "toolchain",
@@ -34,6 +36,10 @@ class MemoryFilterError(ValueError):
 
 
 def _entry_value(entry: Any, field: str) -> Any:
+    if field == "convention_key":
+        from .conventions import convention
+        rule = convention(_entry_value(entry, "content") or "")
+        return rule.key if rule else None
     if isinstance(entry, dict):
         return entry.get(field)
     return getattr(entry, field, None)

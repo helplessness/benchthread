@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from ...protocol.legacy_jobs import BRIDGE_METHODS, BRIDGE_SERVERS
+
 
 DEFAULT_CAPABILITY_ALLOWLIST = {
     "image.inspect",
@@ -19,29 +21,8 @@ DEFAULT_CAPABILITY_ALLOWLIST = {
     "job.submit",
 }
 
-DEFAULT_JOB_TARGETS = {
-    "boltz-mcp",
-    "gnina-mcp",
-    "ligandmpnn-mcp",
-    "placer-mcp",
-    "plip-mcp",
-    "rfdiffusion-mcp",
-    "evolvepro-mcp",
-    "mutation-scoring-mcp",
-    "simulation-mcp",
-    "simple-demo-mcp",
-}
-
-DEFAULT_JOB_TARGET_TOOLS = {
-    "boltz-mcp/boltz_mcp_server",
-    "evolvepro-mcp/evolvepro_single_round_mcp_server",
-    "gnina-mcp/gnina_mcp_server",
-    "ligandmpnn-mcp/ligandmpnn_run_mcp_server",
-    "mutation-scoring-mcp/multi_model_sequence_mutation_scoring_mcp_server",
-    "plip-mcp/plip_mcp_server",
-    "simple-demo-mcp/echo_text",
-    "simple-demo-mcp/sleep_then_echo",
-}
+DEFAULT_JOB_TARGETS = set(BRIDGE_SERVERS)
+DEFAULT_JOB_TARGET_TOOLS = set(BRIDGE_METHODS)
 
 
 def _env_bool(name: str, default: bool) -> bool:

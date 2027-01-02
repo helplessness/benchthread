@@ -64,16 +64,6 @@ def _hashed_lines(handle: BinaryIO, update: Callable[[bytes], None]) -> Iterator
             yield raw.decode("utf-8")
 
 
-@contextmanager
-def _event_lines(path: Path, update_digest: Optional[Callable[[bytes], None]]):
-    if update_digest is None:
-        with path.open("r", encoding="utf-8") as text:
-            yield text
-    else:
-        with path.open("rb") as binary:
-            yield _hashed_lines(binary, update_digest)
-
-
 class SessionEventStore:
     """以每 Session 一个 JSONL 文件保存追加式权威事件。
 
@@ -254,7 +244,8 @@ class SessionEventStore:
         workdir: Optional[str] = None,
         update_digest: Optional[Callable[[bytes], None]] = None,
         _for_write: bool = False,
-        _archive_matches: tuple[str, list] | None = None,
+        _archive_matches: tuple[frozenset[str], list] | None = None,
+        _append_keys: frozenset[str] | None = None,
     ) -> list[dict[str, Any]]:
         """读取可解析的原始事件，不在这里隐藏完整性错误。"""
 
@@ -269,6 +260,7 @@ class SessionEventStore:
             events: list[dict[str, Any]] = []
             raw = None
             source = None
+            scan = None
             if _for_write and update_digest is None:
                 prior = _WRITE_HEADS.pop(key, None)
                 if stamp[2] <= _HEAD_BYTES and not (path.parent / "archive" / path.stem).exists():
@@ -280,8 +272,18 @@ class SessionEventStore:
                         offset = len(prior[0])
                         events = list(prior[1])
                     source = io.TextIOWrapper(io.BytesIO(raw[offset:]), encoding="utf-8")
-            prefix = len(events)
-            with source or _event_lines(path, update_digest) as lines:
+                else:
+                    # Oversized and archived journals stay out of _WRITE_HEADS.
+                    # Stream the full log, checking the verified prefix in place.
+                    scan = preflight._WriteScan(key[0], session_id, SESSION_EVENT_SCHEMA_VERSION)
+                    update_digest = scan.update
+            if source is None:
+                source = path.open("rb") if update_digest is not None else path.open("r", encoding="utf-8")
+            with source as handle:
+                if scan and _append_keys is not None and _archive_matches is None:
+                    events = scan.resume_transport(handle, _append_keys)
+                prefix = len(events)
+                lines = _hashed_lines(handle, update_digest) if update_digest is not None else handle
                 for line_number, line in enumerate(lines, start=prefix + 1):
                     if not line.strip():
                         continue
@@ -296,8 +298,12 @@ class SessionEventStore:
                             f"session event line {line_number} is not an object"
                         )
                     events.append(event)
+            if scan and prefix and not all(map(preflight._transport, events[prefix:])):
+                # Never project mixed session state from a transport index.
+                return cls._read_raw(session_id, workdir=workdir, _for_write=True)
             try:
-                preflight._validate_history(session_id, events, workdir, prefix, stamp, collect=_archive_matches)
+                preflight._validate_history(session_id, events, workdir, scan.matched if scan else prefix,
+                                            stamp, collect=_archive_matches, scan=scan)
             except (KeyError, ValueError, TypeError, AttributeError, OSError, EOFError) as exc:
                 raise SessionEventIntegrityError("invalid_session_history") from exc
             if raw and raw.endswith(b"\n") and all(
@@ -374,18 +380,19 @@ class SessionEventStore:
         specifications = [dict(item or {}) for item in list(events or [])]
         if not specifications:
             return []
+        normalized_keys = [
+            str(item.get("idempotency_key") or "").strip()[:240]
+            for item in specifications
+        ]
         with state_thread_lock(_LOCK), cls._process_lock(normalized_session_id, workdir=workdir):
             existing = locked_events if locked_events is not None else cls._read_raw(
-                normalized_session_id, workdir=workdir)
+                normalized_session_id, workdir=workdir, _for_write=True,
+                _append_keys=frozenset(filter(None, normalized_keys)))
             existing_by_key = {
                 str(item.get("idempotency_key") or ""): item
                 for item in existing
                 if str(item.get("idempotency_key") or "")
             }
-            normalized_keys = [
-                str(item.get("idempotency_key") or "").strip()[:240]
-                for item in specifications
-            ]
             found = [key in existing_by_key for key in normalized_keys if key]
             if found and all(found) and len(found) == len(specifications):
                 return [deepcopy(existing_by_key[key]) for key in normalized_keys]
@@ -444,9 +451,12 @@ class SessionEventStore:
             path = cls.path_for(normalized_session_id, workdir=workdir)
             batch = b"".join(cls._json_bytes(event) + b"\n" for event in prepared)
             current = path.read_bytes() if path.exists() else b""
+            from . import preflight
+            base = hashlib.sha256(current)
             key = (path.absolute(), normalized_session_id)
             head = _WRITE_HEADS.get(key)
-            if head and head[1] is locked_events and head[0] != current:
+            if ((head and head[1] is existing and head[0] != current)
+                    or (existing and preflight.write_base_changed(key[0], base.digest()))):
                 _WRITE_HEADS.pop(key, None)
                 raise SessionEventIntegrityError("session_log_changed_before_append")
             if len(current) + len(batch) > _HEAD_BYTES or any(
@@ -462,7 +472,7 @@ class SessionEventStore:
                 "session_id": normalized_session_id,
                 "transaction_id": transaction_id,
                 "base_size": len(current),
-                "base_checksum": hashlib.sha256(current).hexdigest(),
+                "base_checksum": base.hexdigest(),
                 "batch_checksum": hashlib.sha256(batch).hexdigest(),
                 "batch_base64": base64.b64encode(batch).decode("ascii"),
             }
@@ -521,33 +531,29 @@ class SessionEventStore:
                 }
 
             if snapshot_event is None and not projection.get("deleted"):
-                previous_messages = list(previous.get("messages") or [])
-                next_messages = list(normalized_snapshot.get("messages") or [])
-                common_prefix = 0
-                for previous_item, next_item in zip(previous_messages, next_messages):
-                    if previous_item != next_item:
-                        break
-                    common_prefix += 1
-
+                sequences = ("messages", "display_messages")
                 fields = {
                     key: value
                     for key, value in normalized_snapshot.items()
-                    if key != "messages" and previous.get(key) != value
+                    if key not in sequences and previous.get(key) != value
                 }
-                removed_fields = sorted(
-                    key
-                    for key in previous
-                    if key not in normalized_snapshot and key != "messages"
-                )
-                messages_changed = previous_messages != next_messages
-                if fields or removed_fields or messages_changed:
-                    payload: dict[str, Any] = {
-                        "fields": fields,
-                        "removed_fields": removed_fields,
-                    }
-                    if messages_changed:
-                        payload["messages_from"] = common_prefix
-                        payload["messages"] = next_messages[common_prefix:]
+                removed_fields = sorted(key for key in previous if key not in normalized_snapshot)
+                payload: dict[str, Any] = {"fields": fields, "removed_fields": removed_fields}
+                for key in sequences:
+                    if key not in normalized_snapshot:
+                        continue
+                    old = previous.get(key) or []
+                    new = normalized_snapshot.get(key) or []
+                    if old == new and key in previous:
+                        continue
+                    start = 0
+                    for a, b in zip(old, new):
+                        if a != b:
+                            break
+                        start += 1
+                    payload[f"{key}_from"] = start
+                    payload[key] = new[start:]
+                if fields or removed_fields or any(key in payload for key in sequences):
                     snapshot_event = {
                         "event_type": "session.patch",
                         "payload": payload,
@@ -558,6 +564,13 @@ class SessionEventStore:
                 dict(item or {}) for item in list(related_events or [])
             ]
             if batch:
+                # Preserve the original chain once. Later compactions are patches
+                # until enough new data accumulates to justify another archive.
+                if (previous and not projection.get("deleted")
+                        and not previous.get("compaction_count")
+                        and int(normalized_snapshot.get("compaction_count") or 0) > 0):
+                    cls.compact(session_id, snapshot=previous, owner=owner, workdir=workdir)
+                    existing = cls._read_raw(session_id, workdir=workdir, _for_write=True)
                 appended = cls._append_batch(
                     session_id=session_id,
                     events=batch,
@@ -567,7 +580,13 @@ class SessionEventStore:
                 )
                 threshold = _event_compact_bytes()
                 path = cls.path_for(session_id, workdir=workdir)
-                if threshold and path.exists() and path.stat().st_size >= threshold:
+                size = path.stat().st_size if threshold and path.exists() else 0
+                if threshold and size >= threshold and existing and existing[0].get("event_type") == "session.baseline":
+                    # A large frozen transcript in the baseline cannot be made
+                    # smaller by rotating it again on every progress update.
+                    with path.open("rb") as stream:
+                        size -= len(stream.readline())
+                if threshold and size >= threshold:
                     cls.compact(
                         session_id,
                         snapshot=normalized_snapshot,
@@ -578,11 +597,12 @@ class SessionEventStore:
             return deepcopy(existing[-1]) if existing else {}
 
     @classmethod
-    def list_by_type(cls, session_id: str, event_type: str, *, workdir: Optional[str] = None) -> list[dict[str, Any]]:
+    def list_by_type(cls, session_id: str, event_type: str | frozenset[str], *, workdir: Optional[str] = None) -> list[dict[str, Any]]:
         """Return matching history only after both hot and archived logs have passed validation."""
         matches = []
-        events = cls._read_raw(session_id, workdir=workdir, _archive_matches=(event_type, matches))
-        matches.extend(event for event in events if event.get("event_type") == event_type)
+        kinds = frozenset([event_type]) if isinstance(event_type, str) else event_type
+        events = cls._read_raw(session_id, workdir=workdir, _archive_matches=(kinds, matches))
+        matches.extend(event for event in events if event.get("event_type") in kinds)
         return matches
 
     @classmethod
@@ -706,6 +726,20 @@ class SessionEventStore:
         return cls._project_events(session_id, cls.list(session_id, workdir=workdir))
 
     @staticmethod
+    def apply_session_patch(snapshot: Optional[dict[str, Any]], payload: dict[str, Any]) -> dict[str, Any]:
+        """Replay both legacy full fields and the two independent message tails."""
+        current = dict(snapshot or {})
+        for key in list(payload.get("removed_fields") or []):
+            current.pop(str(key), None)
+        if isinstance(payload.get("fields"), dict):
+            current.update(dict(payload["fields"]))
+        for key in ("messages", "display_messages"):
+            if f"{key}_from" in payload and isinstance(payload.get(key), list):
+                start = max(0, int(payload.get(f"{key}_from") or 0))
+                current[key] = [*list(current.get(key) or [])[:start], *payload[key]]
+        return current
+
+    @staticmethod
     def _project_events(session_id: str, events: list[dict[str, Any]]) -> dict[str, Any]:
         projection: dict[str, Any] = {
             "session_id": str(session_id or ""),
@@ -737,18 +771,7 @@ class SessionEventStore:
             elif event_type == "session.snapshot" and isinstance(payload.get("session"), dict):
                 projection["session"] = dict(payload["session"])
             elif event_type == "session.patch":
-                current = dict(projection.get("session") or {})
-                for key in list(payload.get("removed_fields") or []):
-                    current.pop(str(key), None)
-                if isinstance(payload.get("fields"), dict):
-                    current.update(dict(payload["fields"]))
-                if "messages_from" in payload and isinstance(payload.get("messages"), list):
-                    start = max(0, int(payload.get("messages_from", 0) or 0))
-                    current["messages"] = [
-                        *list(current.get("messages") or [])[:start],
-                        *list(payload["messages"]),
-                    ]
-                projection["session"] = current
+                projection["session"] = SessionEventStore.apply_session_patch(projection.get("session"), payload)
             elif event_type == "turn.state":
                 if bool((event.get("metadata") or {}).get("terminal")):
                     projection["last_turn"] = dict(payload)

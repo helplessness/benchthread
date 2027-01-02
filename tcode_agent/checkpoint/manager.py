@@ -242,6 +242,12 @@ class CheckpointManager:
 
         if existing is None:
             return False
+        # Editing or compacting intentionally shortens the model transcript.
+        # Late writers from an older generation cannot revive that transcript.
+        new_generation = int(checkpoint.metadata.get("context_generation") or 0)
+        old_generation = int(existing.metadata.get("context_generation") or 0)
+        if new_generation != old_generation:
+            return new_generation < old_generation
         if checkpoint.message_cursor < existing.message_cursor:
             return True
         if checkpoint.message_cursor > existing.message_cursor:
@@ -387,29 +393,3 @@ class CheckpointManager:
             for path in (checkpoint_file, history_file):
                 if path.exists():
                     path.unlink()
-
-    @classmethod
-    def should_resume_from_checkpoint(
-        cls,
-        checkpoint: Optional[Checkpoint],
-        current_step: str,
-    ) -> bool:
-        """Decide if should resume from checkpoint."""
-        if not checkpoint:
-            return False
-        
-        # Don't resume if already completed
-        if checkpoint.step_name == "completed":
-            return False
-        
-        # Resume if checkpoint is newer than current step
-        # or if we're retrying from an earlier step
-        step_order = ["init", "retrieve", "execute", "review", "finalize", "completed"]
-        checkpoint_idx = (
-            step_order.index(checkpoint.step_name)
-            if checkpoint.step_name in step_order
-            else 0
-        )
-        current_idx = step_order.index(current_step) if current_step in step_order else 0
-        
-        return checkpoint_idx > current_idx or current_step == "init"

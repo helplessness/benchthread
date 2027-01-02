@@ -9,6 +9,8 @@ import sqlite3
 from . import preflight
 import unicodedata
 import time
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Optional
 
@@ -17,6 +19,7 @@ from .revision_archive import RevisionArchiveStore
 
 _LOCK = SQLITE_CONNECTION_LOCK
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+_CJK_RUN_RE = re.compile(r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\U00020000-\U0002EBEF]+")
 _SEARCH_TEXT_MAX_CHARS = 4000
 _SEARCH_TERM_MAX_COUNT = 256
 _SEARCH_CORPUS_MAX_CHARS = 100000
@@ -247,29 +250,10 @@ def _normalize_text(value: Any) -> str:
     return unicodedata.normalize("NFKC", str(value or "")).strip()
 
 
-def _is_cjk(char: str) -> bool:
-    codepoint = ord(char)
-    return (
-        0x3400 <= codepoint <= 0x4DBF
-        or 0x4E00 <= codepoint <= 0x9FFF
-        or 0xF900 <= codepoint <= 0xFAFF
-        or 0x20000 <= codepoint <= 0x2EBEF
-    )
-
-
 def _iter_cjk_runs(text: str) -> list[str]:
-    runs: list[str] = []
-    current: list[str] = []
-    for char in text:
-        if _is_cjk(char):
-            current.append(char)
-            continue
-        if current:
-            runs.append("".join(current))
-            current = []
-    if current:
-        runs.append("".join(current))
-    return runs
+    # Browser receipts often contain thousands of ASCII characters. Keep
+    # the same codepoint ranges and order without a Python call per glyph.
+    return [] if text.isascii() else _CJK_RUN_RE.findall(text)
 
 
 def _dedupe_preserve(values: list[str], *, limit: int = _SEARCH_TERM_MAX_COUNT) -> list[str]:
@@ -317,8 +301,7 @@ def _extract_search_terms(text: str, *, for_query: bool) -> list[str]:
     if not normalized:
         return []
 
-    terms: list[str] = []
-    terms.extend(match.group(0) for match in _ASCII_TOKEN_RE.finditer(normalized))
+    terms = _ASCII_TOKEN_RE.findall(normalized)
     for run in _iter_cjk_runs(normalized):
         if for_query:
             terms.extend(_query_terms_for_cjk(run))
@@ -538,6 +521,57 @@ def _pick_snippet_source(
     return plain_content or plain_chunk or plain_search
 
 
+_checkpoint_writer: ContextVar[CheckpointWriter | None] = ContextVar("checkpoint_writer", default=None)
+
+
+class CheckpointWriter:
+    """One GUI turn can reuse a connection, never a transaction or a projection."""
+
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self._conn: sqlite3.Connection | None = None
+        self._identity = None
+        self._closed = False
+
+    @contextmanager
+    def bind(self):
+        # The binding crosses asyncio.to_thread only for the awaited snapshot.
+        token = _checkpoint_writer.set(self)
+        try:
+            yield
+        finally:
+            _checkpoint_writer.reset(token)
+
+    def _discard(self):
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            conn.close()
+
+    def close(self):
+        with _LOCK:
+            self._closed = True
+            self._discard()
+
+    @contextmanager
+    def connection(self, store, workdir):
+        # The caller holds the normal SQLite lock. A restored or relocated
+        # workspace must not keep writing through a descriptor to the old DB.
+        path = store.db_path(workdir).resolve()
+        try:
+            if self._conn is not None:
+                stat = path.stat() if path.exists() else None
+                if not stat or self._identity != (os.getpid(), path, stat.st_dev, stat.st_ino):
+                    self._discard()
+            if self._conn is None:
+                self._conn = store._connect(workdir)
+                stat = path.stat()
+                self._identity = (os.getpid(), path, stat.st_dev, stat.st_ino)
+            yield self._conn
+        except BaseException:
+            self._discard()
+            raise
+
+
 class SessionSQLiteStore:
     """Persistent session store with message-level FTS search."""
 
@@ -625,6 +659,13 @@ class SessionSQLiteStore:
                 session_id TEXT PRIMARY KEY,
                 fingerprint TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS session_display_messages (
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                message_order INTEGER NOT NULL,
+                message_json TEXT NOT NULL,
+                PRIMARY KEY (session_id, message_order)
+            ) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -782,6 +823,9 @@ class SessionSQLiteStore:
         )
         schema_changed |= cls._ensure_column(
             conn, "guidance_items", "desktop_user_queue INTEGER NOT NULL DEFAULT 0"
+        )
+        schema_changed |= cls._ensure_column(
+            conn, "guidance_items", "side_chat_source_json TEXT"
         )
         conn.executescript(
             """
@@ -1209,7 +1253,7 @@ class SessionSQLiteStore:
                 for row in rows:
                     if not preflight.visible(str(row["id"]), workdir, include_deleted=_for_reconciliation):
                         continue
-                    data = cls._session_row_to_dict(row)
+                    data = cls._session_row_to_dict(conn, row)
                     data["messages"] = cls._load_messages_locked(conn, data["id"])
                     result[data["id"]] = data
                 return result
@@ -1244,7 +1288,7 @@ class SessionSQLiteStore:
                 ).fetchone()
                 if row is None:
                     return None
-                data = cls._session_row_to_dict(row)
+                data = cls._session_row_to_dict(conn, row)
                 data["messages"] = cls._load_messages_locked(conn, data["id"])
                 return data
             finally:
@@ -1255,18 +1299,27 @@ class SessionSQLiteStore:
         """Commit one complete projection, returning its revision after commit."""
         preflight.check(session_data.get("id"), workdir, creating=True)
         with _LOCK:
-            conn = cls._connect(workdir)
-            try:
+            writer = _checkpoint_writer.get()
+            checkpoint = writer is not None and not writer._closed and writer.session_id == session_data.get("id")
+            if checkpoint:
+                connection = writer.connection(cls, workdir)
+            else:
+                connection = closing(cls._connect(workdir))
+            with connection as conn:
                 cls._initialize_connection(conn, workdir, force_migration=False)
                 # _connect uses autocommit. A single browser observation can
                 # update dozens of messages and FTS chunks. Readers must not
                 # see the revision pointer until all its rows are durable.
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
-                    revision = cls._upsert_locked(conn, session_data, storage_workdir=workdir)
+                    from ..research import wake
+                    hint = {} if wake.listening() else None
+                    revision = cls._upsert_locked(conn, session_data, storage_workdir=workdir,
+                                                  checkpoint=checkpoint, hint=hint)
+                if revision and hint:
+                    from .research_projection import committed
+                    committed(session_data, revision, _storage_base(workdir), **hint)
                 return revision
-            finally:
-                conn.close()
 
     @classmethod
     def _upsert_locked(
@@ -1275,6 +1328,8 @@ class SessionSQLiteStore:
         session_data: dict[str, Any],
         *,
         storage_workdir: Optional[str] = None,
+        checkpoint: bool = False,
+        hint: dict | None = None,
     ) -> Optional[int]:
         session_id = str(session_data.get("id") or "").strip()
         if not session_id:
@@ -1286,7 +1341,9 @@ class SessionSQLiteStore:
         ]
         current_row = conn.execute(
             """
-            SELECT current_revision, tenant_id, user_id, workspace_id
+            SELECT current_revision, tenant_id, user_id, workspace_id,
+            CASE WHEN json_valid(metadata_json) AND json_extract(metadata_json,'$.mode')='research'
+              THEN json_extract(metadata_json,'$.research_id') ELSE '' END AS prior_research
             FROM sessions
             WHERE id = ?
             LIMIT 1
@@ -1309,6 +1366,15 @@ class SessionSQLiteStore:
             payloads,
         )
         next_revision = current_revision + 1 if messages_changed else current_revision
+        if hint is not None:
+            old = current_row["prior_research"] if current_row else ""
+            meta = session_data.get("metadata") or {}
+            if old or (isinstance(meta, dict) and meta.get("mode") == "research"):
+                if old:
+                    hint["previous"] = tuple(current_row[key] for key in
+                                             ("tenant_id", "user_id", "workspace_id")) + (old,)
+                hint["messages_changed"] = (messages_changed or not old or
+                                            (isinstance(meta, dict) and old != meta.get("research_id")))
         conn.execute(
             """
             INSERT INTO sessions(
@@ -1348,7 +1414,7 @@ class SessionSQLiteStore:
                 workspace_id,
                 str(session_data.get("workdir") or ""),
                 _json_dumps(session_data.get("metadata") or {}),
-                _json_dumps(session_data.get("display_messages") or []),
+                "[]",  # A legacy blob migrates on the next successful write.
                 float(session_data.get("created_at", 0) or 0),
                 float(session_data.get("last_active_at", 0) or 0),
                 int(session_data.get("compaction_count", 0) or 0),
@@ -1357,6 +1423,19 @@ class SessionSQLiteStore:
                 next_revision,
             ),
         )
+        # Keep the immutable transcript off the frequently updated session row.
+        # The same transaction owns the prefix, its hot tail and the revision.
+        display = session_data.get("display_messages") or []
+        conn.execute("DELETE FROM session_display_messages WHERE session_id=? AND message_order>=?",
+                     (session_id, len(display)))
+        if display:
+            conn.executemany(
+                """INSERT INTO session_display_messages(session_id, message_order, message_json)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(session_id, message_order) DO UPDATE SET message_json=excluded.message_json
+                   WHERE session_display_messages.message_json <> excluded.message_json""",
+                ((session_id, index, _json_dumps(message)) for index, message in enumerate(display)),
+            )
         if not messages_changed:
             return next_revision
 
@@ -1368,16 +1447,16 @@ class SessionSQLiteStore:
             current_row["tenant_id"], current_row["user_id"], current_row["workspace_id"]
         ) == (tenant_id, user_id, workspace_id)
         for idx, (message, payload) in enumerate(zip(messages, payloads)):
-            # GUI tasks persist both direct observations and worker receipts.
-            # Reuse derived terms only for a byte-identical tool result in the
-            # immediately preceding revision. Never share the message itself.
+            # A GUI checkpoint repeats the planner messages as well as tool
+            # receipts. Copy only derived search data from the exact preceding
+            # row in this transaction. Each revision still owns its rows/FTS.
             prior = None
-            if same_scope and any(
+            if same_scope and payload != "{}" and (checkpoint or any(
                 isinstance(call, dict) and call.get("output")
                 and (call.get("tool_name") in ("browser", "task", "task_wait")
                      or str(call.get("tool_name") or "").startswith("computer_"))
                 for call in message.get("tool_calls") or []
-            ):
+            )):
                 prior = conn.execute(
                     """SELECT id, search_text, search_terms FROM messages
                        WHERE session_id = ? AND session_revision = ? AND message_order = ?
@@ -1444,6 +1523,7 @@ class SessionSQLiteStore:
                 session_id=session_id,
                 session_revision=next_revision,
                 search_chunks=search_chunks,
+                fresh=True,
             )
 
         retention = _revision_retention_limit()
@@ -1755,13 +1835,17 @@ class SessionSQLiteStore:
         session_id: str,
         session_revision: int,
         search_chunks: list[str],
+        fresh: bool = False,
     ) -> None:
         if message_id <= 0:
             return
-        conn.execute(
-            "DELETE FROM message_search_chunks WHERE message_id = ?",
-            (message_id,),
-        )
+        # A newly inserted AUTOINCREMENT message cannot have old chunks.
+        # Reindexing existing messages still replaces every previous chunk.
+        if not fresh:
+            conn.execute(
+                "DELETE FROM message_search_chunks WHERE message_id = ?",
+                (message_id,),
+            )
         for idx, chunk_text in enumerate(search_chunks):
             normalized = _normalize_text(chunk_text)
             if not normalized:
@@ -1812,10 +1896,11 @@ class SessionSQLiteStore:
             try:
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
-                    removed = conn.execute(
-                        f"DELETE FROM sessions WHERE id = ?{suffix}",
+                    deleted = conn.execute(
+                        f"DELETE FROM sessions WHERE id = ?{suffix} RETURNING tenant_id,user_id,workspace_id",
                         (session_id, *owner_params),
-                    ).rowcount
+                    ).fetchone()
+                    removed = deleted is not None
                     # Draft text shares this database. Remove it in the same
                     # owner-checked transaction. No migration on local installs.
                     if removed and conn.execute(
@@ -1826,6 +1911,11 @@ class SessionSQLiteStore:
                                          "(SELECT scope FROM site_text_draft WHERE sid=?)", (session_id,))
                         conn.execute("DELETE FROM site_text_draft WHERE sid=?", (session_id,))
                         conn.execute("DELETE FROM site_chat_receipts WHERE sid=?", (session_id,))
+                if removed:
+                    from ..research import wake
+                    scope = tuple(deleted)
+                    if all(scope):
+                        wake.emit("chat_invalidated",scope,root=_storage_base(workdir))
             finally:
                 conn.close()
 
@@ -1896,7 +1986,7 @@ class SessionSQLiteStore:
                 for row in rows:
                     if not preflight.visible(str(row["id"]), workdir):
                         continue
-                    data = cls._session_row_to_dict(row)
+                    data = cls._session_row_to_dict(conn, row)
                     data["messages"] = cls._load_messages_locked(conn, data["id"])
                     result.append(data)
                 return result
@@ -2000,7 +2090,7 @@ class SessionSQLiteStore:
                 for row in rows:
                     if not preflight.visible(str(row["id"]), workdir):
                         continue
-                    data = cls._session_row_to_dict(row)
+                    data = cls._session_row_to_dict(conn, row)
                     last_message = conn.execute(
                         """
                         SELECT role, content FROM messages
@@ -2503,7 +2593,13 @@ class SessionSQLiteStore:
                 conn.close()
 
     @classmethod
-    def _session_row_to_dict(cls, row: sqlite3.Row) -> dict[str, Any]:
+    def _session_row_to_dict(cls, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        display = _json_loads(row["display_messages_json"], [])
+        if not display:
+            display = [json.loads(item[0]) for item in conn.execute(
+                "SELECT message_json FROM session_display_messages WHERE session_id=? ORDER BY message_order",
+                (row["id"],),
+            )]
         return {
             "id": str(row["id"]),
             "parent_id": str(row["parent_id"] or ""),
@@ -2515,7 +2611,7 @@ class SessionSQLiteStore:
             "workspace_id": str(row["workspace_id"] or ""),
             "workdir": str(row["workdir"] or ""),
             "metadata": _json_loads(row["metadata_json"], {}),
-            "display_messages": _json_loads(row["display_messages_json"], []),
+            "display_messages": display,
             "created_at": float(row["created_at"] or 0),
             "last_active_at": float(row["last_active_at"] or 0),
             "compaction_count": int(row["compaction_count"] or 0),

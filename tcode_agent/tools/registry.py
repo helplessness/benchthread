@@ -33,9 +33,6 @@ class ToolRegistry(metaclass=WorkspaceRegistryMeta):
     _profile_scoped_from_definitions: set[str] = {
         "workflow_run",
     }
-    _protein_tool_ids: set[str] = {
-        "protein_candidate",
-    }
     _globally_safe_tool_ids: set[str] = {
         "present_image",
         "look_at",
@@ -72,68 +69,12 @@ class ToolRegistry(metaclass=WorkspaceRegistryMeta):
         "skill_run",
         "subagent_guide",
     }
-    _workflow_agent_names: set[str] = {
-        "protein_orchestrator",
-        "protein-design",
-    }
-    _workflow_profile_names: set[str] = {
-        "protein-design",
-        "orchestrated",
-    }
-    _team_agent_names: set[str] = {
-        "manager",
-        "protein_orchestrator",
-        "protein-design",
-    }
-    _team_profile_names: set[str] = {
-        "protein-design",
-        "orchestrated",
-        "manager-only",
-    }
-    _evidence_agent_names: set[str] = {
-        "protein_orchestrator",
-        "protein-design",
-        "paper_reviewer",
-        "paper-review",
-        "literature_reviewer",
-    }
-    _evidence_profile_names: set[str] = {
-        "protein-design",
-        "orchestrated",
-        "paper-review",
-        "research-web",
-        "bio-safe",
-    }
-    _research_agent_names: set[str] = {
-        "paper_auto",
-        "paper_reviewer",
-        "literature_reviewer",
-        "researcher",
-    }
-    _research_profile_names: set[str] = {
-        "paper-review",
-        "research-web",
-    }
-    _protein_agent_names: set[str] = {
-        "protein_orchestrator",
-        "protein-design",
-    }
-    _protein_worker_agent_names: set[str] = {
-        "worker_requirements",
-        "worker_paper_generalist",
-        "worker_design",
-        "worker_structure",
-        "worker_scoring",
-        "worker_experiment",
-        "worker_risk",
-        "worker_verifier",
-        "worker_report",
-    }
-    _protein_profile_names: set[str] = {
-        "protein-design",
-        "orchestrated",
-        "bio-safe",
-    }
+    _workflow_profile_names = {"orchestrated"}
+    _team_agent_names = {"manager"}
+    _team_profile_names = {"orchestrated", "manager-only"}
+    _evidence_profile_names = {"orchestrated", "research-web", "read-only-planning"}
+    _research_agent_names = {"researcher"}
+    _research_profile_names = {"research-web"}
     _INVALID_ALLOWLIST_INPUT = "__invalid_allowed_tools_input__"
 
     @classmethod
@@ -464,11 +405,14 @@ class ToolRegistry(metaclass=WorkspaceRegistryMeta):
             return True
 
         agent_name = str(getattr(agent, "name", "") or "").strip().lower()
-        if agent_name in cls._workflow_agent_names:
-            return True
-        if agent_name.startswith("protein_") and agent_name.endswith("_orchestrator"):
-            return True
-        return False
+        return cls._package_visible("workflow", agent_name, profile_name)
+
+    @staticmethod
+    def _package_visible(group, agent_name, profile_name):
+        from ..plugins.packaged import contributions
+        return any(group in spec.get("agents", {}).get(agent_name, ())
+                   or group in spec.get("profiles", {}).get(profile_name, ())
+                   for _, spec in contributions("visibility"))
 
     @classmethod
     def _profile_or_agent_visible(
@@ -478,6 +422,7 @@ class ToolRegistry(metaclass=WorkspaceRegistryMeta):
         execution_profile: Optional[str],
         profile_names: set[str],
         agent_names: set[str],
+        group: str = "",
     ) -> bool:
         try:
             from ..runtime.execution_profile import normalize_execution_profile
@@ -491,11 +436,7 @@ class ToolRegistry(metaclass=WorkspaceRegistryMeta):
         agent_name = str(getattr(agent, "name", "") or "").strip().lower()
         if agent_name in agent_names:
             return True
-        if agent_name.startswith("worker_"):
-            worker_alias = agent_name.replace("worker_", "protein_", 1)
-            if worker_alias in agent_names:
-                return True
-        return False
+        return bool(group and cls._package_visible(group, agent_name, profile_name))
 
     @classmethod
     def _is_visible_in_definitions(
@@ -506,6 +447,8 @@ class ToolRegistry(metaclass=WorkspaceRegistryMeta):
         execution_profile: Optional[str],
     ) -> bool:
         normalized = str(tool_id or "").strip()
+        if normalized == "relay_to_main" and agent is None:
+            return False
         if normalized == "context_expand":
             from ..context.compression.contracts import Policy
             policy = Policy.from_env().restricted((getattr(agent, "options", {}) or {}).get("context_compression"))
@@ -530,14 +473,14 @@ class ToolRegistry(metaclass=WorkspaceRegistryMeta):
                 agent=agent,
                 execution_profile=execution_profile,
                 profile_names=cls._team_profile_names,
-                agent_names=cls._team_agent_names,
+                agent_names=cls._team_agent_names, group="team",
             )
         if normalized in cls._evidence_tool_ids:
             return cls._profile_or_agent_visible(
                 agent=agent,
                 execution_profile=execution_profile,
                 profile_names=cls._evidence_profile_names,
-                agent_names=cls._evidence_agent_names,
+                agent_names=set(), group="evidence",
             )
         if normalized in cls._research_tool_ids:
             if explicit_action in {"allow", "ask"}:
@@ -546,21 +489,14 @@ class ToolRegistry(metaclass=WorkspaceRegistryMeta):
                 agent=agent,
                 execution_profile=execution_profile,
                 profile_names=cls._research_profile_names,
-                agent_names=cls._research_agent_names,
+                agent_names=cls._research_agent_names, group="research",
             )
-        if normalized in cls._protein_tool_ids:
-            agent_name = str(getattr(agent, "name", "") or "").strip().lower()
-            if (
-                agent_name.startswith("protein_")
-                or agent_name in cls._protein_worker_agent_names
-            ):
-                return True
-            return cls._profile_or_agent_visible(
-                agent=agent,
-                execution_profile=execution_profile,
-                profile_names=cls._protein_profile_names,
-                agent_names=cls._protein_agent_names,
-            )
+        from ..plugins.packaged import lookup
+        scope = lookup("scoped_tools", normalized)
+        if scope is not None:
+            return explicit_action != "deny" and cls._profile_or_agent_visible(
+                agent=agent, execution_profile=execution_profile,
+                profile_names=set(scope.get("profiles", ())), agent_names=set(scope.get("agents", ())))
         if normalized in cls._profile_scoped_from_definitions:
             return False
         return True

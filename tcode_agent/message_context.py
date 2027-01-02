@@ -6,6 +6,11 @@ from typing import Any
 import re
 
 
+# These observations belong to the requesting conversation. Do not promote
+# their arguments or returned excerpts into project knowledge or evidence.
+SESSION_ACTIVITY_READERS = frozenset({"session_list", "session_status"})
+
+
 _INTERNAL_USER_PREFIXES = (
     "[SIDE CHAT CONTEXT IMPORT]",
     "[OUTCOME VALIDATION REPAIR]",
@@ -29,18 +34,21 @@ def is_native_outcome_repair(message: Any) -> bool:
             and "guidance" not in meta and not meta.get("turn_interruption") and not meta.get("superseded_by_guidance"))
 
 
-def is_real_user_message(message: Any) -> bool:
+def is_real_user_message(message: Any, *, include_image_only: bool = False) -> bool:
     """Return whether a user-role message expresses an actual user goal.
 
     Runtime repair/guidance messages remain part of the durable transcript and
     can still be sent to the model, but they must not replace the goal used for
-    checkpointing, memory retrieval, or tool routing.
+    checkpointing, memory retrieval, or tool routing. Only context selection
+    opts into keeping a user attachment with no accompanying text.
     """
 
     if str(getattr(message, "role", "") or "") != "user":
         return False
     content = str(getattr(message, "content", "") or "").strip()
-    if not content or content.startswith("[COMPACTION MARKER"):
+    if not content and not (include_image_only and getattr(message, "input_images", None)):
+        return False
+    if content.startswith("[COMPACTION MARKER"):
         return False
     if bool(getattr(message, "_internal", False)) or bool(
         getattr(message, "_hide_from_frontend", False)
@@ -48,7 +56,7 @@ def is_real_user_message(message: Any) -> bool:
         return False
     metadata = getattr(message, "metadata", {})
     metadata = dict(metadata) if isinstance(metadata, dict) else {}
-    if _truthy(metadata.get("internal")) or metadata.get("turn_interruption"):
+    if _truthy(metadata.get("internal")) or metadata.get("turn_interruption") or metadata.get("side_chat_source"):
         return False
     guidance = metadata.get("guidance")
     if isinstance(guidance, dict):
@@ -57,6 +65,32 @@ def is_real_user_message(message: Any) -> bool:
         if guidance.get("mode") != "queue" and guidance.get("applied_safe_point") != "after_recovery":
             return False
     return not content.startswith(_INTERNAL_USER_PREFIXES)
+
+
+def is_completed_text_exchange(question: Any, answer: Any) -> bool:
+    """Check a native user/reply pair without inferring intent from its text."""
+    if (not is_real_user_message(question) or not question.id or not answer.id or answer.role != "assistant"
+            or answer.parent_id != question.id or not answer.content):
+        return False
+    for item in (question, answer):
+        flags = item.metadata or {}
+        if (item.input_images or item.tool_calls or item.error or item.presentation or item.summary
+                or flags.get("internal") or flags.get("superseded_by_guidance") or flags.get("turn_interruption")
+                or flags.get("source_runtime_id") != "tcode-native" or flags.get("outcome_status") != "completed"
+                or flags.get("goal_id") or flags.get("async_completion_receipt") or flags.get("guidance")):
+            return False
+    proof = answer.verification or {}
+    return isinstance(proof, dict) and proof.get("verification_status") == "NOT_REQUIRED"
+
+
+def is_continuation_only(value: str, *, include_acknowledgements: bool = True) -> bool:
+    text = str(value or "").strip().lower().strip("。.!！,， ")
+    if text in {"好的", "好", "ok", "okay"}:
+        return include_acknowledgements
+    return text in {
+        "继续", "好的继续", "好的，继续", "请继续", "继续执行", "继续下一步",
+        "continue", "please continue", "go on", "proceed",
+    }
 
 
 def latest_user_goal(messages: list[Any]) -> str:
@@ -88,6 +122,27 @@ def commentary_start(messages: list[Any]) -> int | None:
         if str(message.content or "").strip():
             break
     return start
+
+
+def preceding_side_notes(messages: list[Any]) -> tuple[str, ...]:
+    """Only immediately preceding, explicitly saved notes can ground a follow-up answer."""
+    notes = []
+    for message in reversed(messages[-8:]):
+        if getattr(message, "role", None) == "system":
+            continue
+        meta = getattr(message, "metadata", None) or {}
+        source = meta.get("side_chat_source")
+        if (getattr(message, "role", None) != "user" or not isinstance(source, dict) or not source.get("session_id")
+                or meta.get("internal") or meta.get("guidance") or meta.get("superseded_by_guidance")
+                or not re.fullmatch(r"relay-[0-9a-f]{64}", getattr(message, "id", "") or "")):
+            break
+        # The host bounds and redacts the note at send time. Do not include
+        # the originating session, its title or any private side history.
+        text = str(message.content or "").strip()
+        notes.append(text if len(text) <= 3000 else text[:3000] + "…")
+        if len(notes) == 2:
+            break
+    return tuple(reversed(notes))
 
 
 def applied_turn_guidance(messages: list[Any], turn_id: str) -> tuple[str, ...]:
@@ -125,19 +180,39 @@ def pending_guidance_handoff(messages: list[Any]) -> list[Any]:
     return list(reversed(result))
 
 
+def bound_literature_only(text: str) -> bool:
+    """Recognize an explicit source boundary, not a preference for a search provider."""
+    return bool(re.search(
+        r"(?:只|仅)(?:用|使用|通过)\s*(?:已(?:经)?(?:绑定|连接|配置|接入)的?\s*)?"
+        r"(?:S\d+\s*的?\s*)?(?:统一)?(?:文献|论文)(?:检索|下载)?\s*(?:服务|MCP)"
+        r"(?:\s*(?:和|与|及|、)\s*(?:当前)?(?:工作区|本地)(?:文件|资料)?)?\s*(?:[，。！？；,;\n]|$)"
+        r"|\buse only (?:the )?(?:(?:bound|configured|connected) )?(?:literature|paper) (?:service|MCP)s?\b",
+        text, re.I))
+
+
+_COMMAND_BAN = re.compile(
+    r"(?:不要|不用|无需|禁止|不必|不能|别|不许|不得|不允许)(?:再|去|使用|用|调用|运行|执行|任何|其他|\s)*命令"
+    r"|(?:不要|禁止|不得|不允许|不)(?:调用|使用|执行)[^。；;\n]{0,80}\bShell\b"
+    r"|\b(?:no shell|do not (?:use|call|execute) (?:the )?shell)\b",
+    re.IGNORECASE,
+)
+
+
+def forbids_commands(text: str) -> bool:
+    return bool(_COMMAND_BAN.search(text))
+
+
 def request_denied_tools(messages: list[Any]) -> list[str]:
-    """Enforce explicit shell bans across repair turns, not tool/PDF text.
+    """Enforce explicit tool bans across repair turns, not tool/PDF text.
 
     This narrow guard is not a general natural-language permission compiler.
     Other permissions still go through the existing policy/contract boundary.
     """
     goal = latest_user_goal(messages)
-    shell_ban = re.search(
-        r"(?:不要|禁止|不得|不允许|不)(?:调用|使用|执行)[^。；;\n]{0,80}\bShell\b"
-        r"|\b(?:no shell|do not (?:use|call|execute) (?:the )?shell)\b",
-        goal, re.IGNORECASE,
-    )
-    return ["exec", "bash", "process"] if shell_ban else []
+    denied = ["exec", "bash", "process"] if forbids_commands(goal) else []
+    if bound_literature_only(goal):
+        denied.extend(("webfetch", "websearch", "internet_content", "browser"))
+    return denied
 
 
 def side_chat_import_message(record):

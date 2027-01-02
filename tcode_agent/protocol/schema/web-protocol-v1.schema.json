@@ -468,6 +468,23 @@
           "maxLength": 512,
           "title": "Fallback",
           "type": "string"
+        },
+        "inline_visualization": {
+          "anyOf": [
+            {
+              "enum": [
+                "chart",
+                "model",
+                "visualize"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Inline Visualization"
         }
       },
       "required": [
@@ -1121,6 +1138,7 @@
                 "waiting_data",
                 "waiting_review",
                 "waiting_answer",
+                "submission_unknown",
                 "verification_failed",
                 "verification_unavailable",
                 "stalled",
@@ -1433,6 +1451,16 @@
           "additionalProperties": true,
           "title": "Verification Accounting",
           "type": "object"
+        },
+        "go_subscription_only": {
+          "default": false,
+          "title": "Go Subscription Only",
+          "type": "boolean"
+        },
+        "subscription_source": {
+          "default": "",
+          "title": "Subscription Source",
+          "type": "string"
         }
       },
       "required": [

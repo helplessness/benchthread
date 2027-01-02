@@ -169,7 +169,7 @@ class SessionSummary(ProtocolModel):
     task_runtime: SessionTaskRuntimeSummary
     goal_terminal_status: Literal["completed", "completed_unverified", "blocked"] | None = None
     goal_status: Literal["ready", "running", "waiting_external", "waiting_data", "waiting_review",
-                         "waiting_answer", "verification_failed", "verification_unavailable", "stalled",
+                         "waiting_answer", "submission_unknown", "verification_failed", "verification_unavailable", "stalled",
                          "needs_input", "paused", "stopped", "budget_exhausted", "recovering"] | None = None
     is_archived: bool = False
     archived_at: Optional[float] = None
@@ -230,6 +230,8 @@ class SessionUsageSummary(ProtocolModel):
     by_agent: dict[str, TokenUsage]
     sessions: list[SessionUsageNode]
     verification_accounting: dict[str, Any] = Field(default_factory=dict)
+    go_subscription_only: bool = False
+    subscription_source: str = ""
 
 
 class AsyncCompletionEvent(ProtocolModel):

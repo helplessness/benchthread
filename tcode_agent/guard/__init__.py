@@ -7,7 +7,6 @@
 from .final_answer_guard import (
     check_thin_trace,
     check_hallucinated_tool_refs,
-    check_incomplete_paper_json,
     guard_enabled,
 )
 from .outcome_guard import (

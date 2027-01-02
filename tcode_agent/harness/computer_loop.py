@@ -25,6 +25,7 @@ from ..session.usage import normalize_usage
 from ..tools.builtin.computer_step import observation_output
 from ..types import Usage
 from .computer_read_sequence import NavigationRead
+from .gui_evidence import prove_result
 
 log = logging.getLogger(__name__)
 _SENSITIVE = re.compile(
@@ -186,6 +187,7 @@ class ComputerExecutionLoop:
         self.view = None
         self.history = []
         self.previous = None
+        self.previous_audit = None
         self.queue = []
         self.stream = None
         self.expected_call = None
@@ -273,6 +275,8 @@ class ComputerExecutionLoop:
                 or _RESTRICTION.search(self.intent["text"]) or not _usable(view)):
             self.disabled = True
             return
+        if self.view:
+            self.previous_audit = (self.meta.get("computer_observation") or self.meta).get("computer_audit")
         self.previous = self.view
         self.view = view
         self.meta = meta
@@ -447,7 +451,9 @@ class ComputerExecutionLoop:
                 first.set_result(lines[0] if lines else None)
 
         kwargs = primary_options(provider) if not messages[-1].images else {}
-        if getattr(provider, "supports_text_delta_stream", False) and os.environ.get("TCODE_COMPUTER_STREAM", "1") != "0":
+        if (getattr(provider, "supports_text_delta_stream", False)
+                and not getattr(provider, "requires_verified_response", False)
+                and os.environ.get("TCODE_COMPUTER_STREAM", "1") != "0"):
             kwargs["on_text_delta"] = feed
         # The primary service already has the normal harness deadline. A
         # slow optional second model may hand off to it only once.
@@ -520,6 +526,15 @@ class ComputerExecutionLoop:
         return result
 
     async def _checked_next(self, tools):
+        # Only a single, closed request can end here. No additional inference
+        # or speculative decision before checking the broker's paired result.
+        if (self.previous and self.previous_audit and len(self.history) == 1 and not self.read_plan
+                and not self.stop and not self.queue and not self.meta.get("model_images")
+                and _usable(self.previous) and _usable(self.view) and not self._prior_directives()):
+            answer = prove_result(self.intent["text"], self.call, self.previous, self.previous_audit, self.meta)
+            if answer and self.ready(tools):
+                self.decision.update(source="local_control_proof", prompt_chars=0)
+                return answer, None, ChatResponse(content=answer)
         if not self.stop or self.read_plan:
             return await self._next(tools)
         # Only offer short, already-approved accessibility labels. A visual

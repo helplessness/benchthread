@@ -60,7 +60,7 @@ class EnvironmentPrepareTool(Tool):
         return (
             "Prepare an isolated environment for a workspace project, script, or skill. "
             "For a normal Git repository, including one cloned earlier in this chat, use ecosystem=native with "
-            "its project path and setup_command from its README. No Docker or TCode-specific project file is required. "
+            "its project path and setup_command from its README. No Docker or BenchThread-specific project file is required. "
             "If setup needs to download dependencies, list only the required HTTPS registry hosts in setup_hosts "
             "(pypi.org, files.pythonhosted.org or registry.npmjs.org). Subsequent exec and bash use the same worktree. "
             "For Python, supply requirements_file or exact requirements, with optional local wheels. "

@@ -27,7 +27,7 @@ async def _forward(request: dict[str, Any]) -> dict[str, Any]:
 def _mcp_result(response: dict[str, Any]) -> dict[str, Any]:
     if response.get("ok") is not True:
         error = response.get("error") if isinstance(response.get("error"), dict) else {}
-        text = str(error.get("message") or "TCode platform bridge call failed")
+        text = str(error.get("message") or "BenchThread platform bridge call failed")
         return {"content": [{"type": "text", "text": text}], "isError": True}
     result = response.get("result")
     text = json.dumps(result, ensure_ascii=False, indent=2, default=str)
@@ -100,7 +100,7 @@ async def call_cli(tool_name: str, arguments: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="TCode platform bridge MCP forwarder")
+    parser = argparse.ArgumentParser(description="BenchThread platform bridge MCP forwarder")
     subparsers = parser.add_subparsers(dest="command")
     call = subparsers.add_parser("call")
     call.add_argument("tool_name")

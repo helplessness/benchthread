@@ -66,6 +66,7 @@ class SkillRunTool(Tool):
         catalog = "\n".join(executable) or "- No executable skill actions are currently loaded."
         return (
             "Run a declared executable action from a skill in its configured sandbox.\n"
+            "Load the skill first and use only the argument names declared for that action. "
             "The action, arguments, capability, and entrypoint are validated by the server. "
             "Do not pass shell commands or sandbox profile names. On macOS desktop, an existing workspace Python environment may be selected.\n\n"
             f"Executable skills:\n{catalog}"
@@ -374,16 +375,9 @@ class SkillRunTool(Tool):
             )
         return entrypoint
 
-    @classmethod
-    def _build_command(
-        cls,
-        *,
-        action: SkillAction,
-        values: dict[str, Any],
-        workdir: str,
-        sandbox_dir: str,
-        entrypoint: Path,
-    ) -> tuple[list[str], list[dict[str, str]]]:
+    @staticmethod
+    def _resolve_arguments(action: SkillAction, values: dict[str, Any]) -> dict[str, Any]:
+        """Validate the declared argument names without opening inputs or running the skill."""
         alias_map: dict[str, str] = {}
         for canonical_name, definition in action.arguments.items():
             for alias in definition.aliases:
@@ -407,6 +401,43 @@ class SkillRunTool(Tool):
             raise ValueError(
                 "Unknown action arguments: " + ", ".join(unknown)
             )
+        for name, definition in action.arguments.items():
+            if definition.required and resolved_values.get(name, definition.default) is None:
+                raise ValueError(f'Action argument "{name}" is required')
+        return resolved_values
+
+    @classmethod
+    def check_review_arguments(cls, args: dict[str, Any], context: ToolContext) -> ToolResult | None:
+        """Reject invalid requests before approval. Execution still checks the current manifest."""
+        from ...skill.runtime_binding import skill_allowed_for_agent
+        from ...skill.tool import SkillTool
+
+        parsed = SkillRunParameters(**args)
+        skill = SkillManager.get(parsed.skill)
+        if (not skill or not skill_allowed_for_agent(skill.name, context.agent, cls._context_workdir(context))
+                or not SkillTool._is_skill_visible(skill, context.extra)):
+            return None
+        action = skill.actions.get(parsed.action)
+        if not action:
+            return cls._error(parsed, f'Unknown action. Available actions: {", ".join(skill.actions) or "none"}')
+        try:
+            cls._resolve_arguments(action, parsed.arguments)
+        except ValueError as exc:
+            names = ", ".join(action.arguments) or "none"
+            return cls._error(parsed, f"{exc}. Declared arguments: {names}. No action was submitted.")
+        return None
+
+    @classmethod
+    def _build_command(
+        cls,
+        *,
+        action: SkillAction,
+        values: dict[str, Any],
+        workdir: str,
+        sandbox_dir: str,
+        entrypoint: Path,
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        resolved_values = cls._resolve_arguments(action, values)
 
         interpreter = cls._interpreter(action.interpreter, entrypoint.suffix)
         container_entrypoint = (
@@ -418,8 +449,6 @@ class SkillRunTool(Tool):
         for name, definition in action.arguments.items():
             value = resolved_values.get(name) if name in resolved_values else definition.default
             if value is None:
-                if definition.required:
-                    raise ValueError(f'Action argument "{name}" is required')
                 continue
             normalized, path_artifacts = cls._normalize_argument(
                 definition,

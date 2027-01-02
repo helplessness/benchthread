@@ -22,7 +22,7 @@ from ..runtime.local_ipc import connect_local
 _config: dict | None = None
 _pending_login_ids: dict[str, tuple[tuple[str, str, str, str], dict]] = {}
 _PHASES = ("dispatch_ms", "settle_ms", "observation_ms", "target_wait_ms", "search_recovery_ms",
-           "link_recovery_ms", "capture_ms", "host_ms",
+           "link_recovery_ms", "capture_ms", "host_ms", "scroll_probe_ms", "reflow_wait_ms", "scroll_document_wait_ms",
            "first_byte_ms", "response_end_ms", "interactive_ms", "dom_ready_ms")
 _ACTIONS = {"open", "navigate", "observe", "scroll", "press", "fill", "type", "click", "get",
             "wait", "snapshot", "screenshot", "text", "back", "forward", "reload"}
@@ -36,10 +36,14 @@ def _timing(data, action, start):
               and 0 <= raw[k] <= 900000 and math.isfinite(raw[k])}
     if not fields:
         return {}
-    for flag in ("early_read", "early_link", "link_rechecked", "fonts_pending", "scroll_restored"):
+    for flag in ("early_read", "early_link", "link_rechecked", "fonts_pending", "scroll_restored",
+                 "target_verified", "viewport_verified", "scroll_seeded", "offset_corrected", "images_pending",
+                 "saw_pending_fonts", "layout_shift", "scroll_budget_elapsed",
+                 "continued_scroll", "early_position", "scroll_rechecked", "settled_inline"):
         if raw.get(flag) is True:
             fields[flag] = 1
-    for count in ("deferred_reads", "prepared_reads", "queued_assets"):
+    for count in ("deferred_reads", "prepared_reads", "queued_assets", "startup_waits",
+                  "promoted_fonts", "scroll_samples", "scroll_requests"):
         if type(raw.get(count)) is int and 0 < raw[count] <= 128:
             fields[count] = raw[count]
     fields["total_ms"] = round((time.monotonic() - start) * 1000, 2)
@@ -149,7 +153,7 @@ def _bound_observation(data, guard):
 async def execute_desktop_browser(args: dict, context) -> ToolResult:
     started = time.monotonic()
     if not _config:
-        return ToolResult(title="browser", output="", error="Tcode 内置浏览器未就绪。不会自动切换到本地浏览器。")
+        return ToolResult(title="browser", output="", error="BenchThread 内置浏览器未就绪。不会自动切换到本地浏览器。")
     extra = context.extra or {}
     session = str(context.session_id)
     scope = tuple(str(extra.get(key) or "") for key in ("tenant_id", "user_id", "workspace_id"))
@@ -370,5 +374,5 @@ async def execute_desktop_browser(args: dict, context) -> ToolResult:
             **({"public_browser_evidence": {key: str(data.get(key) or "") for key in ("url", "title", "text")}}
                if args.get("public_read_fallback") and not args.get("public_search_engine") and not error and data.get("text") else {}),
             "model_image_path": image_path, "model_image_mime": "image/jpeg" if image_path else "",
-            "execution_environment": {"location": "desktop_browser", "label": "Tcode 内置浏览器", "sandboxed": True,
+            "execution_environment": {"location": "desktop_browser", "label": "BenchThread 内置浏览器", "sandboxed": True,
                 "isolation": "chromium_renderer", "container_isolation": False}})

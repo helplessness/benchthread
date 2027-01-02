@@ -1,16 +1,36 @@
+import json
 from typing import Literal
 from contextvars import ContextVar
-from pydantic import Field
+from pydantic import Field, field_validator
 from ..base import ParameterSchema, Tool, ToolContext
 from ...types import ToolResult
 
 goal_checkpoint_active = ContextVar('goal_checkpoint_active', default=False)
+research_proposal_active = ContextVar('research_proposal_active', default=False)
 
 
-class GoalCheckpointParameters(ParameterSchema):
+class BasicGoalCheckpointParameters(ParameterSchema):
     state: Literal['continue', 'wait', 'wait_data', 'blocked', 'complete']
     progress: str = Field(min_length=1, max_length=3000)
     next_step: str = Field(default='', max_length=1500)
+
+
+class GoalCheckpointParameters(BasicGoalCheckpointParameters):
+    research_proposal: dict | None = Field(default=None, description="Optional cited actions for the confirmed plan")
+
+    @field_validator("research_proposal", mode="before")
+    @classmethod
+    def bounded(cls, value):
+        if value is None:
+            return None
+        try:
+            if isinstance(value, dict) and len(json.dumps(value, ensure_ascii=False, allow_nan=False)) <= 12000:
+                from ...research.decision_models import ResearchProposal
+                return ResearchProposal.model_validate(value).model_dump()
+        except (ValueError, TypeError, RecursionError):
+            pass
+        # Reject only the optional proposal, preserving the ordinary checkpoint.
+        return {"invalid": True}
 
 
 class GoalCheckpointTool(Tool):
@@ -30,9 +50,10 @@ class GoalCheckpointTool(Tool):
                 'Only available during an explicitly started goal-mode round. complete is a request '
                 'for host verification, not proof of completion. Cannot start, resume, extend or stop a goal.')
     @property
-    def parameters(self): return GoalCheckpointParameters
+    def parameters(self):
+        return GoalCheckpointParameters if research_proposal_active.get() else BasicGoalCheckpointParameters
     async def execute(self, args, context: ToolContext):
-        payload = GoalCheckpointParameters(**args).model_dump()
+        payload = self.parameters(**args).model_dump(exclude_none=True)
         callback = (context.extra or {}).get('__goal_checkpoint__')
         if not callable(callback):
             return ToolResult(title='目标进展', output='', error='当前不是目标模式运行，未修改任何目标')

@@ -32,11 +32,22 @@ def _read_head_tail(path: Path) -> tuple[bytes, bytes, int]:
 
 
 def validate_pdf(path: Path) -> dict[str, object]:
+    exists = path.exists()
+    parts = _read_head_tail(path) if exists and path.is_file() else None
+    return _validate_parts(path, exists, parts)
+
+
+def validate_published_pdf(path: Path, data: bytes) -> dict[str, object]:
+    """Check the exact bytes just published by the file importer, without reopening a virtual path."""
+    return _validate_parts(path, True, (data[:8192], data[-65536:], len(data)))
+
+
+def _validate_parts(path: Path, exists: bool, parts: tuple[bytes, bytes, int] | None) -> dict[str, object]:
     errors: list[str] = []
     result: dict[str, object] = {
         "ok": False,
         "path": str(path),
-        "exists": path.exists(),
+        "exists": exists,
         "size": 0,
         "has_pdf_suffix": path.suffix.lower() == ".pdf",
         "header_offset": None,
@@ -48,11 +59,11 @@ def validate_pdf(path: Path) -> dict[str, object]:
     if not result["exists"]:
         errors.append("file_not_found")
         return result
-    if not path.is_file():
+    if parts is None:
         errors.append("not_a_file")
         return result
 
-    head, tail, size = _read_head_tail(path)
+    head, tail, size = parts
     result["size"] = size
     if size <= 0:
         errors.append("empty_file")

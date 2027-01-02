@@ -1,15 +1,28 @@
-"""Per-turn duplicate detection. Only the engine may schedule reviews or apply results."""
+"""Retry review, correction budgets and failure limits for the active turn."""
 
 from __future__ import annotations
 
 import json
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Optional
 
 from ...runtime.computer import computer_operation, is_computer_tool
 from ...types import Message, ToolCall, ToolResult, ToolState
+from . import computer_recovery
+
+if TYPE_CHECKING:
+    from ..engine import AgentHarnessEngine
+
+
+@dataclass(slots=True)
+class RetryState:
+    """Counters owned by one turn. History positions can change during compaction."""
+
+    corrections: dict[tuple[str, str], int] = field(default_factory=dict)
+    computer: computer_recovery.Recovery | None = None
 
 
 def tool_call_fingerprint(tool_call: Any) -> str:
@@ -219,3 +232,137 @@ def apply_failure_limit(
     if delegated:
         metadata["failed_task_tool_name"] = "同一子任务"
         metadata["termination_scope"] = "agent"
+
+
+async def intercept_retry(
+    engine: AgentHarnessEngine,
+    *,
+    user_message: str,
+    tool_call: ToolCall,
+    turn_start_index: int,
+) -> Optional[ToolResult]:
+    if tool_call.tool_name == "task":
+        return None  # Task retries use the per-task limit below.
+    if is_computer_tool(tool_call.tool_name) and (tool_call.arguments or {}).get("element_id"):
+        blocked = computer_recovery.repeated_control(engine.agent.messages[turn_start_index:], tool_call)
+        if blocked:
+            return engine._apply_synthetic_tool_result(tool_call, blocked)
+    previous_failures = engine._matching_failed_tool_calls(
+        tool_call,
+        turn_start_index=turn_start_index,
+    )
+    if not previous_failures:
+        return None
+
+    latest_failure = previous_failures[-1]
+    latest_metadata = dict(getattr(latest_failure, "metadata", {}) or {})
+    recovery = dict(latest_metadata.get("recovery") or {})
+    if (
+        is_computer_tool(tool_call.tool_name)
+        and recovery.get("action") == "observe_then_replan"
+        and engine._computer_observed_after_failure(
+            latest_failure,
+            turn_start_index=turn_start_index,
+        )
+    ):
+        return None
+    review = latest_metadata.get("retry_review")
+    decision = str(review.get("decision", "") or "").strip().lower() if isinstance(review, dict) else ""
+    if not decision:
+        from ...review.loop import run_tool_retry_review
+        from ...server.auth import session_result_verification_settings
+
+        retry_settings = await session_result_verification_settings(await engine._turn_session())
+
+        review = await run_tool_retry_review(
+            use_model=retry_settings["enabled"],
+            verification_mode=retry_settings["mode"],
+            workdir=engine.agent.workdir or "",
+            parent_session_id=engine.agent.session_id,
+            user_message=user_message,
+            tool_name=tool_call.tool_name,
+            tool_arguments=dict(tool_call.arguments or {}),
+            attempt_count=len(previous_failures) + 1,
+            previous_error=str(getattr(latest_failure, "error", "") or ""),
+            previous_output=str(getattr(latest_failure, "output", "") or ""),
+            previous_metadata=latest_metadata,
+            tool_trace=engine._tool_trace_for_review(
+                turn_start_index=turn_start_index,
+            ),
+        )
+    blocked = duplicate_retry_result(
+        tool_call,
+        previous_attempt_count=len(previous_failures),
+        latest_failure=latest_failure,
+        latest_metadata=latest_metadata,
+        review=review,
+    )
+    if blocked is None:
+        return None
+    return engine._apply_synthetic_tool_result(tool_call, blocked)
+
+
+def apply_policy(
+    engine: AgentHarnessEngine,
+    tool_call: ToolCall,
+    result: ToolResult,
+    *,
+    retries: RetryState,
+    consecutive_failures: int,
+    turn_start_index: int = 0,
+) -> ToolResult:
+    metadata = dict(result.metadata or {})
+    if result.error and metadata.get("retryable") is True and not metadata.get("terminal_tool_error"):
+        from ...runtime.tool_arguments import _tool_schema, allow_tool_correction
+        from ...tools.registry import ToolRegistry
+
+        schema = _tool_schema(ToolRegistry.get(tool_call.tool_name)) or {}
+        if schema.get("x-tcode-correction-policy") == "distinct-errors-v1":
+            slot = str((tool_call.arguments or {}).get("slot") or "")
+            if not allow_tool_correction(retries.corrections, tool_call.tool_name, slot, str(result.error)):
+                metadata.update(
+                    should_end_turn=True,
+                    tool_loop_terminal=True,
+                    correction_budget_exhausted=True,
+                )
+    deterministic_browser_failure = bool(
+        metadata.get("browser_agent_required")
+        or metadata.get("runner_required")
+        or (tool_call.tool_name == "browser" and metadata.get("sandbox_required"))
+    )
+    explicitly_non_retryable = (
+        metadata.get("retryable") is False and not bool(metadata.get("permission_denied"))
+    ) or bool(metadata.get("terminal_tool_error"))
+    if bool(metadata.get("permission_denied")):
+        # A denied tool never executes, but the failed action must be
+        # returned to the model so it can summarize prior progress or use
+        # an allowed alternative.  The consecutive-failure guard below
+        # still prevents repeated denied calls from looping forever.
+        metadata["should_end_turn"] = False
+        metadata["tool_loop_terminal"] = False
+    if str(result.error or "").strip() and (
+        deterministic_browser_failure
+        or explicitly_non_retryable
+        or bool(metadata.get("duplicate_retry_blocked"))
+    ):
+        metadata["should_end_turn"] = True
+        metadata["tool_loop_terminal"] = True
+
+    if is_computer_tool(tool_call.tool_name):
+        retries.computer = computer_recovery.update(retries.computer, tool_call, result, metadata)
+
+    apply_failure_limit(
+        metadata,
+        tool_name=tool_call.tool_name,
+        error=result.error,
+        failure_limit=engine._max_consecutive_tool_failures(),
+        consecutive_failures=consecutive_failures,
+        previous_failures=lambda: engine._matching_failed_tool_calls(
+            tool_call,
+            turn_start_index=turn_start_index,
+        ),
+    )
+
+    result.metadata = metadata
+    tool_call.metadata = dict(metadata)
+    return result

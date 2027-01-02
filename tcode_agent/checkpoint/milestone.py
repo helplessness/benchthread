@@ -14,7 +14,7 @@ from difflib import SequenceMatcher
 from dataclasses import asdict, is_dataclass
 from typing import Any, Optional
 
-from ..message_context import is_real_user_message
+from ..message_context import is_continuation_only, is_real_user_message
 from .manager import Checkpoint, CheckpointManager
 
 
@@ -126,27 +126,17 @@ def _latest_contract(metadata: dict[str, Any], supplied: Any = None) -> dict[str
     return dict(contract) if isinstance(contract, dict) else {}
 
 
-def _is_real_user_message(message: Any) -> bool:
-    return is_real_user_message(message)
-
-
-def _continuation_only(value: str) -> bool:
-    return str(value or "").strip().lower().strip("。.!！,， ") in {
-        "继续", "好的", "好", "好的继续", "好的，继续", "请继续", "继续执行", "继续下一步",
-        "continue", "please continue", "go on", "proceed", "ok", "okay",
-    }
-
-
 def _user_directives(messages: list[Any]) -> list[dict[str, str]]:
     directives = []
     for message in messages:
         metadata = getattr(message, "metadata", {}) or {}
-        if metadata.get("event_type") == "side_chat_import":
+        if (metadata.get("event_type") == "side_chat_import"
+                or (getattr(message, "summary", False) and metadata.get("internal"))):
             # Explicitly imported human requests remain directives even when
             # long tool evidence is sliced/compressed. Internal retries are not.
             directives.extend(dict(item) for item in metadata.get("user_directives", [])
                 if isinstance(item, dict) and item.get("instruction"))
-        elif _is_real_user_message(message) and not _continuation_only(str(getattr(message, "content", "") or "")):
+        elif is_real_user_message(message) and not is_continuation_only(str(getattr(message, "content", "") or "")):
             directives.append({"message_id": str(getattr(message, "id", "") or ""),
                 "instruction": str(getattr(message, "content", "") or "").strip()})
     return directives
@@ -160,13 +150,17 @@ def merge_user_directives(previous: Any, messages: list[Any]) -> list[dict[str, 
     """
     current = {}
     for item in _user_directives(messages):
-        key = item["message_id"] or item["instruction"]
+        key = item.get("message_id") or item["instruction"]
         current[key] = item
     stopped_ids = {str(getattr(message, "id", "")) for message in messages
                    if (getattr(message, "metadata", {}) or {}).get("turn_interruption")
                    or (str(getattr(message, "role", "")) == "user"
-                       and not _is_real_user_message(message)
+                   and not is_real_user_message(message)
                        and (getattr(message, "metadata", {}) or {}).get("event_type") != "side_chat_import")}
+    # A retained turn may have been interrupted after its instructions were
+    # copied to the summary. Its later disposition also supersedes that copy.
+    for stopped in stopped_ids:
+        current.pop(stopped, None)
     older = {str(item.get("message_id") or item.get("instruction")): dict(item)
         for item in (previous or []) if isinstance(item, dict)
         and str(item.get("message_id") or "") not in stopped_ids}
@@ -183,11 +177,11 @@ def merge_user_directives(previous: Any, messages: list[Any]) -> list[dict[str, 
 
 
 def _goal_snapshot(messages: list[Any], contract: dict[str, Any]) -> dict[str, Any]:
-    user_messages = [message for message in messages if _is_real_user_message(message)]
+    user_messages = [message for message in messages if is_real_user_message(message)]
     latest_user = user_messages[-1] if user_messages else None
     current = str(contract.get("goal") or "").strip()
     directives = _user_directives(messages)
-    if _continuation_only(current) and directives:
+    if is_continuation_only(current) and directives:
         current = directives[-1]["instruction"]
     if not current and latest_user is not None:
         current = str(getattr(latest_user, "content", "") or "").strip()
@@ -208,15 +202,15 @@ def _incremental_goal_snapshot(
     contract: dict[str, Any],
     previous_goal: dict[str, Any],
 ) -> dict[str, Any]:
-    user_messages = [message for message in messages if _is_real_user_message(message)]
+    user_messages = [message for message in messages if is_real_user_message(message)]
     latest_user = user_messages[-1] if user_messages else None
     current = str(contract.get("goal") or "").strip()
     directives = _user_directives(messages)
-    if _continuation_only(current):
+    if is_continuation_only(current):
         current = directives[-1]["instruction"] if directives else str(previous_goal.get("current") or "")
     if not current and latest_user is not None:
         candidate = str(getattr(latest_user, "content", "") or "").strip()
-        if not _continuation_only(candidate):
+        if not is_continuation_only(candidate):
             current = candidate
     if not current:
         current = str(previous_goal.get("current") or "")
@@ -478,6 +472,9 @@ def build_milestone_checkpoint(
     preview_chars = _env_int("TCODE_CHECKPOINT_EVIDENCE_PREVIEW_CHARS", 600, minimum=120)
     evidence_limit = _env_int("TCODE_CHECKPOINT_EVIDENCE_LIMIT", 24, minimum=4)
     artifact_limit = _env_int("TCODE_CHECKPOINT_ARTIFACT_LIMIT", 40, minimum=4)
+    generation = int(metadata.get("context_generation") or 0)
+    if previous and int(previous.metadata.get("context_generation") or 0) != generation:
+        previous = None
     source_messages, previous_state = _incremental_source(messages, previous)
     completed_delta, blocked_delta, evidence_delta = _tool_state_snapshots(
         source_messages,
@@ -613,6 +610,7 @@ def build_milestone_checkpoint(
             "agent_name": str(agent_name or ""),
             "title": str(title or ""),
             "content_fingerprint": fingerprint,
+            "context_generation": generation,
             "source_message_count": len(messages),
         },
         schema_version=CHECKPOINT_SCHEMA_VERSION,

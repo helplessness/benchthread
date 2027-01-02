@@ -16,6 +16,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..agent.agents import BuiltinAgents
 from ..types import AgentMode
+from ..guard.verification_display import delivery_message_verification
+from ..presentation import normalize_content_blocks
+from ..research.citations import project_knowledge_citations
 from ..session.manager import SessionManager, SessionOwnerConflict
 from ..workspace.manager import AgentWorkspaceManager
 from ..session.revision_archive import RevisionArchiveStore
@@ -38,6 +41,7 @@ from ._shared import (
     _ensure_session_guidance_drain_v2,
     _is_chat_session_busy,
     _is_internal_frontend_message,
+    _public_outcome_validation,
     _list_descendant_sessions_recursive,
     _merge_resource_context,
     _resolve_subagent_display_status,
@@ -49,6 +53,8 @@ from ._shared import (
 from .session_presenter import (
     _extract_subagent_details,
     _public_frontend_message_metadata,
+    latest_composer_reply,
+    public_process_note,
 )
 from .workspace_scope import (
     _resolve_session_workdir,
@@ -76,6 +82,7 @@ from .schemas import (
 )
 from .state import ServerState
 from .side_chat_context import build_side_chat_context
+from .side_chat_relay import SideChatRelay, direct_side_parent
 from .session_lifecycle import _SESSION_DELETE_PENDING
 from .side_chat_injection import make_side_chat_import, promote_side_chat_artifacts, rewrite_paths
 from ..message_context import is_real_user_message, side_chat_import_message
@@ -125,6 +132,7 @@ async def list_side_chats(parent_session_id: str, request: Request):
         "agent_name": child.agent_name, "title": child.title,
         "status": "running" if _is_chat_session_busy(child.id) else "idle",
         "created_at": child.created_at, "side_question": True,
+        "side_isolated": bool((child.metadata or {}).get("side_isolated")),
         "message_count": sum(m.role in {"user", "assistant"} for m in child.messages),
         "last_message": next((m.content for m in reversed(child.messages) if m.role in {"user", "assistant"}), ""),
     } for child in sorted(children, key=lambda s: s.created_at)
@@ -142,6 +150,10 @@ async def inject_side_chat(parent_session_id: str, side_session_id: str, request
         raise HTTPException(409, "会话正在关闭，不能注入")
     if _is_chat_session_busy(side.id):
         raise HTTPException(409, "侧聊完成后可以注入完整上下文")
+    from .desktop_inference import auxiliary_context
+    if (side.metadata.get("side_isolated") or await auxiliary_context(parent) is None
+            or await auxiliary_context(side) is None):
+        raise HTTPException(409, "请使用「发回主会话」带回所需回复。")
     # Bring back cold history as well, so compaction does not silently turn
     # "whole conversation" into only the last reply. Durable storage and model
     # context assembly remain separate; the normal builder budgets this later.
@@ -158,6 +170,10 @@ async def inject_side_chat(parent_session_id: str, side_session_id: str, request
             message = SessionManager._message_from_dict(data)
             history[message.id] = message
     history.update({message.id: message for message in side.messages})
+    # Archives retain the old branch on purpose. Never send it back to the
+    # parent when the user injects the current, edited conversation.
+    for message_id in (side.metadata or {}).get("edited_out_message_ids") or ():
+        history.pop(message_id, None)
     raw_messages = _side_chat_snapshot(SimpleNamespace(id=side.id,messages=list(history.values())), public=False)["messages"]
     imports = (parent.metadata or {}).get("side_chat_imports") or {}
     transferred = {mid for record in imports.values() if record.get("side_session_id") == side.id for mid in record.get("source_message_ids", [])}
@@ -221,19 +237,32 @@ async def inject_side_chat(parent_session_id: str, side_session_id: str, request
 
 
 def _side_chat_snapshot(session, *, public=True):
+    history = SessionManager.visible_messages(session) if public else session.messages
+    latest = latest_composer_reply(history) if public else None
+    metadata = getattr(session, "metadata", None) or {}
+    def presentation(message):
+        usage = message.usage
+        return {
+            "metadata": _public_frontend_message_metadata(
+                message, session_metadata=metadata, include_hint=message is latest),
+            "usage": {key: getattr(usage, key) for key in ("prompt_tokens", "completion_tokens", "total_tokens")}
+                     if usage else None,
+            "verification": _public_outcome_validation(delivery_message_verification(message, metadata))
+                            if message.verification and not (message.metadata or {}).get("goal_stage_result") else None,
+            "process_notes": [public_process_note(note) for note in (message.process_notes or [])],
+        }
     return {
-        "type": "side_chat_snapshot", "session_id": session.id,
+        "type": "side_chat_snapshot", "session_id": session.id, "parent_id": getattr(session, "parent_id", None),
         "messages": [{
             "id": m.id, "role": m.role, "content": m.content,
             "created_at": m.created_at,
             "presentation": getattr(m, "presentation", None),
-            "content_blocks": getattr(m, "content_blocks", []) or [],
+            "content_blocks": normalize_content_blocks(m.content_blocks) if public else m.content_blocks or [],
             "input_images": getattr(m, "input_images", []) or [],
             "research_grounding": getattr(m, "research_grounding", {}) or {},
-            "process_notes": getattr(m, "process_notes", []) or [],
-            **({"metadata": _public_frontend_message_metadata(m)} if public else {}),
+            **(presentation(m) if public else {"process_notes": getattr(m, "process_notes", []) or []}),
             "tool_calls": [_serialize_frontend_tool_call(tc) for tc in (m.tool_calls or [])],
-        } for m in session.messages if not (m.metadata or {}).get("side_chat_context")
+        } for m in (project_knowledge_citations(history) if public else history) if not (m.metadata or {}).get("side_chat_context")
             and (not public or not _is_internal_frontend_message(m))],
         "runtime": _chat_runtime_status_payload(session.id),
         "question": ServerState.pending_question_request(session.id),
@@ -277,7 +306,39 @@ async def side_chat_events(session_id: str, request: Request):
     return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-def _start_side_chat_turn(session, parent_id, message, *, owner, output_format=None, outcome_contract=None, request_id="", draft_message_id=None):
+async def _side_images(session, parent, choice, images):
+    """Resolve explicit uploads in this direct child only, using the normal vision checks."""
+    from ._shared import _message_input_images
+    from .catalog_api import chat_model_catalog
+    from .side_chat_context import side_chat_directory
+    from .workdirs import WorkspaceContext
+
+    owner = WorkspaceContext(session.tenant_id, session.user_id, session.workspace_id)
+    root = await side_chat_directory(owner, session.id, parent_id=parent.id)
+
+    def check():
+        catalog = chat_model_catalog(parent.workdir, "")
+        selected = choice[1] if choice else getattr(parent, "model", None) or catalog.get("current_model")
+        if any(m["id"] == selected and m.get("supports_images") is False for m in catalog["models"]):
+            raise ValueError("当前模型不支持图片，请移除附件或切换模型")
+        uploads = [{"path": str(root / im.path.removeprefix("/workspace/")),
+                    "relative_path": im.path.removeprefix("/workspace/")} for im in images]
+        resolved = _message_input_images({"uploaded_files": uploads}, workdir=str(root))
+        if (len(resolved) != len(images) or any(
+                item["sha256"] != im.sha256 or item["path"] != upload["path"]
+                for item, im, upload in zip(resolved, images, uploads))):
+            raise ValueError("图片发生变化，请在本侧聊重新添加")
+        return resolved
+
+    try:
+        return await asyncio.to_thread(check)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, "图片不可用、已变化或模型不支持，请重新选择。") from exc
+
+
+def _start_side_chat_turn(session, parent_id, message, *, owner, output_format=None, outcome_contract=None,
+                          input_images=None, reasoning_effort=None, selected_skills=None,
+                          request_id="", draft_message_id=None, relay=None, inline_prediction=False, plan=None):
     """Reserve only this tab before yielding; hiding the inspector keeps it running."""
     ServerState.set_running(session.id, True)
     ServerState.clear_session_cancelled(session.id)
@@ -286,10 +347,17 @@ def _start_side_chat_turn(session, parent_id, message, *, owner, output_format=N
 
     async def run():
         try:
+            if plan:
+                from .inference_turn import run_side
+                await publish_result(await run_side(plan, draft_message_id, _side_chat_snapshot))
+                return
             result = await _run_subagent_turn_background(
                 session.id, parent_id, message, integrate_to_parent=False,
                 output_format=output_format, outcome_contract=outcome_contract, owner_kwargs=owner,
                 direct_side_chat=True, side_chat_request_id=request_id,
+                side_chat_relay=relay, input_images=input_images,
+                reasoning_effort=reasoning_effort, selected_skills=selected_skills,
+                inline_prediction=inline_prediction,
                 **({"desktop_draft_message_id": draft_message_id} if draft_message_id else {}),
             )
             await publish_result(result)
@@ -453,7 +521,7 @@ async def bootstrap_session(payload: BootstrapSessionRequest, request: Request):
         session_workspace_owner = _session_owner_kwargs_from_session(persisted)
         from .harness_api import harness_projection_for_session
         if harness_projection_for_session(persisted)["runtime_id"] != "tcode-native":
-            raise HTTPException(409, "请切回 TCode 后再选择原生运行模式")
+            raise HTTPException(409, "请切回 BenchThread 后再选择原生运行模式")
     previous_agent_name = str(
         (
             ServerState.sessions.get(session_id, {}).get("agent_name")
@@ -559,8 +627,7 @@ async def chat_with_subagent(payload: SubagentChatRequest, request: Request):
     parent_session = await SessionManager.get(payload.parent_session_id, **session_owner)
     if not parent_session:
         raise HTTPException(404, "Parent session not found")
-    from .desktop_inference import require_local_model
-    require_local_model(parent_session)
+    from . import desktop_inference as inference
     if payload.parent_session_id in _SESSION_DELETE_PENDING:
         raise HTTPException(409, "主会话正在关闭")
     sub_session = await SessionManager.get(payload.subagent_session_id, **session_owner)
@@ -588,7 +655,48 @@ async def chat_with_subagent(payload: SubagentChatRequest, request: Request):
         metadata = {}
     if metadata.get("team_worker_detached"):
         raise HTTPException(409, "该成员已退出团队，可查看历史记录")
+    if payload.edit_message_id is not None and (
+            not metadata.get("side_question") or not payload.background or not message.strip()
+            or payload.integrate_to_parent or request.headers.get("x-tcode-draft-context")):
+        raise HTTPException(400, "只能在原侧聊内重新提交编辑后的消息")
+    relay = plan = None
+    input_images = None
+    if payload.side_images or payload.selected_skills or payload.reasoning_effort:
+        if (not metadata.get("side_question") or not payload.background or payload.site_turn is not None
+                or payload.integrate_to_parent or payload.edit_message_id):
+            raise HTTPException(409, "仅当前自带模型的侧聊支持这些选项")
+        if any(not name.strip() or len(name) > 200 for name in payload.selected_skills):
+            raise HTTPException(400, "请选择有效的技能")
+    if not metadata.get("side_question"):
+        await inference.require_local_model(parent_session)
+        if payload.site_turn is not None:
+            raise HTTPException(409, "仅旁支可使用独立模型")
     if metadata.get("side_question"):
+        if (execution_parent_session_id != parent_session.id or parent_session.parent_id
+                or _session_owner_kwargs_from_session(parent_session) != sub_session_owner):
+            raise HTTPException(403, "侧聊不属于当前主会话")
+        if payload.site_turn is not None:
+            if (not payload.background or payload.integrate_to_parent is not False or payload.edit_message_id
+                    or payload.output_format or payload.outcome_contract or not request.headers.get("x-tcode-draft-context")):
+                raise HTTPException(409, "请从旁支输入框发送消息")
+            from .workdirs import WorkspaceContext
+            owner = WorkspaceContext(sub_session.tenant_id, sub_session.user_id, sub_session.workspace_id)
+            try:
+                plan = await inference.prepare(
+                    request, owner, sub_session.id, {"message": message, "site_turn": payload.site_turn},
+                    payload.request_id, str(payload.site_turn.get("ref") or ""), "tcode-native",
+                    side_parent=parent_session.id)
+            except (ValueError, inference.site.InferenceError, HTTPException) as exc:
+                raise HTTPException(409, "旁支模型不可用或已变更，请核对所选模型。") from exc
+        else:
+            choice = await inference.side_model(sub_session)
+            if payload.side_images:
+                input_images = await _side_images(sub_session, parent_session, choice, payload.side_images)
+            if not metadata.get("side_isolated"):
+                relay = SideChatRelay.for_request(sub_session, message, payload.request_id.strip())
+            elif not payload.background or payload.integrate_to_parent or payload.edit_message_id:
+                raise HTTPException(409, "请在独立旁支发送新消息")
+    if metadata.get("side_question") and not plan and not metadata.get("side_isolated"):
         # The tab may have been opened before the main conversation advanced.
         # Refresh its background at each turn without copying raw tool history.
         try:
@@ -601,6 +709,23 @@ async def chat_with_subagent(payload: SubagentChatRequest, request: Request):
         updates = {"metadata": metadata}
         if BuiltinAgents.get(parent_session.agent_name):
             updates["agent_name"] = parent_session.agent_name
+        if payload.edit_message_id is not None:
+            from .sessions_api import _rewind_history
+            parent = await direct_side_parent(sub_session)
+            if not parent or parent.id != payload.parent_session_id:
+                raise HTTPException(404, "侧聊不属于当前主会话")
+            updates["title"] = f"侧边聊天 · {message[:36]}"
+            lock = ServerState.get_session_lock(sub_session.id)
+            if lock.locked():
+                raise HTTPException(409, "请等待侧聊结束后再编辑")
+            async with lock:
+                saved = await _rewind_history(sub_session, payload.edit_message_id, sub_session_owner,
+                                              side_updates=updates)
+                return _start_side_chat_turn(
+                    saved, execution_parent_session_id, message, owner=sub_session_owner,
+                    request_id=payload.request_id.strip(), relay=relay,
+                    inline_prediction=payload.composer_prediction == "inline",
+                )
         if not any(m.role == "user" for m in sub_session.messages):
             updates["title"] = f"侧边聊天 · {message[:36]}"
             updates["messages"] = [context_message]
@@ -608,6 +733,8 @@ async def chat_with_subagent(payload: SubagentChatRequest, request: Request):
     if payload.background:
         if not metadata.get("side_question"):
             raise HTTPException(400, "Background side chat requires a side-question session")
+        if _is_chat_session_busy(sub_session.id):
+            raise HTTPException(409, "旁支仍在回复，请稍后再试。")
         draft_message_id = None
         if request.headers.get("x-tcode-draft-context"):
             from .desktop_drafts import claim_aux
@@ -616,10 +743,24 @@ async def chat_with_subagent(payload: SubagentChatRequest, request: Request):
             draft_message_id = await asyncio.to_thread(
                 claim_aux, request, parent_session, "side", message,
                 request_id=payload.request_id.strip(), target=sub_session.id)
+        try:
+            if draft_message_id and not plan:
+                await inference.check_side_choice(sub_session, payload.side_epoch)
+            if _is_chat_session_busy(sub_session.id):
+                raise HTTPException(409, "旁支仍在回复，请稍后再试。")
+        except (HTTPException, asyncio.CancelledError):
+            if draft_message_id:
+                from .desktop_drafts import refuse_before_run
+                from .workdirs import WorkspaceContext
+                owner = WorkspaceContext(parent_session.tenant_id, parent_session.user_id, parent_session.workspace_id)
+                await asyncio.to_thread(refuse_before_run, owner, parent_session.id, payload.request_id, draft_message_id)
+            raise
         return _start_side_chat_turn(
             sub_session, execution_parent_session_id, message, owner=sub_session_owner,
             output_format=payload.output_format, outcome_contract=payload.outcome_contract, request_id=payload.request_id.strip(),
-            draft_message_id=draft_message_id,
+            draft_message_id=draft_message_id, relay=relay, plan=plan, input_images=input_images,
+            reasoning_effort=payload.reasoning_effort, selected_skills=payload.selected_skills,
+            inline_prediction=payload.composer_prediction == "inline",
         )
     integrate_to_parent = payload.integrate_to_parent
     if integrate_to_parent is None:
@@ -635,6 +776,7 @@ async def chat_with_subagent(payload: SubagentChatRequest, request: Request):
             integrate_to_parent=bool(integrate_to_parent),
             owner_kwargs=sub_session_owner,
             direct_side_chat=bool(metadata.get("side_question")),
+            side_chat_relay=relay,
         )
         if result.get("status") == "failed":
             raise HTTPException(500, str(result.get("error") or "Subagent chat failed"))
@@ -659,11 +801,12 @@ async def ask_side_question(payload: SideQuestionRequest, request: Request):
     parent_session = await SessionManager.get(payload.parent_session_id, **session_owner)
     if not parent_session:
         raise HTTPException(404, "Parent session not found")
-    from .desktop_inference import require_local_model
-    require_local_model(parent_session)
+    from .desktop_inference import inherit_side, side_default
     if parent_session.id in _SESSION_DELETE_PENDING:
         raise HTTPException(409, "主会话正在关闭")
 
+    if (parent_session.metadata or {}).get("side_question"):
+        raise HTTPException(409, "请从主会话打开新的侧聊")
     if getattr(parent_session, "parent_id", None) and _is_chat_session_busy(parent_session.id):
         raise HTTPException(409, "Running subagent cannot open a side question; use guidance or re-ask")
 
@@ -673,6 +816,7 @@ async def ask_side_question(payload: SideQuestionRequest, request: Request):
         user_id=str(getattr(parent_session, "user_id", "") or ""),
         workspace_id=str(getattr(parent_session, "workspace_id", "") or ""),
     )
+    inherited = await side_default(parent_context, parent_session, payload)
     parent_agent_name = str(getattr(parent_session, "agent_name", "") or "").strip()
     agent_name = parent_agent_name if BuiltinAgents.get(parent_agent_name) else "general"
 
@@ -705,10 +849,13 @@ async def ask_side_question(payload: SideQuestionRequest, request: Request):
         incoming_resource_context,
     )
 
-    try:
-        context_snapshot, context_message = build_side_chat_context(parent_session, source_message_id=payload.source_message_id)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+    if inherited:
+        resource_context = {}
+    else:
+        try:
+            context_snapshot, context_message = build_side_chat_context(parent_session, source_message_id=payload.source_message_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
     try:
         workspace = await asyncio.to_thread(
             AgentWorkspaceManager.create, control_workdir=side_workdir,
@@ -736,11 +883,14 @@ async def ask_side_question(payload: SideQuestionRequest, request: Request):
             "side_question": True,
             "display_name": "侧边聊天",
             "source_parent_agent": parent_agent_name,
-            "side_chat_context": context_snapshot,
+            **({"side_isolated": True} if inherited else {"side_chat_context": context_snapshot}),
             "agent_workspace": workspace.to_dict(),
         },
     )
-    await SessionManager.update(child_session.id, **_session_owner_kwargs_from_session(child_session), messages=[context_message])
+    if inherited:
+        await inherit_side(parent_context, parent_session.id, child_session.id, inherited)
+    else:
+        await SessionManager.update(child_session.id, **_session_owner_kwargs_from_session(child_session), messages=[context_message])
 
     child_runtime = ServerState.get_or_create_session(
         child_session.id,
@@ -768,6 +918,7 @@ async def ask_side_question(payload: SideQuestionRequest, request: Request):
             integrate_to_parent=False,
             owner_kwargs=child_owner,
             direct_side_chat=True,
+            side_chat_relay=SideChatRelay.for_request(child_session, message, "")
         )
         if result.get("status") == "failed":
             raise HTTPException(500, str(result.get("error") or "Side question failed"))

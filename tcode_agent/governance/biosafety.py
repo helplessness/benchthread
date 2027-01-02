@@ -17,7 +17,6 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Literal, Optional
 from ..sqlite_runtime import connect as sqlite_connect
 
@@ -661,19 +660,23 @@ def _find_scope_human_review(
     """Reuse the existing exact-argument human-review approval store."""
 
     try:
-        from ..mcp._utils import _find_approved_review_for_call_local
+        from ..runtime.job_input import same_arguments
+        from ..runtime.shared_tracker import SharedTracker
 
-        context = SimpleNamespace(extra={"workdir": str(workdir or "")})
-        return _find_approved_review_for_call_local(
-            tool_server="biosafety-gate",
-            tool_name="approve_scope",
-            tool_args=biosafety_human_review_arguments(
-                team_id=team_id,
-                scope_hash=scope_hash,
-                decision_id=decision_id,
-            ),
-            context=context,
+        root = str(workdir or os.getenv("TCODE_WORKDIR") or "").strip()
+        if not root:
+            return None
+        expected = biosafety_human_review_arguments(
+            team_id=team_id, scope_hash=scope_hash, decision_id=decision_id,
         )
+        # Only the owning tracker is authoritative. Never search sibling
+        # workspaces or use paths supplied as tool arguments to find a grant.
+        store = SharedTracker.load_review_store(
+            root, status="approved", tool_server="biosafety-gate", tool_name="approve_scope",
+        )
+        return next((review for review in reversed(store["reviews"])
+                     if str(review.get("execution_disposition") or "").strip().lower() != "revise_before_execute"
+                     and same_arguments(review.get("tool_args"), expected)), None)
     except Exception:
         return None
 

@@ -59,7 +59,9 @@ def _destination(client, source, label, active):
         expected = describe(source, title=label, limit=client.io.limit)
         if receipt["manifest"] == expected:
             # A catalog entry alone does not prove that the bytes are still readable.
-            with TemporaryDirectory(prefix="direct-verify-") as temp:
+            # _publish already canonicalized the staging path. Keep verification
+            # outside the source bundle and let the SDK reject symlink parents.
+            with TemporaryDirectory(prefix="direct-verify-", dir=source.parent) as temp:
                 for i in range(len(expected["files"])):
                     client.save_member(entry["ref"], i, Path(temp) / str(i), guard=active)
             return label, receipt

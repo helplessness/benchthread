@@ -4,11 +4,9 @@ import json
 import re
 from urllib.parse import parse_qs, urlsplit
 
+from ..mcp.research_roles import operation, recorded, unique_role
 from .source_receipts import normalize_doi, observed_source_records, source_url
 
-PAPER_SEARCH = "mcp_paper-search-mcp_search_papers"
-PAPER_RESOLVE = "mcp_paper-search-mcp_resolve_paper"
-PAPER_DOWNLOAD = "mcp_paper-download-mcp_download_paper"
 BROWSER_READ = "browser_read"
 
 
@@ -36,14 +34,14 @@ def paper_keys(data):
 def download_allows_public_fallback(call):
     metadata = call.metadata or {}
     result = metadata.get("structuredContent")
-    return (call.tool_name == PAPER_DOWNLOAD and not (metadata.get("execution_skipped") or metadata.get("synthetic"))
+    return (recorded(call) == "download" and not (metadata.get("execution_skipped") or metadata.get("synthetic"))
             and isinstance(result, dict) and result.get("ok") is False
             and (result.get("error_code") == "download_source_timeout" or bool(result.get("attempts"))
                  or result.get("pdf_url_status") in {"candidate_unverified", "unavailable"}))
 
 
 def followup_arguments(name, row):
-    if name in {PAPER_SEARCH, "websearch"}:
+    if name == "websearch" or operation(name) == "search":
         return {"query": row["query"]}
     if name == BROWSER_READ:
         return {"url": row["browser_url"]}
@@ -107,7 +105,7 @@ def source_search_plan(messages, objective, *, tool_names):
             if (isinstance(term, str) and 1 <= len(term.strip()) <= 200
                     and not re.search(r"[\x00-\x1f]|https?://|\S+@\S+|(?:^|\s)[~/]|(?:token|password|secret|api[-_ ]?key)\s*[:=]", term, re.I)):
                 query = term.strip()
-    route = PAPER_SEARCH if paper else "websearch"
+    route = unique_role(tools, "search") if paper else "websearch"
     return [{"query": query, "routes": [route]}] if query and route in tools - attempted else []
 
 
@@ -142,7 +140,7 @@ def source_followup_plan(messages, candidate, *, tool_names, pins=(), claimed=()
                     reads.add(url)
                     if not call.error and "body" in (meta.get("observed_source_levels") or []):
                         verified.add(url)
-            elif call.tool_name == PAPER_DOWNLOAD:
+            elif recorded(call) == "download":
                 ids = paper_keys(args)
                 downloads |= ids
                 if download_allows_public_fallback(call):
@@ -150,7 +148,7 @@ def source_followup_plan(messages, candidate, *, tool_names, pins=(), claimed=()
                 for key in ("url", "pdf_url"):
                     if url := source_url(args.get(key)):
                         downloads.add(url)
-            elif call.tool_name == PAPER_RESOLVE:
+            elif recorded(call) == "resolve":
                 resolved |= paper_keys(args)
             for row in observed_source_records(call):
                 if row.get("level") in {"metadata", "abstract"} and (url := source_url(row.get("url"))):
@@ -174,11 +172,13 @@ def source_followup_plan(messages, candidate, *, tool_names, pins=(), claimed=()
         or bool(row["title"] and row["title"].casefold() in text)
     )]
     ordered = ([row for row in sources.values() if paper_keys(row) & pins] if pins else cited or list(sources.values()))
-    if pins and PAPER_RESOLVE in available:
+    resolve = unique_role(available, "resolve")
+    download = unique_role(available, "download")
+    if pins and resolve:
         seen = set().union(*(paper_keys(row) for row in ordered))
         for field, identifier in sorted(pins - seen - resolved):
-            row = {field: identifier, "routes": [PAPER_RESOLVE]}
-            if followup_key(PAPER_RESOLVE, row) not in claimed:
+            row = {field: identifier, "routes": [resolve]}
+            if followup_key(resolve, row) not in claimed:
                 return [row]
     plan, browser_plan = [], []
     for row in ordered:
@@ -189,8 +189,8 @@ def source_followup_plan(messages, candidate, *, tool_names, pins=(), claimed=()
         routes = []
         if "webfetch" in available and url not in reads and source_origin(url) not in unavailable:
             routes.append("webfetch")
-        if PAPER_DOWNLOAD in available and ids and not ids & downloads and url not in downloads:
-            routes.append(PAPER_DOWNLOAD)
+        if download and ids and not ids & downloads and url not in downloads:
+            routes.append(download)
         routes = [name for name in routes if followup_key(name, row) not in claimed]
         if routes:
             plan.append({**row, "routes": routes})
@@ -214,10 +214,13 @@ def followup_call_allowed(call, plan, *, user_supplied_only=False):
         return False
     args = call.arguments or {}
     name = call.tool_name
-    if name in {PAPER_SEARCH, "websearch"}:
+    if name == "websearch" or operation(name) == "search":
         return set(args) == {"query"} and any(name in row["routes"] and args["query"] == row.get("query") for row in plan)
     url = source_url(args.get("url") or args.get("pdf_url"))
-    if name == PAPER_RESOLVE:
+    role = operation(name)
+    if name.startswith("mcp_") and role not in {"resolve", "download"}:
+        return False
+    if role == "resolve":
         return any(name in row["routes"] and args == followup_arguments(name, row) for row in plan)
     return any(name in row["routes"] and "url" in row and (
         url == row["url"] if name == "webfetch" else

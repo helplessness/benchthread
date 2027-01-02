@@ -1058,7 +1058,7 @@ class MacOSNativeRuntime:
             if parts[0] == 'node':
                 node = Path(os.environ.get('TCODE_DESKTOP_NODE', ''))
                 if not node.is_absolute() or not node.is_file() or node.parent.name != 'MacOS':
-                    raise ValueError('桌面 Node 运行时不可用，请通过 TCode 桌面启动后重试')
+                    raise ValueError('桌面 Node 运行时不可用，请通过 BenchThread 桌面启动后重试')
                 node = node.resolve()
                 parts[0] = str(node)
                 env['ELECTRON_RUN_AS_NODE'] = '1'

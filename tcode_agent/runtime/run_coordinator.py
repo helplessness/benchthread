@@ -452,6 +452,24 @@ class AgentRunStore:
             ).fetchone()
         return row is not None
 
+    @staticmethod
+    def active_session_snapshot(owner_key: str, workspaces: dict[str, str]) -> dict[str, dict]:
+        """Read existing leases in one pass, without constructing a store or recovering runs."""
+        path = _gateway_db_path()
+        if not path.is_file() or not workspaces:
+            return {}
+        with closing(sqlite_connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT session_id, workspace_id, status, created_at, heartbeat_at, lease_expires_at
+                   FROM agent_runs WHERE owner_key=? AND status IN ('queued','running','committing')
+                   AND session_id IN (SELECT value FROM json_each(?))
+                   ORDER BY status != 'queued', lease_expires_at, created_at""",
+                (owner_key, json.dumps(list(workspaces))),
+            )
+            return {r["session_id"]: dict(r) for r in rows
+                    if r["workspace_id"] == workspaces.get(r["session_id"])}
+
 
 @dataclass
 class PreparedRun:
@@ -804,13 +822,19 @@ class RunCoordinator:
                         yield event
 
                 if terminal is None:
-                    terminal = (
-                        context.event("run.cancelled", reason="cancelled")
-                        if context.cancelled.is_set()
-                        else context.event(
-                            "run.finished",
-                            outcome="completed",
-                            result={
+                    receipt = context.native_turn if context.runtime_id == "tcode-native" else {}
+                    verdict = receipt.get("status")
+                    if context.cancelled.is_set() or verdict == "cancelled":
+                        terminal = context.event("run.cancelled", reason="cancelled")
+                    elif verdict == "failed":
+                        terminal = context.event("run.error", code="agent_failed", message="Agent failed")
+                    else:
+                        outcome = "partial" if verdict in {"partial", "interrupted"} else "completed"
+                        if verdict == "blocked" or receipt.get("awaitingInput") or receipt.get("permissionDenied"):
+                            outcome = "blocked"
+                        result = {"nativeTurn": dict(receipt)} if receipt else {}
+                        if context.platform_artifacts:
+                            result.update({
                                 "artifacts": [
                                     {
                                         key: item[key]
@@ -826,11 +850,8 @@ class RunCoordinator:
                                     }
                                     for item in context.platform_artifacts
                                 ]
-                            }
-                            if context.platform_artifacts
-                            else {},
-                        )
-                    )
+                            })
+                        terminal = context.event("run.finished", outcome=outcome, result=result)
                 # Validate a backend terminal before any durable commit, without
                 # occupying its public slot until the commit barrier succeeds.
                 copy.deepcopy(machine).accept(terminal)
@@ -1131,8 +1152,6 @@ class RunCoordinator:
                 if message.id not in known:
                     existing.append(message)
                     known.add(message.id)
-            if session.display_messages:
-                session.display_messages = SessionManager.visible_messages(session, current_messages=existing)
             session.messages = existing
             session.status = "idle" if status == "succeeded" else status
             session.last_active_at = time.time()

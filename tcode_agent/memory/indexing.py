@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import nullcontext
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, TypeVar
 
+from ..atomic_storage import file_transaction
 from .retriever import (
     build_embedding_with_version,
     build_embeddings_with_version,
@@ -53,6 +55,13 @@ def persistent_memory_record(value: Any) -> dict[str, Any]:
         raw = dict(vars(value))
     if not raw.get("revision_ref"):
         raw.pop("revision_ref", None)
+    if not raw.get("idempotency_digests"):
+        raw.pop("idempotency_digests", None)  # Keep existing revision digests stable.
+    for key in ("expires_at", "previous_revision"):
+        if not raw.get(key):
+            raw.pop(key, None)
+    if raw.get("updated_at") is None:
+        raw.pop("updated_at", None)  # Original team, worker and session records.
     for field in _TRANSIENT_VECTOR_FIELDS:
         raw.pop(field, None)
     return raw
@@ -89,6 +98,15 @@ def hydrate_embeddings(
     return version
 
 
+def store_version(path: Path | str) -> tuple[int, int, int, int] | None:
+    """Capture under the data lock. A replacement or cleanup invalidates an old writer."""
+    try:
+        info = Path(path).stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
 def ensure_vector_index(
     entries: list[T],
     *,
@@ -97,14 +115,21 @@ def ensure_vector_index(
     id_getter: Callable[[T], str],
     text_getter: Callable[[T], str],
     force: bool = False,
+    expected_version: tuple[int, int, int, int] | None = None,
 ) -> dict[str, Any]:
     """Create or repair a FAISS sidecar when it is missing or stale."""
 
     ids = [str(id_getter(item) or "") for item in entries]
     texts = [str(text_getter(item) or "") for item in entries]
+    # Compute vectors without holding a data lock. Recheck atomically with
+    # publication, so an old RPC cannot resurrect a deleted or replaced index.
+    guard = file_transaction(base_path) if expected_version is not None else nullcontext()
     if not entries:
         try:
-            FaissVectorStore.remove(base_path)
+            with guard:
+                if expected_version is not None and expected_version != store_version(base_path):
+                    return {"status": "superseded", "count": 0, "embedding_version": ""}
+                FaissVectorStore.remove(base_path)
         except Exception:
             return {"status": "failed", "count": 0, "embedding_version": ""}
         return {"status": "empty", "count": 0, "embedding_version": ""}
@@ -195,15 +220,18 @@ def ensure_vector_index(
     if not vectors or any(not vector for vector in vectors):
         return {"status": "failed", "count": len(ids), "embedding_version": version}
     try:
-        FaissVectorStore.write(
-            base_path=base_path,
-            ids=ids,
-            vectors=vectors,
-            embedding_version=version,
-            content_digest=content_digest,
-            record_digests=record_digests,
-            configured_embedding_version=configured_version,
-        )
+        with guard:
+            if expected_version is not None and expected_version != store_version(base_path):
+                return {"status": "superseded", "count": len(ids), "embedding_version": version}
+            FaissVectorStore.write(
+                base_path=base_path,
+                ids=ids,
+                vectors=vectors,
+                embedding_version=version,
+                content_digest=content_digest,
+                record_digests=record_digests,
+                configured_embedding_version=configured_version,
+            )
     except Exception:
         return {"status": "failed", "count": len(ids), "embedding_version": version}
     return {"status": "rebuilt", "count": len(ids), "embedding_version": version}
