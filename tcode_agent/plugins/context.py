@@ -294,6 +294,7 @@ class MemoryService(_ServiceFacade):
         tags: tuple[str, ...] | list[str] = (),
         structured: Mapping[str, Any] | None = None,
         idempotency_key: str = "",
+        expires_at: str = "",
     ) -> Mapping[str, Any]:
         self._authorize(PluginPermissionScope.MEMORY_WRITE, scope, scope_key)
         result = await self._call(
@@ -305,8 +306,33 @@ class MemoryService(_ServiceFacade):
             structured=dict(structured or {}),
             source=self.__source,
             idempotency_key=idempotency_key,
+            **({"expires_at": expires_at} if expires_at else {}),
         )
         return _freeze(result)
+
+    async def update(
+        self, *, scope: str, scope_key: str = "", memory_id: str, expected_revision: str, content: str,
+        tags: tuple[str, ...] | list[str] | None = None,
+        structured: Mapping[str, Any] | None = None, expires_at: str | None = None,
+    ) -> Mapping[str, Any]:
+        self._authorize(PluginPermissionScope.MEMORY_READ, scope, scope_key)
+        self._authorize(PluginPermissionScope.MEMORY_WRITE, scope, scope_key)
+        return _freeze(await self._call(
+            "update", scope=scope, scope_key=scope_key, memory_id=memory_id,
+            expected_revision=expected_revision, content=content, source=self.__source,
+            tags=list(tags) if tags is not None else None, structured=dict(structured or {}),
+            expires_at=expires_at,
+        ))
+
+    async def feedback(
+        self, *, scope: str, scope_key: str = "", memory_id: str, expected_revision: str, helpful: bool,
+    ) -> Mapping[str, Any]:
+        self._authorize(PluginPermissionScope.MEMORY_READ, scope, scope_key)
+        self._authorize(PluginPermissionScope.MEMORY_WRITE, scope, scope_key)
+        return _freeze(await self._call(
+            "feedback", scope=scope, scope_key=scope_key, memory_id=memory_id,
+            expected_revision=expected_revision, helpful=helpful, source=self.__source,
+        ))
 
     async def delete(
         self,
@@ -334,6 +360,8 @@ class MemoryService(_ServiceFacade):
         target_scope: str,
         target_scope_key: str = "",
         move: bool = False,
+        independent: bool = False,
+        operation_id: str = "",
     ) -> Mapping[str, Any]:
         self._authorize(
             PluginPermissionScope.MEMORY_READ,
@@ -369,6 +397,8 @@ class MemoryService(_ServiceFacade):
             target_scope=target_scope,
             target_scope_key=target_scope_key,
             move=move,
+            independent=independent,
+            operation_id=operation_id,
             source=self.__source,
         )
         return _freeze(result)

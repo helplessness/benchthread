@@ -15,6 +15,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
+from .progress import card_progress
 from .argument_validation import validation_issues, draft_input_schema
 from .context_delivery import ContextDelivery, strip_matching_transport_fields
 from .scientific_checks import (STOICHIOMETRY_SCHEMA, STEP_EQUATION_SCHEMA, route_accounting, ranking_findings, ranking_consistency,
@@ -1124,6 +1125,7 @@ class EnzymeToolService:
         self,
         title: str,
         operation: Callable[[], Any | Awaitable[Any]],
+        *, publish_cards: bool = False,
     ) -> ToolOutput:
         metadata: dict[str, Any] = {}
         try:
@@ -1132,6 +1134,8 @@ class EnzymeToolService:
                 result = await result
             payload = {"ok": True, "result": result}
             if isinstance(result, Mapping):
+                if publish_cards and (updates := card_progress(result)):
+                    metadata["public_progress"] = updates
                 if (result.get("followup_required") or result.get('committed') is False
                         or result.get('context_delivery') == 'paged'):
                     metadata["stage_continuation"] = True
@@ -1514,7 +1518,7 @@ class EnzymeToolService:
             retrieval.save()
             return self._attach_run_id_correction(context, corrected_from, run_id)
 
-        return await self._call("读取反应与酶 Wiki 证据", operation)
+        return await self._call("读取反应与酶 Wiki 证据", operation, publish_cards=True)
 
     async def _mechanism_plan_commit(
         self,
@@ -1915,7 +1919,7 @@ class EnzymeToolService:
             retrieval.save()
             return self._attach_run_id_correction(context, corrected_from, run_id)
 
-        return await self._call("生成紧凑候选筛选包", operation)
+        return await self._call("生成紧凑候选筛选包", operation, publish_cards=True)
 
     async def _screen_items_stage(self, raw_arguments: Mapping[str, Any], call: ToolCallContext) -> ToolOutput:
         if "candidates" in raw_arguments or (

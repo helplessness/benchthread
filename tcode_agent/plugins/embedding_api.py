@@ -38,7 +38,20 @@ class PluginEmbeddingAPI:
         if not cfg.get("enabled"):
             raise ValueError("embedding_disabled")
         provider = str(cfg.get("provider") or "")
-        if provider not in {"ollama", "openai_compatible"}:
+        from ..providers import go_profile, subscriptions
+        if subscriptions.selected() in subscriptions.CLIENTS:
+            raise subscriptions.SubscriptionBlocked("所选客户端不提供独立向量模型。")
+        if subscriptions.selected() in (subscriptions.PAUSED, *subscriptions.LOCAL):
+            raise subscriptions.SubscriptionBlocked("订阅已暂停。")
+        if subscriptions.selected() == subscriptions.CODEX or provider == subscriptions.CODEX:
+            raise subscriptions.SubscriptionBlocked("ChatGPT 订阅不提供嵌入接口。")
+        if go_profile.active() or provider == go_profile.PROVIDER:
+            if EmbeddingProvider.local_embedding_enabled():
+                raise PluginPermissionError("embedding_local_only")
+            if (provider != go_profile.PROVIDER or
+                    cfg.get("options", {}).get("goRevision") != go_profile.current_profile().revision):
+                raise go_profile.GoBlocked("Go 嵌入模型授权已变化")
+        if provider not in {"ollama", "openai_compatible", go_profile.PROVIDER}:
             raise ValueError("embedding_provider_unsupported")
         options = cfg.get("options") or {}
         base = resolve_option_value(options, "baseURL", "base_url").rstrip("/")
@@ -115,7 +128,11 @@ class PluginEmbeddingAPI:
             if options.get("dimensions"):
                 payload["dimensions"] = options["dimensions"]
             path = "/embeddings"
-        data = await self._request("POST", base + path, payload, timeout, headers)
+        if provider == "opencode-go":
+            vectors = await asyncio.to_thread(EmbeddingProvider._embed_go, texts, self._config, stage="plugin_embedding")
+            data = {"data": [{"index": i, "embedding": v} for i, v in enumerate(vectors)]}
+        else:
+            data = await self._request("POST", base + path, payload, timeout, headers)
         if data.get("model", model) != model:
             raise ValueError("embedding_response_model_mismatch")
         if provider == "ollama":

@@ -199,6 +199,7 @@ class PluginManager:
         self, *, name: str, enabled: bool,
         path: Optional[str] = None, config: Optional[dict[str, Any]] = None, panel_grants: Optional[list[str]] = None,
         permissions: Optional[dict] = None,
+        distribution: Optional[dict] = None,
     ) -> dict[str, Any]:
         raw = read_plugin_config(self.config_path)
 
@@ -239,6 +240,8 @@ class PluginManager:
         if wanted_path or not merged.get("path"):
             merged["path"] = wanted_path or str(existing_entry.get("path") or "").strip()
         merged["enabled"] = bool(enabled)
+        if distribution is not None:
+            merged["distribution"] = distribution
         if permissions is not None:
             merged["permissions"] = dict(permissions)
         if panel_grants is not None:
@@ -657,6 +660,7 @@ class PluginManager:
         plugin_config: dict[str, Any],
         *,
         default_deny: bool = False,
+        explicit_memory_grants: bool = False,
     ) -> list[PluginPermission]:
         override_map = dict(plugin_config.get("permissions") or {})
         source_root = str(plugin_config.get("_source_root") or self.workdir)
@@ -675,7 +679,8 @@ class PluginManager:
                 list(permission.patterns),
                 source_root,
             )
-            patterns = [] if default_deny and permission.scope not in override_map else list(requested_patterns)
+            requires_grant = default_deny or (explicit_memory_grants and permission.scope.startswith("memory."))
+            patterns = [] if requires_grant and override is not True else list(requested_patterns)
             if override is False:
                 patterns = []
             elif isinstance(override, str):
@@ -912,6 +917,9 @@ class PluginManager:
                         "disabled_worker_names",
                         "disabled_workers",
                     ),
+                    aliases=_names("aliases"),
+                    manager_commands=_names("manager_commands"),
+                    follow_up_commands=_names("follow_up_commands"),
                     session_prefixes=_names("session_prefixes", "worker_session_prefixes"),
                     workers=workers,
                 ),
@@ -1170,6 +1178,7 @@ class PluginManager:
                     ({**plugin_config, "_source_root": self.workdir}
                      if manifest.scope == "workspace" and execution_mode == "trusted-worker"
                      else plugin_config),
+                    explicit_memory_grants=execution_mode == "trusted-worker",
                 )
             except PermissionError as exc:
                 raise PluginManifestPermissionError(
@@ -1580,22 +1589,7 @@ class PluginManager:
                             ),
                         )
 
-                    for subscription in contribution_buffer.events:
-                        disposer = HookRegistry.register(
-                            event=contribution_buffer.internal_event(subscription.event),
-                            name=subscription.name,
-                            handler=contribution_buffer.event_handler(subscription),
-                            source=info.name,
-                            priority=0,
-                            instance_id=instance_id,
-                        )
-                        transaction.add(
-                            disposer,
-                            label=(
-                                f"public-event:{subscription.event.value}:"
-                                f"{disposer.token.registration_id}"
-                            ),
-                        )
+                    self._publish_events(contribution_buffer, transaction)
                     for command in loaded_commands:
                         disposer = PluginCommandRegistry.register(
                             command,
@@ -1840,13 +1834,29 @@ class PluginManager:
             )
             raise
 
+    @staticmethod
+    def _publish_events(buffer: ContributionBuffer, transaction) -> None:
+        for subscription in buffer.events:
+            disposer = HookRegistry.register(
+                event=buffer.internal_event(subscription.event),
+                name=subscription.name,
+                handler=buffer.event_handler(subscription),
+                source=buffer.source,
+                priority=0,
+                instance_id=buffer.instance_id,
+            )
+            transaction.add(
+                disposer,
+                label=f"public-event:{subscription.event.value}:{disposer.token.registration_id}",
+            )
+
     async def _load_isolated_prepared_plugin(
         self,
         prepared: _PreparedPlugin,
         *,
         status: Optional[PluginInstanceStatus] = None,
     ) -> LoadedPlugin:
-        """在独立进程中加载未知社区插件，主进程只发布代理工具。"""
+        """隔离加载插件，宿主在授权和健康检查通过后统一发布贡献。"""
 
         manifest = prepared.manifest
         plugin_config = prepared.plugin_config
@@ -1902,7 +1912,7 @@ class PluginManager:
             else:
                 loaded_agents, component_errors = self._load_plugin_agents(agent_paths, info.name)
             contribution_buffer = ContributionBuffer(
-                allowed=tuple({*manifest.contributes, "tools"}),
+                allowed=tuple(manifest.contributes),
                 source=manifest.name,
                 instance_id=status.instance_id,
                 plugin_version=manifest.version,
@@ -1913,8 +1923,14 @@ class PluginManager:
                             PluginPermissionScope.NETWORK_OUTBOUND.value,
                             PluginPermissionScope.FILESYSTEM_READ.value,
                             PluginPermissionScope.MODEL_EMBEDDING.value,
+                            PluginPermissionScope.MEMORY_READ.value,
                         }),
-                        ("write", {PluginPermissionScope.FILESYSTEM_WRITE.value}),
+                        ("write", {
+                            PluginPermissionScope.FILESYSTEM_WRITE.value,
+                            PluginPermissionScope.MEMORY_WRITE.value,
+                            PluginPermissionScope.MEMORY_DELETE.value,
+                            PluginPermissionScope.MEMORY_MAINTENANCE.value,
+                        }),
                         ("process", {
                             PluginPermissionScope.PROCESS_EXEC.value,
                             PluginPermissionScope.TOOLS_INVOKE.value,
@@ -1943,6 +1959,8 @@ class PluginManager:
                 contribution_buffer.add_tool(definition)
             for contribution in (worker.prompt_contributions() if worker else ()):
                 contribution_buffer.add_prompt(contribution)
+            if worker and prepared.execution_mode == "trusted-worker":
+                worker.register_events(contribution_buffer)
             contribution_buffer.seal()
             tools = contribution_buffer.tool_adapters()
             self._transition(status, PluginInstanceState.WARMING)
@@ -2026,6 +2044,7 @@ class PluginManager:
                         source=manifest.name, instance_id=status.instance_id, replace=False,
                     )
                     transaction.add(disposer, label=f"isolated-prompt:{contribution.name}")
+                self._publish_events(contribution_buffer, transaction)
                 loaded = LoadedPlugin(
                     name=manifest.name,
                     source=str(
@@ -2054,6 +2073,7 @@ class PluginManager:
                     raw_instance=worker,
                     shutdown_handler=worker.stop if worker else None,
                     prompt_contributions=[item.name for item in contribution_buffer.prompts],
+                    event_subscriptions=[item.event.value for item in contribution_buffer.events],
                     effect_scope=effect_scope,
                     instance_status=status,
                     health_handler=worker.health if worker else None,

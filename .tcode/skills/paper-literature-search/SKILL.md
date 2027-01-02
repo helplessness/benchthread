@@ -21,10 +21,12 @@ compatibility:
 # 文献检索技能
 
 ## 核心原则
-- 检索优先调用 `paper_literature_search` plugin tool；直接调用 MCP 时只使用 `mcp_paper-search-mcp_*`。
-- 将 PDF 保存到当前工作区时，若能力目录中发现统一下载 MCP 发布的 `paper-download` Skill，且该服务已绑定文件、`artifact_import` 可用，加载该 Skill 后按其指引直接下载并导入。否则沿用 `paper_literature_search(download_pdf_files=true)`：先由 MCP 解析 URL，再由 TCode 在本地下载。不要让远端写客户端绝对路径。
+- 检索优先调用 `paper_literature_search` plugin tool；直接调用 MCP 时只使用管理员明确绑定到 `research_operations.search` 的统一检索操作。
+- 将 PDF 保存到当前工作区时，若能力目录中发现统一下载 MCP 发布的 `paper-download` Skill，且该服务已绑定文件、`artifact_import` 可用，加载该 Skill 后按其指引直接下载并导入。否则沿用 `paper_literature_search(download_pdf_files=true)`：先由 MCP 解析 URL，再由 BenchThread 在本地下载。不要让远端写客户端绝对路径。
 - 不直接调用或选择 PubMed、Crossref、Semantic Scholar、OpenAlex、ArXiv 的底层工具。
 - 单个 provider 失败不是整个下载失败；以统一下载 MCP 返回的 `attempts` 和最终 `ok` 为准。
+- 每收到一份 `output_files` 回执，先用 `artifact_import` 按原样导入，保留服务和文件标识。超时后先核对已导入的文件和绑定服务中的已知路径。仅在没有确切路径时才用 `artifact_browse` 查看对应目录。不要因等待审批、部分成功或单个来源失败而重新下载已有文件。
+- `artifact_import` 返回的 PDF 结构校验针对实际写入的字节，与本地校验脚本使用同一组规则。将校验结果与题名、文献标识核对分开报告。仅需交付文件时无需额外转写全文。
 - 只有本地 `.pdf` 文件落地并通过 `scripts/validate_downloaded_pdf.py` 校验才算下载成功。
 - 只有统一下载 MCP 已穷尽 provider 后，才允许调用 `task(subagent_type="agent-browser")` 作为最后兜底。
 - 下载阶段禁止使用 `webfetch` 抓取 PDF；`webfetch` 只能用于查看网页文本，不可作为 PDF 下载工具。
@@ -46,7 +48,7 @@ compatibility:
    - DOI/出版信息补充优先 `crossref`
   - 开放学术索引与 OA 候选补充可加 `openalex`
    - 泛学术召回可加 `semanticscholar`
-3. 调用 `paper_literature_search` 或统一 `paper-search-mcp.search_papers`；不要手写各来源请求。
+3. 调用 `paper_literature_search` 或已准入的统一检索操作；不要手写各来源请求。
 4. 统一检索 MCP 不可用时，才运行 bundled script 并用 `--output` 保存 JSON 作为诊断回退。
 5. 向用户返回结构化结果：至少包含来源、标题、年份、URL，以及可用时的 PMID/DOI。
 6. 若结果包含 `pmc_id`、`pmc_url`、`pdf_url_status`、`pdf_note`，应一并解释，不要把 `pdf_url` 误说成“已验证可下载”。
@@ -156,7 +158,7 @@ JSON 输出字段包括：
 - 若下载后文件无法打开，或校验脚本报告 `html_markers_detected`、`missing_pdf_header`、`missing_startxref`、`missing_eof_marker` 等失败原因，必须判定为“下载失败/命中反爬或权限页”，不要伪称 PDF 已成功下载。
 
 ## 禁止事项
-- 不要调用任何底层来源 MCP；只允许 `mcp_paper-search-mcp_*` 和 `mcp_paper-download-mcp_*`。
+- 不要调用任何底层来源 MCP；只允许已绑定检索、解析或下载职责的统一入口。
 - 不要把 skill 退化成“给用户几个搜索建议”。要直接执行检索脚本。
 - 不要只返回原始 JSON，不做整理。
 - 不要把 `PMC` 网页 `/pdf/` 地址或 `Semantic Scholar openAccessPdf` 默认表述成“稳定可下载 PDF”。

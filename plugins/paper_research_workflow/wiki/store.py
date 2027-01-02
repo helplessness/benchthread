@@ -237,6 +237,7 @@ class PaperWikiStore:
         vector_search_enabled: bool = False,
         vector_index_min_pages: int = 1,
         vector_search_weight: float = 0.35,
+        local_search_only: bool = False,
     ):
         self.library_root = Path(library_root).expanduser().resolve(strict=False)
         self.workdir = Path(workdir).expanduser().resolve(strict=False)
@@ -250,7 +251,8 @@ class PaperWikiStore:
         self.reports_root = self.root / "reports"
         self.index_root = self.root / "index"
         self.db_path = self.state_root / "wiki.sqlite3"
-        self.vector_search_enabled = bool(vector_search_enabled)
+        self.local_search_only = local_search_only
+        self.vector_search_enabled = bool(vector_search_enabled) and not local_search_only
         self.vector_index_min_pages = max(1, int(vector_index_min_pages))
         self.vector_search_weight = max(0.0, min(1.0, float(vector_search_weight)))
         self.vector_index = PaperWikiVectorIndex(
@@ -258,7 +260,16 @@ class PaperWikiStore:
             workdir=self.workdir,
         )
         self._fts_available = False
-        self._initialize()
+        if local_search_only:
+            connection = self._connect()
+            try:
+                self._fts_available = bool(connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='page_fts'"
+                ).fetchone())
+            finally:
+                connection.close()
+        else:
+            self._initialize()
 
     def _library_document_exists(self, doc_id: str) -> bool:
         """Resolve both legacy and versioned Paper Library record layouts."""
@@ -301,6 +312,11 @@ class PaperWikiStore:
     def _connect(self) -> sqlite3.Connection:
         # Review workers and progress polling share the evidence store's
         # connection lifecycle guard (WAL close vs. Unix VFS open).
+        if self.local_search_only:
+            connection = sqlite_connect(self.db_path.as_uri() + "?mode=ro", uri=True, timeout=2, isolation_level=None)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            return connection
         connection = sqlite_connect(self.db_path, timeout=30, isolation_level=None)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
@@ -318,6 +334,9 @@ class PaperWikiStore:
             connection.execute("BEGIN IMMEDIATE")
             yield connection
             connection.commit()
+            if getattr(connection, "_history_change", None):
+                from tcode_agent.research import wake
+                wake.emit(connection._history_change, workdir=self.workdir)
         except Exception:
             connection.rollback()
             raise
@@ -1311,15 +1330,26 @@ class PaperWikiStore:
                 now,
             ),
         )
+        def claim_facts(items):
+            return [
+                {k: c.get(k) for k in ("statement","scope","evidence_ids","support_status","confidence")}
+                for c in items
+            ]
+
+        changed = (not existing or any(existing.get(k) != page.get(k) for k in
+                   ("content","status","evidence_ids","source_doc_ids")) or
+                   claim_facts(existing_claims) != claim_facts(page.get("claims") or []))
         self._event(
             connection,
             "page_created" if current_revision == 0 else "page_updated",
             actor,
             page_id=page_id,
-            payload={"revision": revision, "reason": reason, "origin": origin},
+            payload={"material_changed": changed, "revision": revision, "reason": reason, "origin": origin},
         )
         self._sync_fts(connection, page)
         self._mark_vector_dirty(connection)
+        if changed:
+            connection._history_change = "knowledge" if status == "canonical" else "invalidation"
         return page_id
 
     def _entity_link_candidates(self, connection, content, *, page_id="", drafts=(), query=""):
@@ -1851,8 +1881,8 @@ class PaperWikiStore:
         self._materialize_indexes()
         return {"target_id": target_id, "archived_id": source_id, "references": len(others)}
 
-    def document_entity_key(self, kind, name, doc_id, *, identifier="", legacy_keys=()):
-        key = entity_key(kind, name, doc_id=doc_id, identifier=identifier)
+    def document_entity_key(self, kind, name, doc_id, *, identifier="", legacy_keys=(), namespaces=None):
+        key = entity_key(kind, name, doc_id=doc_id, identifier=identifier, namespaces=namespaces)
         connection = self._connect()
         try:
             for candidate in (key, *legacy_keys):
@@ -4861,6 +4891,14 @@ class PaperWikiStore:
                         f"关系目标类型 {relation['target_type']} 未启用，请先启用该类型"
                     )
             metadata = _loads(row["schema_json"], {})
+            if "identity" in rule:
+                from tcode_agent.evidence.entity_profiles import validate_identity
+                try:
+                    extraction["identity"] = validate_identity(rule["identity"])
+                except ValueError as exc:
+                    raise WikiValidationError(str(exc)) from exc
+            elif "identity" in (metadata.get("extraction") or {}):
+                extraction["identity"] = metadata["extraction"]["identity"]
             metadata["extraction"] = extraction
             connection.execute(
                 "UPDATE entity_types SET schema_json=?,updated_at=? WHERE type_id=?",
@@ -4955,6 +4993,8 @@ class PaperWikiStore:
             connection.close()
 
     def vector_status(self) -> dict[str, Any]:
+        if self.local_search_only:
+            return {"enabled": False, "available": False, "dirty": True}
         state = self.vector_index.state()
         dirty = (
             self._meta_value("vector_index_dirty", "1") == "1"

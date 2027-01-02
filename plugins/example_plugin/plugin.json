@@ -14,7 +14,7 @@
   "configSchema": "config.schema.json",
   "requestedTrust": "trusted",
   "description": "演示 Tool、Prompt、Event 和配置的 SDK v1 官方参考插件。",
-  "author": "TCode",
+  "author": "BenchThread",
   "commands": ["commands"],
   "skills": ["skills"],
   "agents": ["agents"],

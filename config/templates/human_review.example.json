@@ -1,43 +1,8 @@
 {
   "enabled": true,
   "mode": "hybrid",
-  "required_review_tools": {
-    "gnina-mcp": {
-      "tools": ["gnina_mcp_server"],
-      "reason": "分子对接结果需要人工确认",
-      "auto_review_conditions": {
-        "num_modes": {
-          "operator": "gt",
-          "value": 10
-        }
-      }
-    },
-    "simulation-mcp": {
-      "tools": ["simulation_run_mcp_server"],
-      "reason": "分子动力学模拟需要人工确认参数",
-      "auto_review_conditions": {
-        "steps": {
-          "operator": "gt",
-          "value": 10000
-        }
-      }
-    },
-    "boltz-mcp": {
-      "tools": ["boltz_mcp_server"],
-      "reason": "蛋白质结构预测需要人工确认",
-      "auto_review_conditions": {}
-    },
-    "rfdiffusion-mcp": {
-      "tools": ["rfdiffusion_mcp_server"],
-      "reason": "蛋白质生成需要人工确认",
-      "auto_review_conditions": {
-        "inference_num_designs": {
-          "operator": "gt",
-          "value": 20
-        }
-      }
-    }
-  },
+  "review_routed_submissions": true,
+  "required_review_tools": {},
   "auto_review_rules": {
     "file_modifications": {
       "enabled": true,
@@ -65,24 +30,5 @@
         "检查"
       ]
     }
-  },
-  "review_workflow": {
-    "states": [
-      "pending_review",
-      "approved",
-      "rejected",
-      "needs_revision"
-    ],
-    "default_state": "pending_review",
-    "auto_approve_labels": [
-      "docs",
-      "test",
-      "trivial"
-    ],
-    "timeout_hours": 24
-  },
-  "notification": {
-    "enabled": false,
-    "channels": []
   }
 }

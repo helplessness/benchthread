@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shutil
 from pathlib import Path
 from typing import Any, Sequence
 
+from ._naming import workspace_plugin_name
 from .community import CommunityRegistry, REVIEW_STATUSES
 from .package import (
     generate_signing_key,
@@ -42,9 +44,7 @@ def _print_json(value: Any) -> None:
 def _create(args: argparse.Namespace) -> int:
     """从官方模板创建一个默认隔离的 Python 插件项目。"""
 
-    name = str(args.name).strip().lower()
-    if not _PLUGIN_NAME_PATTERN.fullmatch(name):
-        raise ValueError("plugin name must use lowercase letters, digits, '.', '_' or '-'")
+    name = workspace_plugin_name(args.name)
     target = Path(args.path or name).resolve()
     if target.exists():
         raise FileExistsError(str(target))
@@ -53,10 +53,18 @@ def _create(args: argparse.Namespace) -> int:
         target,
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
+    # Service and tool identifiers must start with a letter. Keep the actual
+    # package identifier verbatim, including digit-led and 64-character names.
+    service = name.replace("-", "_")
+    if name[0].isdigit():
+        service = "p_" + service
+    tool = service
+    if len(tool) + len("_echo") > 64:
+        tool = tool[:50] + "_" + hashlib.sha256(name.encode()).hexdigest()[:8]
     replacements = {
         "{{plugin_name}}": name,
-        "{{service_name}}": name.replace("-", "_").replace(".", "_"),
-        "{{tool_name}}": f"{name.replace('-', '_').replace('.', '_')}_echo",
+        "{{service_name}}": service,
+        "{{tool_name}}": f"{tool}_echo",
     }
     for path in target.rglob("*"):
         if not path.is_file():

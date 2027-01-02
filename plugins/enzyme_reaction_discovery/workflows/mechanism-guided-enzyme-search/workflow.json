@@ -130,7 +130,10 @@
           "type": "tool_receipt",
           "tool": "enzyme_reaction_commit"
         },
-        "context_max_chars": 12000
+        "context_max_chars": 12000,
+        "narration": {
+          "goal": "对照反应物与产物，明确可观察的变化和目前还不能确定的部分"
+        }
       }
     },
     {
@@ -234,7 +237,10 @@
           "tool": "enzyme_mechanism_plan_commit"
         },
         "context_max_chars": 16000,
-        "bounded_wiki_retrieval": true
+        "bounded_wiki_retrieval": true,
+        "narration": {
+          "goal": "核对哪些机制能解释这些反应变化，区分已报道的能力、类比和尚缺证据的假说"
+        }
       }
     },
     {
@@ -338,7 +344,10 @@
           "tool": "enzyme_screen_commit"
         },
         "context_max_chars": 32000,
-        "bounded_wiki_retrieval": true
+        "bounded_wiki_retrieval": true,
+        "narration": {
+          "goal": "比较具体候选对完整目标变化的支持与缺口，把单酶方向、局部步骤和未匹配能力分开"
+        }
       }
     },
     {
@@ -507,7 +516,10 @@
         "risk_level": "critical",
         "automated_critic": true,
         "revision_request_field": "revision_request",
-        "revision_decisions": ["REVISE", "PARTIAL_PASS"],
+        "revision_decisions": [
+          "REVISE",
+          "PARTIAL_PASS"
+        ],
         "revision_target_stage_ids": [
           "reaction_analysis",
           "mechanism_and_capability",
@@ -519,7 +531,10 @@
           "type": "tool_receipt",
           "tool": "enzyme_report_finalize"
         },
-        "context_max_chars": 32000
+        "context_max_chars": 32000,
+        "narration": {
+          "goal": "复核候选的支持证据、反证与未知，形成保留验证边界的最终报告"
+        }
       }
     }
   ],

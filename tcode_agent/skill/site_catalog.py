@@ -7,7 +7,6 @@ home directory, executable action or unpinned version is implicitly trusted.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import sqlite3
 from pathlib import Path
@@ -22,7 +21,7 @@ PART = re.compile(r"[a-z0-9][a-z0-9._-]{0,95}")
 DENIED = (OSError, UnicodeError, LookupError, TypeError, ValueError, Blocked, sqlite3.Error, yaml.YAMLError)
 
 
-def package_digest(directory: Path):
+def package_digest(directory: Path, *, max_bytes=16*1024*1024, max_files=256):
     """Digest every regular file as well as its relative name. Reject special files/links."""
     directory = desktop_scope.checked(directory)
     files = []
@@ -32,7 +31,7 @@ def package_digest(directory: Path):
         if path.is_dir():
             continue
         total += path.stat().st_size
-        if total > 16*1024*1024 or len(files) >= 256:
+        if total > max_bytes or len(files) >= max_files:
             raise ValueError("skill_package_limit")
         files.append([path.relative_to(directory).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest()])
     return digest(files)

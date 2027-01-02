@@ -2,7 +2,7 @@
 name: pdf
 description: Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combining or merging multiple PDFs into one, splitting PDFs apart, rotating pages, adding watermarks, creating new PDFs, filling PDF forms, encrypting/decrypting PDFs, extracting images, and OCR on scanned PDFs to make them searchable. If the user mentions a .pdf file or asks to produce one, use this skill.
 license: Complete terms in LICENSE.txt
-# TCode adaptation: route local PDF work and expose existing sandboxed actions.
+# BenchThread adaptation: route local PDF work and expose existing sandboxed actions.
 allowed-tools: [skill_run, read, write]
 metadata:
   routing:
@@ -54,7 +54,7 @@ actions:
 
 This guide covers essential PDF processing operations using Python libraries and command-line tools. For advanced features, JavaScript libraries, and detailed examples, see [reference.md](reference.md). For PDF forms, see [forms.md](forms.md).
 
-### Local PDF work in TCode
+### Local PDF work in BenchThread
 
 Use `skill_run` with skill `pdf`. For a local paper, start with `extract-text`, then use `extract-tables` when table evidence is needed; both take an input PDF and an output JSON path inside the workspace. An empty table list does not prove the document has no tables: use `render-pages` to inspect ambiguous pages, or `ocr` for scanned text. Table extraction requires `pdfplumber`; rendering and OCR require `pdf2image` and Poppler, and OCR additionally requires `pytesseract` and Tesseract, all in the selected sandbox environment.
 

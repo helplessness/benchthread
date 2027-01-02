@@ -150,17 +150,5 @@ domains:
   literature:
     aliases: [论文, 文献, DOI, PMID, PubMed, arXiv]
 
-  protein-sequence:
-    aliases: [蛋白序列, FASTA, 突变, 序列设计, 功能预测, 理化性质]
-
-  protein-structure:
-    aliases: [蛋白结构, PDB, CIF, 结构预测, 结构生成, 结构补全]
-
-  docking-interaction:
-    aliases: [分子对接, docking, binding pose, 相互作用, 氢键, 疏水作用]
-
-  simulation:
-    aliases: [分子动力学, MD, OpenMM, 轨迹, simulation]
-
   software-engineering:
     aliases: [代码, 测试, 调试, 仓库, Python, Git]

@@ -19,6 +19,7 @@ from tcode_agent.plugin_sdk import (
     ToolOutput,
 )
 
+from .progress import progress
 from .entity_query import query_relations, read_evidence, resolve_entities
 from .entity_store import EntityStore
 from .entity_validation import BundleValidationError, validate_packaged_bundle
@@ -1211,6 +1212,8 @@ class EntityToolService:
                     }
                 if evidence_refs:
                     metadata.setdefault("artifact_refs", {})["evidence_refs"] = evidence_refs
+            if updates := progress(operation, result, self._ledger, run_id, private=bool(references)):
+                metadata["public_progress"] = updates
             return ToolOutput(
                 operation,
                 json.dumps(payload, ensure_ascii=False, sort_keys=True),

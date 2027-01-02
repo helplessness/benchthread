@@ -8,6 +8,7 @@ The actual LOCAL issue creation, submit payload construction, and dedupe live in
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import json
 import copy
@@ -31,7 +32,6 @@ from ._utils import (
     _issue_matches_workspace_claims,
     _list_server_tool_names,
     _map_issue_state_to_job_status,
-    _normalize_routed_tool_args,
     _set_turn_guard,
     _turn_guard_submission_lock,
 )
@@ -85,6 +85,7 @@ async def proxy_submit_job(
     args: dict,
     context: ToolContext,
     site_tool=None,
+    bound=False,
 ) -> Optional[ToolResult]:
     proxy = site_tool or _ProxyTool(
         server_name=server_name,
@@ -92,7 +93,7 @@ async def proxy_submit_job(
         description=description,
         input_schema=input_schema,
     )
-    return await _proxy_submit_job(proxy, args, context)
+    return await _proxy_submit_job(proxy, args, context, bound=bound)
 
 
 def proxy_local_issue_job_query(
@@ -152,51 +153,29 @@ async def _validate_target_args_contract(
     context: Optional[ToolContext] = None,
 ) -> Optional[ToolResult]:
     """Validate final target arguments through the lightweight job contract tool."""
-    if not _target_contract_validation_enabled():
+    binding = getattr(context, "_experiment_run", None)
+    if not binding and not _target_contract_validation_enabled():
         return None
 
     try:
         from .manager_auto import MCPManager
         from ._utils import _context_workspace_claims
         from .personal_binding import async_entry
-        claims = _context_workspace_claims(context) if target_server.startswith('plugin-') or async_entry(target_server) else {}
+        from .custom_targets import registered_target
+        declaration = registered_target(context, target_server, target_tool)
+        claims = (_context_workspace_claims(context) if declaration or async_entry(target_server)
+                  or os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL") else {})
         from .dynamic_headers import snapshot
         business_args, _ = snapshot(target_server, tool_args, context)
         validation_args = business_args
-        if target_server.startswith('plugin-') and context is not None:
-            from ..plugins.async_targets import find_target
-            from ..workspace.async_protein_run import resolve_context_input_path
-            from .custom_targets import pinned_target
-            declaration = pinned_target(context, target_server) or find_target(_context_control_workdir(context), target_server,
-                                      owner=f"{claims.get('tenant_id', '')}/{claims.get('user_id', '')}")
-            if declaration is None:
-                raise ValueError('plugin target is not active in this owner workspace')
-            entry = next(t for t in declaration['tools'] if t['name'] == target_tool)
-            validation_args = copy.deepcopy(business_args)
-            # Goal review checks paths without uploading before approval.
-            for field in ([] if declaration.get('origin') == 'mcp-config' else entry.get('files', [])):
-                parts = [p.replace('~1', '/').replace('~0', '~') for p in field['pointer'][1:].split('/')]
-                parent = validation_args
-                try:
-                    for part in parts[:-1]:
-                        parent = parent[int(part)] if isinstance(parent, list) else parent[part]
-                    key = int(parts[-1]) if isinstance(parent, list) else parts[-1]
-                    value = parent[key]
-                except (KeyError, IndexError, TypeError, ValueError):
-                    continue
-                if isinstance(value, str) or (isinstance(value, dict) and value.get('path')):
-                    path = resolve_context_input_path(context, value.get('path') if isinstance(value, dict) else value)
-                    if path is None or not (path.is_file() if field['kind'] == 'file' else path.is_dir()):
-                        raise ValueError('declared input path is not accessible in the workspace')
-                    parent[key] = ({'kind': 'artifact', 'artifact_id': 'art_validation'} if field['kind'] == 'file'
-                                   else {'kind': 'artifact_bundle', 'bundle_id': 'bundle_validation'})
-            if declaration.get('origin') == 'mcp-config':
-                from .custom_targets import validation_arguments
-                validation_args = validation_arguments(context, target_server, target_tool, business_args)
+        if declaration or async_entry(target_server):
+            # Validate the eventual wire shape without granting an upload.
+            from .custom_targets import validation_arguments
+            validation_args = validation_arguments(context, target_server, target_tool, business_args)
 
         if not MCPManager.is_initialized():
             await MCPManager.initialize()
-        raw = await MCPManager.call_tool(
+        request = MCPManager.call_tool(
             "job-protocol-mcp",
             "describe_target_tool",
             {
@@ -211,8 +190,19 @@ async def _validate_target_args_contract(
                 }
             },
         )
+        raw = await asyncio.wait_for(request, 10) if binding else await request
         payload = _extract_contract_payload(raw)
+        if binding:
+            from ..research.experiment_rounds import CHANGED, contract_id
+            if (binding.target != (target_server, target_tool) or payload.get("ok") is not True
+                    or contract_id(payload) != binding.contract):
+                return ToolResult(title="实验运行", output="", error=CHANGED,
+                                  metadata={"submission_state": "submission_not_sent", "retryable": False})
     except Exception as exc:
+        if binding:
+            from ..research.experiment_rounds import UNAVAILABLE
+            return ToolResult(title="实验运行", output="", error=UNAVAILABLE,
+                              metadata={"submission_state": "submission_not_sent", "retryable": False})
         return ToolResult(
             title=f"{target_server}.{target_tool}",
             output="",
@@ -266,17 +256,23 @@ async def _validate_target_args_contract(
             },
         )
     if validation.get("valid") is True:
-        from ..workspace.input_resources import NATIVE_INPUT_FILES, PUBLISHED_INPUT_TARGETS, pin_input_file_contract
+        from ..workspace.input_resources import PUBLISHED_INPUT_TARGETS, pin_input_file_contract
         pair = (target_server, target_tool)
-        published = (not target_server.startswith("plugin-") and pair not in NATIVE_INPUT_FILES
+        published = (not declaration
                      and ("files" in payload or "files_hash" in payload))
         if pair in PUBLISHED_INPUT_TARGETS or async_entry(target_server) or published:
             try:
                 pin_input_file_contract(context, target_server, target_tool, payload)
             except ValueError as exc:
                 return ToolResult(title="计算输入声明不可用", output="", error=str(exc))
+        from ..presentation.research_result import pin_contract
+        pin_contract(context, target_server, target_tool, payload)
         return None
 
+    if binding:
+        from ..research.experiment_rounds import INVALID
+        return ToolResult(title="实验运行", output="", error=INVALID,
+                          metadata={"submission_state": "submission_not_sent", "retryable": False})
     errors = validation.get("errors") if isinstance(validation.get("errors"), list) else []
     summaries: list[str] = []
     for item in errors[:6]:
@@ -379,6 +375,25 @@ def _find_local_issue_for_job_query(
     return None, checked
 
 
+_EXPERIMENT = "_tcode_research_experiment"
+_SOURCE = "_tcode_research_from_run"
+_LEGACY_SOURCE = "_tcode_boltz_from_run"
+_LINK_KEYS = {_EXPERIMENT, _SOURCE, _LEGACY_SOURCE}
+
+
+def _take_link(work):
+    """Reserve only host envelope fields. Nested business JSON stays literal."""
+    if not _LINK_KEYS.intersection(work):
+        return "", "", None
+    experiment = work.pop(_EXPERIMENT, None)
+    has_source = _SOURCE in work or _LEGACY_SOURCE in work
+    source = work.pop(_SOURCE) if _SOURCE in work else work.pop(_LEGACY_SOURCE, "")
+    if (_LEGACY_SOURCE in work or not isinstance(experiment, str) or not experiment.strip()
+            or not isinstance(source, str) or has_source and not source.strip()):
+        return "", "", ToolResult(title="实验运行", output="", error="请明确选择实验和唯一的来源运行，未提交。")
+    return experiment, source, None
+
+
 def _simplified_submit_args(args: dict, *, site=False) -> tuple[Optional[dict], Optional[ToolResult]]:
     raw_args = dict(args or {})
     # Some providers wrap the entire call in one JSON-encoded arguments field.
@@ -419,8 +434,17 @@ def _simplified_submit_args(args: dict, *, site=False) -> tuple[Optional[dict], 
     )
     if isinstance(raw, str):
         raw = decode_json_object(raw)
+    # An ambiguous envelope must not discard a link and fall through to an
+    # ordinary submission. Only inspect host envelopes, never arbitrary JSON.
+    ambiguous = ToolResult(title="实验运行", output="", error="实验引用必须与目标一起明确提供，未提交。")
+    if raw is not raw_args and _LINK_KEYS.intersection(raw_args):
+        return None, ambiguous
     if not isinstance(raw, dict):
         return None, None
+    if any(isinstance(value, dict) and value is not raw and _LINK_KEYS.intersection(value)
+           for key, value in raw_args.items() if key in ("input", "input_config", "payload")
+           and not (key == "input_config" and isinstance(raw_args.get("input"), dict))):
+        return None, ambiguous
 
     # Accept the legacy split shape produced by older skills/docs:
     # {"input_config": {"target_server": "...", "target_tool": "..."}, "input": {...args...}}
@@ -428,6 +452,8 @@ def _simplified_submit_args(args: dict, *, site=False) -> tuple[Optional[dict], 
     if isinstance(raw_args.get("input_config"), dict) and isinstance(raw_args.get("input"), dict):
         input_config = dict(raw_args["input_config"])
         input_payload = dict(raw_args["input"])
+        if _LINK_KEYS.intersection(input_config, input_payload):
+            return None, ambiguous
         merged = dict(input_payload)
         for key in (
             "target_server",
@@ -443,8 +469,7 @@ def _simplified_submit_args(args: dict, *, site=False) -> tuple[Optional[dict], 
             "timeout_seconds",
             "retry_policy",
             "continuation_policy",
-            "_tcode_research_experiment",
-            "_tcode_boltz_from_run",
+            *_LINK_KEYS,
         ):
             if key in input_config:
                 merged[key] = input_config[key]
@@ -467,6 +492,10 @@ def _simplified_submit_args(args: dict, *, site=False) -> tuple[Optional[dict], 
     if nested_key:
         nested = dict(raw[nested_key])
         route_in_nested = any(key in nested for key in route_keys)
+        if (_LINK_KEYS.intersection(raw, nested) or
+                (not route_in_raw and route_in_nested and _LINK_KEYS.intersection(raw)) or
+                (route_in_raw == route_in_nested and _LINK_KEYS.intersection(nested))):
+            return None, ambiguous
         if route_in_raw and not route_in_nested:
             merged = dict(nested)
             for key, value in raw.items():
@@ -476,6 +505,8 @@ def _simplified_submit_args(args: dict, *, site=False) -> tuple[Optional[dict], 
         elif not route_in_raw and route_in_nested:
             raw = nested
 
+    if "command" in raw and _LINK_KEYS.intersection(raw):
+        return None, ToolResult(title="实验运行", output="", error="实验运行需要已声明的目标，未提交。")
     if "command" in raw:
         if os.environ.get("TCODE_INTERNAL_JOB_PROTOCOL_URL"):
             return None, ToolResult(title="异步提交", output="", error="内置 Job Protocol 不接受 command 字段，未执行任务。")
@@ -500,8 +531,7 @@ def _simplified_submit_args(args: dict, *, site=False) -> tuple[Optional[dict], 
             output="",
             error=(
                 "Simplified submit_job requires 'target_server' and 'target_tool'. "
-                'Example: {"target_server": "simple-demo-mcp", "target_tool": "echo_text", '
-                '"text": "hello", "prefix": "demo"}'
+                "Use describe_target_tool to inspect the selected tool's business fields."
             ),
         )
 
@@ -527,17 +557,9 @@ def _simplified_submit_args(args: dict, *, site=False) -> tuple[Optional[dict], 
         work.pop(key, None)
 
     call_values = work.pop('_tcode_context', None)
-    experiment_id = work.pop("_tcode_research_experiment", "")
-    source_run_id = work.pop("_tcode_boltz_from_run", "")
-    # These built-in demo tools have no business parameter named arguments.
-    demo_envelope = target_server == 'simple-demo-mcp' and target_tool in {'echo_text', 'sleep_then_echo'}
-    if demo_envelope and 'arguments' in work and set(work) <= {'arguments', 'workspace_id'}:
-        envelope = decode_json_object(work['arguments'])
-        siblings = {key: value for key, value in work.items() if key != 'arguments'}
-        if isinstance(envelope, dict) and not siblings.keys() & envelope.keys():
-            work = {**envelope, **siblings}
-    elif target_server.startswith('plugin-') and set(work) == {'arguments'} and isinstance(work['arguments'], dict):
-        work = work['arguments']
+    experiment_id, source_run_id, error = _take_link(work)
+    if error:
+        return None, error
     if call_values is not None:
         work = {**work, '_tcode_context': call_values}
     return {
@@ -671,7 +693,7 @@ def _personal_candidate(args):
 
 
 async def _proxy_submit_job(
-    self, args: dict, context: ToolContext
+    self, args: dict, context: ToolContext, *, bound=False
 ) -> Optional[ToolResult]:
     """Apply common admission before touching either owner's files or queue."""
     from .site_targets import current_catalog
@@ -679,8 +701,15 @@ async def _proxy_submit_job(
     site_tool = bool((getattr(self, "_metadata", None) or {}).get("siteTurn"))
     if site_tool != (station is not None):
         return ToolResult(title="异步任务", output="", error="本轮工具授权已变化，未提交任务。")
-    candidate = None if site_tool else _personal_candidate(args)
-    parsed, error = (candidate, None) if candidate else _simplified_submit_args(args, site=site_tool)
+    candidate = None
+    if bound:
+        values = dict(args)
+        experiment, source, error = _take_link(values)
+        parsed = {"target_server": self.server_name, "target_tool": self._tool_name, "target_args": values,
+                  "research_experiment_id": experiment, "source_protein_run_id": source}
+    else:
+        candidate = None if site_tool else _personal_candidate(args)
+        parsed, error = (candidate, None) if candidate else _simplified_submit_args(args, site=site_tool)
     if error is not None:
         return error
     if parsed is None:
@@ -692,27 +721,35 @@ async def _proxy_submit_job(
 
     target_server = str(parsed["target_server"])
     target_tool = str(parsed["target_tool"])
+    from ..protocol.legacy_jobs import LOCAL_CHANNEL_SERVERS
+    if target_server.strip().lower() in LOCAL_CHANNEL_SERVERS.values():
+        return ToolResult(title="本机专用任务", output="", error="请在原入口核对本次范围并明确同意")
     from ..runtime.async_resume import assert_submission_allowed
     try:
         assert_submission_allowed(target_server, target_tool)
     except PermissionError as exc:
         return ToolResult(title="恢复已有结果", output="", error=str(exc), metadata={"async_resume_replay_blocked": True})
     if site_tool:
+        if _LINK_KEYS.intersection(parsed["target_args"]):
+            return ToolResult(title="实验运行", output="", error="本站队列不接受本机实验引用，未提交。")
         # A station owns its queue and immutable inputs. Do not look up a
         # desktop alias, upload a path, or create an additional LOCAL issue.
-        allowed = get_agent_allowed_routed_servers(context, station=True)
+        allowed = get_agent_allowed_routed_servers(context, (target_server, target_tool), station=True)
         if allowed is not None and target_server.lower() not in allowed:
             return ToolResult(title="异步任务", output="", error="当前助手未获准使用该站点工具。")
         if callable((getattr(context, "extra", None) or {}).get("__goal_checkpoint__")):
             return ToolResult(title="异步任务", output="", error="本站任务需由用户在普通会话中提交。")
         return await station.call(self, parsed, context)
-    requested_registry_id = target_server.startswith('plugin-')
     from .custom_targets import configured_alias
-    target_server_key = configured_alias(target_server, context).lower()
-    from .executor_config import desktop_async_opted_in, desktop_opt_in_async
-    if desktop_opt_in_async(target_server_key) and not desktop_async_opted_in(target_server_key):
-        return ToolResult(title="Gnina 尚未配置", output="",
-                          error="请先在设置 → MCP 服务中添加 Gnina，选择异步执行（通过 Job Protocol）。未提交任务。")
+    target_alias = configured_alias(target_server, context)
+    target_server_key = target_alias.lower()
+    if target_server_key in LOCAL_CHANNEL_SERVERS.values():
+        return ToolResult(title="本机专用任务", output="", error="请在原入口核对本次范围并明确同意")
+    from .executor_config import desktop_async_opted_in
+    from ..protocol.legacy_jobs import desktop_queue_only
+    if desktop_queue_only(target_server_key) and not desktop_async_opted_in(target_server_key):
+        return ToolResult(title="异步服务尚未配置", output="",
+                          error="请先在 MCP 设置中启用此异步服务并测试 Job Protocol 连接，未提交任务。")
     try:
         assert_submission_allowed(target_server_key, target_tool)
     except PermissionError as exc:
@@ -721,7 +758,7 @@ async def _proxy_submit_job(
     if candidate:
         # Select the route before applying legacy field aliases. A business
         # object named input must never select a different service.
-        allowed = get_agent_allowed_routed_servers(context)
+        allowed = get_agent_allowed_routed_servers(context, (target_alias, target_tool))
         if allowed is not None and target_server_key not in allowed:
             return ToolResult(title="异步任务", output="", error="当前助手未获准使用该服务。")
         from ..workspace.input_resources import input_file_contract, prepare_input_file_contract
@@ -730,7 +767,12 @@ async def _proxy_submit_job(
         except ValueError as exc:
             return ToolResult(title="计算输入声明不可用", output="", error=str(exc))
         literal = (input_file_contract(context, target_server, target_tool) or {}).get("literal_arguments")
-        if not literal:
+        if literal:
+            experiment, source, error = _take_link(parsed["target_args"])
+            if error:
+                return error
+            parsed.update(research_experiment_id=experiment, source_protein_run_id=source)
+        else:
             parsed, error = _simplified_submit_args(args)
             if error is not None:
                 return error
@@ -756,12 +798,11 @@ async def _proxy_submit_job(
     context_extra["async_continuation_policy"] = continuation_policy
     context.extra = context_extra
 
-    allowed_servers = get_agent_allowed_routed_servers(context)
+    allowed_servers = get_agent_allowed_routed_servers(context, (target_alias, target_tool))
     if allowed_servers is not None and target_server_key not in allowed_servers:
         allowed_text = ", ".join(sorted(allowed_servers)) if allowed_servers else "none"
         route_agents = agents_allowed_to_route_server(
-            target_server,
-            _context_control_workdir(context),
+            target_alias, _context_control_workdir(context), tool_name=target_tool,
         )
         preferred_delegate = route_agents[0] if route_agents else ""
         return ToolResult(
@@ -807,55 +848,38 @@ async def _proxy_submit_job(
         return tool_validation
 
     tool_args = dict(parsed.get("target_args") or {})
-    if not literal:
-        tool_args = _normalize_routed_tool_args(tool_args, target_tool)
     experiment_id = parsed.get("research_experiment_id", "")
     source_run_id = parsed.get("source_protein_run_id", "")
+    from .custom_targets import registered_target
+    from .parameter_contract import submission_arguments
+    try:
+        registration = registered_target(context, target_server, target_tool)
+        if not literal:
+            tool_args = await submission_arguments(
+                context, target_server, target_tool, tool_args, registration,
+                from_alias=not bound and parsed["target_server"] != target_server, bound=bound,
+                experiment=bool(experiment_id or source_run_id),
+            )
+    except ValueError as exc:
+        return ToolResult(title="参数声明不可用", output="", error=str(exc))
     if experiment_id or source_run_id:
-        from ..research.boltz_rounds import BOLTZ, experiment_for, next_round
+        from ..research.experiment_rounds import INVALID, prepare
         try:
-            if (target_server, target_tool) != BOLTZ or not isinstance(experiment_id, str) or not experiment_id.strip():
-                raise ValueError("仅 Boltz 支持此实验关联，请选择当前工作区的实验。")
-            experiment_for(context, experiment_id)
-            if source_run_id:
-                replacement_args = tool_args.get("input_config", tool_args)
-                if not isinstance(source_run_id, str) or not isinstance(replacement_args, dict) or set(replacement_args) != {"tools_input"} or not isinstance(replacement_args["tools_input"], str) or not replacement_args["tools_input"].strip():
-                    raise ValueError("下一轮只接受一个新的 Boltz 主输入文件（tools_input）。")
-                tool_args = _normalize_routed_tool_args(
-                    next_round(context, experiment_id, source_run_id, replacement_args["tools_input"]), target_tool)
             context = copy.copy(context)
-            context.extra = {**(context.extra or {}), "boltz_research": {
-                "research_experiment_id": experiment_id, "source_protein_run_id": source_run_id,
-            }}
-        except (LookupError, ValueError, RuntimeError, OSError) as exc:
-            return ToolResult(title="Boltz 实验", output="", error=str(exc))
+            context.extra = dict(context.extra or {})
+            tool_args = await prepare(context, (target_server, target_tool), experiment_id, source_run_id, tool_args)
+        except (LookupError, ValueError, TypeError, RuntimeError, OSError) as exc:
+            return ToolResult(title="实验运行", output="", error=str(exc) if isinstance(exc, ValueError) else INVALID,
+                              metadata={"submission_state": "submission_not_sent", "retryable": False})
     from ._utils import _check_context_workspace_conflicts
     try:
         _check_context_workspace_conflicts(target_server, tool_args, context, tool_name=target_tool)
     except ValueError as exc:
         return ToolResult(title='MCP 参数归属', output='', error=str(exc),
                           metadata={'validation': 'runtime_context_conflict', 'retryable': False})
-    if target_server.startswith('plugin-'):
-        tool_args = dict(parsed.get('target_args') or {})
-        from .custom_targets import pinned_target
-        custom = pinned_target(context, target_server)
-        # The legacy parser already unwraps registry IDs. Only a configured
-        # alias still has the submit envelope, not the tool's own arguments field.
-        from .dynamic_headers import split
-        business, values = split(tool_args)
-        if custom and not requested_registry_id and set(business) == {'arguments'} and isinstance(business['arguments'], dict):
-            tool_args = {**business['arguments'], **({'_tcode_context': values} if values else {})}
-        if custom and target_tool not in {t['name'] for t in custom['tools']}:
-            return ToolResult(title="输入文件传输", output="此工具尚未在文件传输配置中启用，请先选择工具并保存。", error="custom_mcp_tool_not_configured")
     user_message = ""
-    from .dynamic_headers import rules_for, snapshot
+    from .dynamic_headers import snapshot
     try:
-        # The demo tools have no business field named _tcode_context.
-        if (target_server == 'simple-demo-mcp'
-                and target_tool in {'echo_text', 'sleep_then_echo'}
-                and '_tcode_context' in tool_args
-                and not rules_for(target_server, context)):
-            tool_args = {key: value for key, value in tool_args.items() if key != '_tcode_context'}
         snapshot(target_server, tool_args, context)
     except ValueError as exc:
         return ToolResult(title='MCP 调用上下文', output='', error=str(exc))
@@ -863,19 +887,36 @@ async def _proxy_submit_job(
         user_message = str(context.extra.get("user_message", "") or "")
 
     from .custom_targets import authorize_inputs
-    if not await authorize_inputs(context, target_server, target_tool, tool_args):
-        return ToolResult(title="输入文件传输", output="未获准读取输入文件，未上传或提交计算。", error="input_read_denied")
+    if not experiment_id:
+        try:
+            if not await authorize_inputs(context, target_server, target_tool, tool_args):
+                return ToolResult(title="输入文件传输", output="未获准读取输入文件，未上传或提交计算。", error="input_read_denied")
+        except (OSError, ValueError) as exc:
+            return ToolResult(title="输入文件传输", output="", error=str(exc))
 
-    if source_run_id:
+    if experiment_id:
         from ..governance.biosafety import evaluate_tool_call
         safety = evaluate_tool_call(tool_name=f"mcp_{target_server}_{target_tool}", arguments=tool_args, context=context)
         if not safety.allowed:
-            return ToolResult(title="Boltz 实验", output="", error=safety.reason)
+            return ToolResult(title="实验运行", output="", error=safety.reason)
 
     prepared = dict(self=self, context=context, target_server=target_server, target_tool=target_tool,
                     target_server_key=target_server_key, tool_args=tool_args, user_message=user_message,
                     continuation_policy=continuation_policy)
     from .custom_targets import pinned_target, submission_guard_arguments
+    if experiment_id:
+        # Parallel proposals for the same preview get a single review, even before upload.
+        key = {"revision": context._experiment_run.revision}
+        guard = "experiment:" + target_server
+        async with _turn_guard_submission_lock(context, guard, target_tool, key):
+            previous = _get_turn_guard(context, guard, target_tool, key)
+            if previous:
+                return ToolResult(title="实验运行", output=previous["output"], metadata=previous["metadata"])
+            result = await _submit_authorized_job(**prepared)
+            if result.metadata.get("human_review_required"):
+                _set_turn_guard(context, guard, target_tool,
+                                {"output": result.output, "metadata": copy.deepcopy(result.metadata)}, key)
+            return result
     if not pinned_target(context, target_server):
         return await _submit_authorized_job(**prepared)
     # Reuse the existing same-turn lock/cache, but key it BEFORE upload assigns
@@ -901,6 +942,7 @@ async def _submit_authorized_job(self, context, target_server, target_tool, targ
                                  tool_args, user_message, continuation_policy):
     from .custom_targets import authorize_inputs
 
+    binding = getattr(context, "_experiment_run", None)
     goal_review = None
     if callable((getattr(context, "extra", None) or {}).get("__goal_checkpoint__")):
         from ..session.manager import SessionManager
@@ -910,12 +952,29 @@ async def _submit_authorized_job(self, context, target_server, target_tool, targ
         origin = str((context.extra or {}).get("request_id") or "")
         if not goal or goal['status'] != 'running' or origin not in goal.get('run_ids', []):
             return ToolResult(title="目标计算申请", output="目标已暂停、结束或请求已过期，未提交计算。", error="goal_review_stale")
+        if binding:
+            selected = goal.get("experiment") or {}
+            source = goal.get("research_round") or {}
+            if ((selected and selected.get("experiment_id") != binding.experiment_id)
+                    or (source and (source.get("experiment_id") != binding.experiment_id
+                                    or source.get("source_run_id") != binding.source_id))):
+                return ToolResult(title="实验运行", output="", error="目标关联的实验或来源与本次申请不一致，未提交。")
         invalid = await _validate_target_args_contract(target_server=target_server, target_tool=target_tool, tool_args=tool_args, context=context)
         if invalid is not None:
             return invalid
-        from ..server.goal_research import input_revision
+        from ..server.goal_research import input_revision, managed_computation
         goal_review = {"goal_id": goal['id'], "max_submissions": 1,
                        "input_revision": goal.get("round_input_revision") or input_revision(goal)}
+        from ..presentation.research_result import version_for
+        if goal.get("experiment") and (version := version_for(context, target_server, target_tool)):
+            goal_review["tool_version"] = version
+        bound = await asyncio.to_thread(managed_computation, session, goal, target_server, target_tool, tool_args)
+        if bound:
+            goal_review["research_execution"] = bound
+            if bound.get("local_only"):
+                return ToolResult(title="目标计算申请", output="当前研究计划仅可在课题内确认本地复核，未提交远程任务。",
+                                  error="research_route_not_admitted",
+                                  metadata={"submission_state": "submission_not_sent", "research_execution": bound})
 
     review_check = ({"requires_review": True, "reason": "目标模式计算申请：仅批准所列参数的一次提交；重跑或变更参数须重新审核，资源成本未知时请先核对。", "trigger": "goal_computation_request"} if goal_review else await _check_human_review_required(
         target_server_key,
@@ -923,12 +982,20 @@ async def _submit_authorized_job(self, context, target_server, target_tool, targ
         tool_args,
         user_message,
         context=context,
-        async_admission=True,
+        async_admission=True, routed_submission=True,
     ))
     if review_check.get("reason") == "check_unavailable":
         return ToolResult(title="无法验证人工审核", output="",
                           error="审核策略暂不可用，未上传文件，也未提交计算。请检查审核服务后再试。",
                           metadata={"submission_state": "submission_not_sent"})
+    if binding:
+        if not goal_review:
+            invalid = await _validate_target_args_contract(
+                target_server=target_server, target_tool=target_tool, tool_args=tool_args, context=context)
+            if invalid is not None:
+                return invalid
+        review_check = {"requires_review": True, "trigger": "experiment_run",
+                        "reason": "请核对本次实验关联和完整参数。批准仅用于这一次提交。"}
     review_decision = {
         "requires_review": bool(review_check.get("requires_review", False)),
         "reason": str(review_check.get("reason", "") or ""),
@@ -946,6 +1013,7 @@ async def _submit_authorized_job(self, context, target_server, target_tool, targ
         return ToolResult(title="输入文件传输", output="变更后的输入未获读取授权，未上传或提交。", error="input_read_denied")
 
     if review_check.get("requires_review", False):
+        from .custom_targets import pinned_target
         from ._review import enqueue_human_review_issue
         from .personal_binding import async_entry
         from ..workspace.input_resources import prepare_input_file_contract
@@ -961,11 +1029,14 @@ async def _submit_authorized_job(self, context, target_server, target_tool, targ
             review_data_extra={
                 "review_decision": review_decision,
                 "proxy_source": "job_protocol_submit",
-                **({"boltz_research": context.extra["boltz_research"]}
-                   if (context.extra or {}).get("boltz_research") else {}),
+                **({**_context_workspace_claims(context), "experiment_run": binding.review()} if binding else {}),
                 **({"custom_mcp_read_grants": getattr(context, '_custom_mcp_read_grants', []),
                     "custom_mcp_read_bindings": copy.deepcopy(getattr(context, '_custom_mcp_read_bindings', []))}
                    if getattr(context, '_custom_mcp_targets', {}).get(target_server) else {}),
+                **({"input_reads": {
+                    "grants": list(context._custom_mcp_read_grants),
+                    "bindings": copy.deepcopy(context._custom_mcp_read_bindings),
+                }} if getattr(context, "_custom_mcp_read_bindings", []) and not pinned_target(context, target_server) else {}),
                 **({"goal_computation": goal_review} if goal_review else {}),
             },
         )
@@ -973,7 +1044,12 @@ async def _submit_authorized_job(self, context, target_server, target_tool, targ
             from ..server.goal_computation import auto_approve_computation
             saved = SharedTracker.get_review(review_id=review_issue.get('id', ''), workdir=session.workdir)
             if saved and await auto_approve_computation(saved, session):
-                return ToolResult(title="目标计算申请已自动批准", output="已按当前目标设置自动批准所列参数的一次提交，等待现有异步机制执行与回传；不要重复提交。", metadata={**review_issue, "status": "approved", "human_review_required": False, "should_end_turn": True, "auto_approved": True})
+                return ToolResult(
+                    title="目标计算申请已自动批准",
+                    output="已按目标设置自动批准本次计算。系统将跟踪进度，结果返回后自动继续，无需重复提交。",
+                    metadata={**review_issue, "status": "approved", "human_review_required": False,
+                              "should_end_turn": True, "auto_approved": True},
+                )
         return ToolResult(
             title=f"{target_server}.{target_tool}",
             output=(

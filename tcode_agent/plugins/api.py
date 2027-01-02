@@ -137,7 +137,7 @@ async def _panel_session(request: Request, session_id: str):
     from ..server.harness_api import harness_projection_for_session
     harness = harness_projection_for_session(session)
     if harness["runtime_id"] != "tcode-native":
-        raise HTTPException(409, "插件面板仅在 TCode harness 中可用")
+        raise HTTPException(409, "插件面板仅在 BenchThread harness 中可用")
     manager = await _get_plugin_manager()
     if Path(await _resolve_session_workdir(session_id, context)).resolve() != Path(manager.workdir).resolve():
         raise HTTPException(403, "插件工作区与会话不符")

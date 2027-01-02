@@ -46,7 +46,7 @@
   "requestedTrust": "trusted",
   "desktopRuntime": "trusted-worker",
   "description": "使用独立的机制假说、候选冻结、实体证据核验和事实边界批判流程，以本地只读 SQLite 本体作为知识后端。",
-  "author": "TCode",
+  "author": "BenchThread",
   "contributes": [
     "tools"
   ]

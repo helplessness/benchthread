@@ -11,6 +11,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from ._naming import workspace_plugin_name
 from .contracts import PLUGIN_SDK_VERSION
 
 
@@ -371,6 +372,10 @@ def _validate_plugin_manifest(root: Path, document: Any) -> list[str]:
     ]
     if not isinstance(document, dict):
         return errors
+    try:
+        workspace_plugin_name(document.get("name"))
+    except ValueError as exc:
+        errors.append(f"name: {exc}")
     entry = str(document.get("entry") or "").split(":", 1)[0]
     if entry:
         entry_path = _checked_package_path(

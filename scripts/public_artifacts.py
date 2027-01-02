@@ -59,12 +59,12 @@ def _package_allowed(name: str, kind: str) -> bool:
         return name in {"package/package.json", "package/README.md", "package/LICENSE"} or name.startswith("package/dist/")
     if kind not in ("wheel", "sdist"):
         return True
-    if name.startswith(("tcode_agent/", "plugins/paper_research_workflow/",
+    if name == "tcode.py" or name.startswith(("tcode_agent/", "plugins/paper_research_workflow/",
                         "packages/artifact-sdk/src/tcode_artifacts/")):
         return True
     if kind == "wheel":
         return bool(re.fullmatch(r"tcode_agent-[\w.]+\.dist-info/[^/]+(?:/LICENSE)?", name))
-    return name in {"LICENSE", "README.md", "VERSION", "MANIFEST.in", "pyproject.toml",
+    return name in {"LICENSE", "README.md", "VERSION", "MANIFEST.in", "pyproject.toml", "scripts/skill_build.py",
                     "PKG-INFO", "setup.cfg"} or name.startswith("tcode_agent.egg-info/")
 
 
@@ -136,7 +136,7 @@ class Scan:
             return
         if data.startswith(b"version https://git-lfs.github.com/spec/"):
             self.reject(label, "unverified-lfs-object")
-        for rule, line in policy.content_issues(name, data):
+        for rule, line in policy.content_issues(name, data, digest=digest):
             self.reject(label, rule, line)
 
     def _members(self, entries, kind: str, depth: int, label: str) -> None:
@@ -286,12 +286,24 @@ class Scan:
             require(cursor == size, "unexamined-asar-data")
 
     def _marker(self, stream, label: str) -> None:
+        if policy.path_rule(label, b"") == "private-round":
+            self.reject(label, "private-round")
         tail = b""
+        digest = hashlib.sha256()
         while chunk := stream.read(1024**2):
+            if digest is not None:
+                # All retired sources are smaller than 64 KiB. Avoid hashing
+                # multi-gigabyte platform binaries twice.
+                if len(chunk) > 65536:
+                    digest = None
+                else:
+                    digest.update(chunk)
             if policy.CANARY in tail + chunk:
                 self.reject(label, "exclusion-marker")
                 return
             tail = chunk[-len(policy.CANARY):]
+        if digest is not None and (rule := policy.private_copy_rule(digest.hexdigest())):
+            self.reject(label, rule)
 
     def docker_save(self, path: Path) -> int:
         """Read docker save, including removed files in lower layers. Do not run the image."""

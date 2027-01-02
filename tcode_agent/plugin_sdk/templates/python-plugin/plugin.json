@@ -13,7 +13,7 @@
   "scope": "workspace",
   "configSchema": "config.schema.json",
   "requestedTrust": "isolated",
-  "description": "TCode Python SDK v1 插件。",
+  "description": "BenchThread Python SDK v1 插件。",
   "author": "",
   "contributes": ["tools"]
 }

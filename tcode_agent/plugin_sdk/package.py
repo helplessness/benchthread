@@ -21,6 +21,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from ._naming import workspace_plugin_name
+
 
 PACKAGE_SUFFIX = ".tcode-plugin"
 PACKAGE_METADATA = "TCODE-PACKAGE.json"
@@ -95,7 +97,7 @@ def pack_plugin(
     manifest_path = root / "plugin.json"
     manifest_bytes = manifest_path.read_bytes()
     manifest = json.loads(manifest_bytes.decode("utf-8"))
-    name = str(manifest["name"])
+    name = workspace_plugin_name(manifest["name"])
     version = str(manifest["version"])
     target = Path(output) if output is not None else root.parent / f"{name}-{version}{PACKAGE_SUFFIX}"
     target = target.resolve()

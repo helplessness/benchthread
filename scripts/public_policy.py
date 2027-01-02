@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import re
 
@@ -37,15 +38,46 @@ SAMPLES = {
         "63287c8cdc3091df55a940efdc5ac06f10d8880e55675075cc50d30ef14e6de9",
 }
 SKILLS = {
-    ".tcode": frozenset("""
-        anatomy boltz-runner csv-data-summarizer docx evolvepro-runner foldx-runner
-        functional-residue-prediction homology-runner ligandmpnn-runner
-        multi-model-sequence-mutation-scoring paper-literature-search pdf physical-chemical-properties
-        placer-runner plip-runner primer-design protein-function-prediction pythia-runner
-        rfdiffusion-runner simulation-runner
-    """.split()),
+    ".tcode": frozenset(("anatomy", "csv-data-summarizer", "docx", "paper-literature-search", "pdf")),
     ".claude": frozenset(("agent-browser", "dogfood", "skill-creator", "test-helper")),
 }
+# The retired implementation and four instruction files are also blocked if renamed.
+# This is release policy only. User-installed tools and historical target IDs remain valid.
+RETIRED_ROUND_FILES = frozenset({
+    "7b5f211e185a72ee484bc1ff93e2b77a36e0e341ef41466ff8fdea3e5fd7ec54",
+    "a59bb149953fa9723f58064aeecf52f290372cfca740fb83f764547da0179ef6",
+    "57e6d74e0aa3f37ff99e2271b689fbaf45a125dd92b4505753da318d2d1a363b",
+    "0a15e636311eab776d08ce0161637377b05714d9b16721842a5fc6c2c8726df7",
+    "fc0775954763cfd3ec83976837c4922b0020e8994fce4e7cd8ff98626acd89f7",
+})
+# Runner instructions moved with their services. Keep exact copies out
+# of distribution even under a different filename or in a nested archive.
+PRIVATE_SKILL_MANIFESTS = frozenset({
+    "5dd2b45c7087e930071ca8b45dc5d8195d7974c01b4027d4d59d677dcef61f0a",  # evolvepro-runner
+    "e1ff2e5e5a25082ab28d1fa4a7a9ad98846a00c678a29e8293eb189b3cc8e444",  # foldx-runner
+    "514c6513b0a7bb779826016a3be3f4934f501800a59bb4e21ad6e349a733a759",  # functional-residue-prediction
+    "75372fb5164bc94791b4050f299f606cd78cbad6295927c596af6c406b28ac64",  # homology-runner
+    "b579b94f4262d89579d1785c5e19c5f2741a8a2fe55572f7c80ba3092bd3417f",  # ligandmpnn-runner
+    "350ddfe1085fc64e7ae6d46b0cc604830d28475a26d95b3e32306fd95f49d892",  # multi-model-sequence-mutation-scoring
+    "c4102c63c6c99d58179983f926d027dee24a091065faacd48f2e06815f61adac",  # physical-chemical-properties
+    "e4f6275e5ad46d6225d831b729298f67f350192d2634208eb11686a2be2225ea",  # placer-runner
+    "b04725f51768881ed3826a309992ca1eea773ba5abb8f518c59bf6d38f054737",  # plip-runner
+    "5e3222122dde75ed37f10e5b92a15ea27d69d05f7f6ec740167cd881de33f6f5",  # primer-design
+    "1183bbdd52cfbab9040b079c8b96f97133ded5bbb28752e972950a07378905d3",  # protein-function-prediction
+    "975b7d4b2f575995bf955e29b93fa3f43b33b4391f8fd9def0398ecb075b41a3",  # pythia-runner
+    "b16c179686728f410452b5ae112bb099f44d078b6f1303ece3b2d057efd83bc7",  # rfdiffusion-runner
+    "85f8a18ccaffe4f0d1d6f844fca0cf8891bae368ea97055cecbc469d31cae9d7",  # simulation-runner
+})
+
+
+def private_copy_rule(digest: str):
+    if digest in RETIRED_ROUND_FILES:
+        return "private-round-copy"
+    if digest in PRIVATE_SKILL_MANIFESTS:
+        return "private-skill-copy"
+    return None
+
+
 PRIVATE_DIRS = frozenset("""
     .git .venv .desktop-venv .tcode-asset-history .aws .ssh .gnupg .wrangler .dev.vars
     .pytest_cache __pycache__ node_modules tmcp benchthread-services docs_my workdirs agent_workspace runs upload
@@ -79,11 +111,39 @@ RESEARCH_IMPORT = re.compile(
 )
 
 
+def _imports_private_code(data: bytes) -> bool:
+    if b"boltz_rounds" not in data and b"tmcp" not in data:
+        return False
+    try:
+        tree = ast.parse(data)
+    except (SyntaxError, ValueError, RecursionError):
+        # A malformed candidate with a private module reference needs review.
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            modules = [node.module or "", *(item.name for item in node.names)]
+        elif isinstance(node, ast.Import):
+            modules = [item.name for item in node.names]
+        elif (isinstance(node, ast.Call) and node.args
+              and getattr(node.func, "id", getattr(node.func, "attr", "")) in {"__import__", "import_module"}
+              and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+            modules = [node.args[0].value]
+        else:
+            continue
+        if any(name.split(".")[0] == "tmcp" or "boltz_rounds" in name.split(".") for name in modules):
+            return True
+    return False
+
+
 def path_rule(name: str, data: bytes) -> str | None:
     """Only called on canonical, root-relative file names."""
     low = name.casefold()
     parts = low.split("/")
     leaf = parts[-1]
+    if "boltz-runner" in parts or "boltz_rounds" in parts or leaf.startswith("boltz_rounds."):
+        return "private-round"
+    if low.endswith(".py") and _imports_private_code(data):
+        return "private-round-import"
     if low in LOCAL_STUDY_FILES or (low.startswith("evals/") and leaf.endswith("_cases.py")):
         return "internal-study"
     if low.startswith(("evals/research_", "evals/core/research_", "evals/graders/research_")):
@@ -102,6 +162,11 @@ def path_rule(name: str, data: bytes) -> str | None:
             or leaf in {".env", "local.env"} or leaf.endswith(".local.json")):
         return "local-config"
     for i, part in enumerate(parts):
+        # Wheels and source archives store the same built-ins inside the
+        # package. Apply the checkout's review rule there as well.
+        if (part == "tcode_agent" and parts[i+1:i+3] == ["skill", "bundled"]
+                and (parts[i+3:i+4] != ["skills"] or len(parts) < i+6 or parts[i+4] not in SKILLS[".tcode"])):
+            return "unreviewed-skill"
         if part in SKILLS and (parts[i+1:i+2] != ["skills"] or len(parts) < i+4
                                or parts[i+2] not in SKILLS[part]):
             return "unreviewed-skill"
@@ -159,27 +224,14 @@ TEST_MARKERS = {
     "desktop/test/browser.test.cjs": {
         "6637bf17c88a5cdaf98540dd7d10c583efd764e5ccf069f455b502723e247a36",
     },
-    "tests/p1a/test_phone_routes.py": {
-        "dc7b61fc5b7e04a7d057fc0e2628a31b4024c3e5d93664ede83228e734c7befe",
-    },
     "scripts/dshlib/smoke.py": {
         "9043247fbda4689b302c08e869247c9587a1168255d366cf05216364efd2c4b6",
-    },
-    "tests/p1a/test_side_relay.py": {
-        "29613602a4b445e50a75ce67268d07441ebcec002992bf66f6bab15f7a93427c",
     },
     "tests/p1b/conftest.py": {
         "5beabfda7d542cf9a1732cd13f2a44971f619f3cb2ace14cbd427dbf97b546b5",
     },
     "tests/p1b/test_devices.py": {
         "d91cc5ea2172702d0428d776291ec2e3f6c217c1503183c773a0b58f073c273d",
-    },
-    "tests/test_research_handoff.py": {
-        "72f4bdb69484d277197c20daf3f6dcbd833e50310f548f6fb8f073431b5bc0d6",
-        "e632a4fc6dbf75e62aa5de8908b98513cb2968320932d9352b93ff03f78f3c3f",
-    },
-    "tests/test_gui_dataflow.py": {
-        "4f0d25560300ad142cbc2db4eec2cb360ace2675ebce2f6146f566951a2d0ad9",
     },
     "web/src/api/research.delete.test.ts": {
         "fda852df25ffe3b60439eb0321c79df9002ae888df9487dd137b969709de8c87",
@@ -233,7 +285,9 @@ def markers(data: bytes):
             yield "credential-assignment", match.start(), value
 
 
-def content_issues(name: str, data: bytes):
+def content_issues(name: str, data: bytes, *, digest=None):
+    if issue := private_copy_rule(digest or hashlib.sha256(data).hexdigest()):
+        yield issue, 1
     allowed = TEST_MARKERS.get(name, ())
     for rule, pos, _ in markers(data):
         if allowed:

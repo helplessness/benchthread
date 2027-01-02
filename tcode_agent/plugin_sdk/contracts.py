@@ -326,8 +326,23 @@ class MemoryAPI(Protocol):
         tags: tuple[str, ...] | list[str] = (),
         structured: Mapping[str, Any] | None = None,
         idempotency_key: str = "",
+        expires_at: str = "",
     ) -> Mapping[str, Any]:
         """幂等或非幂等写入指定 Scope。"""
+        ...
+
+    async def update(
+        self, *, scope: str, scope_key: str = "", memory_id: str, expected_revision: str, content: str,
+        tags: tuple[str, ...] | list[str] | None = None,
+        structured: Mapping[str, Any] | None = None, expires_at: str | None = None,
+    ) -> Mapping[str, Any]:
+        """按 ID 和已读版本替换正文与结构化字段，保留未指定的标签和有效期。"""
+        ...
+
+    async def feedback(
+        self, *, scope: str, scope_key: str = "", memory_id: str, expected_revision: str, helpful: bool,
+    ) -> Mapping[str, Any]:
+        """对已读版本提交一次有用或无用反馈。"""
         ...
 
     async def delete(
@@ -349,8 +364,10 @@ class MemoryAPI(Protocol):
         target_scope: str,
         target_scope_key: str = "",
         move: bool = False,
+        independent: bool = False,
+        operation_id: str = "",
     ) -> Mapping[str, Any]:
-        """把记忆复制或移动到另一个 Scope。"""
+        """复制或移动记忆。independent=True 显式保留独立快照，operation_id 用于重试。"""
         ...
 
     async def cleanup_scope(

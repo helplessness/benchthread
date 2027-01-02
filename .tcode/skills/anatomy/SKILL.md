@@ -1,9 +1,9 @@
 ---
 name: anatomy
 version: 1482e846-tcode-4
-description: 为智能 UI 制作精细机械原理图、等轴测插图、设备结构图与拆解教学图。使用 Anatomy 的真实回转曲面、圆环和分面明暗，输出受控空间装配与可绑定中文部件说明的无脚本 SVG 参考；由 TCode 提供探索、拆解、动画、版本和研究包。不是通用网页设计或工程认证工具。
+description: 为智能 UI 制作精细机械原理图、等轴测插图、设备结构图与拆解教学图。使用 Anatomy 的真实回转曲面、圆环和分面明暗，输出受控空间装配与可绑定中文部件说明的无脚本 SVG 参考；由 BenchThread 提供探索、拆解、动画、版本和研究包。不是通用网页设计或工程认证工具。
 license: MIT
-compatibility: TCode；render 动作需要沙箱中有 Node.js 20.10+；无需浏览器或网络。
+compatibility: BenchThread；render 动作需要沙箱中有 Node.js 20.10+；无需浏览器或网络。
 metadata:
   routing:
     domains: [visual-design]
@@ -25,7 +25,7 @@ metadata:
     timeout_seconds: 30
   actions:
     render:
-      description: 从受控几何 JSON 生成 TCode SVG 与部件元数据，写入 JSON 文件；不会执行输入脚本。
+      description: 从受控几何 JSON 生成 BenchThread SVG 与部件元数据，写入 JSON 文件；不会执行输入脚本。
       entrypoint: scripts/render.mjs
       interpreter: node
       arguments:
@@ -42,7 +42,7 @@ metadata:
           artifact: true
 ---
 
-# Anatomy · TCode 适配
+# Anatomy · BenchThread 适配
 
 按需使用，不要让普通问答、研究检索或数据图表都加载本技能。用户无需提 Anatomy 或平台工具名。
 
@@ -86,4 +86,4 @@ metadata:
 
 ## 来源
 
-上游 https://github.com/wheresryan22/anatomy ，固定提交 `1482e8469b0a9e0d8cc18ea2740a01423d29ae80`，MIT。原版几何文件与 [LICENSE](LICENSE) 保留；完整上游入口另存 [upstream-skill.md](references/upstream-skill.md)，仅作来源参考，其中浏览器、发布、React、WebGL及未安装脚本的流程不适用于 TCode。
+上游 https://github.com/wheresryan22/anatomy ，固定提交 `1482e8469b0a9e0d8cc18ea2740a01423d29ae80`，MIT。原版几何文件与 [LICENSE](LICENSE) 保留；完整上游入口另存 [upstream-skill.md](references/upstream-skill.md)，仅作来源参考，其中浏览器、发布、React、WebGL及未安装脚本的流程不适用于 BenchThread。

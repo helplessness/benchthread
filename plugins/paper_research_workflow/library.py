@@ -4188,6 +4188,9 @@ class PaperLibraryStore:
         except BaseException:
             shutil.rmtree(version_dir, ignore_errors=True)
             raise
+        if sha256 and not previous:
+            from tcode_agent.research import wake
+            wake.emit("literature", version=sha256, workdir=self.workdir)
 
     def commit_prepared_ingest(
         self,

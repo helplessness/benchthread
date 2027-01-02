@@ -13,7 +13,8 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..research.finding_reviews import FindingReviews, ReviewConflict
+from ..research import finding_feedback
+from ..research.finding_reviews import FindingReviews, ReviewConflict, add_review_advisories
 from ..research import (
     AttributionCorrectionInput,
     ResearchActivityBuilder,
@@ -54,14 +55,17 @@ from ..research.activities import ACTIVITY_SCHEMA_VERSION
 from ..research.topics import is_topic_artifact_event, is_topic_tool_event
 from ..session.manager import SessionManager
 from ..workflow.manager import WorkflowRunManager
-from ..workflow.registry import WorkflowTemplateRegistry
+from ..research import reproduction
 from . import workdirs as workdir_utils
 from .auth import current_user_from_request
 from .state import ServerState
 from .session_transfers import excerpt_sessions
 
 
+from . import research_decision_api
+
 router = APIRouter(prefix="/api/research", tags=["research"])
+router.include_router(research_decision_api.router)
 
 class ResearchSnapshotRequest(BaseModel):
     title: str = Field(min_length=1, max_length=160)
@@ -180,6 +184,7 @@ class HypothesisWriteRequest(BaseModel):
 
 
 class HypothesisStatusRequest(BaseModel):
+    expected_revision: int | None = Field(default=None, ge=1)
     status: str = Field(min_length=1, max_length=40)
 
 
@@ -212,7 +217,17 @@ class ExperimentUpdateRequest(BaseModel):
     workflow_run_id: str = Field(default="", max_length=240)
 
 
-class ContinuationStartRequest(BaseModel):
+class ContinuationControlRequest(BaseModel):
+    operation_id: str = Field(default="", max_length=160)
+    expected_revision: int | None = Field(default=None, ge=0)
+    generation: int | None = Field(default=None, ge=1)
+    source_experiment_id: str = Field(default="", max_length=160)
+    limits: dict[str, int] | None = None
+
+
+class ContinuationStartRequest(ContinuationControlRequest):
+    plan_revision: int = Field(default=0, ge=0)
+    input_ids: list[str] = Field(default_factory=list, max_length=100)
     max_runs: int = Field(ge=1, le=1000)
     max_minutes: int = Field(ge=1, le=525600)
     checkpoint_every: int = Field(default=1, ge=1, le=100)
@@ -226,6 +241,10 @@ class ReproductionCreateRequest(BaseModel):
     asset_id: str = Field(min_length=1, max_length=180)
     source_experiment_id: str = Field(min_length=1, max_length=180)
     session_id: str = Field(default="", max_length=180)
+
+
+class ReproductionSubmitRequest(ReproductionCreateRequest):
+    preview_token: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
 
 
 class FindingCreateRequest(BaseModel):
@@ -284,9 +303,21 @@ class FindingReviewRequest(BaseModel):
     source_key: str = Field(min_length=1, max_length=550)
     source_version: str = Field(pattern=r"^[a-f0-9]{64}$")
     expected_review_id: str = Field(default="", max_length=64)
+    request_session_id: str = Field(default="", max_length=256)
+    source_line: int = Field(default=0, ge=0, le=20000)
     relation: str = Field(min_length=1, max_length=40)
     decision: str = Field(min_length=1, max_length=40)
     reason: str = Field(min_length=1, max_length=2000)
+
+
+class FeedbackDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: int = Field(ge=1)
+    action: str = Field(pattern="^(confirm|withdraw)$")
+    comment_id: str = Field(default="", max_length=8)
+    answer_id: str = Field(default="", max_length=256)
+    answer_version: str = Field(default="", max_length=64)
+    reason: str = Field(default="", max_length=2000)
 
 
 class KnowledgeLinkRequest(BaseModel):
@@ -1592,6 +1623,7 @@ async def get_research_center(request: Request):
     history = [item for item in projects if item.status == "archived"]
     return {
         "current_project": current.to_dict() if current else None,
+        "decision_mode": await asyncio.to_thread(load_research_settings().mode_for, context.tenant_id, context.user_id),
         "candidates": [item.to_dict() for item in open_candidates],
         "history": [item.to_dict() for item in history],
         "candidate_limit": 3,
@@ -2500,6 +2532,17 @@ async def revise_research_hypothesis(hypothesis_id: str, payload: HypothesisWrit
     return {"hypothesis": item.to_dict()}
 
 
+@router.get("/hypotheses/{hypothesis_id}/versions/{revision}")
+async def get_research_hypothesis_version(hypothesis_id: str, revision: int, request: Request):
+    try:
+        return {"hypothesis": await asyncio.to_thread(
+            ResearchExperimentStore.hypothesis_version, hypothesis_id, revision,
+            **_experiment_owner(_workspace_context(request)),
+        )}
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 @router.post("/hypotheses/{hypothesis_id}/status")
 async def set_research_hypothesis_status(hypothesis_id: str, payload: HypothesisStatusRequest, request: Request):
     context = _workspace_context(request)
@@ -2508,6 +2551,7 @@ async def set_research_hypothesis_status(hypothesis_id: str, payload: Hypothesis
             ResearchExperimentStore.set_hypothesis_status,
             hypothesis_id,
             payload.status,
+            expected_revision=payload.expected_revision,
             **_experiment_owner(context),
         )
     except LookupError as exc:
@@ -2519,7 +2563,7 @@ async def set_research_hypothesis_status(hypothesis_id: str, payload: Hypothesis
 
 @router.get("/projects/{research_id}/experiments")
 async def list_research_experiments(research_id: str, request: Request):
-    from ..research.boltz_rounds import rounds_for
+    from ..research.experiment_runs import rounds_for
     context = _workspace_context(request)
     items = await asyncio.to_thread(
         ResearchExperimentStore.list_experiments,
@@ -2629,131 +2673,131 @@ async def get_frozen_output(experiment_id: str, index: int, request: Request):
 
 @router.get("/experiments/{experiment_id}/compare/{other_experiment_id}")
 async def compare_research_experiments(experiment_id: str, other_experiment_id: str, request: Request):
-    context = _workspace_context(request)
-    try:
-        left, right = await asyncio.gather(
-            asyncio.to_thread(ResearchExperimentStore.get_experiment, experiment_id, **_experiment_owner(context)),
-            asyncio.to_thread(ResearchExperimentStore.get_experiment, other_experiment_id, **_experiment_owner(context)),
-        )
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    if left.research_id != right.research_id:
-        raise HTTPException(404, "experiments not found in the same project")
-    left_value, right_value = left.to_dict(), right.to_dict()
-    from ..research.experiment_store import COMPARISON_FIELDS as fields
-    return {
-        "left": left_value,
-        "right": right_value,
-        "same_hypothesis": left.hypothesis_id == right.hypothesis_id,
-        "differences": {
-            field: {"left": left_value.get(field), "right": right_value.get(field)}
-            for field in fields if left_value.get(field) != right_value.get(field)
-        },
-    }
+    from ..research.experiment_comparison import compare_experiments
+    return await _snapshot_call(compare_experiments, experiment_id, other_experiment_id,
+                                **_experiment_owner(_workspace_context(request)))
 
 
 @router.get("/projects/{research_id}/continuation")
 async def get_research_continuation(research_id: str, request: Request):
+    from . import auth
     context = _workspace_context(request)
     item = await asyncio.to_thread(ResearchContinuationStore.get, research_id, **_experiment_owner(context))
-    if item is not None:
-        item = await asyncio.to_thread(ResearchContinuationStore.reconcile, research_id, **_experiment_owner(context))
-    return {"continuation": item.to_dict() if item else None}
+    settings = load_research_settings()
+    return {"continuation": item.to_dict() if item else None, "capabilities": {
+        "decision_mode": await asyncio.to_thread(settings.mode_for, context.tenant_id, context.user_id),
+        "workflow_dispatch": False,  # generic workflow automation is not implied
+        "consent_workflow": settings.controlled_available and auth.auth_required(),
+        "research_methods": settings.enabled,
+        "research_discovery": settings.discovery_available and auth.auth_required(),
+        "research_handoff": settings.research_pack_active,
+        "continuation": settings.continuation_active,
+    }}
+
+
+async def _advance_research(research_id, context):
+    owner = _experiment_owner(context)
+    run = await asyncio.to_thread(ResearchContinuationStore.advance, research_id, **owner)
+    if run is not None:
+        from .workflow_api import _schedule_workflow_auto_continue_for_run
+        _schedule_workflow_auto_continue_for_run(run, workdir=owner["workdir"])
+    return await asyncio.to_thread(ResearchContinuationStore.reconcile, research_id, **owner)
+
+
+def _continuation_error(exc):
+    if isinstance(exc, PermissionError):
+        return HTTPException(403, str(exc))
+    return HTTPException(404 if isinstance(exc, LookupError) else 409, str(exc))
 
 
 @router.post("/projects/{research_id}/continuation/start")
 async def start_research_continuation(research_id: str, payload: ContinuationStartRequest, request: Request):
     context = _workspace_context(request)
+    owner = _experiment_owner(context)
     try:
-        item = await asyncio.to_thread(ResearchContinuationStore.start, research_id, max_runs=payload.max_runs, max_minutes=payload.max_minutes, max_tokens=payload.max_tokens, max_tool_calls=payload.max_tool_calls, max_failures=payload.max_failures, max_cost_micros=payload.max_cost_micros, checkpoint_every=payload.checkpoint_every, **_experiment_owner(context))
-        next_run = await asyncio.to_thread(ResearchContinuationStore.advance, research_id, **_experiment_owner(context))
-        if next_run is not None:
-            from .workflow_api import _schedule_workflow_auto_continue_for_run
-            _schedule_workflow_auto_continue_for_run(next_run, workdir=_workspace_path(context))
-    except LookupError as exc: raise HTTPException(404, str(exc)) from exc
-    except ValueError as exc: raise HTTPException(409, str(exc)) from exc
+        if payload.plan_revision:
+            from ..research.decision_service import DecisionService
+            return await asyncio.to_thread(DecisionService(research_id=research_id, **owner).start, payload)
+        item, created = await asyncio.to_thread(
+            ResearchContinuationStore.start_once, research_id,
+            **payload.model_dump(exclude={"plan_revision", "input_ids", "limits"}), **owner,
+        )
+        if created and item.status == "running":
+            item = await _advance_research(research_id, context)
+    except (LookupError, ValueError, PermissionError) as exc:
+        raise _continuation_error(exc) from exc
     return {"continuation": item.to_dict()}
 
 
 @router.post("/projects/{research_id}/continuation/{action}")
-async def control_research_continuation(research_id: str, action: str, request: Request):
+async def control_research_continuation(research_id: str, action: str, request: Request,
+                                        payload: ContinuationControlRequest | None = None):
     context = _workspace_context(request)
-    if action not in {"pause", "resume", "reconcile"}: raise HTTPException(404, "unknown continuation action")
+    owner = _experiment_owner(context)
+    if action not in {"pause", "stop", "resume", "reconcile", "extend"}:
+        raise HTTPException(404, "unknown continuation action")
     try:
-        if action == 'resume':
-            current = await asyncio.to_thread(ResearchContinuationStore.reconcile, research_id, **_experiment_owner(context))
-            if current.stop_reason.endswith('_limit_reached'):
-                raise HTTPException(409, '续跑预算已达上限，恢复不会追加预算；请明确调整续跑预算后再继续。')
-        item = await asyncio.to_thread(
-            ResearchContinuationStore.reconcile if action == "reconcile" else ResearchContinuationStore.set_status,
-            research_id, *(() if action == "reconcile" else (("paused" if action == "pause" else "running"),)), **_experiment_owner(context),
-        )
-        if action == "resume":
-            next_run = await asyncio.to_thread(ResearchContinuationStore.advance, research_id, **_experiment_owner(context))
-            if next_run is not None:
-                from .workflow_api import _schedule_workflow_auto_continue_for_run
-                _schedule_workflow_auto_continue_for_run(next_run, workdir=_workspace_path(context))
-            item = await asyncio.to_thread(ResearchContinuationStore.reconcile, research_id, **_experiment_owner(context))
-    except LookupError as exc: raise HTTPException(404, str(exc)) from exc
+        if action == "reconcile":
+            item = await asyncio.to_thread(ResearchContinuationStore.reconcile, research_id, **owner)
+        else:
+            item, changed = await asyncio.to_thread(
+                ResearchContinuationStore.control, research_id, action,
+                **(payload or ContinuationControlRequest()).model_dump(), **owner,
+            )
+            if action == "resume" and changed and item.status == "running":
+                item = await _advance_research(research_id, context)
+    except (LookupError, ValueError, PermissionError) as exc:
+        raise _continuation_error(exc) from exc
     return {"continuation": item.to_dict()}
 
 
+async def _reproduction_check(research_id, payload, context):
+    from ..research.decision_store import DecisionStore
+
+    session_id = payload.session_id.strip()
+    issue = ""
+    if not session_id:
+        issue = "target_session_required"
+    else:
+        try:
+            await _review_session(context, research_id, session_id)
+        except HTTPException as exc:
+            if exc.status_code not in {404, 409}:
+                raise
+            issue = "target_session_unavailable"
+        if not issue and ServerState.is_running(session_id):
+            issue = "target_session_busy"
+    return await asyncio.to_thread(
+        reproduction.check, DecisionStore(research_id=research_id, **_experiment_owner(context)),
+        asset_id=payload.asset_id, source_experiment_id=payload.source_experiment_id,
+        session_id=session_id, session_issue=issue,
+    )
+
+
+@router.post("/projects/{research_id}/reproductions/preview")
+async def preview_research_reproduction(research_id: str, payload: ReproductionCreateRequest, request: Request):
+    try:
+        checked = await _reproduction_check(research_id, payload, _workspace_context(request))
+        return checked.preview()
+    except (LookupError, ValueError, PermissionError) as exc:
+        raise _continuation_error(exc) from exc
+
+
 @router.post("/projects/{research_id}/reproductions")
-async def create_research_reproduction(research_id: str, payload: ReproductionCreateRequest, request: Request):
-    context = _workspace_context(request); owner = _experiment_owner(context)
-    source = await asyncio.to_thread(ResearchPackAssetStore.get_object, payload.asset_id, payload.source_experiment_id, object_type="experiment", **owner)
-    if source is None: raise HTTPException(404, "source experiment was not found in ResearchPack")
-    source_value = dict(source.payload or {})
-    source_hypothesis_id = str(source_value.get("hypothesis_id") or "")
-    source_hypothesis = await asyncio.to_thread(ResearchPackAssetStore.get_object, payload.asset_id, source_hypothesis_id, object_type="hypothesis", **owner)
-    if source_hypothesis is None: raise HTTPException(409, "source hypothesis is missing from ResearchPack")
-    hypothesis_value = dict(source_hypothesis.payload or {})
-    hypothesis = await asyncio.to_thread(ResearchExperimentStore.create_hypothesis, research_id=research_id, statement=str(hypothesis_value.get("statement") or "复现来源假设"), rationale=f"复现 ResearchPack {payload.asset_id}", test_plan=str(hypothesis_value.get("test_plan") or ""), falsification_condition=str(hypothesis_value.get("falsification_condition") or ""), created_by=context.user_id, **owner)
-    await asyncio.to_thread(ResearchExperimentStore.set_hypothesis_status, hypothesis.hypothesis_id, "approved", **owner)
-    snapshot = dict(source_value.get("run_snapshot") or {})
-    template_key = str(snapshot.get("template_key") or "").strip()
-    issues: list[str] = []
-    if not snapshot: issues.append("source_run_snapshot_missing")
-    if not payload.session_id.strip(): issues.append("target_session_required")
-    if template_key and WorkflowTemplateRegistry.get(template_key) is None: issues.append("workflow_template_unavailable")
-    if snapshot and not template_key: issues.append("workflow_template_missing")
-    template = WorkflowTemplateRegistry.get(template_key) if template_key else None
-    if template and snapshot.get("template_digest"):
-        current_template_digest = hashlib.sha256(
-            json.dumps(template.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
-        if current_template_digest != snapshot.get("template_digest"):
-            issues.append("workflow_template_changed")
-    source_environment = dict(snapshot.get("environment") or {})
-    source_commit = str(source_environment.get("git_commit") or "").strip()
-    source_digest = str(source_environment.get("workspace_digest") or "").strip()
-    current_environment = ResearchExperimentStore.workspace_git_state(owner["workdir"])
-    current_commit = str(current_environment.get("git_commit") or "").strip()
-    if source_commit and current_commit and source_commit != current_commit:
-        issues.append("git_commit_mismatch")
-    elif source_digest and current_environment.get("workspace_digest") != source_digest:
-        issues.append("workspace_content_mismatch")
-    run = None
-    if not issues:
-        run = await asyncio.to_thread(
-            WorkflowRunManager.create_run,
-            template_key=template_key,
-            session_id=payload.session_id.strip(),
-            input_payload=dict(snapshot.get("input") or {}),
-            metadata={
-                "tenant_id": context.tenant_id, "user_id": context.user_id,
-                "workspace_id": context.workspace_id, "research_id": research_id,
-                "created_from": "research_pack_reproduction",
-                "source_asset_id": payload.asset_id,
-                "source_experiment_id": payload.source_experiment_id,
-            },
-            workdir=owner["workdir"],
-        )
-    experiment = await asyncio.to_thread(ResearchExperimentStore.create_experiment, research_id=research_id, hypothesis_id=hypothesis.hypothesis_id, title=f"复现：{source_value.get('title') or payload.source_experiment_id}", reason="从导入的 ResearchPack 创建独立复现实验", workflow_run_id=run.run_id if run else "", source_asset_id=payload.asset_id, source_experiment_id=payload.source_experiment_id, created_by=context.user_id, **owner)
+async def create_research_reproduction(research_id: str, payload: ReproductionSubmitRequest, request: Request):
+    context = _workspace_context(request)
+    try:
+        checked = await _reproduction_check(research_id, payload, context)
+        if checked.session_id:
+            await _review_session(context, research_id, checked.session_id)
+        result, run = await asyncio.to_thread(reproduction.submit, checked, payload.preview_token)
+    except (LookupError, ValueError, PermissionError) as exc:
+        raise _continuation_error(exc) from exc
+    result["scheduled"] = False
     if run is not None:
         from .workflow_api import _schedule_workflow_auto_continue_for_run
-        _schedule_workflow_auto_continue_for_run(run, workdir=owner["workdir"])
-    return {"hypothesis": hypothesis.to_dict(), "experiment": experiment.to_dict(), "source": source_value, "reproduction_ready": not issues, "compatibility_issues": issues}
+        result["scheduled"] = _schedule_workflow_auto_continue_for_run(run, workdir=checked.store.workdir)
+    return result
 
 
 @router.get("/experiments/{experiment_id}/reproduction-compare")
@@ -3076,7 +3120,9 @@ async def list_research_findings(
         limit=limit,
         workdir=_workspace_path(context),
     )
-    return {"count": len(findings), "findings": [item.to_dict() for item in findings]}
+    result = [item.to_dict() for item in findings]
+    add_review_advisories(result, **_experiment_owner(context))
+    return {"count": len(result), "findings": result}
 
 
 def _finding_reviews(request, research_id, *, write=False):
@@ -3123,10 +3169,61 @@ async def get_finding_review_source(
         raise HTTPException(404, str(exc)) from exc
 
 
+async def _review_session(context, research_id, session_id):
+    session, _ = await excerpt_sessions(context, session_id)
+    meta = session.metadata or {}
+    if (meta.get("mode") != "research" or meta.get("research_id") != research_id
+            or not session.workdir or Path(session.workdir).resolve() != Path(_workspace_path(context)).resolve()):
+        raise HTTPException(409, "会话与课题或工作区的关联已变化。")
+    return session
+
+
+async def bind_feedback_turn(context, data, message_id, request_id):
+    session = await _review_session(context, data["research_id"], data["session_id"])
+    def bind():
+        manager = _knowledge_manager(context, load_research_settings())
+        reviews = FindingReviews(data["research_id"], manager)
+        return finding_feedback.admit(reviews, session, data, message_id, request_id)
+    return await asyncio.to_thread(bind)
+
+
+@router.get("/projects/{research_id}/finding-reviews/{review_id}/follow-up")
+async def get_finding_follow_up(research_id: str, review_id: str, session_id: str, request: Request):
+    session = await _review_session(_workspace_context(request), research_id, session_id)
+    try:
+        active = ServerState.active_chat_request_ids.get(session_id)
+        return await asyncio.to_thread(lambda: finding_feedback.detail(
+            _finding_reviews(request, research_id), session, review_id, active))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ReviewConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/projects/{research_id}/finding-reviews/{review_id}/follow-up")
+async def decide_finding_follow_up(
+    research_id: str, review_id: str, session_id: str, payload: FeedbackDecision, request: Request,
+):
+    session = await _review_session(_workspace_context(request), research_id, session_id)
+    if ServerState.is_running(session_id):
+        raise HTTPException(409, "会话仍在运行，请等待回复完成后刷新。")
+    try:
+        return await asyncio.to_thread(lambda: finding_feedback.decide(
+            _finding_reviews(request, research_id, write=True), session, review_id, **payload.model_dump()))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ReviewConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @router.post("/projects/{research_id}/findings/{finding_id}/reviews")
 async def record_finding_review(
     research_id: str, finding_id: str, payload: FindingReviewRequest, request: Request,
 ):
+    if payload.request_session_id:
+        await _review_session(_workspace_context(request), research_id, payload.request_session_id)
     try:
         return await asyncio.to_thread(lambda: _finding_reviews(request, research_id, write=True).record(
             finding_id, **payload.model_dump()))
@@ -3656,7 +3753,8 @@ async def download_research_pack(pack_id: str, request: Request):
     )
     if export is None:
         raise HTTPException(404, "ResearchPack was not found")
-    path = ResearchPackStore.archive_file(
+    path = await asyncio.to_thread(
+        ResearchPackStore.archive_file,
         export,
         workdir=_workspace_path(context),
         settings=settings,
@@ -3733,7 +3831,7 @@ async def import_research_pack(
             for token in ("workspace", "expired", "changed", "already", "not active")
         ) else 400
         raise HTTPException(status, message)
-    if imported.status == "completed" and imported.asset_id:
+    if imported.status == "completed" and imported.asset_id and "study_report" not in imported.source_manifest:
         _schedule_pack_index(context, imported.asset_id)
     return {"import": imported.to_dict()}
 

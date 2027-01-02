@@ -1,0 +1,208 @@
+{
+  "version": 1,
+  "services": {
+    "tcode-research-counts": {"local_channel": "research"},
+    "boltz-mcp": {
+      "argument_identity": true,
+      "portable": true,
+      "claims": true,
+      "bridge_allow": [
+        "boltz_mcp_server"
+      ],
+      "published": [
+        "boltz_mcp_server"
+      ],
+      "legacy_files": {
+        "boltz_mcp_server": {
+          "/tools_input": "file_or_directory",
+          "/checkpoint": "file",
+          "/affinity_checkpoint": "file"
+        }
+      }
+    },
+    "evolvepro-mcp": {
+      "argument_identity": true,
+      "portable": true,
+      "bridge_allow": [
+        "evolvepro_single_round_mcp_server"
+      ],
+      "legacy_files": {
+        "evolvepro_single_round_mcp_server": {
+          "/excel_files": "file",
+          "/excel_file_multi": "file",
+          "/mult_file": "file",
+          "/wt_fasta_path": "file",
+          "/mutants_fasta_path": "file",
+          "/precomputed_embedding_csv": "file",
+          "/precomputed_embedding_csvs": "file"
+        },
+        "evolvepro_multi_round_mcp_server": {
+          "/excel_files": "file",
+          "/excel_file_multi": "file",
+          "/mult_file": "file",
+          "/wt_fasta_path": "file",
+          "/mutants_fasta_path": "file",
+          "/precomputed_embedding_csv": "file",
+          "/precomputed_embedding_csvs": "file"
+        }
+      }
+    },
+    "foldx-mcp": {
+      "argument_identity": true,
+      "portable": true,
+      "legacy_files": {
+        "foldx_repair_mcp_server": {
+          "/pdb": "file"
+        },
+        "foldx_scan_mcp_server": {
+          "/pdb": "file"
+        }
+      }
+    },
+    "gnina-mcp": {
+      "argument_identity": true,
+      "portable": true,
+      "claims": true,
+      "bridge_allow": [
+        "gnina_mcp_server"
+      ],
+      "desktop_queue_only": [
+        "submit_gnina"
+      ],
+      "published": [
+        "gnina_mcp_server"
+      ]
+    },
+    "homology-mcp": {
+      "argument_identity": true,
+      "portable": true,
+      "legacy_files": {
+        "homology_search_mcp_server": {
+          "/fasta": "file"
+        },
+        "homology_align_mcp_server": {
+          "/fasta": "file"
+        },
+        "homology_conservation_mcp_server": {
+          "/alignment": "file"
+        }
+      }
+    },
+    "ligandmpnn-mcp": {
+      "argument_identity": true,
+      "portable": true,
+      "claims": true,
+      "bridge_allow": [
+        "ligandmpnn_run_mcp_server"
+      ],
+      "legacy_files": {
+        "ligandmpnn_run_mcp_server": {
+          "/tools_input": "file",
+          "/pdb_path_multi": "file",
+          "/fixed_residues_multi": "file",
+          "/redesigned_residues_multi": "file",
+          "/bias_AA_per_residue": "file",
+          "/bias_AA_per_residue_multi": "file",
+          "/omit_AA_per_residue": "file",
+          "/omit_AA_per_residue_multi": "file",
+          "/checkpoint_protein_mpnn": "file",
+          "/checkpoint_ligand_mpnn": "file",
+          "/checkpoint_per_residue_label_membrane_mpnn": "file",
+          "/checkpoint_global_label_membrane_mpnn": "file",
+          "/checkpoint_soluble_mpnn": "file",
+          "/checkpoint_path_sc": "file"
+        }
+      }
+    },
+    "mutation-scoring-mcp": {
+      "argument_identity": true,
+      "portable": true,
+      "bridge_allow": [
+        "multi_model_sequence_mutation_scoring_mcp_server"
+      ],
+      "legacy_files": {
+        "multi_model_sequence_mutation_scoring_mcp_server": {
+          "/fasta_path": "file"
+        }
+      }
+    },
+    "paper-search-mcp": {
+      "recorded_operations": {"search": "search_papers", "resolve": "resolve_paper"}
+    },
+    "paper-download-mcp": {
+      "recorded_operations": {"download": "download_paper"},
+      "claims": true,
+      "root_only": [
+        "download_paper",
+        "batch_download_papers"
+      ]
+    },
+    "placer-mcp": {
+      "argument_identity": true,
+      "portable": true,
+      "claims": true,
+      "bridge_allow": [],
+      "legacy_files": {
+        "placer_mcp_server": {
+          "/idir": "directory",
+          "/ifile": "file",
+          "/ligand_file": "file",
+          "/weights": "file",
+          "/residue_json": "file"
+        }
+      }
+    },
+    "plip-mcp": {
+      "argument_identity": true,
+      "portable": true,
+      "claims": true,
+      "bridge_allow": [
+        "plip_mcp_server"
+      ],
+      "published": [
+        "plip_mcp_server"
+      ],
+      "legacy_files": {
+        "plip_mcp_server": {
+          "/file": "file",
+          "/files": "file"
+        }
+      }
+    },
+    "pythia-mcp": {
+      "argument_identity": true,
+      "portable": true,
+      "legacy_files": {
+        "pythia_mcp_server": {
+          "/pdb": "file"
+        }
+      }
+    },
+    "rfdiffusion-mcp": {
+      "argument_identity": true,
+      "portable": true,
+      "claims": true,
+      "bridge_allow": [],
+      "legacy_files": {
+        "rfdiffusion_mcp_server": {
+          "/tools_input": "file_or_directory",
+          "/inference_ckpt_override_path": "file",
+          "/scaffoldguided_target_path": "file",
+          "/scaffoldguided_scaffold_dir": "directory"
+        }
+      }
+    },
+    "simulation-mcp": {
+      "argument_identity": true,
+      "portable": true,
+      "claims": true,
+      "bridge_allow": [],
+      "legacy_files": {
+        "simulation_run_mcp_server": {
+          "/protein": "file",
+          "/ligand": "file"
+        }
+      }
+    }
+  }
+}

@@ -31,23 +31,6 @@ def _technical_details_requested(request: str) -> bool:
     ))
 
 
-def _scientific_user_text(value: str, *, request: str = "") -> str:
-    if _technical_details_requested(request):
-        return value
-    replacements = (
-        (r"(?:当前)?仅(?:有)?五张(?:本地|冻结)?(?:知识)?卡(?:片)?", "当前本体证据覆盖有限"),
-        (r"(?:离线、?)?无联网(?:/外部\s*MCP)?(?:/文档解析)?", "仅依据当前可核验证据"),
-        (r"无(?:离线)?序列/结构候选库", "尚缺可用于扩展候选的序列与结构证据"),
-        (r"无\s*RDKit/原子映射", "尚未验证具体原子对应与反应配平"),
-        (r"私有\s*Workspace\s*本体不可用(?:（available=false）)?", "本次结论仅基于当前可核验的本体证据"),
-        (r"Workspace\s*私有知识不可用(?:（available=false）)?", "本次结论仅基于当前可核验的本体证据"),
-        (r"丙烯酸与\s*ThDP\s*中间体无实体", "当前本体证据未覆盖丙烯酸与 ThDP 中间体"),
-    )
-    for pattern, replacement in replacements:
-        value = re.sub(pattern, replacement, value, flags=re.I)
-    return value
-
-
 def _validate_summary_roles(summary: str, candidates: list[dict[str, Any]], store: EntityStore) -> None:
     """A grouped Markdown answer cannot promote an upstream candidate's role."""
     names = []
@@ -1714,7 +1697,7 @@ class HypothesisLedger:
         run_record = self._require_run(run_id)
         target = dict(run_record.get("target_reaction") or {})
         request = str(target.get("natural_language_request") or target.get("target_description") or "")
-        summary = _scientific_user_text(submitted_summary, request=request)
+        summary = submitted_summary
         private_ids = self.private_references(run_id)
         private_sources = [dict(self.store.assertions[key]) for key in private_ids]
         if private_sources:

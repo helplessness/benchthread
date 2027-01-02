@@ -42,7 +42,7 @@
   "requestedTrust": "trusted",
   "desktopRuntime": "trusted-worker",
   "description": "从离线 Markdown Wiki 派生机制片段，以目标事件图和反事实桥接筛选候选酶与路线；四阶段运行。",
-  "author": "TCode",
+  "author": "BenchThread",
   "skills": [
     "skills"
   ],

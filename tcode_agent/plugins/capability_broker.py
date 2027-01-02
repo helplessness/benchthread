@@ -24,12 +24,12 @@ from .embedding_api import PluginEmbeddingAPI
 
 @dataclass(frozen=True, slots=True)
 class PluginInvocationLease:
-    """保存一次活动插件工具调用的 Host 权威身份。"""
+    """Only tool invocations carry a host tool context. Events can use memory alone."""
 
     request_id: str
     tool_id: str
     side_effect_level: str
-    context: ToolContext
+    context: ToolContext | None
     artifacts: Any = None
 
 
@@ -42,6 +42,7 @@ class PluginCapabilityBroker:
         manifest: PluginManifest,
         permissions: tuple[PluginPermission, ...],
         workdir: str,
+        trusted_worker: bool = False,
     ) -> None:
         """绑定已校验 Manifest、有效授权和真实工作目录。"""
 
@@ -49,6 +50,40 @@ class PluginCapabilityBroker:
         self.permissions = list(permissions)
         self.workdir = workdir
         self._plugin_tool_ids: frozenset[str] = frozenset()
+        self._memory = None
+        self._memory_lease = None
+        if trusted_worker and "tcode.memory@1" in (*manifest.requires, *manifest.optional):
+            from ..memory.service import ScopedMemoryService
+            from .context import MemoryService, _ServiceLease
+
+            self._memory_lease = _ServiceLease()
+            self._memory = MemoryService(
+                self._memory_lease, ScopedMemoryService(workdir), source=manifest.name,
+                runtime=PluginRuntime(workdir=workdir, permissions=self.permissions, agent_name=manifest.name),
+            )
+
+    def close(self) -> None:
+        if self._memory_lease is not None:
+            self._memory_lease.close()
+
+    async def _invoke_memory(self, method, arguments, lease):
+        from .contributions import _json_safe_copy
+
+        if self._memory is None or method not in {
+            "query", "put", "update", "feedback", "delete", "promote", "cleanup_scope",
+        }:
+            raise PluginPermissionError("memory capability is unavailable")
+        self._require_effect(lease, "read" if method == "query" else "write")
+        if lease.context is not None:
+            workdir = (lease.context.extra or {}).get("workdir") or self.workdir
+            if Path(workdir).resolve() != Path(self.workdir).resolve():
+                raise PluginPermissionError("plugin memory is bound to its workspace")
+        if not isinstance(arguments, dict):
+            raise TypeError("memory arguments must be an object")
+        # The same facade as controlled-host enforces per-scope grants, including
+        # both ends of promote and the extra delete permission for move.
+        result = await getattr(self._memory, method)(**arguments)
+        return _json_safe_copy(result)
 
     def bind_plugin_tools(self, tool_ids: list[str]) -> None:
         """在初始化完成后冻结本插件工具集合，用于递归调用拒绝。"""
@@ -93,6 +128,10 @@ class PluginCapabilityBroker:
         """分发一项反向能力请求，并保持父调用的超时与取消边界。"""
 
         capability = str(params.get("capability") or "").strip()
+        if capability.startswith("memory."):
+            return await self._invoke_memory(capability[7:], params.get("arguments"), lease)
+        if lease.context is None:
+            raise PluginPermissionError("event callbacks cannot invoke tool capabilities")
         if capability in {"artifacts.read_text", "artifacts.publish_json"}:
             if lease.artifacts is None:
                 raise PluginPermissionError("artifact capability is unavailable")
@@ -297,6 +336,10 @@ class PluginCapabilityBroker:
         if tool_id in self._plugin_tool_ids:
             raise PluginPermissionError("plugin cannot recursively invoke its own tool")
         self._require(PluginPermissionScope.TOOLS_INVOKE, tool_id)
+        if tool_id in {
+            "memory", "memory_read", "memory_write", "memory_cleanup", "team_memory_read", "team_memory_write",
+        }:
+            raise PluginPermissionError("use the scoped memory capability for plugin memory access")
         arguments = dict(params.get("arguments") or {})
         if tool_id == "skill_run":
             skill_name = str(arguments.get("skill") or "").strip()

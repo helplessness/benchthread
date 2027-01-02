@@ -39,7 +39,8 @@ def default_skill_roots(workdir: str, options: dict[str, Any] | None = None) -> 
 
 def project_skill_roots() -> list[Path]:
     # Exact trusted project roots, not an unrestricted walk through workspace parents.
-    roots = [Path(__file__).resolve().parents[2]]
+    module = Path(__file__).resolve()
+    roots = [module.parent / 'bundled', module.parents[2]]
     configured = str(os.environ.get('TCODE_PROJECT_ROOT') or '').strip()
     if configured:
         roots.append(Path(configured).expanduser().resolve())

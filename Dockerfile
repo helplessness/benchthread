@@ -32,7 +32,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 RUN python -m pip install --no-cache-dir --require-hashes -r requirements.lock
 
-COPY pyproject.toml MANIFEST.in README.md LICENSE VERSION ./
+COPY pyproject.toml MANIFEST.in README.md LICENSE VERSION tcode.py ./
+COPY scripts/skill_build.py ./scripts/
+COPY .tcode/skills/ ./.tcode/skills/
 COPY tcode_agent/ ./tcode_agent/
 COPY packages/artifact-sdk/src/tcode_artifacts/ ./packages/artifact-sdk/src/tcode_artifacts/
 COPY plugins/paper_research_workflow/ ./plugins/paper_research_workflow/

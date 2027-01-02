@@ -145,6 +145,7 @@
             "type": "object",
             "properties": {
               "name": {"type": "string", "description": "模型显示名称。"},
+              "context_window": {"type": "integer", "minimum": 1, "description": "模型上下文窗口，单位为 token。未配置时采用项目的窗口预算。"},
               "supports_images": {"type": "boolean", "description": "模型是否接受图片输入。"},
               "input_modalities": {"type": "array", "items": {"type": "string"}, "description": "模型接受的输入类型。"}
             },

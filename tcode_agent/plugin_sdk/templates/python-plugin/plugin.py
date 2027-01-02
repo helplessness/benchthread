@@ -22,7 +22,7 @@ class Plugin:
     info = PluginMetadata(
         name="{{plugin_name}}",
         version="0.1.0",
-        description="TCode Python SDK v1 插件。",
+        description="BenchThread Python SDK v1 插件。",
         plugin_type=("tool",),
     )
 

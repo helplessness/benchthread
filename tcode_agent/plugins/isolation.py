@@ -12,6 +12,8 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Mapping
+from contextvars import Context, copy_context
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,7 @@ import aiohttp
 
 from ..plugin_sdk import (
     PromptContribution,
+    PublicEvent,
     ToolCallContext,
     ToolDefinition,
     ToolOutput,
@@ -30,6 +33,7 @@ from .permissions import PluginPermissionScope, normalize_patterns
 from .capability_broker import PluginCapabilityBroker, PluginInvocationLease
 from ..plugin_sdk.protocol import (
     MAX_PROTOCOL_LINE_BYTES,
+    PluginWorkerProtocolError,
     WORKER_PROTOCOL,
     decode_message,
     encode_message,
@@ -305,17 +309,20 @@ class IsolatedPluginWorker:
         self._write_lock = asyncio.Lock()
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._invocations: dict[str, PluginInvocationLease] = {}
+        self._invocation_contexts: dict[str, Context] = {}
         self._broker_tasks: dict[str, set[asyncio.Task[None]]] = {}
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._stderr_tail = ""
         self._tools: list[dict[str, Any]] = []
         self._prompts: list[dict[str, Any]] = []
+        self._events: list[PublicEvent] = []
         self.plugin_info: dict[str, Any] = {}
         self._broker = PluginCapabilityBroker(
             manifest=manifest,
             permissions=self.granted_permissions,
             workdir=self.workdir,
+            trusted_worker=execution_mode == "trusted-worker",
         )
 
     async def _drain_stderr(self) -> None:
@@ -507,6 +514,16 @@ class IsolatedPluginWorker:
             await self.stop()
             raise
         self.plugin_info = dict(result.get("plugin") or {})
+        subscriptions = result.get("events", [])
+        if subscriptions and (
+            self.execution_mode != "trusted-worker"
+            or "events" not in self.manifest.contributes
+            or "tcode.events@1" not in (*self.manifest.requires, *self.manifest.optional)
+        ):
+            raise PermissionError("worker events require trusted, declared contributions")
+        if not isinstance(subscriptions, list) or len(subscriptions) > 64:
+            raise ValueError("invalid worker event subscriptions")
+        self._events = [PublicEvent(value) for value in subscriptions]
         self._prompts = list(result.get("prompts") or [])
         if self._prompts and (self.execution_mode != "trusted-worker" or "prompt" not in self.manifest.contributes):
             await self.stop()
@@ -681,7 +698,12 @@ class IsolatedPluginWorker:
             return
         if message_type == "request":
             parent_id = str(message.get("parent_id") or "")
-            task = asyncio.create_task(self._handle_worker_request(message))
+            # The reader task predates every hook. Inherit the actual parent
+            # workspace and memory recursion guard on each reverse call.
+            parent = self._invocation_contexts.get(parent_id)
+            task = asyncio.create_task(
+                self._handle_worker_request(message), context=parent.copy() if parent is not None else None
+            )
             tasks = self._broker_tasks.setdefault(parent_id, set())
             tasks.add(task)
 
@@ -732,7 +754,12 @@ class IsolatedPluginWorker:
                 },
             )
         try:
-            await self._send_protocol(response)
+            try:
+                await self._send_protocol(response)
+            except PluginWorkerProtocolError:
+                await self._send_protocol(response_message(request_id, error={
+                    "code": "host.result_too_large", "message": "result exceeds protocol limit; narrow the query",
+                }))
         except Exception:
             await self._terminate()
 
@@ -771,13 +798,8 @@ class IsolatedPluginWorker:
         future: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[request_id] = future
         if invocation is not None:
-            self._invocations[request_id] = PluginInvocationLease(
-                request_id=request_id,
-                tool_id=invocation.tool_id,
-                side_effect_level=invocation.side_effect_level,
-                context=invocation.context,
-                artifacts=invocation.artifacts,
-            )
+            self._invocations[request_id] = replace(invocation, request_id=request_id)
+            self._invocation_contexts[request_id] = copy_context()
         try:
             await self._send_protocol(
                 request_message(request_id, method, dict(params or {}))
@@ -792,6 +814,7 @@ class IsolatedPluginWorker:
         finally:
             self._pending.pop(request_id, None)
             self._invocations.pop(request_id, None)
+            self._invocation_contexts.pop(request_id, None)
             await self._cancel_broker_tasks(request_id)
         if not response.get("ok"):
             error = dict(response.get("error") or {})
@@ -799,6 +822,22 @@ class IsolatedPluginWorker:
                 f"[{error.get('code') or 'worker.error'}] {error.get('message') or 'worker failed'}"
             )
         return dict(response.get("result") or {})
+
+    def register_events(self, buffer) -> None:
+        from .contributions import _json_safe_copy
+
+        for index, event in enumerate(self._events):
+            async def deliver(envelope, *, index=index):
+                await self.request("event.deliver", {
+                    "index": index,
+                    "event": envelope.event.value,
+                    "plugin_instance_id": envelope.plugin_instance_id,
+                    "data": _json_safe_copy(envelope.data),
+                }, invocation=PluginInvocationLease(
+                    request_id="", tool_id=envelope.event.value, side_effect_level="write", context=None,
+                ))
+
+            buffer.add_event(event, deliver)
 
     def prompt_contributions(self) -> list[PromptContribution]:
         contributions = []
@@ -956,6 +995,7 @@ class IsolatedPluginWorker:
     async def stop(self, _reason: str = "unload") -> None:
         """请求插件停止，然后无条件回收进程和临时目录。"""
 
+        self._broker.close()
         process = self._process
         channel_active = self._websocket is not None and not self._websocket.closed
         if channel_active or (process is not None and process.returncode is None):

@@ -421,25 +421,25 @@ class TaskConfigSnapshotStore:
             return cls._get_locked(snapshot_id, workdir)
 
     @classmethod
-    def _get_locked(cls, snapshot_id: str, workdir: str) -> TaskConfigSnapshot:
-        normalized = str(snapshot_id or "").strip()
+    def read_agent_policy(cls, snapshot_id: str, workdir: str, *, fingerprint: str, name: str,
+                          task_ids: set[str]) -> dict[str, Any]:
+        """Inspect stored agent rules without binding a task, loading credentials or populating caches."""
+        with cls._lock:
+            payload = cls._read_verified(str(snapshot_id or "").strip(), workdir)
+        if not fingerprint or payload["config_fingerprint"] != fingerprint or payload.get("task_id") not in task_ids:
+            raise ValueError("unverified task policy")
+        return ConfigManager._agent_config(payload.get("runtime_config", {}), name) or {}
+
+    @classmethod
+    def _read_verified(cls, normalized: str, workdir: str) -> dict[str, Any]:
         requested_workdir = Path(workdir).expanduser().resolve()
-        cached = cls._runtime.get(normalized)
-        if cached is not None:
-            if Path(cached.workdir) == requested_workdir:
-                return cached
-            # A move must re-read the sealed configuration and resolve current
-            # credentials. Never transplant a previous process's live values.
-            if _moved_from(requested_workdir, cached.workdir) is None:
-                return cached
         path = cls._path(normalized, workdir)
         payload = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict) or payload.get("snapshot_id") != normalized:
             raise ValueError("invalid config snapshot payload")
         snapshot_workdir = str(payload.get("workdir") or workdir)
-        prior = None
         if Path(snapshot_workdir) != requested_workdir:
-            prior = _moved_from(requested_workdir, snapshot_workdir)
+            _moved_from(requested_workdir, snapshot_workdir)
         redacted = payload.get("runtime_config", {})
         if not isinstance(redacted, dict):
             raise ValueError("invalid redacted runtime config")
@@ -455,6 +455,25 @@ class TaskConfigSnapshotStore:
         )
         if str(payload.get("config_fingerprint") or "") != expected_config_fingerprint:
             raise ValueError("config snapshot fingerprint mismatch")
+        return payload
+
+    @classmethod
+    def _get_locked(cls, snapshot_id: str, workdir: str) -> TaskConfigSnapshot:
+        normalized = str(snapshot_id or "").strip()
+        requested_workdir = Path(workdir).expanduser().resolve()
+        cached = cls._runtime.get(normalized)
+        if cached is not None:
+            if Path(cached.workdir) == requested_workdir:
+                return cached
+            # A move must re-read the sealed configuration and resolve current
+            # credentials. Never transplant a previous process's live values.
+            if _moved_from(requested_workdir, cached.workdir) is None:
+                return cached
+        payload = cls._read_verified(normalized, workdir)
+        redacted = payload.get("runtime_config", {})
+        policy = dict(payload.get("command_policy") or {})
+        snapshot_workdir = str(payload.get("workdir") or workdir)
+        prior = _moved_from(requested_workdir, snapshot_workdir) if Path(snapshot_workdir) != requested_workdir else None
 
         # Rehydrate credentials from the current trusted source.  No other value
         # is allowed to drift, so model, permissions and policy stay historical.

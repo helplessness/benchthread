@@ -18,11 +18,11 @@
 | `symphony_route.env.example` | `symphony_route.env` | 所有服务共享的环境变量默认值 |
 | `local.env.example` | `local.env` | 本机 Web、Worker、Runner 和 Job Protocol 入口 |
 | `desktop.env.example` | `desktop.env` | 可选修改：只在需要覆盖桌面启动参数时填写 |
-| `mcp_host.env.example` | `mcp_host.env` | 远端 Artifact 与领域 MCP 主机入口 |
+| `mcp_host.env.example` | `mcp_host.env` | 独立 Artifact 和 MCP 主机入口 |
 
 其余目录不是本机模板：
 
-- [`examples/`](examples/README.md)：普通 MCP、第三方异步与可选蛋白部署示例，不会由初始化脚本复制。初始配置见[配置指南](../docs/CONFIGURATION.md)。
+- [`examples/`](examples/README.md)：普通 MCP、第三方异步与可选插件部署示例，不会由初始化脚本复制。初始配置见[配置指南](../docs/CONFIGURATION.md)。
 - `workdir_template/`：新建用户 Workspace 时使用的安全默认值。
 - `tcode.schema.json`：编辑器校验 Schema，不含部署值，也不需要复制。
 - `biosafety_policy.json`：BenchThread 的默认生物安全策略；新 Workspace 会获得独立副本。

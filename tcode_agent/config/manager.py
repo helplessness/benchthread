@@ -269,7 +269,9 @@ class ConfigManager:
         merged_config = cls._read_config_files(config_paths)
 
         from ..web_model_settings import apply_settings
-        apply_settings(merged_config)
+        from ..providers import subscriptions
+        if not subscriptions.active():
+            apply_settings(merged_config)
         local_overrides = cls._load_workspace_overrides(normalized_workdir, config_paths)
         if not config_paths and not merged_config:
             local_overrides.pop("model", None)
@@ -278,6 +280,8 @@ class ConfigManager:
                 merged_config.get("learning"), local_overrides["learning"],
             )
         merged_config.update(local_overrides)
+        if subscriptions.active():
+            subscriptions.current_profile().apply(merged_config)
 
         cls._config = merged_config
         cls._loaded = True
@@ -416,10 +420,10 @@ class ConfigManager:
                 }
 
         return {
-            "provider_id": "ollama",
-            "model_id": "qwen3-coder-next:latest",
+            "provider_id": "",
+            "model_id": "",
             "provider": {},
-            "source": "fallback",
+            "source": "unconfigured",
         }
 
     @classmethod

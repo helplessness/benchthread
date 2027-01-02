@@ -21,7 +21,7 @@ from .models import canonical_json, sha256_text
 RESEARCH_WORKSPACE_SCHEMA = "tcode.research-workspace.v1"
 RESEARCH_ACTION_SCHEMA = "tcode.research-action.v1"
 _SOURCE_CATEGORIES = ("message", "tool", "mcp", "artifact", "workflow", "agent", "file", "other")
-_RESEARCH_STEP_LABELS = {"link_hypothesis_evidence": "关联假说与证据","create_hypothesis": "提出假说", "approve_hypothesis": "批准假说",
+_RESEARCH_STEP_LABELS = {"track_question": "跟踪研究问题", "link_hypothesis_evidence": "关联假说与证据","create_hypothesis": "提出假说", "approve_hypothesis": "批准假说",
     "create_experiment": "创建实验记录 / 尝试另一条路线", "complete_experiment": "完成并冻结实验", "attach_workflow": "关联已有计算运行"}
 _TECHNICAL_EVENT_TYPES = {
     "session.created",
@@ -636,7 +636,7 @@ class ResearchWorkspaceService:
         rows = ResearchExperimentStore.list_experiments(project.research_id, **self.owner, workdir=self.workdir)
         selected, pagination = _page(rows, page=page, page_size=page_size)
         hypotheses = ResearchExperimentStore.list_hypotheses(project.research_id, **self.owner, workdir=self.workdir)
-        from .boltz_rounds import rounds_for
+        from .experiment_runs import rounds_for
         rounds = rounds_for(self.workdir, [item.experiment_id for item in selected])
         return {"schema": RESEARCH_WORKSPACE_SCHEMA, "action": "list_research_branches",
                 "project": self._project_summary(project), "items": [
@@ -662,7 +662,23 @@ class ResearchWorkspaceService:
         step = str(operation.get("step") or "")
         details: dict[str, Any] = {"课题": project.title, "操作": _RESEARCH_STEP_LABELS.get(step, step)}
         dependencies: dict[str, Any] = {"project": project.to_dict(), "operation": operation}
-        if step == "create_hypothesis":
+        if step == "track_question":
+            from .decision_models import QuestionDraft
+            from .decision_service import DecisionService
+            from .decision_materials import materials
+            app = DecisionService(research_id=project.research_id, **owner)
+            app.require()
+            q = QuestionDraft.model_validate(operation.get("question"))
+            if q.origin_refs:
+                with app.store.transaction() as db:
+                    observed = materials(db, app.store)
+                    if any(k not in observed or observed[k]["stale"] for k in q.origin_refs):
+                        raise ValueError("问题引用必须是本课题仍有效的材料")
+                    dependencies["references"] = [observed[k]["digest"] for k in q.origin_refs]
+            details.update({"问题": q.text, "研究目的": q.purpose, "尚缺资料": q.missing_info,
+                            "复查条件": q.revisit_when.model_dump(exclude_defaults=True) or "手动复查",
+                            "依据": q.origin_refs, "影响": "保存问题和复查条件。不会开启后台分析、通知或实验续跑。"})
+        elif step == "create_hypothesis":
             if not str(operation.get("statement") or "").strip():
                 raise ValueError("请说明假说内容。")
             details.update({"假说": operation["statement"], "验证计划": operation.get("test_plan", ""),
@@ -709,7 +725,9 @@ class ResearchWorkspaceService:
                 parent_id = operation.get("parent_experiment_id")
                 if parent_id:
                     parent = ResearchExperimentStore.get_experiment(parent_id, **owner)
-                    if parent.research_id != project.research_id or parent.hypothesis_id != hypothesis.hypothesis_id or not parent.frozen_at:
+                    if (parent.research_id != project.research_id or parent.hypothesis_id != hypothesis.hypothesis_id
+                            or parent.hypothesis_revision != hypothesis.revision or not parent.frozen_at
+                            or parent.decision in {"rejected", "merged"}):
                         raise ValueError("后续路线必须引用同一课题、同一假说的已冻结实验。")
                     dependencies["parent"] = parent.to_dict()
                     details.update({"基于实验": parent.title, "沿用输入": parent.output_artifacts})
@@ -749,16 +767,10 @@ class ResearchWorkspaceService:
         return {"schema": RESEARCH_WORKSPACE_SCHEMA, "action": "propose_research_step", "status": "ready", "research_action": action}
 
     def compare_branches(self, left_id: str, right_id: str) -> dict[str, Any]:
-        owner = {**self.owner, "workdir": self.workdir}
-        left = ResearchExperimentStore.get_experiment(left_id, **owner)
-        right = ResearchExperimentStore.get_experiment(right_id, **owner)
-        if left.research_id != right.research_id or left_id == right_id:
-            raise ValueError("请选择同一课题下两个不同实验。")
-        from .experiment_store import COMPARISON_FIELDS as fields
-        a, b = left.to_dict(), right.to_dict()
-        return {"schema": RESEARCH_WORKSPACE_SCHEMA, "action": "compare_research_branches", "left": a, "right": b,
-                "differences": {f: {"left": a.get(f), "right": b.get(f)} for f in fields if a.get(f) != b.get(f)},
-                "message": "这是记录与运行快照的对比，不自动证明科学优劣或可复现性。"}
+        from .experiment_comparison import compare_experiments
+        result = compare_experiments(left_id, right_id, **self.owner, workdir=self.workdir)
+        return {"schema": RESEARCH_WORKSPACE_SCHEMA, "action": "compare_research_branches", **result,
+                "message": "只核对已保存的结果。可比也不能证明哪路更好，口径不符或依据不足时不得排名。"}
 
     def list_packs(
         self,

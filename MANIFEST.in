@@ -1,6 +1,12 @@
-include LICENSE README.md VERSION
+include LICENSE README.md VERSION tcode.py
+include scripts/skill_build.py
 recursive-include tcode_agent *.json *.md *.html *.css *.js *.woff *.woff2 *.ttf *.txt
-recursive-include tcode_agent/server/static/assets *.mjs
+include tcode_agent/server/static/favicon.ico
+recursive-include tcode_agent/server/static/assets *.mjs *.wasm *.svg
 recursive-include tcode_agent/server/static/vendor LICENSE *.jpg
 global-exclude *.py[cod] .DS_Store
 global-exclude __pycache__
+# Setuptools discovers tests/test*.py even outside version control.
+prune tests
+global-exclude boltz_rounds.*
+prune .tcode/skills/boltz-runner

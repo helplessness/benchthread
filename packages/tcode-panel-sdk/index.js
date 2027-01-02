@@ -1,4 +1,4 @@
-// TCode injects this API into each isolated panel document.
+// BenchThread injects this API into each isolated panel document.
 (() => {
   const pending = new Map();
   window.addEventListener('message', event => {

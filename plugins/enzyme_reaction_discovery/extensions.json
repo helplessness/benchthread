@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "plugin": "enzyme-reaction-discovery",
+  "legacy_comparison": {
+    "record": "04_candidates.json",
+    "items": "enzyme_candidates",
+    "identity": "candidate_id",
+    "label": "enzyme_name",
+    "item_type": "enzyme_candidate",
+    "title": "候选比较与证据核对",
+    "note": "评分来自模型排序，未知不等于零。Wiki 既往依据不代表目标反应已验证。",
+    "columns": [
+      {"key":"evidence_scope","label":"依据状态"},
+      {"key":"score","label":"模型评分","kind":"number"},
+      {"key":"verification_note","label":"核实情况"},
+      {"key":"confidence","label":"置信度"},
+      {"key":"hard_conflict","label":"硬冲突","kind":"boolean"}
+    ],
+    "actions":{"adopt":"采用","defer":"暂缓","exclude":"排除"},
+    "text":{"native_reaction_quote":"天然反应短引","candidate_role":"角色","candidate_kind":"类型"},
+    "notes":{"knowledge_gaps":"缺口"},
+    "groups":{"supports":"支持与推断","contradictions":"反对、限制与未知"},
+    "evidence": {
+      "index":"run.json",
+      "files":["retrieval_screen.json","retrieval_mechanism.json"],
+      "fingerprint":"knowledge_fingerprint",
+      "collection":"evidence_snapshots",
+      "reference_prefix":"ERD-CARD-",
+      "notice":"这是该运行保存的证据快照，未重新核验当前知识库或远程论文。既往反应不能直接证明目标活性。"
+    }
+  }
+}

@@ -26,17 +26,6 @@ _CLAUSE_SPLIT_RE = re.compile(
 )
 _SPACE_RE = re.compile(r"\s+")
 
-_ACTION_PATTERNS: tuple[tuple[str, str], ...] = (
-    ("literature", r"(?:查找|查询|检索|搜索|下载|阅读).{0,24}(?:论文|文献|pdf|pubmed|doi|arxiv)"),
-    ("screening", r"(?:筛选|选择|挑选).{0,24}(?:候选|酶|蛋白|parent|靶点)"),
-    ("mutation", r"(?:突变设计|设计突变|序列设计|mutation|mutant|定向进化)"),
-    ("structure", r"(?:结构预测|预测结构|boltz|alphafold|蛋白结构预测)"),
-    ("docking", r"(?:分子对接|docking|gnina|配体对接|对接)"),
-    ("interaction", r"(?:相互作用|氢键|疏水|plip|interaction)"),
-    ("report", r"(?:设计报告|决策报告|生成报告|出报告|总结报告|报告)"),
-)
-
-
 @dataclass
 class CompositeSkillStep:
     step_id: str
@@ -127,7 +116,9 @@ def _decompose_query(query: str, max_steps: int) -> list[str]:
 
     extracted: list[str] = []
     lower = text.lower()
-    for _, pattern in _ACTION_PATTERNS:
+    from ..plugins.packaged import contributions
+    patterns = [p for _, actions in contributions("skill_actions") for p in actions]
+    for pattern in [*patterns, r"(?:设计报告|决策报告|生成报告|出报告|总结报告|报告)"]:
         match = re.search(pattern, lower, flags=re.IGNORECASE)
         if match:
             extracted.append(_clean_clause(match.group(0)))
@@ -294,17 +285,6 @@ class SkillCompositePlanner:
         level3_candidate = bool(
             decision == "composite"
             and any(step.execution_hint == "async-domain-mcp" for step in steps)
-            and any(
-                (profiles.get(step.selected_skill) and set(profiles[step.selected_skill].domains) & {
-                    "literature",
-                    "protein-sequence",
-                    "protein-structure",
-                    "docking-interaction",
-                    "simulation",
-                })
-                for step in steps
-                if step.selected_skill
-            )
         )
         confidence = sum(selected_scores) / max(1, len(selected_scores))
         trace_steps = [step.to_dict() for step in steps]

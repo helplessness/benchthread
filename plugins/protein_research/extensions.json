@@ -1,0 +1,254 @@
+{
+  "version": 1,
+  "plugin": "protein-research",
+  "execution_profiles": {
+    "protein-design": {"base": "standard", "description": "蛋白设计配置，允许领域任务与工件工作流。"},
+    "bio-safe": {"base": "read-only-planning", "description": "生物领域安全只读配置，禁止高副作用工具。"}
+  },
+  "catalog_search": {
+    "tags": {"structure": "蛋白 三维结构 残基 选区 颜色 测距"},
+    "synonyms": [
+      ["assay conditions", "measurement methodology", "measurement conditions", "实验条件", "测量口径", "检测条件"]
+    ]
+  },
+  "review_roles": {"biosafety": "risk"},
+  "roles": {
+    "orchestrator": "protein_orchestrator",
+    "requirements": "protein_requirements",
+    "design": "protein_design",
+    "structure": "protein_structure",
+    "scoring": "protein_scoring",
+    "experiment": "protein_experiment",
+    "risk": "protein_risk",
+    "verifier": "protein_verifier",
+    "report": "protein_report"
+  },
+  "fixed_team": {
+    "key": "protein",
+    "display_name": "蛋白设计团队",
+    "runtime_agent": "protein_orchestrator",
+    "visible_agent_name": "protein_orchestrator",
+    "slug": "protein",
+    "delegation_reason": "识别到蛋白设计/结构/序列类任务",
+    "mode_hint_visible": "固定专家团队模式：自动使用预置蛋白设计专家协作，不需要手动建团队。",
+    "mode_hint_runtime": "固定专家团队模式：自动使用预置蛋白设计专家协作，不需要手动建团队。",
+    "session_prefixes": [
+      "protein-"
+    ],
+    "aliases": [
+      "protein-design"
+    ],
+    "manager_commands": [
+      "交给蛋白设计团队",
+      "蛋白设计团队",
+      "protein team"
+    ],
+    "follow_up_commands": [
+      "继续蛋白设计团队任务"
+    ]
+  },
+  "presets": [
+    "protein_design_loop"
+  ],
+  "peer_metadata_legacy": "protein_peer_communication_enabled",
+  "mcp_filters": {
+    "protein_orchestrator": [],
+    "protein_requirements": [],
+    "protein_design": [],
+    "protein_structure": [],
+    "protein_scoring": [],
+    "protein_experiment": [],
+    "protein_risk": [],
+    "protein_verifier": [],
+    "protein_report": []
+  },
+  "worker_aliases": {
+    "worker_requirements": "protein_requirements",
+    "worker_design": "protein_design",
+    "worker_structure": "protein_structure",
+    "worker_scoring": "protein_scoring",
+    "worker_experiment": "protein_experiment",
+    "worker_risk": "protein_risk",
+    "worker_verifier": "protein_verifier",
+    "worker_report": "protein_report"
+  },
+  "visibility": {
+    "agents": {
+      "protein_orchestrator": [
+        "workflow",
+        "team",
+        "evidence"
+      ],
+      "protein-design": [
+        "workflow",
+        "team",
+        "evidence"
+      ]
+    },
+    "profiles": {
+      "bio-safe": ["evidence"],
+      "protein-design": [
+        "workflow",
+        "team",
+        "evidence"
+      ]
+    }
+  },
+  "scoped_tools": {
+    "protein_candidate": {
+      "agents": [
+        "protein_orchestrator",
+        "protein_requirements",
+        "protein_design",
+        "protein_structure",
+        "protein_scoring",
+        "protein_experiment",
+        "protein_risk",
+        "protein_verifier",
+        "protein_report",
+        "protein-design",
+        "worker_design",
+        "worker_experiment",
+        "worker_paper_generalist",
+        "worker_report",
+        "worker_requirements",
+        "worker_risk",
+        "worker_scoring",
+        "worker_structure",
+        "worker_verifier"
+      ],
+      "profiles": [
+        "bio-safe",
+        "orchestrated",
+        "protein-design"
+      ]
+    }
+  },
+  "mcp_terms": [
+    "分子对接",
+    "蛋白设计",
+    "蛋白质设计",
+    "蛋白结构预测",
+    "蛋白质结构预测",
+    "突变打分",
+    "分子动力学",
+    "docking",
+    "gnina",
+    "boltz",
+    "ligandmpnn",
+    "rfdiffusion",
+    "plip",
+    "evolvepro",
+    "placer",
+    "mutation scoring",
+    "molecular dynamics"
+  ],
+  "skill_actions": [
+    "(?:筛选|选择|挑选).{0,24}(?:候选|酶|蛋白|parent|靶点)",
+    "(?:突变设计|设计突变|序列设计|mutation|mutant|定向进化)",
+    "(?:结构预测|预测结构|boltz|alphafold|蛋白结构预测)",
+    "(?:分子对接|docking|gnina|配体对接|对接)",
+    "(?:相互作用|氢键|疏水|plip|interaction)"
+  ],
+  "learning_topics": {
+    "protein_pipeline": [
+      "protein",
+      "ligand",
+      "dock",
+      "gnina",
+      "rfdiffusion",
+      "蛋白",
+      "配体",
+      "对接"
+    ]
+  },
+  "group_aliases": {
+    "protein_team": [
+      "protein_requirements",
+      "protein_design",
+      "protein_structure",
+      "protein_scoring",
+      "protein_experiment",
+      "protein_risk",
+      "protein_verifier",
+      "protein_report"
+    ],
+    "protein_design_team": [
+      "protein_requirements",
+      "protein_design",
+      "protein_structure",
+      "protein_scoring",
+      "protein_experiment",
+      "protein_risk",
+      "protein_verifier",
+      "protein_report"
+    ]
+  },
+  "approval": {
+    "agents": [
+      "protein-design",
+      "protein_orchestrator"
+    ],
+    "runtime": "protein_orchestrator",
+    "template": "protein_design_loop",
+    "file": "protein_design_brief.md",
+    "field": "brief_path",
+    "marker": "status: BRAINSTORM APPROVED",
+    "mode_field": "execution_mode",
+    "resume": [
+      "继续",
+      "接着",
+      "恢复",
+      "续跑",
+      "继续执行",
+      "开始执行",
+      "执行方案",
+      "执行简报",
+      "按简报",
+      "按计划",
+      "查看状态",
+      "查看进度",
+      "当前状态",
+      "当前进度",
+      "resume",
+      "continue",
+      "go ahead",
+      "proceed",
+      "pick up",
+      "status",
+      "progress",
+      "approved brief"
+    ],
+    "restart": [
+      "新任务",
+      "全新任务",
+      "新需求",
+      "全新需求",
+      "另一个蛋白",
+      "另一个设计",
+      "new task",
+      "new request",
+      "another protein",
+      "different protein"
+    ],
+    "guidance": {
+      "direct": "按已批准的简报直接完成交付，不创建执行循环。",
+      "agent_loop": "按已批准的简报恢复轻量协作。"
+    }
+  },
+  "workspace_defaults": {
+    "domain": "protein",
+    "strategy": "protein_run",
+    "agents": [
+      "protein_design",
+      "protein_experiment",
+      "protein_orchestrator",
+      "protein_report",
+      "protein_requirements",
+      "protein_risk",
+      "protein_scoring",
+      "protein_structure",
+      "protein_verifier"
+    ]
+  }
+}

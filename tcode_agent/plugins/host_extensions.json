@@ -1,0 +1,14 @@
+{
+  "ontology_source_validation_v1": {
+    "package": "enzyme-entity-discovery-demo",
+    "file": "ontology_validation.py",
+    "sha256": "32fbcf6327c1311b0bfcc1c6fbd1193f9641e30bc811b483c65e1310f641acd9"
+  },
+  "candidate_index_v1": {
+    "package": "protein-research",
+    "file": "candidates.py",
+    "run_domain": "protein",
+    "tool": "protein_candidate",
+    "sha256": "3b3edc4a9456fcfe2988738d151a03d2ae86b95aa422a4a0b86bcd71121f822e"
+  }
+}

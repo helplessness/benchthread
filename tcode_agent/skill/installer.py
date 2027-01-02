@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -19,6 +18,7 @@ from urllib.parse import unquote, urlparse
 import yaml
 
 from .manager import SkillManager
+from ..atomic_storage import atomic_write_json, file_transaction, publish_directory
 
 
 MAX_ARCHIVE_BYTES = 20 * 1024 * 1024
@@ -201,28 +201,40 @@ def _record_path(workdir: str, scope: str) -> Path:
     return root / "skill-installs.json"
 
 
-def _write_record(workdir: str, scope: str, name: str, source: GitHubSkillSource) -> None:
+def install_directory(source_dir: Path, workdir: str, *, scope="workspace", name="", source=None, release=None):
+    """Share package validation, publication and rollback with the URL installer."""
+    skill_name, metadata = _validate_skill(source_dir, name)
+    install_root = _install_root(workdir, scope)
+    destination = install_root / skill_name
     path = _record_path(workdir, scope)
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"version": 1, "skills": {}}
-    except Exception:
-        payload = {"version": 1, "skills": {}}
-    payload.setdefault("skills", {})[name] = {
-        "source": f"https://github.com/{source.repository}",
-        "path": source.path,
-        "ref": source.ref,
-        "scope": scope,
-        "installed_at": datetime.now(timezone.utc).isoformat(),
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    if install_root.is_symlink() or path.parent.is_symlink() or path.is_symlink() or Path(str(path)+".lock").is_symlink():
+        raise ValueError("安装目录或记录不可用")
+    install_root.mkdir(parents=True, exist_ok=True)
+    with file_transaction(path), tempfile.TemporaryDirectory(dir=path.parent, prefix=".install-") as tmp:
+        if destination.is_symlink() or (destination.exists() and not (release and release.previous)):
+            raise FileExistsError(f'Skill "{skill_name}" is already installed at {destination}')
+        records = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"version": 1, "skills": {}}
+        item = {"scope": scope, "installed_at": datetime.now(timezone.utc).isoformat()}
+        staged = Path(tmp) / "skill"
+        shutil.copytree(source_dir, staged, ignore=shutil.ignore_patterns('.git'))
+        if release:
+            from ..resource_packages import register_directory
+            if skill_name != release.name:
+                raise ValueError("技能名称与发布信息不一致")
+            commit = register_directory(staged, destination, release)
+        else:
+            item.update(source=f"https://github.com/{source.repository}", path=source.path, ref=source.ref)
+            commit = publish_directory(staged, destination)
+        with commit as origin:
+            if release:
+                item.update(distribution=origin, source="BenchThread", ref=release.tag)
+            records.setdefault("skills", {})[skill_name] = item
+            atomic_write_json(path, records, trailing_newline=True)
+    return skill_name, metadata, destination
 
 
 async def install_skill_from_github(*, source_url: str, workdir: str, path: str = "", ref: str = "main", name: str = "", scope: str = "workspace", method: str = "auto") -> dict:
     source = parse_github_source(source_url, path=path, ref=ref)
-    install_root = _install_root(workdir, scope)
     method = str(method or "auto").lower()
     if method not in {"auto", "download", "git"}:
         raise ValueError('method must be "auto", "download", or "git"')
@@ -247,16 +259,7 @@ async def install_skill_from_github(*, source_url: str, workdir: str, path: str 
         source_dir = (repository_root / source.path).resolve()
         if (repository_root.resolve() not in source_dir.parents and source_dir != repository_root.resolve()) or not source_dir.is_dir():
             raise ValueError(f'Skill path "{source.path}" was not found')
-        skill_name, metadata = _validate_skill(source_dir, name)
-        destination = install_root / skill_name
-        if destination.exists():
-            raise FileExistsError(f'Skill "{skill_name}" is already installed at {destination}')
-        install_root.mkdir(parents=True, exist_ok=True)
-        staging = install_root / f".{skill_name}.installing"
-        if staging.exists():
-            shutil.rmtree(staging)
-        shutil.copytree(source_dir, staging, ignore=shutil.ignore_patterns('.git'))
-        os.replace(staging, destination)
-    _write_record(workdir, scope, skill_name, source)
+        skill_name, metadata, destination = install_directory(
+            source_dir, workdir, scope=scope, name=name, source=source)
     await SkillManager.reload(workdir=workdir)
     return {"name": skill_name, "description": str(metadata.get("description") or ""), "location": str(destination), "source": f"https://github.com/{source.repository}/tree/{source.ref}/{source.path}", "scope": scope}

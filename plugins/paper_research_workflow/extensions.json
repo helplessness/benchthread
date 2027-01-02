@@ -1,0 +1,250 @@
+{
+  "version": 1,
+  "plugin": "paper-research-workflow",
+  "execution_profiles": {
+    "paper-review": {"base": "read-only", "description": "文献审阅配置，仅开放检索、阅读、历史与记忆能力。"}
+  },
+  "catalog_search": {
+    "tags": {"research": "文献"},
+    "synonyms": [
+      ["citation check", "check citations", "citation support", "quoted provenance", "cross-check cited sources", "引文核实", "核对引用", "引文有没有原文依据"]
+    ]
+  },
+  "desktop_scripts": ["paper_library_ingest_worker.py"],
+  "visibility": {
+    "agents": {
+      "paper_auto": [
+        "research"
+      ],
+      "paper_reviewer": [
+        "research",
+        "evidence"
+      ],
+      "paper-review": [
+        "evidence"
+      ],
+      "literature_reviewer": [
+        "research",
+        "evidence"
+      ]
+    },
+    "profiles": {
+      "paper-review": [
+        "evidence",
+        "research"
+      ]
+    }
+  },
+  "skill_actions": [
+    "(?:查找|查询|检索|搜索|下载|阅读).{0,24}(?:论文|文献|pdf|pubmed|doi|arxiv)"
+  ],
+  "learning_topics": {
+    "paper_research": [
+      "paper",
+      "pubmed",
+      "arxiv",
+      "文献",
+      "论文",
+      "综述"
+    ]
+  },
+  "worker_limits": {
+    "paper_generalist": {
+      "local": [
+        "skill",
+        "skill_run",
+        "question",
+        "bash",
+        "read",
+        "memory_read",
+        "team_memory_read",
+        "team_memory_write",
+        "paper_prepare_workspace",
+        "paper_collect_helper_results",
+        "paper_library_lookup_pdf",
+        "paper_library_ingest_pdf",
+        "paper_library_get_record",
+        "paper_save_cards",
+        "paper_write_artifact"
+      ],
+      "default": [
+        "skill",
+        "skill_run",
+        "question",
+        "bash",
+        "read",
+        "glob",
+        "webfetch",
+        "memory_read",
+        "team_memory_read",
+        "team_memory_write",
+        "paper_prepare_workspace",
+        "paper_collect_helper_results",
+        "paper_library_lookup_pdf",
+        "paper_library_ingest_pdf",
+        "paper_library_get_record",
+        "paper_save_cards",
+        "paper_write_artifact"
+      ]
+    },
+    "paper_library_manager": {
+      "default": [
+        "memory_read",
+        "team_memory_read",
+        "team_memory_write",
+        "paper_library_lookup_pdf",
+        "paper_library_ingest_pdf",
+        "paper_library_get_record"
+      ]
+    },
+    "paper_library_retriever": {
+      "default": [
+        "read",
+        "glob",
+        "memory_read",
+        "team_memory_read",
+        "paper_library_query",
+        "paper_library_get_record"
+      ]
+    }
+  },
+  "delegation_tools": {
+    "paper_generalist": [
+      "paper_prepare_workspace",
+      "paper_collect_helper_results",
+      "paper_write_artifact",
+      "paper_save_cards"
+    ],
+    "paper_library_manager": [
+      "paper_library_lookup_pdf",
+      "paper_library_ingest_pdf",
+      "paper_library_get_record"
+    ],
+    "paper_library_retriever": [
+      "paper_library_query",
+      "paper_library_get_record"
+    ]
+  },
+  "wiki_identity": {
+    "types": {
+      "mutation": {
+        "aliases": [
+          "variant"
+        ],
+        "parent_scoped": true,
+        "parent_names": [
+          "wt"
+        ],
+        "reference_required": true
+      },
+      "protein": {
+        "aliases": [
+          "enzyme"
+        ]
+      }
+    },
+    "namespaces": [
+      "chebi",
+      "pubchem",
+      "uniprot",
+      "genbank",
+      "pdb"
+    ]
+  },
+  "record_sections": {
+    "construct": "构建与表达",
+    "assay": "实验测定",
+    "inhibition": "抑制、稳定性与工艺",
+    "mechanism": "结构、机制与不确定性",
+    "observation": "观察记录",
+    "quality": "数据质量"
+  },
+  "measurement_context": [
+    {
+      "row": "assay",
+      "field": "reaction"
+    },
+    {
+      "row": "assay",
+      "field": "direction"
+    },
+    {
+      "row": "measurement",
+      "field": "participant"
+    },
+    {
+      "row": "assay",
+      "field": "ph",
+      "prefix": "pH "
+    },
+    {
+      "row": "assay",
+      "field": "temperature",
+      "suffix": " °C"
+    }
+  ],
+  "legacy_measurement_keys": {
+    "root_entity": "protein_key"
+  },
+  "evidence_entities": {
+    "legacy_kinds": [
+      "paper_gene_alias",
+      "paper_mutation",
+      "paper_mutation_context",
+      "paper_kinetic_metric",
+      "paper_compound",
+      "paper_experimental_condition"
+    ],
+    "common_terms": [
+      "activity",
+      "assay",
+      "enzyme",
+      "kinetics",
+      "protein",
+      "substrate",
+      "variant"
+    ],
+    "types": [
+      {
+        "type": "mutation",
+        "pattern": "\\b(?:[A-Z][a-z]{2}|[A-Z])\\d{1,4}(?:[A-Z][a-z]{2}|[A-Z])\\b"
+      },
+      {
+        "type": "metric",
+        "pattern": "(?i)^(?:km|kcat|kcat/km|tm|pH|activity|yield|conversion|selectivity|enantioselectivity|kinetics)$"
+      }
+    ]
+  },
+  "workspace_defaults": {
+    "domain": "paper",
+    "strategy": "shared",
+    "agents": [
+      "paper_auto_coordinator",
+      "paper_generalist",
+      "paper_library_manager",
+      "paper_library_retriever",
+      "paper_reader",
+      "paper_review",
+      "paper_search",
+      "paper_synthesis",
+      "worker_paper_auto_coordinator",
+      "worker_paper_generalist",
+      "worker_paper_library_manager",
+      "worker_paper_library_retriever",
+      "worker_paper_reader",
+      "worker_paper_review",
+      "worker_paper_search",
+      "worker_paper_synthesis"
+    ],
+    "workers": [
+      "paper_auto_coordinator",
+      "paper_generalist",
+      "paper_library_manager",
+      "paper_library_retriever",
+      "paper_reader",
+      "paper_review",
+      "paper_search",
+      "paper_synthesis"
+    ]
+  }
+}

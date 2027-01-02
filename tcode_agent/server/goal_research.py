@@ -15,6 +15,22 @@ from ..research.versions import check_input_versions, record_file
 from .goal_jobs import job_snapshot, received_goal_results
 
 
+_ACKNOWLEDGEMENTS = frozenset({
+    "明白", "明白了", "我明白了", "收到", "收到了", "已收到", "好的", "好", "已了解", "了解", "了解了",
+    "知道了", "已知悉", "知悉", "ok", "okay", "got it", "understood", "i understand", "acknowledged",
+})
+
+
+def acknowledgement_only(candidate):
+    """Only an entire acknowledgement. A number or a short finding still needs normal review."""
+    import unicodedata
+
+    text = unicodedata.normalize("NFKC", candidate).casefold()
+    parts = (part.strip() for part in re.split(r"[,。.!?、，…\n;:]+", text.replace("**", "")))
+    clauses = [part for part in parts if part]
+    return bool(clauses) and all(part in _ACKNOWLEDGEMENTS for part in clauses)
+
+
 def owner(session):
     return dict(tenant_id=session.tenant_id, user_id=session.user_id,
                 workspace_id=session.workspace_id, workdir=session.workdir)
@@ -48,7 +64,7 @@ def _selection(session, body, actor, workspace):
         refs["wiki_context"] = _normalize_paper_wiki_chat_context(body.wiki_context, actor=actor,
                                                                   workspace_id=session.workspace_id)
     if body.round_ref is not None:
-        from ..research.boltz_rounds import checked_chat_round
+        from ..research.experiment_runs import checked_chat_round
         refs["research_round"] = checked_chat_round(
             body.round_ref, session_project=(session.metadata or {}).get("research_id"), **owner(session))
         refs["experiment"] = resolve_experiment(session, refs["research_round"]["experiment_id"], verify=True)
@@ -277,9 +293,11 @@ def research_prompt(goal):
 
 
 def notebook_record(session, goal, jobs, note=""):
+    from .research_authority import notebook_audit
     record = dict(session_id=session.id, goal_id=goal["id"], revision=goal.get("revision", 1),
                   objective=goal["objective"], criteria=goal["criteria"], status=goal["status"],
                   progress=goal.get("progress", ""), note=note, jobs=jobs["jobs"],
+                  computation_audit=notebook_audit(session, goal, jobs),
                   experiment=goal.get("experiment"), research_round=goal.get("research_round"),
                   next_step=goal.get("next_step", ""), reason=goal.get("reason", ""),
                   batches=review_batches(goal.get("batches", [])), batch_usage=goal.get("batch_usage", []),
@@ -320,5 +338,46 @@ def historical_baseline(session, goal_id, batch_id):
     if not batch.get("generated_table"):
         record.pop("generated_table", None)
     record.update({k: batch[k] for k in ("relative_path", "sha256", "filename", "column", "table_goal_id") if k in batch})
-    record.update(prior_goal_id=goal_id, prior_batch_id=batch_id, prior_recorded_at=batch.get("recorded_at"))
+    from ..research.decision_materials import _resolved_batch
+    from ..research.decision_models import GoalSource
+    source = GoalSource(session_id=session.id, goal_id=goal_id, batch_id=batch_id)
+    record.update(prior_goal_id=goal_id, prior_batch_id=batch_id, prior_recorded_at=batch.get("recorded_at"),
+                  prior_origins=_resolved_batch(source, previous, batch)["goal_origins"])
     return record
+
+
+def managed_computation(session, goal, server, tool, arguments):
+    """Bind only the exact experiment managed by a confirmed research plan.
+
+    A local evidence check can never confer Job Protocol authority. Unmanaged
+    goals keep their existing manual or separately configured approval policy.
+    """
+    exp = goal.get("experiment") or {}
+    if not exp.get("experiment_id") or not exp.get("research_id"):
+        return {}
+    from ..research.decision_store import DecisionStore, digest
+    from ..research.continuation_store import ResearchContinuationStore
+    from ..research.config import load_research_settings
+    if not load_research_settings().database_path(session.workdir).is_file():
+        return {}
+    s = DecisionStore(session.tenant_id, session.user_id, session.workspace_id, exp["research_id"], session.workdir)
+    row = ResearchContinuationStore.get(s.research_id, **s.owner)
+    if not row or not row.plan_revision:
+        return {}
+    with s.transaction() as db:
+        policy = s.policy(db)
+        if policy["current_experiment_id"] != exp["experiment_id"] and not s.one(
+                db, "research_experiments", "experiment_id=? AND created_by='research_dispatch'",
+                exp["experiment_id"], required=False):
+            return {}
+        keys = {k: policy[k] for k in ("continuation_id", "plan_revision", "generation", "current_decision_id", "revision")}
+        return dict(**keys, binding=digest([s.scope, keys, goal.get("id"), goal.get("revision"),
+                    goal.get("guidance_version"), input_revision(goal), server, tool, arguments]), local_only=True)
+
+
+def verify_computation_binding(session, goal, grant, server, tool, arguments):
+    current = managed_computation(session, goal, server, tool, arguments)
+    if (grant.get("research_execution") or {}) != current:
+        raise ValueError("原申请的计划、判断、指导或参数已变更")
+    if current.get("local_only"):
+        raise ValueError("本计划仅准入已确认的本地复核，不允许转为远程计算")

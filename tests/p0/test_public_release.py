@@ -136,7 +136,7 @@ class Objects(Scratch):
 
     def test_local_studies_stay_private_and_public_fixtures_remain_available(self):
         shutil.copyfile(ROOT / ".gitignore", self.root / ".gitignore")
-        public = {"tests/research_cases.py", "tests/test_research_inquiry.py",
+        public = {"tests/test_research_decision.py", "tests/test_research_runtime.py",
                   "evals/research_discovery.py", "evals/graders/research_decision.py"}
         for name in policy.LOCAL_STUDY_FILES | public:
             path = self.root / name
@@ -205,6 +205,10 @@ class Distribution(Scratch):
         self.assertFalse(list(policy.content_issues("a", b'password="<PASSWORD>"')))
 
     def test_only_reviewed_examples_and_skills(self):
+        bundled = "tcode_agent/skill/bundled/skills/"
+        self.assertIsNone(policy.path_rule(bundled + "pdf/SKILL.md", b""))
+        self.assertEqual(policy.path_rule(bundled + "unknown/SKILL.md", b""), "unreviewed-skill")
+        self.assertEqual(policy.path_rule("tcode_agent/skill/bundled/private.txt", b""), "unreviewed-skill")
         self.assertEqual(policy.path_rule("evals/research_new.py", b""), "unreviewed-study")
         for data in (b"from evals import research_future", b"import evals.core.research_episode",
                      b"    from evals.graders.research_future import grader"):
@@ -222,6 +226,31 @@ class Distribution(Scratch):
             self.assertEqual(policy.path_rule(name, b"changed"), "sample-changed")
         self.assertIsNone(policy.path_rule("config/examples/local-demo/mcp.json", b"{}"))
         self.assertIsNone(policy.path_rule(".env.example", b""))
+
+    def test_retired_round_assets_never_ship_but_user_mcp_names_are_valid(self):
+        self.assertNotIn("boltz-runner", policy.SKILLS[".tcode"])
+        for skill in ("foldx-runner", "ligandmpnn-runner", "simulation-runner"):
+            self.assertEqual(policy.path_rule(f".tcode/skills/{skill}/SKILL.md", b"x"), "unreviewed-skill")
+        self.assertEqual(policy.private_copy_rule(next(iter(policy.PRIVATE_SKILL_MANIFESTS))), "private-skill-copy")
+        self.assertEqual(policy.path_rule("app.py", b'importlib.import_module("tmcp.funcdir")'), "private-round-import")
+        for name in ("tcode_agent/research/boltz_rounds.py", "addons/Boltz-Runner/SKILL.md",
+                     ".tcode/skills/boltz-runner/references/sample.md"):
+            self.assertEqual(policy.path_rule(name, b"x"), "private-round")
+            self.check(tar([("release/" + name, b"test")]), "source", "private-round")
+        self.check(zipped([("tcode_agent/research/boltz_rounds.py", b"")]), "wheel", "private-round")
+        self.check(zipped([("extra.zip", zipped([(".tcode/skills/boltz-runner/note.md", b"x")]))]),
+                   "bundle", "private-round")
+        for data in (b"from .boltz_rounds import run", b"from tmcp.funcdir import extension",
+                     b"from ..research import (boltz_rounds as previous,)", b"import sys, tmcp as hidden"):
+            self.assertEqual(policy.path_rule("tcode_agent/example.py", data), "private-round-import")
+        self.check(zipped([("tcode_agent/client.py", b'name = "boltz-mcp"')]), "wheel")
+        self.assertIsNone(policy.path_rule("docs/self-hosting.md", b"boltz-runner"))
+
+    def test_private_round_rejected_in_streamed_platform_files(self):
+        scan = artifacts.Scan()
+        scan._marker(io.BytesIO(b"unmarked"), "layer-1/tmp/boltz-runner/SKILL.md")
+        scan._marker(io.BytesIO(b"unmarked"), "backend/_internal/boltz_rounds.cpython-313.pyc")
+        self.assertEqual([item[1] for item in scan.findings], ["private-round", "private-round"])
 
     def test_packages_and_prefixed_source(self):
         for kind, pack, key in (

@@ -12,7 +12,14 @@
         "stage_id": "critical_report",
         "field": "user_summary"
       },
-      "structured_artifacts": "on_explicit_request"
+      "structured_artifacts": "on_explicit_request",
+      "report_validator": {
+        "kind": "workspace-assertions-v1",
+        "stage": "critical_report",
+        "record_id": "run_id",
+        "references": "private_assertion_ids",
+        "record": "04_critical_report.json"
+      }
     }
   },
   "enabled": true,
@@ -154,7 +161,10 @@
           "type": "tool_receipt",
           "tool": "enzyme_entity_reaction_commit"
         },
-        "context_max_chars": 12000
+        "context_max_chars": 12000,
+        "narration": {
+          "goal": "对照反应物与产物，明确可观察的变化和目前还不能确定的部分"
+        }
       }
     },
     {
@@ -275,7 +285,10 @@
           "type": "tool_receipt",
           "tool": "enzyme_entity_hypotheses_commit"
         },
-        "context_max_chars": 16000
+        "context_max_chars": 16000,
+        "narration": {
+          "goal": "核对哪些机制能解释这些反应变化，区分已报道的能力、类比和尚缺证据的假说"
+        }
       }
     },
     {
@@ -407,7 +420,10 @@
           "type": "tool_receipt",
           "tool": "enzyme_entity_candidates_commit"
         },
-        "context_max_chars": 16000
+        "context_max_chars": 16000,
+        "narration": {
+          "goal": "比较具体候选对完整目标变化的支持与缺口，把单酶方向、局部步骤和未匹配能力分开"
+        }
       }
     },
     {
@@ -525,7 +541,10 @@
           "type": "tool_receipt",
           "tool": "enzyme_entity_critical_report_commit"
         },
-        "context_max_chars": 16000
+        "context_max_chars": 16000,
+        "narration": {
+          "goal": "复核候选的支持证据、反证与未知，形成保留验证边界的最终报告"
+        }
       }
     }
   ]

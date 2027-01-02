@@ -1,4 +1,4 @@
-"""Bind routed protein MCP jobs to durable Protein Run workspaces.
+"""Bind admitted async jobs to the existing durable Run storage format.
 
 The foreground agent only submits work through ``job-protocol-mcp``.  This
 module keeps that asynchronous control-plane job and the scientific Run
@@ -25,40 +25,8 @@ from .protein_run import run_root_for
 from .input_resources import declared_resource_paths
 
 
-_DEFAULT_PROTEIN_COMPUTE_SERVERS = {
-    "boltz-mcp",
-    "evolvepro-mcp",
-    "gnina-mcp",
-    "ligandmpnn-mcp",
-    "mutation-scoring-mcp",
-    "placer-mcp",
-    "plip-mcp",
-    "rfdiffusion-mcp",
-    "simulation-mcp",
-    "pythia-mcp",
-    "foldx-mcp",
-    "homology-mcp",
-}
 _TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
-_OUTPUT_PATH_KEYS = {
-    "cache_dir",
-    "log_dir",
-    "logs_dir",
-    "output",
-    "output_dir",
-    "output_file",
-    "output_path",
-    "outputs_dir",
-    "result_dir",
-    "result_file",
-    "result_path",
-    "save_dir",
-    "save_path",
-    "tmp_dir",
-    "workdir",
-    "workspace_root",
-}
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -80,22 +48,18 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
         return max(minimum, int(default))
 
 
-def _configured_servers() -> set[str]:
-    raw = str(os.environ.get("TCODE_PROTEIN_RUN_ASYNC_SERVERS", "") or "").strip()
-    if not raw:
-        return set(_DEFAULT_PROTEIN_COMPUTE_SERVERS)
-    return {
-        item.strip().lower()
-        for item in raw.split(",")
-        if item.strip()
-    }
+def configured_run_servers() -> set[str]:
+    """An explicit operator filter, never a source of routing permissions."""
+    raw = os.environ.get("TCODE_PROTEIN_RUN_ASYNC_SERVERS", "")
+    return {item.strip().lower() for item in raw.split(",") if item.strip()}
 
 
 def should_track_server(server_name: str) -> bool:
-    return (
-        _env_bool("TCODE_PROTEIN_RUN_ASYNC_TRACKING", True)
-        and str(server_name or "").strip().lower() in _configured_servers()
-    )
+    """Track admitted async jobs by default, including previously unknown tools."""
+    name = str(server_name or "").strip().lower()
+    if not name or not _env_bool("TCODE_PROTEIN_RUN_ASYNC_TRACKING", True):
+        return False
+    return not os.environ.get("TCODE_PROTEIN_RUN_ASYNC_SERVERS", "").strip() or name in configured_run_servers()
 
 
 def _context_extra(context: Optional[ToolContext]) -> dict[str, Any]:
@@ -175,37 +139,6 @@ def resolve_context_input_path(
     return None
 
 
-def _argument_value_may_be_path(value: str, key: str) -> bool:
-    text = str(value or "").strip()
-    if not text or "\n" in text or len(text) > 4096:
-        return False
-    if "://" in text or text.startswith(("data:", "urn:")):
-        return False
-    key_text = str(key or "").strip().lower()
-    if key_text in _OUTPUT_PATH_KEYS:
-        return False
-    if text.startswith(("/", "./", "../", "~/")) or "/" in text or "\\" in text:
-        return True
-    if Path(text).suffix:
-        return True
-    # A model name alone is not a file. Explicit paths, file suffixes and
-    # model_path/model_file/checkpoint fields still take the snapshot path.
-    return any(
-        token in key_text
-        for token in (
-            "checkpoint",
-            "directory",
-            "fasta",
-            "file",
-            "ligand",
-            "path",
-            "receptor",
-            "structure",
-            "template",
-        )
-    )
-
-
 def _argument_path_bindings(
     arguments: dict[str, Any],
     context: Optional[ToolContext],
@@ -213,32 +146,20 @@ def _argument_path_bindings(
 ) -> list[dict[str, Any]]:
     bindings: list[dict[str, Any]] = []
     declared = declared_resource_paths(server_name, tool_name, arguments, context=context)
-
-    def _walk(value: Any, path: list[Any], key: str = "") -> None:
-        if isinstance(value, dict):
-            for nested_key, nested_value in value.items():
-                _walk(nested_value, [*path, str(nested_key)], str(nested_key))
-            return
-        if isinstance(value, list):
-            for index, nested_value in enumerate(value):
-                _walk(nested_value, [*path, index], key)
-            return
-        if not isinstance(value, str):
-            return
-        if declared is not None:
-            if tuple(path) not in declared:
-                return
-        elif not _argument_value_may_be_path(value, key):
-            return
+    for parts, kind in (declared or {}).items():
+        path = list(parts)
+        value = arguments
+        for part in path:
+            value = value[part]
         resolved = resolve_context_input_path(context, value)
         if resolved is None:
             raise FileNotFoundError(
                 "async input path could not be resolved before enqueue: "
                 f"{'.'.join(str(token) for token in path)}={value}"
             )
-        if declared is not None and declared[tuple(path)] == "file" and not resolved.is_file():
+        if kind == "file" and not resolved.is_file():
             raise ValueError(f"输入文件字段不能传入目录：{'.'.join(map(str, path))}")
-        if declared is not None and declared[tuple(path)] == "directory" and not resolved.is_dir():
+        if kind == "directory" and not resolved.is_dir():
             raise ValueError(f"输入目录字段不能传入文件：{'.'.join(map(str, path))}")
         control = Path(_context_control_workdir(context)).expanduser().resolve(
             strict=False
@@ -264,7 +185,6 @@ def _argument_path_bindings(
             }
         )
 
-    _walk(arguments, [])
     return bindings
 
 
@@ -305,9 +225,7 @@ def _resource_context_for_job(
     extra = _context_extra(context)
     resources = extra.get("resource_context")
     mapped = dict(resources) if isinstance(resources, dict) else {}
-    # Protein Run's resource importer recursively snapshots declared path-like
-    # values.  Keeping the submission under a named object gives a standalone
-    # one-tool Run the same immutable-input behavior as Task/Team runs.
+    # Never pass business arguments to a recursive resource importer.
     mapped["async_mcp_submission"] = {
         "server": str(server_name or ""),
         "tool": str(tool_name or ""),
@@ -317,10 +235,6 @@ def _resource_context_for_job(
     contract = input_file_contract(context, server_name, tool_name)
     if contract is not None:
         mapped["async_mcp_submission"]["input_file_contract"] = contract
-    if declared_resource_paths(server_name, tool_name, arguments, context=context) is None:
-        mapped["async_mcp_submission"]["arguments"] = dict(arguments or {})
-    # Audited calls import only path_bindings. Full arguments remain in the
-    # external-job/provenance record, not in the importer's resource tree.
     return mapped
 
 
@@ -358,6 +272,34 @@ def saved_submission_bindings(link: dict[str, Any]) -> list[dict[str, Any]]:
     return copy.deepcopy(_validated_submission_bindings(workspace))
 
 
+def queued_submission_inputs(link: dict[str, Any], task: dict[str, Any]) -> tuple[dict, list]:
+    """Use a single validated snapshot for both remapping and artifact transport."""
+    from .. import desktop_scope
+
+    submit = task["submit_input"]
+    control = desktop_scope.current()
+    if desktop_scope.local() and control and control.lease is None:
+        record = desktop_scope.queued_execution(
+            Path(link.get("control_workdir") or ""), Path(link.get("run_root") or ""),
+            claims=submit, generation=task["workspace"].get("workspace_generation"),
+        )
+        submission = (record.get("resource_context") or {}).get("async_mcp_submission") or {}
+        desktop_scope.require(
+            record.get("kind") == "async-mcp" and record["workspace_id"] == link.get("workspace_id")
+            and task.get("identifier") and record.get("task_id") == task["identifier"]
+            and task.get("session_id") and record.get("session_id") == task["session_id"]
+            and submission.get("server") == submit.get("target_server")
+            and submission.get("tool") == submit.get("target_tool")
+        )
+        workspace = AgentWorkspace.from_dict(record)
+    else:
+        workspace = _load_workspace(link)
+    if workspace is None:
+        raise RuntimeError("durable async Protein Run could not be loaded")
+    bindings = _validated_submission_bindings(workspace)
+    return _remap_arguments(workspace, submit.get("arguments"), bindings), copy.deepcopy(bindings)
+
+
 def _set_argument_path(payload: Any, path: list[Any], value: str) -> bool:
     current = payload
     for token in path[:-1]:
@@ -390,11 +332,14 @@ def remap_submission_arguments(
     meaningful inside that short-lived agent sandbox.
     """
 
-    remapped = copy.deepcopy(dict(arguments or {}))
     workspace = _load_workspace(link)
     if workspace is None:
         raise RuntimeError("durable async Protein Run could not be loaded")
-    bindings = _validated_submission_bindings(workspace)
+    return _remap_arguments(workspace, arguments, _validated_submission_bindings(workspace))
+
+
+def _remap_arguments(workspace, arguments, bindings):
+    remapped = copy.deepcopy(dict(arguments or {}))
     for binding in bindings:
         path = binding.get("argument_path")
         host_path = str(binding.get("path") or "").strip()
@@ -496,22 +441,22 @@ def ensure_for_submission(
     arguments: dict[str, Any],
     execution_channel: str = "",
 ) -> dict[str, Any]:
-    """Create a job-scoped durable Protein Run and mark it as queued.
+    """Create a job-scoped durable Run and mark it as queued.
 
-    A foreground protein subagent Run is deliberately not reused.  Its files
+    A foreground subagent Run is deliberately not reused.  Its files
     and terminal cleanup belong to the foreground task, while the target MCP
     may start much later.  Each routed job therefore owns an independent Run
     whose input snapshots survive the submitting agent.
     """
 
-    research = _context_extra(context).get("boltz_research") or {}
-    if not should_track_server(server_name) and not research:
+    binding = getattr(context, "_experiment_run", None)
+    if "boltz_research" in _context_extra(context):
+        raise ValueError("旧版实验申请需要重新核对，未提交计算。")
+    if not should_track_server(server_name) and not binding:
         return {}
-    if research:
-        from ..research.boltz_rounds import BOLTZ, experiment_for
-        if (server_name, tool_name) != BOLTZ:
-            raise ValueError("实验关联只支持 Boltz。")
-        experiment_for(context, research["research_experiment_id"])
+    research = binding.manifest(context, server_name, tool_name) if binding else {}
+    if binding or getattr(context, "_approved_review", None) or getattr(context, "_custom_mcp_targets", {}).get(server_name):
+        research["requires_new_review"] = True
     workspace = _existing_workspace(context, task_id=identifier)
     created = workspace is None
     if workspace is None:
@@ -522,8 +467,8 @@ def ensure_for_submission(
             session_id=str(getattr(context, "session_id", "") or ""),
             kind="async-mcp",
             strategy="protein_run",
-            domain="protein",
-            agent_name=str(getattr(context, "agent", "") or "protein_orchestrator"),
+            domain="async-mcp",
+            agent_name=str(getattr(context, "agent", "") or "agent"),
             resource_context=_resource_context_for_job(
                 context,
                 server_name=server_name,

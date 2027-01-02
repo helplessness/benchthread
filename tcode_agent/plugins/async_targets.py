@@ -92,6 +92,17 @@ def save_binding(workdir, owner, plugin, target, data):
         db.execute('INSERT OR REPLACE INTO bindings VALUES (?, ?, ?, ?)', (owner, plugin, target, json.dumps(data)))
 
 
+def reserved_name(name):
+    """Registry identifiers cannot fall through to an ordinary service."""
+    return isinstance(name, str) and name.casefold().startswith("plugin-")
+
+
+def registration_key(name):
+    if not isinstance(name, str) or not re.fullmatch(r"plugin-[a-f0-9]{32}", name):
+        raise ValueError("注册目标标识无效")
+    return name
+
+
 def registration_id(workdir, owner, plugin, target):
     value = json.dumps([str(Path(workdir).resolve()), owner, plugin, target])
     return 'plugin-' + hashlib.sha256(value.encode()).hexdigest()[:32]
@@ -113,9 +124,14 @@ async def gateway(method, path, payload=None):
         raise ValueError('桌面远端服务已暂停，未发送连接请求')
     token = registry_token()
     if not token:
-        raise ValueError('请在 TCode 和本地 Job Protocol 配置相同的 TMCP_TARGET_REGISTRY_TOKEN 后重启')
-    async with httpx.AsyncClient(timeout=25, follow_redirects=False) as client:
-        response = await client.request(method, gateway_url() + path,
+        raise ValueError('请在 BenchThread 和本地 Job Protocol 配置相同的 TMCP_TARGET_REGISTRY_TOKEN 后重启')
+    # macOS also discovers system proxies with an empty environment. Never send
+    # a loopback registry request (including its host credential) through one.
+    from ..server.managed_job_protocol import loopback_web
+    base = gateway_url()
+    direct = loopback_web(urlsplit(base).hostname)
+    async with httpx.AsyncClient(timeout=25, follow_redirects=False, trust_env=not direct) as client:
+        response = await client.request(method, base + path,
                                         headers={'X-Target-Registry-Token': token}, json=payload)
     if response.is_error:
         detail = response.json().get('detail', 'Job Protocol 注册请求失败')
@@ -148,7 +164,7 @@ def target_payload(workdir, owner, plugin, target, config, *, resolve_secrets=Tr
     from ..config.options import service_credential
     token = service_credential("plugin", token_env) if token_env and resolve_secrets else ''
     if resolve_secrets and token_env and not token:
-        raise ValueError('所选令牌环境变量尚未配置，请配置后重启 TCode')
+        raise ValueError('所选令牌环境变量尚未配置，请配置后重启 BenchThread')
     from ..mcp.dynamic_headers import validate_rules
     rules = validate_rules(config.get('dynamic_headers', target.get('dynamic_headers', {})), {'Authorization': ''} if token else {})
     from ..mcp.dynamic_headers import augment_schema
@@ -259,12 +275,4 @@ def approved_target_version(workdir, owner, server):
         state = json.loads(raw)
         if state.get('active') and (state.get('origin') == 'mcp-config' or PluginRegistry.get(plugin)):
             return str(state.get('version') or '')
-    return ''
-
-
-def registered_target_version(workdir, owner, server):
-    """Read the version stored on the binding for an already validated call context."""
-    for _, _, raw in _target_bindings(workdir, server, owner, primary_key_order=True):
-        if version := json.loads(raw).get('version'):
-            return version
     return ''

@@ -9,7 +9,10 @@
     "runtime_agent": "paper_auto_coordinator",
     "visible_agent_name": "paper_auto",
     "slug": "paper",
-    "delegation_reason": "识别到文献/PDF/综述类任务",
+    "delegation_reason": "用户指定文献团队协作",
+    "aliases": ["paper_auto", "paper_team", "paper_workflow"],
+    "manager_commands": ["交给文献团队", "请交给文献团队", "文献团队", "论文团队", "文献自动协作", "paper team", "paper workflow"],
+    "follow_up_commands": ["继续文献团队任务", "继续论文团队任务"],
     "hidden_agent_names": [
       "paper_auto_coordinator"
     ],

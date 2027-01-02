@@ -7,7 +7,7 @@
   "runtime": "python",
   "entry": "plugin.py:Plugin",
   "description": "蛋白研究：输入检查、配体距离上下文与多来源证据整理；Agent选择研究路线，不提交计算。",
-  "author": "TCode",
+  "author": "BenchThread",
   "provides": [], "requires": [], "optional": [],
   "permissions": [
     {"scope": "filesystem.read", "patterns": ["./**"], "required": true,

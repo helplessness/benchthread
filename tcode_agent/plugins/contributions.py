@@ -475,6 +475,13 @@ class SDKToolAdapter(Tool):
         if format_repairs:
             raw_metadata["argument_format_repairs"] = format_repairs[:20]
         metadata = _json_safe_copy(_safe_mapping(raw_metadata))
+        if isinstance(raw_metadata.get("comparison"), dict):
+            from ..presentation.comparison_data import payload
+            metadata.pop("comparison", None)
+            try:
+                metadata["comparison"] = payload(raw_metadata["comparison"])
+            except (ValueError, TypeError, RecursionError, OverflowError):
+                pass
         if isinstance(raw_metadata.get("stage_receipt"), Mapping):
             metadata["stage_receipt"] = _json_safe_copy(
                 _safe_mapping(raw_metadata["stage_receipt"], string_limit=16_000)
@@ -782,6 +789,14 @@ class ContributionBuffer:
                 try:
                     for permission in required_permissions:
                         runtime.ensure_permission(permission, target)
+                    if subscription.event is PublicEvent.MEMORY_PROMOTED_V1:
+                        from ..memory.service import memory_target
+                        try:
+                            destination = memory_target(_input_data.get("target_scope"),
+                                                        _input_data.get("target_scope_key"))
+                        except ValueError:
+                            return
+                        runtime.ensure_permission("memory.read", destination)
                 except PermissionError:
                     return
 
@@ -809,6 +824,30 @@ class ContributionBuffer:
                         "error_count": len(errors) if isinstance(errors, Mapping) else 0,
                     }
                 )
+            if required_permissions:
+                # Lifecycle errors and cleanup internals may contain storage
+                # paths, rejected input or a second scope the plugin cannot read.
+                event_data.pop("error", None)
+                event_data.pop("workdir", None)
+                if subscription.event in {PublicEvent.SESSION_DELETE_AFTER_V1, PublicEvent.SESSION_DELETE_ERROR_V1}:
+                    cleanup = _input_data.get("memory_cleanup") or {}
+                    visible = {}
+                    for name in ("session_memory", "team_memory"):
+                        receipt = cleanup.get(name) if isinstance(cleanup, Mapping) else None
+                        if not isinstance(receipt, Mapping):
+                            continue
+                        scope = name.split("_")[0]
+                        try:
+                            runtime.ensure_permission("memory.read", f"{scope}:{session_id}")
+                        except PermissionError:
+                            continue
+                        visible[name] = {
+                            field: receipt[field] for field in ("scope", "scope_key", "operation_id", "deleted_count")
+                            if field in receipt
+                        }
+                    if isinstance(cleanup, Mapping) and type(cleanup.get("learning_reflections_deleted")) is int:
+                        visible["learning_reflections_deleted"] = cleanup["learning_reflections_deleted"]
+                    event_data["memory_cleanup"] = _safe_mapping(visible)
             envelope = EventEnvelope(
                 event=subscription.event,
                 source="tcode",

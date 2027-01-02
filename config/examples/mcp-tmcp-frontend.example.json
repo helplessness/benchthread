@@ -6,25 +6,27 @@
     "connect_timeout": 30000,
     "timeout": 300000
   },
-  "simple-demo-mcp": {
-    "enabled": false,
-    "url": "https://mcp.example.com/simple-demo-mcp/mcp",
-    "transport": "streamable-http",
-    "connect_timeout": 5000,
-    "timeout": 300000
-  },
   "paper-search-mcp": {
+    "research_operations": {
+      "search": "search_papers",
+      "resolve": "resolve_paper"
+    },
     "enabled": false,
     "url": "https://mcp.example.com/paper-search-mcp/mcp",
     "transport": "streamable-http",
     "connect_timeout": 30000,
-    "timeout": 300000
+    "timeout": 300000,
+    "invocation_mode": "direct"
   },
   "paper-download-mcp": {
+    "research_operations": {
+      "download": "download_paper"
+    },
     "enabled": false,
     "url": "https://mcp.example.com/paper-download-mcp/mcp",
     "transport": "streamable-http",
     "connect_timeout": 30000,
-    "timeout": 300000
+    "timeout": 300000,
+    "invocation_mode": "direct"
   }
 }

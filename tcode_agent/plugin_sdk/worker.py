@@ -1,4 +1,4 @@
-"""SDK v1 未知社区插件的有界双向 Worker v2 运行时。"""
+"""SDK v1 受信任及社区插件的有界双向 Worker v2 运行时。"""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from typing import Any
 
 from ._json_encoding import encode_json_bounded
 from .contracts import (
+    EventEnvelope,
     PLUGIN_API_VERSION,
     PluginHealth,
     PluginMetadata,
@@ -157,7 +158,7 @@ class _RpcBridge:
 
         parent_id = _CURRENT_HOST_REQUEST_ID.get()
         if not parent_id:
-            raise PermissionError("plugin capability calls require an active tool invocation")
+            raise PermissionError("plugin capabilities require an active tool or event invocation")
         if method == "capability.invoke" and params.get("capability") in {"artifacts.read_text", "artifacts.publish_json"}:
             # Artifact data is evidence, not preview metadata. Preserve JSON
             # values exactly or fail before sending; never use _json_safe here.
@@ -168,6 +169,10 @@ class _RpcBridge:
             wire_params = json.loads(encoded)
             if wire_params != parameters:
                 raise TypeError("artifact requests require JSON-native values and string object keys")
+        elif method == "capability.invoke" and str(params.get("capability")).startswith("memory."):
+            # Never shorten a rule, an idempotency key or a revision to fit a preview.
+            # The protocol encoder enforces a hard limit on the complete message.
+            wire_params = _memory_payload(params)
         else:
             wire_params = _json_safe(params)
         request_id = uuid.uuid4().hex
@@ -188,10 +193,16 @@ class _RpcBridge:
             self._pending.pop(request_id, None)
         if not response.get("ok"):
             error = dict(response.get("error") or {})
-            raise PermissionError(
-                f"[{error.get('code') or 'host.error'}] "
-                f"{error.get('message') or 'host capability failed'}"
-            )
+            code = str(error.get("code") or "host.error")
+            message = f"[{code}] {error.get('message') or 'host capability failed'}"
+            if str(params.get("capability")).startswith("memory."):
+                if code in {"host.valueerror", "host.memoryfiltererror", "host.result_too_large"}:
+                    raise ValueError(message)
+                if code == "host.typeerror":
+                    raise TypeError(message)
+                if code not in {"host.permissionerror", "host.pluginpermissionerror", "host.memoryoperationrejected"}:
+                    raise RuntimeError(message)
+            raise PermissionError(message)
         result = response.get("result")
         return dict(result) if isinstance(result, Mapping) else {"value": result}
 
@@ -289,6 +300,81 @@ class _DeniedEvents:
         """以稳定权限错误拒绝事件订阅。"""
 
         raise PermissionError("isolated community plugins cannot subscribe to events")
+
+
+def _immutable(value: Any) -> Any:
+    if isinstance(value, dict):
+        return MappingProxyType({key: _immutable(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_immutable(item) for item in value)
+    return value
+
+
+class _EventCollector:
+    """The host validates each registered subscription before publication."""
+
+    def __init__(self) -> None:
+        self.subscriptions: list[tuple[PublicEvent, Any]] = []
+        self.sealed = False
+
+    def subscribe(self, event: PublicEvent, handler: Any) -> None:
+        if self.sealed:
+            raise RuntimeError("event registration is closed")
+        if not isinstance(event, PublicEvent) or not callable(handler):
+            raise TypeError("events.subscribe requires a PublicEvent and a callable")
+        if len(self.subscriptions) >= 64:
+            raise ValueError("too many worker event subscriptions")
+        self.subscriptions.append((event, handler))
+
+
+def _memory_payload(value, depth=0):
+    """Thaw SDK read-only data without truncating any opaque identifier."""
+    if depth > 32:
+        raise ValueError("memory request exceeds maximum nesting")
+    if isinstance(value, Mapping):
+        if not all(isinstance(key, str) for key in value):
+            raise TypeError("memory request keys must be strings")
+        return {key: _memory_payload(item, depth+1) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_memory_payload(item, depth+1) for item in value]
+    if not isinstance(value, (str, int, float, bool, type(None))):
+        raise TypeError("memory request requires JSON-compatible data")
+    return value
+
+
+class _RemoteMemory:
+    """Only the host can select the store, caller identity and effective permissions."""
+
+    def __init__(self, bridge: _RpcBridge) -> None:
+        self._bridge = bridge
+
+    async def _invoke(self, method, args):
+        result = await self._bridge.request(
+            "capability.invoke", {"capability": f"memory.{method}", "arguments": args},
+            timeout=10.0,
+        )
+        return _immutable(result)
+
+    async def query(self, **kwargs):
+        return await self._invoke("query", kwargs)
+
+    async def put(self, **kwargs):
+        return await self._invoke("put", kwargs)
+
+    async def update(self, **kwargs):
+        return await self._invoke("update", kwargs)
+
+    async def feedback(self, **kwargs):
+        return await self._invoke("feedback", kwargs)
+
+    async def delete(self, **kwargs):
+        return await self._invoke("delete", kwargs)
+
+    async def promote(self, **kwargs):
+        return await self._invoke("promote", kwargs)
+
+    async def cleanup_scope(self, **kwargs):
+        return await self._invoke("cleanup_scope", kwargs)
 
 
 class _DeniedWorkspace:
@@ -563,6 +649,7 @@ class _WorkerState:
     instance: Any = None
     tools: _ToolCollector | None = None
     prompts: Any = None
+    events: _EventCollector | None = None
     operation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -593,9 +680,9 @@ def _effective_side_effects(grants: list[dict[str, Any]]) -> set[str]:
 
     scopes = {str(item.get("scope") or "") for item in grants}
     allowed = {"none"}
-    if scopes & {"filesystem.read", "network.outbound"}:
+    if scopes & {"filesystem.read", "network.outbound", "memory.read"}:
         allowed.add("read")
-    if "filesystem.write" in scopes:
+    if scopes & {"filesystem.write", "memory.write", "memory.delete", "memory.maintenance"}:
         allowed.add("write")
     if scopes & {"process.exec", "tools.invoke", "skills.invoke"}:
         allowed.add("process")
@@ -631,6 +718,9 @@ async def _initialize(state: _WorkerState, params: Mapping[str, Any]) -> dict[st
         raise PermissionError("effective permission was not requested by the Manifest")
     tools = _ToolCollector(state.bridge, _effective_side_effects(grants))
     prompts = _PromptCollector() if trusted_worker and "prompt" in manifest.get("contributes", []) else _DeniedPrompt()
+    services = set(manifest.get("requires", ())) | set(manifest.get("optional", ()))
+    if trusted_worker and "events" in manifest.get("contributes", ()) and "tcode.events@1" in services:
+        state.events = _EventCollector()
     context = SimpleNamespace(
         instance=SimpleNamespace(
             name=str(manifest.get("name") or ""),
@@ -646,7 +736,8 @@ async def _initialize(state: _WorkerState, params: Mapping[str, Any]) -> dict[st
         logger=_WorkerLogger(str(manifest.get("name") or "plugin")),
         tools=tools,
         prompt=prompts,
-        events=_DeniedEvents(),
+        events=state.events or _DeniedEvents(),
+        memory=_RemoteMemory(state.bridge) if trusted_worker and "tcode.memory@1" in services else None,
         workspace=(
             _TrustedWorkspace(
                 str(params.get("workdir") or ""), root,
@@ -680,8 +771,11 @@ async def _initialize(state: _WorkerState, params: Mapping[str, Any]) -> dict[st
     state.instance = instance
     state.tools = tools
     state.prompts = prompts
+    if state.events:
+        state.events.sealed = True
     return {
         "protocol": WORKER_PROTOCOL,
+        "events": [event.value for event, _ in state.events.subscriptions] if state.events else [],
         "plugin": {
             "name": info.name,
             "version": info.version,
@@ -762,6 +856,22 @@ async def _execute(state: _WorkerState, params: Mapping[str, Any]) -> dict[str, 
     }
 
 
+async def _deliver_event(state: _WorkerState, params: Mapping[str, Any]) -> dict[str, Any]:
+    if state.instance is None or state.events is None or not state.events.sealed:
+        raise PermissionError("worker events are unavailable")
+    event, handler = state.events.subscriptions[params["index"]]
+    if event.value != params["event"]:
+        raise PermissionError("unexpected worker event")
+    envelope = EventEnvelope(
+        event=event, source="tcode", plugin_instance_id=params["plugin_instance_id"],
+        data=_immutable(params["data"]),
+    )
+    result = handler(envelope)
+    if inspect.isawaitable(result):
+        await result
+    return {}
+
+
 async def _render_prompt(state: _WorkerState, params: Mapping[str, Any]) -> dict[str, Any]:
     contribution = getattr(state.prompts, "definitions", {})[str(params.get("name") or "")]
     context = PromptRenderContext(workspace_id=str(params.get("workspace_id") or ""), agent=str(params.get("agent") or ""),
@@ -803,6 +913,7 @@ async def _stop(state: _WorkerState) -> dict[str, Any]:
     state.instance = None
     state.tools = None
     state.prompts = None
+    state.events = None
     handler = getattr(instance, "stop", None) if instance is not None else None
     if callable(handler):
         with contextlib.redirect_stdout(sys.stderr):
@@ -819,14 +930,16 @@ async def _dispatch(state: _WorkerState, method: str, params: Mapping[str, Any])
         "initialize": _initialize,
         "execute": _execute,
         "prompt.render": _render_prompt,
+        "event.deliver": _deliver_event,
         "health": lambda current, _params: _health(current),
         "stop": lambda current, _params: _stop(current),
     }
     handler = handlers.get(method)
     if handler is None:
         raise ValueError(f"unsupported worker method: {method}")
-    # Prompt rendering is read-only; don't queue it behind a long awaited tool.
-    if method == "prompt.render":
+    # A tool or observer can be awaiting ctx.memory, which synchronously emits
+    # a nested event. Queuing that event behind the caller would deadlock.
+    if method in {"prompt.render", "event.deliver"}:
         return await handler(state, params)
     async with state.operation_lock:
         return await handler(state, params)
@@ -868,6 +981,8 @@ async def _serve() -> int:
     """持续读取双向消息，并发处理 Host 请求与能力响应。"""
 
     bridge = _RpcBridge()
+    # Nested observers may overlap. Keep stdout exclusively for the bridge.
+    sys.stdout = sys.stderr
     state = _WorkerState(bridge=bridge)
     stop_event = asyncio.Event()
     tasks: set[asyncio.Task[None]] = set()

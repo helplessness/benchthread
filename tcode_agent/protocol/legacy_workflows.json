@@ -1,0 +1,65 @@
+{
+  "protected_reports": {
+    "entity-guided-enzyme-discovery-demo": "enzyme-entity-discovery-demo",
+    "enzyme-entity-discovery-demo.entity-guided-enzyme-discovery-demo": "enzyme-entity-discovery-demo"
+  },
+  "comparison": {
+    "owner": "enzyme-reaction-discovery",
+    "source": {
+      "server_name": "enzyme_reaction_discovery",
+      "app_id": "candidate_compare"
+    },
+    "decision_prefix": "intelligent-ui:enzyme:",
+    "decision_type": "enzyme_candidate_decisions"
+  },
+  "execution_profiles": {
+    "protein-design": {"source": "protein-research", "base": "standard"},
+    "bio-safe": {"source": "protein-research", "base": "read-only-planning"},
+    "paper-review": {"source": "paper-research-workflow", "base": "read-only"}
+  },
+  "team_sessions": {
+    "paper": [
+      "research-"
+    ],
+    "protein": [
+      "protein-"
+    ]
+  },
+  "archived_report_stages": {
+    "protein_design_loop": "decision_report"
+  },
+  "approval_owners": {
+    "protein-design": "protein-research",
+    "protein_orchestrator": "protein-research",
+    "protein_design_loop": "protein-research"
+  },
+  "missing_input_contract": {
+    "required": [
+      "target_description",
+      "receptor_path",
+      "ligand_path"
+    ],
+    "optional": [
+      {
+        "field": "constraints",
+        "ask": true
+      },
+      {
+        "field": "success_metrics",
+        "ask": true
+      }
+    ]
+  },
+  "legacy_arguments": [
+    "target_description",
+    "receptor_path",
+    "ligand_path",
+    "autobox_ligand_path",
+    "paper_paths",
+    "substrate_or_product",
+    "design_goal",
+    "constraints",
+    "success_metrics",
+    "brief_path"
+  ]
+}
