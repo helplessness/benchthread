@@ -1,4 +1,5 @@
 """Isolated release boundary checks. No application, network or actual credentials."""
+import hashlib
 import io
 import json
 import os
@@ -11,10 +12,12 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from scripts import public_artifacts as artifacts
 from scripts import public_policy as policy
+from scripts import public_release as release
 
 ROOT = Path(__file__).resolve().parents[2]
 FLAG = b"BENCHTHREAD_" + b"DO_NOT_DISTRIBUTE_" + b"unit"
@@ -122,6 +125,42 @@ class Objects(Scratch):
             line = f"refs/heads/main {end} refs/heads/main {previous}\n".encode()
             self.assertIn(b"exclusion-marker", self.cli("--pre-push", "origin", stdin=line, success=False))
         self.cli("--pre-push", "origin", stdin=f"(delete) {'0'*40} refs/heads/x {end}\n".encode())
+
+    def test_history_review_cannot_authorize_a_reused_blob(self):
+        start = self.git("rev-parse", "HEAD").strip().decode()
+        reviewed = self.commit(FAKE)
+        clean = self.commit(b"clean")
+        repeated = self.commit(FAKE)
+        end = self.commit(b"clean again")
+        name = self.sample.name
+        digest = hashlib.sha256(FAKE).hexdigest()
+        pins = {(reviewed, name): (digest, "credential-format", 1)}
+        with (patch.object(release, "GIT", [*release.GIT, "-C", str(self.root)]),
+              patch.object(release, "GIT_ENV", self.env),
+              patch.object(release, "REVIEWED_HISTORY", pins)):
+            old = list(release.history(clean, ["^" + start]))
+            later = list(release.history(end, ["^" + clean]))
+            scan = artifacts.Scan()
+            release.git_scan(scan, old)
+            scan.finish()
+            self.assertEqual(scan.size, len(FAKE) + len(b"clean"))
+            # One push can contain multiple refs. Test both cache orderings.
+            for entries in (old + later, later + old, old + list(release.tree(reviewed)),
+                            old + list(release.tree(repeated))):
+                check = artifacts.Scan()
+                release.git_scan(check, entries)
+                self.assertEqual(check.findings, [(name, "credential-format", 1)])
+            self.artifact.write_bytes(tar([("release/" + name, FAKE)]))
+            scan.archive(self.artifact, "source")
+            with self.assertRaisesRegex(artifacts.Rejected, "credential-format"):
+                scan.finish()
+            for pin in [("0"*64, "credential-format", 1), (digest, "other", 1),
+                        (digest, "credential-format", 2)]:
+                pins[reviewed, name] = pin
+                with self.assertRaisesRegex(artifacts.Rejected, "credential-format"):
+                    check = artifacts.Scan()
+                    release.git_scan(check, old)
+                    check.finish()
 
     def test_force_add_and_symlink(self):
         (self.root / ".gitignore").write_text("*.env\n")

@@ -6,6 +6,47 @@ import ast
 import hashlib
 import re
 
+# Reviewed public commits predating the release check in d595fd79. The same
+# imports existed at 296216c0 and f7b7959d. The GUI validation case used a
+# synthetic alphabet-and-digits string. All were removed by 68f991b4.
+# (full commit, path) -> (file SHA-256, single finding, line). Git history only.
+REVIEWED_HISTORY = {
+    ("009789237d769a556ffa9b9fa4df2abc1c9b0079", "tcode_agent/mcp/_proxy.py"):
+        ("950271f1221f2ab39060a1c827f6fe3403f51939d59a98601e894dcb0788d3c6", "private-round-import", 0),
+    ("3c7e9df274c97f51830228894c902322f36a973f", "tcode_agent/mcp/_proxy.py"):
+        ("8d0e5d0f99f8a1558ff344075333f49b52e12b9511ffe97e0a86fd191245b215", "private-round-import", 0),
+    ("cfaa01a2f5a3ccb80622197ce89d695da9f00dcd", "tcode_agent/mcp/_proxy.py"):
+        ("680df9b3421198c7cb06a059888ce9e56c57cc77a46bad6313bce7829461a65c", "private-round-import", 0),
+    ("009789237d769a556ffa9b9fa4df2abc1c9b0079", "tcode_agent/server/chat_socket.py"):
+        ("fcae54afd79a5019f12e4e67d9527039fc16a575d5ac53b86f84b84be4f15bb0", "private-round-import", 0),
+    ("3c7e9df274c97f51830228894c902322f36a973f", "tcode_agent/server/chat_socket.py"):
+        ("f64b38f985f6401a54285251cfd2887b6e2064ec54f129254a54255de0d8ec22", "private-round-import", 0),
+    ("6124a4a44fb5fa26c20f3665eed2f1bcba667c65", "tcode_agent/server/chat_socket.py"):
+        ("05131ada2afd3014ce5aa4f5c0eadc0b8dc594f87b6a21cb949b0862e2645f02", "private-round-import", 0),
+    ("65cfa1f7c7e651c3d1983c10d033136ee70850db", "tcode_agent/server/chat_socket.py"):
+        ("2c777fce5754dedea3187ec9abe4aa6d8e7efdb5ec9ac75531b348dc1a6cd013", "private-round-import", 0),
+    ("b5f2f2d5edb3be78460b8f1828d18585fb034e54", "tcode_agent/server/chat_socket.py"):
+        ("5e987dbe526b9b85db76e4ccee18135850778a50a4ce5577f882151d8fee0816", "private-round-import", 0),
+    ("b5fa5977e859442098663e313fcdfec0ea02aa54", "tcode_agent/server/chat_socket.py"):
+        ("5594ef27c4e13fb587efcdc18a30ff621fb7ba01532c86b9aaf136083a760c3d", "private-round-import", 0),
+    ("bf3b279a3df9913ad76a8511454a46873990cc6e", "tcode_agent/server/chat_socket.py"):
+        ("1c290679d158d8fa52c478d15e6490bd2ca0adc5da52bcd1f26a77a25a47f021", "private-round-import", 0),
+    ("c325fce1a4a65e4575d943f1b02185d2e5cbf4c4", "tcode_agent/server/chat_socket.py"):
+        ("202fbff88aa5d90324fe220f26972e4c45000cae8603d8a876af5f02395975f0", "private-round-import", 0),
+    ("db407018f1e0be0d5067ad004f4eeeb3b45d8cee", "tcode_agent/server/chat_socket.py"):
+        ("98e833ba39c3edb12f47fa312241b40dc729ef65c2ebfc7e4b32987231d6c119", "private-round-import", 0),
+    ("df9d0628f42616c09a86a5d5d352100e6d9505f6", "tcode_agent/server/chat_socket.py"):
+        ("a2aba9d8221b757ae5e8c3ff34974cbd009dc9f288d81a1ff88d7163c4fa9ae8", "private-round-import", 0),
+    ("ea4edc49c11404e09fa45cedf4754258c930c1f7", "tcode_agent/server/chat_socket.py"):
+        ("14eb563a56612d51b358e3a310ecf670a36a01804e8c71a29dd976b6f8fac551", "private-round-import", 0),
+    ("f87b645b3d0998f00246336ea55b643ac968acd4", "tcode_agent/server/chat_socket.py"):
+        ("1f2f147fcd9f842b257900a3a437a31dfd47e2d5d2201a496450c4755f9b5a23", "private-round-import", 0),
+    ("6124a4a44fb5fa26c20f3665eed2f1bcba667c65", "tcode_agent/workspace/async_protein_run.py"):
+        ("e6ae1613670dc5d2880626ecf08b819f3047f92b3eb2685b93b7ae026646d06f", "private-round-import", 0),
+    ("eccc43b536eb67399a1e05992b5615d6c43f7fe9", "tests/test_gui_dataflow.py"):
+        ("b87c6c9e8e638b94e8e28b4b8ec206ef833d6489411e0ee675d4345f8fc6170a", "credential-format", 116),
+}
+
 # Local studies and their judge-only tests stay usable on the research checkout.
 # No customer data or answer strings belong in this policy.
 LOCAL_STUDY_TESTS = frozenset(

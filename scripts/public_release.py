@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,8 +16,10 @@ import zlib
 
 if __package__:
     from .public_artifacts import MAX_FILE, Rejected, Scan, require
+    from .public_policy import REVIEWED_HISTORY
 else:
     from public_artifacts import MAX_FILE, Rejected, Scan, require
+    from public_policy import REVIEWED_HISTORY
 
 GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"}
 GIT = ["git", "-c", "core.fsmonitor=false"]
@@ -30,16 +33,24 @@ def commit(ref: str) -> str:
     return git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
 
 
-def changes(records: bytes):
+def changes(records: bytes, *, with_commits: bool = False):
     fields = iter(records.split(b"\0"))
+    revision = ""
     for raw in fields:
         if not raw:
             continue
+        if with_commits:
+            if raw.startswith(b"commit:"):
+                require(re.fullmatch(rb"commit:[0-9a-f]{40}(?:[0-9a-f]{24})?", raw), "invalid-history-commit")
+                revision = raw[7:].decode()
+                continue
+            require(revision, "missing-history-commit")
+            raw = raw.removeprefix(b"\n")  # First diff after a pretty-format header.
         require(raw.startswith(b":"), "invalid-diff")
         _, mode, _, oid, status = raw.split()
         name = next(fields, b"").decode()
         require(name and status in (b"A", b"M", b"T"), "unresolved-git-entry")
-        yield name, mode, oid
+        yield name, mode, oid, revision
 
 
 def tree(rev: str):
@@ -47,7 +58,7 @@ def tree(rev: str):
         if item:
             info, name = item.split(b"\t", 1)
             mode, _, oid = info.split()
-            yield name.decode(), mode, oid
+            yield name.decode(), mode, oid, ""
 
 
 def staged():
@@ -59,9 +70,9 @@ def staged():
 
 def history(rev: str, exclusions: list[str]):
     # A secret added and removed in the same push is still public in its first commit.
-    return changes(git("log", "--format=", "--raw", "--no-abbrev", "--no-renames",
+    return changes(git("log", "--format=commit:%H", "--raw", "--no-abbrev", "--no-renames",
                        "--no-ext-diff", "--root", "--diff-merges=first-parent", "--diff-filter=d",
-                       "-z", rev, *exclusions, "--"))
+                       "-z", rev, *exclusions, "--"), with_commits=True)
 
 
 def git_scan(scan: Scan, entries) -> None:
@@ -69,13 +80,15 @@ def git_scan(scan: Scan, entries) -> None:
     with subprocess.Popen([*GIT, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, env=GIT_ENV) as reader:
         try:
-            for name, mode, oid in entries:
+            for name, mode, oid, revision in entries:
                 if mode not in (b"100644", b"100755"):
                     scan.reject(name, "non-regular-git-entry")
                     continue
-                if (name, oid) in done:
+                review = REVIEWED_HISTORY.get((revision, name)) if revision else None
+                key = (name, oid, review)
+                if key in done:
                     continue
-                done.add((name, oid))
+                done.add(key)
                 reader.stdin.write(oid + b"\n")
                 reader.stdin.flush()
                 info = reader.stdout.readline().split()
@@ -84,7 +97,16 @@ def git_scan(scan: Scan, entries) -> None:
                 require(0 <= size <= MAX_FILE, "git-file-size-limit")
                 data = reader.stdout.read(size)
                 require(len(data) == size and reader.stdout.read(1) == b"\n", "invalid-git-blob")
-                scan.inspect(name, data)
+                if review and hashlib.sha256(data).hexdigest() == review[0]:
+                    # Share the size limits, never the content cache. The same
+                    # blob in a different commit or artifact must be checked again.
+                    checked = Scan(files=scan.files, size=scan.size)
+                    checked.inspect(name, data)
+                    scan.files, scan.size = checked.files, checked.size
+                    if checked.findings != [(name, review[1], review[2])]:
+                        checked.finish()
+                else:
+                    scan.inspect(name, data)
         finally:
             reader.stdin.close()
             reader.stdout.close()
