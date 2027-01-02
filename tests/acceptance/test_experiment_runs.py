@@ -173,17 +173,22 @@ def test_offline_history_all_readers_and_scope(lab):
     lab.upload.assert_not_awaited()
 
 
-@pytest.mark.parametrize("portable,alias", [(False, True), (True, False)])
-def test_derivation_review_resume_and_receipt(lab, portable, alias):
+@pytest.mark.parametrize("portable,alias,changes", [
+    (False, True, {"document": "new.txt"}),
+    (True, False, {"document": "new.txt"}),
+    # Inheriting the same document is valid when another parameter actually changes.
+    (False, False, {"style": "concise"}),
+])
+def test_derivation_review_resume_and_receipt(lab, portable, alias, changes):
     ws = historical(lab, portable=portable)
     original = Path(ws.manifest_path).read_bytes()
-    result = call(submit(lab, ws.workspace_id, alias=alias))
+    result = call(submit(lab, ws.workspace_id, alias=alias, changes=changes))
     assert result.metadata.get("human_review_required"), result.error
     assert not hasattr(lab.ctx, "_experiment_run")
     row = review()
     # The stored attempt used a legacy envelope. The current service declares
     # flat business fields even though its method has an old-looking suffix.
-    assert row["tool_args"] == {"document": "new.txt", "style": "private-value"}
+    assert row["tool_args"] == {"document": "old.txt", "style": "private-value", **changes}
     assert "boltz_research" not in row["review_data"]
     assert row["review_data"]["experiment_run"]["source_protein_run_id"] == ws.workspace_id
     assert lab.broker.await_args_list[0].args == ("job-protocol-mcp", "describe_target_tool", {"input": {

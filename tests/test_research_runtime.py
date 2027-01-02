@@ -361,6 +361,24 @@ def test_imported_experiment_requires_current_checked_source_and_runs_once(lab_a
     templates[key] = template
     assert preview(source_experiment_id="legacy")["compatibility_issues"] == ["workflow_template_unverified"]
     assert not preview(session_id="foreign")["preview_token"]
+
+    # A text workflow may require a local approval that the imported pack cannot supply.
+    with monkeypatch.context() as policy:
+        rule = dict(template=key, agents=[], field="confirmation", file="approval.md",
+                    marker="status: CONFIRMED", mode_field="mode")
+        policy.setattr("tcode_agent.workflow.approval.contributions",
+                       lambda kind: [("text-review", rule)] if kind == "approval" else [])
+        blocked = preview()
+        assert blocked["compatibility_issues"] == ["workflow_approval_required"]
+        assert not blocked["reproduction_ready"] and not blocked["preview_token"]
+        marker = s.folder / rule["file"]
+        marker.write_text(rule["marker"])
+        authorized = preview()["preview_token"]
+        assert authorized
+        marker.unlink()
+        assert s.api.post(url, json=dict(target, preview_token=authorized)).status_code == 409
+        assert not scheduled
+
     token = preview()["preview_token"]
     assert token and s.api.post(url, json=target).status_code == 422
     submit = dict(target, preview_token=token)
